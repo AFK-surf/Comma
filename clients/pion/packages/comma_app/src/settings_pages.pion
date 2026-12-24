@@ -684,26 +684,135 @@ pub fn keycap_symbol(key : String) -> String {
 
 fn shortcut_keys(x : view::View, m : comma_app_state::AppModel, state : Int, target : String, caps : Array[String], label : String) -> Unit {
   let _ = x.row(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(comma_tokens::space_xs))
+  let seq_caps = fn() -> Array[String] {
+    if state == 1 && target.starts_with("app:") {
+      let seq = m.shortcut_seq()
+      if seq.0 == target && seq.1.length() > 0 {
+        let out : Array[String] = []
+        for c in seq.1 {
+          out.push(comma_app_state::code_cap(c))
+        }
+        return out
+      }
+    }
+    []
+  }
   let _ = x.box(fn(b : view::View) -> Unit {
     let _ = b.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_xxs)))
-    let _ = b.focusable(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::Button, label=label + ": " + caps.join(" ")))))
+    let _ = b.focusable(view::Live::Is(true)).says(view::Live::By(fn() {
+      let live = seq_caps()
+      let shown = if live.length() > 0 { live } else { caps }
+      Some(view::said(view::Role::Button, label=label + ": " + shown.join(" ")))
+    }))
     // (its keyboard focus: `.settings-shortcut` radius-md, shadow-focus-gray, shadow-focus-brand while recorded)
     let _ = b.radius(view::Live::Is(comma_tokens::radius_md))
     let _ = b.ring(view::Live::By(fn() { if b.focus_shown() { (comma_ui::focus_ring_width(), 0.0, if state == 1 { comma_ui::focus_ink_brand() } else { comma_ui::focus_ink_gray() }) } else { (0.0, 0.0, 0L) } }))
     let _ = b.on_press(fn() {
-      open_dialog(m, if state == 0 { comma_app_state::SettingsDialog::Recording(target) } else { comma_app_state::SettingsDialog::NoDialog })
+      open_dialog(m, if state == 1 { comma_app_state::SettingsDialog::NoDialog } else { comma_app_state::SettingsDialog::Recording(target) })
     })
-    if state == 1 && caps.length() == 0 {
-      keycap(b, msg("settings_press_shortcut"), state, held=fn() { b.pressed() })
+    let clear_btn : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    let clear_held = fn() {
+      match clear_btn.v {
+        Some(cv) => signals::untracked(fn() { cv.pressed() })
+        None => false
+      }
     }
-    for cap in caps {
-      keycap(b, keycap_symbol(cap), state, held=fn() { b.pressed() })
+    let blur_retry : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+    let cancel_seq : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+    if state == 1 {
+      let had_focus = [signals::untracked(fn() { b.has_focus_within() })]
+      let had_win = [signals::untracked(fn() { ui::this_window_focused() })]
+      let cancel_blur : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+      if !had_focus[0] {
+        let _ = b.ask_focus(visible=false)
+        had_focus[0] = signals::untracked(fn() { b.has_focus_within() })
+      }
+      let exit_recording = fn() {
+        if signals::untracked(fn() { m.settings_dialog.get() }) == comma_app_state::SettingsDialog::Recording(target) {
+          open_dialog(m, comma_app_state::SettingsDialog::NoDialog)
+        }
+      }
+      let schedule_blur = fn() {
+        (cancel_blur.v)()
+        cancel_blur.v = ui::after(b, 0.0, fn() {
+          cancel_blur.v = fn() { () }
+          if had_focus[0] && !signals::untracked(fn() { b.has_focus_within() }) && !clear_held() {
+            had_focus[0] = false
+            exit_recording()
+          }
+        })
+      }
+      blur_retry.v = schedule_blur
+      let _ = b.reacts(fn() { b.focus_within() }, fn(focused : Bool) {
+        if focused {
+          (cancel_blur.v)()
+          cancel_blur.v = fn() { () }
+          had_focus[0] = true
+        } else if had_focus[0] {
+          // Defer one tick so pressing the child Clear shortcut button runs on_press before blur unmounts it.
+          schedule_blur()
+        }
+      }, at_start=false)
+      let _ = b.reacts(fn() { ui::this_window_focused() }, fn(focused : Bool) {
+        if focused {
+          had_win[0] = true
+        } else if had_win[0] {
+          had_win[0] = false
+          exit_recording()
+        }
+      }, at_start=false)
+      let _ = b.on_leaving(fn() {
+        (cancel_blur.v)()
+        cancel_blur.v = fn() { () }
+        (cancel_seq.v)()
+        cancel_seq.v = fn() { () }
+      })
+      if target.starts_with("app:") {
+        let arm_seq = fn(seq : (String, Array[String])) {
+          (cancel_seq.v)()
+          cancel_seq.v = fn() { () }
+          if seq.0 == target && seq.1.length() == 2 {
+            cancel_seq.v = ui::after(b, comma_app_state::sequence_timeout_ms, fn() {
+              cancel_seq.v = fn() { () }
+              if !clear_held() {
+                m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::CommitShortcutSequence(target)))
+              }
+            })
+          }
+        }
+        arm_seq(signals::untracked(fn() { m.shortcut_seq() }))
+        let _ = b.reacts(fn() { m.shortcut_seq() }, arm_seq, at_start=false)
+      }
+    }
+    if state == 1 && target.starts_with("app:") {
+      b.switch_by(seq_caps, fn(slot : view::View, live : Array[String]) -> Unit {
+        let _ = slot.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs))
+        if live.length() > 0 {
+          for cap in live {
+            keycap(slot, keycap_symbol(cap), state, held=fn() { b.pressed() })
+          }
+        } else if caps.length() == 0 {
+          keycap(slot, msg("settings_press_shortcut"), state, held=fn() { b.pressed() })
+        } else {
+          for cap in caps {
+            keycap(slot, keycap_symbol(cap), state, held=fn() { b.pressed() })
+          }
+        }
+      })
+    } else {
+      if state == 1 && caps.length() == 0 {
+        keycap(b, msg("settings_press_shortcut"), state, held=fn() { b.pressed() })
+      }
+      for cap in caps {
+        keycap(b, keycap_symbol(cap), state, held=fn() { b.pressed() })
+      }
     }
     // (while its keys are recorded, a Clear over its top right corner where it can be cleared (SettingsShortcut.tsx
     // `showClear`, `.settings-shortcut__clear`: spacing-3xl round, spacing-lg out from the corner, CircleMinusIcon
     // spacing-lg + spacing-xxs in fg-primary; its label the component's own default, "Clear shortcut"))
     if state == 1 && caps.length() > 0 && signals::untracked(fn() { m.shortcut_clearable(target) }) {
       let _ = b.box(fn(c : view::View) -> Unit {
+        clear_btn.v = Some(c)
         let side = comma_tokens::space_3xl
         let _ = c
         .over(view::Live::Is(true), edges=(None, Some(-comma_tokens::space_lg), Some(-comma_tokens::space_lg), None))
@@ -716,6 +825,14 @@ fn shortcut_keys(x : view::View, m : comma_app_state::AppModel, state : Int, tar
         .says(view::Live::Is(Some(view::said(view::Role::Button, label=msg("settings_clear_shortcut")))))
         let _ = c.ring(view::Live::By(fn() { if c.focus_shown() { (comma_ui::focus_ring_width(), 0.0, comma_ui::focus_ink_gray()) } else { (0.0, 0.0, 0L) } }))
         let _ = c.on_press(fn() { m.act(comma_app_state::AppAction::ClearShortcut(target)) })
+        let _ = c.reacts(fn() { c.pressed() }, fn(p : Bool) {
+          if p {
+            (cancel_seq.v)()
+            cancel_seq.v = fn() { () }
+          } else if !signals::untracked(fn() { b.has_focus_within() }) {
+            (blur_retry.v)()
+          }
+        }, at_start=false)
         let _ = comma_ui::icon_node(c, ic("CircleMinusIcon"), comma_tokens::space_lg + comma_tokens::space_xxs, fn() { comma_ui::colors().fg_primary })
       })
     }
@@ -1121,7 +1238,7 @@ fn team_usage_facts(parent : view::View, facts : Array[String]) -> Unit {
     let _ = w.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_xxs))).gap(view::Live::Is(comma_tokens::space_md)).lies_along(view::Live::Is(view::Lies::End)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
     for fact in facts {
       if fact != "" {
-        let _ = words_node(w, fn() { fact }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+        let _ = words_node(w, fn() { fact }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1, tabular=true)
       }
     }
   })
@@ -1139,7 +1256,7 @@ fn team_meter_row(card : view::View, head : String, facts : Array[String], perce
       let _ = top.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_ui::tw(2.0)))
       let _ = top.box(fn(h : view::View) -> Unit {
         let _ = h.shrink(view::Live::Is(0.0))
-        let _ = words_node(h, fn() { head }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+        let _ = words_node(h, fn() { head }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1, tabular=true)
       })
       let _ = top.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
       team_usage_facts(top, facts)
@@ -1959,40 +2076,139 @@ fn hex_color(s : String) -> Int64 {
   (v << 8) | 0xFFL
 }
 
-// (LabelProposalList.tsx: the proposals waiting, while there are any (`.comma-task-labels-proposals`: a bg-secondary
-// card, radius-xl, border-primary): each what it would do, its Task and rule, Comma's summary, Approve and Reject)
+// (LabelProposalList.tsx + settings-labels.css: the proposals waiting, while there are any (`.comma-task-labels-proposals`:
+// a bg-secondary card, radius-xl, border-primary): each what it would do, its summary, Task link, rule or missing-rule
+// warning, approved application state (pending Retry, conflict alert), or Approve/Reject)
+fn label_proposal_title(catalog : Array[(String, String)], p : comma_app_state::LabelProposalRow) -> String {
+  let target_name = fn() -> String {
+    if p.label_id != "" {
+      for entry in catalog {
+        if entry.0 == p.label_id {
+          return entry.1
+        }
+      }
+    }
+    if p.names.length() > 0 { p.names[0] } else { "" }
+  }
+  match p.op {
+    "create" => msg("settings_labels_proposal_create", args=[("name", p.names.join(" · "))])
+    "update" => msg("settings_labels_proposal_update", args=[("name", target_name())])
+    "delete" => msg("settings_labels_proposal_delete", args=[("name", target_name())])
+    _ => msg("settings_labels_proposal_apply")
+  }
+}
+
 fn label_proposals(c : view::View, m : comma_app_state::AppModel) -> Unit {
+  // Project settings_feed once on `c` so proposal rows/buttons never leak or fan out subscribers across switches.
+  let any_busy_sig = signals::signal(false)
+  let proposal_failed_sig = signals::signal(false)
+  let catalog_names_sig : signals::Signal[Array[(String, String)]] = signals::signal([])
+  let _ = c.reacts(fn() { m.settings_feed.get() }, fn(fd : comma_app_state::SettingsFeed) -> Unit {
+    let mut busy_now = false
+    for k in fd.busy {
+      if k.starts_with("proposal:") || k.starts_with("label:") {
+        busy_now = true
+        break
+      }
+    }
+    if busy_now != signals::untracked(fn() { any_busy_sig.get() }) {
+      any_busy_sig.set(busy_now)
+    }
+    let fail_now = match fd.failed {
+      Some((k, _)) => k.starts_with("proposal:")
+      None => false
+    }
+    if fail_now != signals::untracked(fn() { proposal_failed_sig.get() }) {
+      proposal_failed_sig.set(fail_now)
+    }
+    let names_now : Array[(String, String)] = []
+    for l in fd.labels.unwrap_or([]) {
+      names_now.push((l.id, l.name))
+    }
+    if names_now != signals::untracked(fn() { catalog_names_sig.get() }) {
+      catalog_names_sig.set(names_now)
+    }
+  })
+  let any_busy = fn() { any_busy_sig.get() }
   c.switch_by(fn() { m.settings_feed.get().label_proposals }, fn(s : view::View, ps : Array[comma_app_state::LabelProposalRow]) -> Unit {
     if ps.length() == 0 {
       return
     }
+    let resolve = fn(pid : String, approve : Bool) {
+      if signals::untracked(any_busy) {
+        return
+      }
+      act_do(m, comma_app_state::SettingsCmd::ResolveLabelProposal(pid, approve))
+    }
     let _ = s.box(fn(card : view::View) -> Unit {
       let _ = card.gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
       comma_ui::face(card, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
-      let _ = words_node(card, fn() { msg("settings_labels_proposals") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold)
+      let _ = words_node(card, fn() { msg("settings_labels_proposals") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
+      card.show(fn() { proposal_failed_sig.get() }, fn(e : view::View) -> Unit {
+        let failed = msg("settings_labels_save_failed")
+        let _ = e.says(view::Live::Is(Some(view::said(view::Role::Alert, label=failed))))
+        let _ = words_node(e, fn() { failed }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+      })
       for p in ps {
         let pid = p.id
-        let names = p.names.join(", ")
-        let title = match p.op {
-          "create" => msg("settings_labels_proposal_create", args=[("name", names)])
-          "update" => msg("settings_labels_proposal_update", args=[("name", names)])
-          "delete" => msg("settings_labels_proposal_delete", args=[("name", names)])
-          _ => msg("settings_labels_proposal_apply")
-        }
+        let item = p
         let _ = card.box(fn(r : view::View) -> Unit {
-          let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+          let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_md))
           let _ = r.box(fn(t : view::View) -> Unit {
             let _ = t.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
-            let _ = words_node(t, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
-            let detail = if p.task_title != "" { msg("settings_labels_proposal_task", args=[("title", p.task_title)]) } else { msg("settings_labels_proposal_by") }
-            let _ = words_node(t, fn() { detail }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
-            if p.summary != "" {
-              let _ = words_node(t, fn() { p.summary }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, wrap=true)
+            let _ = words_node(t, fn() { label_proposal_title(catalog_names_sig.get(), item) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+            let summary = {
+              let trimmed = item.summary.trim(" \t\r\n").to_string()
+              if trimmed != "" { trimmed } else { msg("settings_labels_proposal_by") }
+            }
+            let _ = words_node(t, fn() { summary }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+            if item.task_id != "" {
+              let task_id = item.task_id
+              let task_label = msg("settings_labels_proposal_task", args=[("title", if item.task_title != "" { item.task_title } else { msg("task_conversation_label") })])
+              let _ = t.box(fn(tr : view::View) -> Unit {
+                let _ = tr.row(view::Live::Is(true))
+                let _ = plain_button(tr, fn() { task_label }, fn() {
+                  m.act(comma_app_state::AppAction::CloseSettings)
+                  open_task_in(Some(m), task_id)
+                }, fn(b : view::View) -> Unit {
+                  let _ = words_node(b, fn() { task_label }, comma_tokens::type_small, fn() { if b.pointed() || b.pointed_in() { comma_ui::colors().text_primary } else { comma_ui::colors().text_tertiary } }, weight=comma_tokens::weight_medium, max_lines=1)
+                }, hover_ground=false)
+              })
+            }
+            if item.op == "create" {
+              for i, name in item.names {
+                let desc = if i < item.descriptions.length() { item.descriptions[i].trim(" \t\r\n").to_string() } else { "" }
+                if desc != "" {
+                  let rule = msg("settings_labels_proposal_rule", args=[("description", name + ": " + desc)])
+                  let _ = words_node(t, fn() { rule }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+                } else {
+                  let _ = words_node(t, fn() { msg("settings_labels_proposal_missing_rule") }, comma_tokens::type_small, fn() { comma_ui::colors().text_warning_primary }, wrap=true)
+                }
+              }
+            } else {
+              let desc = item.description.trim(" \t\r\n").to_string()
+              if desc != "" {
+                let rule = msg("settings_labels_proposal_rule", args=[("description", desc)])
+                let _ = words_node(t, fn() { rule }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+              }
+            }
+            if item.status == "approved" {
+              let is_conflict = item.application_status == "conflict"
+              let base = if is_conflict { msg("chat_label_proposal_application_conflict") } else { msg("chat_label_proposal_application_pending") }
+              let status_text = if item.application_error != "" { base + " " + item.application_error } else { base }
+              let role = if is_conflict { view::Role::Alert } else { view::Role::Status }
+              let _ = t.box(fn(st : view::View) -> Unit {
+                let _ = st.says(view::Live::Is(Some(view::said(role, label=status_text))))
+                let _ = words_node(st, fn() { status_text }, comma_tokens::type_small, fn() { if is_conflict { comma_ui::colors().text_error_primary } else { comma_ui::colors().text_secondary } }, wrap=true)
+              })
             }
           })
-          let busy = fn() { m.settings_busy("proposal:" + pid) }
-          row_button(r, fn() { msg("settings_labels_proposal_reject") }, fn() { act_do(m, comma_app_state::SettingsCmd::ResolveLabelProposal(pid, false)) }, busy~)
-          row_button(r, fn() { msg("settings_labels_proposal_approve") }, fn() { act_do(m, comma_app_state::SettingsCmd::ResolveLabelProposal(pid, true)) }, busy~, hierarchy=comma_ui::Hierarchy::Primary)
+          if item.status == "pending" {
+            row_button(r, fn() { msg("settings_labels_proposal_reject") }, fn() { resolve(pid, false) }, busy=any_busy)
+            row_button(r, fn() { msg("settings_labels_proposal_approve") }, fn() { resolve(pid, true) }, busy=any_busy, hierarchy=comma_ui::Hierarchy::Primary)
+          } else if item.status == "approved" && item.application_status == "pending" {
+            row_button(r, fn() { msg("chat_label_proposal_retry_application") }, fn() { resolve(pid, true) }, busy=any_busy)
+          }
         })
       }
     })
@@ -2443,9 +2659,9 @@ fn archived_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
       let (rows, more, failed, ws) = k
       section(s, ws, fn(card : view::View) {
         match rows {
-          None => if failed != "" { note_row(card, failed, retry=fn() { act_do(m, comma_app_state::SettingsCmd::OpenArea("archived")) }) } else { note_row(card, msg("tasks_archive_loading")) }
+          None => if failed == "" { note_row(card, msg("tasks_archive_loading")) }
           Some(ts) => {
-            if ts.length() == 0 && !more {
+            if ts.length() == 0 && !more && failed == "" {
               note_row(card, msg("tasks_archived_empty"))
             }
             for i, t in ts {
@@ -2453,12 +2669,16 @@ fn archived_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
               let pending = fn() { for b in m.settings_feed.get().busy { if b.starts_with("unarchive:") { return true } }; false }
               row(card, t.title, msg("tasks_archive_previous_status", args=[("status", archived_from_words(t.from_status))]) + " · " + comma_app_state::locale_date_time(t.archived_ms, locale() == comma_i18n::Locale::ZhCn), fn(x : view::View) {
                 row_button(x, fn() { if m.settings_busy("unarchive:" + id) { msg("tasks_unarchiving") } else { msg("tasks_unarchive") } }, fn() { act_do(m, comma_app_state::SettingsCmd::Unarchive(id)) }, busy=pending)
-              }, last=i == ts.length() - 1 && !more)
+              }, last=i == ts.length() - 1 && !more && failed == "")
             }
-            if more {
+            if more && failed == "" {
               row(card, msg("common_load_more"), "", fn(x : view::View) { row_button(x, fn() { msg("common_load_more") }, fn() { act_do(m, comma_app_state::SettingsCmd::MoreArchived) }) }, last=true)
             }
           }
+        }
+        // (after the rows there are, in place of the next page: useArchivedTasksCategory.tsx:45)
+        if failed != "" {
+          note_row(card, failed, retry=fn() { act_do(m, comma_app_state::SettingsCmd::OpenArea("archived")) })
         }
       })
     })
@@ -2776,6 +2996,22 @@ fn provider_error_words(code : String, provider_name : String) -> String {
 /// The dialogs over Settings, in the root's layer (made after Settings' own host, so over it).
 pub fn settings_dialogs(f : Frame) -> Unit {
   let m = f.model
+  // (leaving the tab where shortcut recording started or closing Settings stops it, keeping Debug's quick_cua alive)
+  let rec_tab : signals::Ref[Option[comma_app_state::SettingsTab]] = signals::ref_new(None)
+  let _ = f.layer.node().reacts(fn() { (m.settings.get(), m.settings_dialog.get()) }, fn(k : (Option[comma_app_state::SettingsTab], comma_app_state::SettingsDialog)) {
+    let shortcut_open = match k.1 {
+      comma_app_state::SettingsDialog::Recording(_) | comma_app_state::SettingsDialog::ShortcutError(_, _) => true
+      _ => false
+    }
+    if !shortcut_open {
+      rec_tab.v = None
+    } else if rec_tab.v is None {
+      rec_tab.v = k.0
+    } else if k.0 != rec_tab.v {
+      rec_tab.v = None
+      open_dialog(m, comma_app_state::SettingsDialog::NoDialog)
+    }
+  }, at_start=false)
   // (the name, the email, the account's deletion, the avatar's crop and a plan change's confirmation)
   profile_dialogs(f)
   // (Model & API's Router rename and a plan's quota reset)
@@ -4479,7 +4715,11 @@ fn debug_category(c : view::View, f : Frame) -> Unit {
           } else if a.status == "unavailable" {
             msg("settings_debug_skydive_account_unavailable")
           } else {
-            msg("settings_debug_skydive_account_signed_out")
+            if (a.status == "signed_out" || a.status == "error") && m.pref_on(comma_app_state::quick_cua_pref, false) {
+              if is_win { msg("settings_debug_skydive_account_signed_out_qcc") } else { msg("settings_debug_skydive_account_signed_out_qcc_macos") }
+            } else {
+              msg("settings_debug_skydive_account_signed_out")
+            }
           }
         }, fn(x : view::View) {
           x.switch_by(fn() { m.more.skydive_auth.get().status }, fn(acts : view::View, st : String) -> Unit {
@@ -5843,7 +6083,7 @@ fn org_members_category(c : view::View, f : Frame) -> Unit {
           let _ = bar.box(fn(gb : view::View) -> Unit {
             let _ = gb.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xs, comma_tokens::space_xl, comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(fn() { comma_ui::colors().bg_tertiary }))
             let _ = words_node(gb, fn() { label }, comma_tokens::type_mini, ink)
-            let _ = words_node(gb, fn() { count }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+            let _ = words_node(gb, fn() { count }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, tabular=true)
           })
         })
         for p in held {
@@ -5891,7 +6131,7 @@ fn org_members_category(c : view::View, f : Frame) -> Unit {
                         Some(cap) => msg("team_settings_member_usage_value", args=[("used", usd_words(used, cents=true)), ("cap", usd_words(cap))])
                         None => msg("team_settings_member_usage_used", args=[("used", usd_words(used, cents=true))])
                       }
-                    }, comma_tokens::type_small, fn() { let k = comma_ui::colors(); if near { k.utility_warning_700 } else { k.text_secondary } }, max_lines=1)
+                    }, comma_tokens::type_small, fn() { let k = comma_ui::colors(); if near { k.utility_warning_700 } else { k.text_secondary } }, max_lines=1, tabular=true)
                   }
                 }
               }
@@ -5935,7 +6175,7 @@ fn org_members_category(c : view::View, f : Frame) -> Unit {
           let range = msg("team_settings_member_list_range", args=[("from", member_count_words(if team.members.length() > 0 { team.page_offset + 1 } else { 0 })), ("to", member_count_words(team.page_offset + team.members.length())), ("total", member_count_words(team.page_total))])
           let _ = pg.box(fn(o : view::View) -> Unit {
             let _ = o.says(view::Live::Is(Some(view::said(view::Role::Status, label=range))))
-            let _ = words_node(o, fn() { range }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+            let _ = words_node(o, fn() { range }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, tabular=true)
           })
           let _ = spring_node(pg)
           let _ = pg.box(fn(bs : view::View) -> Unit {
@@ -6346,7 +6586,7 @@ fn avatar_crop_dialog(f : Frame) -> Unit {
     let _ = b.box(fn(z : view::View) -> Unit {
       let _ = z.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
       let _ = comma_ui::slider_node(z, slider_at, fn() { slider_at.get().round().to_int().to_string() + "%" }, least=100.0, most=signals::untracked(fn() { let (w, h) = dims.get(); avatar_zoom_max(w, h) * 100.0 }), step=1.0, width=comma_ui::tw(56.0), disabled=fn() { let (w, h) = dims.get(); avatar_zoom_max(w, h) <= 1.0 })
-      let _ = words_node(z, fn() { slider_at.get().round().to_int().to_string() + "%" }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+      let _ = words_node(z, fn() { slider_at.get().round().to_int().to_string() + "%" }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, tabular=true)
     })
     b.show(fn() { unreadable.get() }, fn(e : view::View) -> Unit {
       let _ = e.says(view::Live::Is(Some(view::said(view::Role::Alert, label=msg("settings_profile_avatar_unreadable")))))
@@ -6480,9 +6720,10 @@ fn flow_dialog(
   body : (view::View) -> Unit,
   actions : (view::View) -> Unit,
   on_open? : () -> Unit,
+  dismiss_while~ : () -> Bool = fn() { true },
 ) -> Unit {
   let open = model_dialog_open(f, which, on_open, fn() { () })
-  comma_ui::dialog_node(f.layer, open, title, description=description, body=body, actions=actions)
+  comma_ui::dialog_node(f.layer, open, title, description=description, body=body, actions=actions, dismiss_while=dismiss_while)
 }
 
 fn profile_dialogs(f : Frame) -> Unit {
@@ -6517,22 +6758,51 @@ fn profile_dialogs(f : Frame) -> Unit {
   let code_field = ui::Field::new()
   let new_email = ui::Field::new()
   let typed_new = signals::signal("")
+  let error_hidden = signals::signal(false)
+  let clearing_input = signals::ref_new(false)
+  let prev_step = signals::ref_new(0)
   let step = fn() { m.settings_feed.get().email_step }
+  let email_busy = fn() { m.settings_busy("email:code") || m.settings_busy("email:new") || m.settings_busy("email:confirm") }
   let email_error = fn() {
+    if error_hidden.get() || email_busy() {
+      return ""
+    }
     match m.settings_feed.get().failed {
       Some((k, code)) => if k.starts_with("email:") { email_change_words(code, m.settings_feed.get().email_pending_ms) } else { "" }
       None => ""
     }
   }
-  let _ = f.layer.node().reacts(step, fn(s : Int) -> Unit {
+  let reset_inputs = fn() {
+    clearing_input.v = true
     code_field.set("")
     new_email.set("")
+    clearing_input.v = false
+  }
+  let _ = f.layer.node().reacts(fn() {
+    let fd = m.settings_feed.get()
+    (fd.email_step, fd.failed)
+  }, fn(state : (Int, Option[(String, String)])) -> Unit {
+    let s = state.0
+    if s != prev_step.v {
+      prev_step.v = s
+      reset_inputs()
+    }
+    error_hidden.set(false)
     // (changed: done)
     if s == 4 && signals::untracked(fn() { m.settings_dialog.get() }) == comma_app_state::SettingsDialog::ChangeEmail {
       close()
     }
   })
-  let email_busy = fn() { m.settings_busy("email:code") || m.settings_busy("email:new") || m.settings_busy("email:confirm") }
+  let submit_disabled = fn() {
+    if email_busy() {
+      return true
+    }
+    match step() {
+      1 | 3 => !six_digits(code_field.text())
+      2 => js_trim(new_email.text()) == ""
+      _ => false
+    }
+  }
   flow_dialog(f, is_dialog(comma_app_state::SettingsDialog::ChangeEmail), fn() { msg("settings_change_email") }, fn() {
     let e = email_error()
     if e != "" {
@@ -6541,15 +6811,30 @@ fn profile_dialogs(f : Frame) -> Unit {
     match step() {
       1 => msg("settings_change_email_current_code_description", args=[("email", m.account.get().email)])
       2 => msg("settings_change_email_new_email_description")
-      3 => msg("settings_change_email_new_code_description", args=[("email", typed_new.get().trim(" ").to_string())])
+      3 => msg("settings_change_email_new_code_description", args=[("email", js_trim(typed_new.get()))])
       _ => msg("settings_change_email_intro_description", args=[("email", m.account.get().email)])
     }
   }, fn(b : view::View) {
     b.switch_by(step, fn(w : view::View, s : Int) -> Unit {
       if s == 1 || s == 3 {
-        let _ = comma_ui::input_node(w, code_field, placeholder="000000", label=msg("settings_change_email_code_label"))
+        let _ = comma_ui::input_node(w, code_field, placeholder="000000", label=msg("settings_change_email_code_label"), edited=fn(raw : String) {
+          if clearing_input.v {
+            return
+          }
+          let clean = digits_only_6(raw)
+          if clean != raw {
+            clearing_input.v = true
+            code_field.set(clean, caret=clean.length())
+            clearing_input.v = false
+          }
+          error_hidden.set(true)
+        })
       } else if s == 2 {
-        let _ = comma_ui::input_node(w, new_email, placeholder="name@example.com", label=msg("settings_change_email_new_email_label"))
+        let _ = comma_ui::input_node(w, new_email, placeholder="name@example.com", label=msg("settings_change_email_new_email_label"), edited=fn(_raw : String) {
+          if !clearing_input.v {
+            error_hidden.set(true)
+          }
+        })
       }
     })
   }, fn(a : view::View) {
@@ -6561,24 +6846,27 @@ fn profile_dialogs(f : Frame) -> Unit {
         _ => msg("settings_change_email_send_code")
       }
     }, fn() {
-      if signals::untracked(email_busy) {
+      if signals::untracked(submit_disabled) {
         return
       }
+      error_hidden.set(false)
       match signals::untracked(step) {
-        1 => act_do(m, comma_app_state::SettingsCmd::EmailHeldCode(code_field.text().trim(" ").to_string()))
+        1 => act_do(m, comma_app_state::SettingsCmd::EmailHeldCode(code_field.text()))
         2 => {
-          typed_new.set(new_email.text())
-          act_do(m, comma_app_state::SettingsCmd::SendNewEmailCode(new_email.text()))
+          let next = js_trim(new_email.text())
+          typed_new.set(next)
+          act_do(m, comma_app_state::SettingsCmd::SendNewEmailCode(next))
         }
-        3 => act_do(m, comma_app_state::SettingsCmd::ConfirmEmail(code_field.text().trim(" ").to_string()))
+        3 => act_do(m, comma_app_state::SettingsCmd::ConfirmEmail(code_field.text()))
         _ => act_do(m, comma_app_state::SettingsCmd::RequestEmailCode)
       }
-    }, hierarchy=comma_ui::Hierarchy::Primary, disabled=email_busy)
+    }, hierarchy=comma_ui::Hierarchy::Primary, disabled=submit_disabled)
   }, on_open=fn() {
-    code_field.set("")
-    new_email.set("")
+    prev_step.v = signals::untracked(step)
+    reset_inputs()
     typed_new.set("")
-  })
+    error_hidden.set(false)
+  }, dismiss_while=fn() { !email_busy() })
   // (the account's deletion (AccountDeletionDialog.tsx): what it does, Continue; the account's email typed, Send code
   // (only once it matches); the mailed code's six digits, Confirm deletion. A subscription still renewing stops it
   // (Manage subscription opens the billing portal), as does an organization the account alone owns (only Close))
@@ -6672,6 +6960,30 @@ fn profile_dialogs(f : Frame) -> Unit {
   })
   avatar_crop_dialog(f)
   plan_quote_dialog(f)
+}
+
+// JS String.prototype.trim() whitespace set (matches comma_core/src/asc.pion `asc_ws`).
+let js_ws : String = " \t\r\n\u{000B}\u{000C}\u{00A0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}"
+
+fn js_trim(s : String) -> String {
+  s.trim(js_ws).to_string()
+}
+
+// (at most six ASCII digits, matching EmailChangeDialog.tsx `replace(/\D/g, "")` + `maxLength: 6`)
+fn digits_only_6(s : String) -> String {
+  let out = StringBuilder::new()
+  let mut n = 0
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 0x30 && c <= 0x39 {
+      out.write_string(s.slice(i, i + 1))
+      n += 1
+      if n == 6 {
+        break
+      }
+    }
+  }
+  out.to_string()
 }
 
 // (six digits, the code a mail carries)

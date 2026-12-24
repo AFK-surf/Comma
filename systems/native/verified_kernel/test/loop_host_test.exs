@@ -467,4 +467,77 @@ defmodule SalixVerifiedKernel.LoopHostTest do
              }
     end
   end
+
+  describe "stateless reply obligation queries" do
+    test "source_entry derives an obligation entry for a person origin and nil otherwise" do
+      empty = Session.open(%{})
+
+      slack_origin = %{
+        "provider" => "slack",
+        "source_actor_type" => "provider_user",
+        "source_message_id" => "im_provider:slack:sl_1:C1:T1:1",
+        "provider_context" => %{
+          "connect_id" => "sl_1",
+          "channel_id" => "C1",
+          "thread_ts" => "T1"
+        }
+      }
+
+      entry =
+        Session.query(empty, :source_entry, {slack_origin, "im_provider:slack:sl_1:C1:T1:1"})
+
+      assert is_map(entry)
+      assert entry["provider"] == "slack"
+      assert entry["channel"] == "C1"
+      assert entry["thread_ts"] == "T1"
+      assert entry["source_message_ids"] == ["im_provider:slack:sl_1:C1:T1:1"]
+
+      bot_origin = Map.put(slack_origin, "source_actor_type", "provider_system")
+      assert Session.query(empty, :source_entry, {bot_origin, "src_bot"}) == nil
+      assert Session.query(empty, :source_entry, {nil, "src_nil"}) == nil
+      assert Session.query(empty, :source_entry, {slack_origin, ""}) == nil
+    end
+
+    test "egress_answers? matches same thread and rejects another thread" do
+      empty = Session.open(%{})
+
+      slack_origin = %{
+        "provider" => "slack",
+        "source_actor_type" => "provider_user",
+        "source_message_id" => "src_x",
+        "provider_context" => %{
+          "connect_id" => "sl_1",
+          "channel_id" => "C1",
+          "thread_ts" => "T1"
+        }
+      }
+
+      entry = Session.query(empty, :source_entry, {slack_origin, "src_x"})
+
+      same_thread_event =
+        Session.query(
+          empty,
+          :provider_egress_event,
+          {"ses1_1", "im_api.slack.reply_message",
+           %{"connect_id" => "sl_1", "channel" => "C1", "thread_ts" => "T1", "text" => "ok"}, nil,
+           "c1"}
+        )
+
+      other_thread_event =
+        Session.query(
+          empty,
+          :provider_egress_event,
+          {"ses1_1", "im_api.slack.reply_message",
+           %{"connect_id" => "sl_1", "channel" => "C1", "thread_ts" => "T2", "text" => "ok"}, nil,
+           "c2"}
+        )
+
+      assert Session.query(empty, :egress_answers?, {entry, same_thread_event["egress"]}) == true
+
+      assert Session.query(empty, :egress_answers?, {entry, other_thread_event["egress"]}) ==
+               false
+
+      assert Session.query(empty, :egress_answers?, {nil, same_thread_event["egress"]}) == false
+    end
+  end
 end

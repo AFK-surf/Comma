@@ -569,6 +569,19 @@ test "model picker: more than eight models are searched and scrolled; a search w
   t.run_shown(200.0)
   debug_assert(t.query(view::Role::Status, label="No model matches") is Some(_), "no match said")
   debug_assert(picker_listed(models, "beta").length() == 0 && picker_listed(models, "m1").length() == 3, "by name or id")
+  let uni_models = [
+    PickerModel::{ id: "u1", name: "Café Pro", family: "", vendor: "", icon: None, efforts: [] },
+    PickerModel::{ id: "u2", name: "İstanbul", family: "", vendor: "", icon: None, efforts: [] },
+    PickerModel::{ id: "u3", name: "Straße", family: "", vendor: "", icon: None, efforts: [] },
+  ]
+  let ids_of = fn(xs : Array[PickerModel]) -> Array[String] {
+    let out : Array[String] = []
+    for x in xs { out.push(x.id) }
+    out
+  }
+  debug_assert(picker_lower("CAFÉ") == "café" && picker_lower("İ") == "i\u{0307}" && picker_lower("ẞ") == "ß" && picker_lower("ΟΣ") == "ος", "picker_lower uses Unicode 17 lowercase")
+  debug_assert(ids_of(picker_listed(uni_models, "café")) == ["u1"] && ids_of(picker_listed(uni_models, "CAFÉ")) == ["u1"], "accented filter matches exact id")
+  debug_assert(ids_of(picker_listed(uni_models, "İ")) == ["u2"] && ids_of(picker_listed(uni_models, "STRAẞE")) == ["u3"], "İ and ẞ filter match exact ids")
   t.dispose()
 }
 

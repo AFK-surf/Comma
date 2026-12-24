@@ -24,12 +24,15 @@ pub fn proactive_scope(v : view::View, model : comma_app_state::AppModel, m : co
 
 // `m` without what is not drawn of it.
 fn drawn_message(m : comma_app_state::Message) -> comma_app_state::Message {
-  if m.proactive() is None {
+  if m.proactive() is None && m.copy_body() is None {
     return m
   }
   let parts : Array[comma_app_state::Part] = []
-  for i in 1..<m.parts.length() {
-    parts.push(m.parts[i])
+  for p in m.parts {
+    match p {
+      comma_app_state::Part::Proactive(_) | comma_app_state::Part::CopyBody(_) => ()
+      _ => parts.push(p)
+    }
   }
   comma_app_state::Message::{ ..m, parts }
 }

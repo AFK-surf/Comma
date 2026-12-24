@@ -130,7 +130,18 @@ fn point_region_notice_text(notice : String) -> String {
   }
 }
 
-fn point_label(v : view::View, state : signals::Signal[PointAskUiState], drag_box~ : Option[signals::Signal[Option[(Double, Double, Double, Double)]]] = None, notice_hides_app~ : Bool = false) -> Unit {
+// (the logo's size in the label and the card's header, and in the pill)
+let point_label_logo : Double = comma_tokens::space_xl
+let point_pill_logo : Double = comma_tokens::space_2xl
+// (the label's own room round its words, and the widest it is: `max-w-80`, less the gap each side of a narrow screen)
+let point_label_pad : (Double, Double) = (comma_tokens::space_lg, comma_tokens::space_sm)
+
+fn point_label_cap(room : Double) -> Double {
+  point_clip(room - 2.0 * comma_tokens::space_md, 0.0, comma_ui::tw(80.0))
+}
+
+fn point_label(v : view::View, state : signals::Signal[PointAskUiState], drag_box~ : Option[signals::Signal[Option[(Double, Double, Double, Double)]]] = None, notice_hides_app~ : Bool = false,
+  logo_look~ : (view::View) -> Unit = fn(_) { () }, words_seen~ : () -> Double = fn() { 1.0 }) -> Unit {
   let active_drag = fn() -> Option[(Double, Double, Double, Double)] {
     let s = state.get()
     if s.input_top.is_some() {
@@ -151,9 +162,9 @@ fn point_label(v : view::View, state : signals::Signal[PointAskUiState], drag_bo
   // (the overlay's regionNotice Badge gets appName="": no logo, no app name, #7544)
   let app_name = fn() { if notice_hides_app && show_region_notice() { "" } else { state.get().app_name } }
   point_row(v); let _ = v.shrink(.Is(1.0)).min_width(.Is(Some(0.0)))
-  let _ = v.show(fn() { !is_warning() || app_name() != "" }, fn(slot) { point_logo(slot,state,comma_tokens::space_xl) })
+  let _ = v.show(fn() { !is_warning() || app_name() != "" }, fn(slot) { logo_look(slot); point_logo(slot,state,point_label_logo) })
   let _ = v.show(fn() { app_name() != "" }, fn(slot) {
-    let _ = slot.max_width(.Is(Some(comma_tokens::space_10xl))).ellipsis_past(.Is(true))
+    let _ = slot.alpha(.By(words_seen)).max_width(.Is(Some(comma_tokens::space_10xl))).ellipsis_past(.Is(true))
       .words(.By(fn() { state.get().app_name }), look=comma_ui::words_in(comma_tokens::type_mini), one_line=true)
       .ink(.By(fn() { comma_ui::colors().text_secondary }))
   })
@@ -179,7 +190,7 @@ fn point_label(v : view::View, state : signals::Signal[PointAskUiState], drag_bo
       }
     }
   }, fn(slot) {
-    let _ = slot.shrink(.Is(1.0)).min_width(.Is(Some(0.0))).ellipsis_past(.Is(true))
+    let _ = slot.alpha(.By(words_seen)).shrink(.Is(1.0)).min_width(.Is(Some(0.0))).ellipsis_past(.Is(true))
       .words(.By(fn() {
         let s = state.get()
         if show_region_notice() {
@@ -213,21 +224,33 @@ fn point_drag_rect(sx : Double, sy : Double, ex : Double, ey : Double) -> (Doubl
 pub fn point_ask_overlay_node(root : view::View, state : signals::Signal[PointAskUiState],
   on_hover : () -> Unit, on_pick : () -> Unit, on_cancel : () -> Unit,
   on_select_region~ : ((Double, Double, Double, Double)) -> Unit = fn(_) { () },
-  ended~ : signals::Signal[Int] = signals::signal(0)) -> Unit {
+  ended~ : signals::Signal[Int] = signals::signal(0),
+  taken~ : signals::Signal[Bool] = signals::signal(false),
+  unmark~ : signals::Signal[Option[PointMark]] = signals::signal(None), on_unmarked~ : () -> Unit = fn() { () }) -> Unit {
+  // (the box's fade: it shows the selection as it was, though the host has already let it go)
+  let mark = motion::Eased::new(1.0)
+  root.reacts(fn() { unmark.get() }, fn(m) {
+    match m {
+      Some(m) => mark.go_from(root, 1.0, 0.0, motion::tween_to(duration=comma_tokens::ms_feedback_in, ease=comma_ui::curve(comma_tokens::ease_soft_in_out), delay=m.delay))
+      None => mark.put(1.0)
+    }
+  }, at_start=false)
+  root.reacts(fn() { unmark.get() is Some(_) && mark.shown(root) <= 0.0 }, fn(gone) { if gone { on_unmarked() } }, at_start=false)
+  let marked = fn() -> PointAskUiState { match unmark.get() { Some(m) => m.at; None => state.get() } }
   let drag_box : signals::Signal[Option[(Double, Double, Double, Double)]] = signals::signal(None)
   let drag_start : signals::Ref[Option[(Double, Double)]] = signals::ref_new(None)
   let drag_active : signals::Ref[Bool] = signals::ref_new(false)
   // (a window kept for the next selection: no drag of the last one carried into it)
   root.reacts(fn() { ended.get() }, fn(_) { drag_start.v = None; drag_active.v = false; drag_box.set(None) }, at_start=false)
   let active_drag = fn() -> Option[(Double, Double, Double, Double)] {
-    let s = state.get()
+    let s = marked()
     if s.input_top.is_some() {
       return None
     }
     match drag_box.get() { Some(r) => Some(r); None => s.drag_preview }
   }
   let shown_bounds = fn() -> Option[(Double, Double, Double, Double)] {
-    let s = state.get()
+    let s = marked()
     if s.input_top.is_some() {
       return if s.bw > 0.0 && s.bh > 0.0 { Some((s.bx, s.by, s.bw, s.bh)) } else { None }
     }
@@ -345,19 +368,19 @@ pub fn point_ask_overlay_node(root : view::View, state : signals::Signal[PointAs
     let stroke = fn() {
       let c = comma_ui::colors()
       if is_dragging() { c.bg_brand_solid }
-      else if state.get().protected_target { comma_ui::alpha(c.fg_warning_secondary, 0.45) }
+      else if marked().protected_target { comma_ui::alpha(c.fg_warning_secondary, 0.45) }
       else { c.bg_brand_solid }
     }
     let fill = fn() {
       let c = comma_ui::colors()
       if is_dragging() { comma_ui::alpha(c.bg_brand_solid, 0.08) }
-      else if state.get().protected_target { comma_ui::alpha(c.fg_warning_secondary, 0.04) }
+      else if marked().protected_target { comma_ui::alpha(c.fg_warning_secondary, 0.04) }
       else { comma_ui::alpha(c.bg_brand_solid, 0.06) }
     }
     let _ = host.show(fn() { shown_bounds().is_some() }, fn(box_slot) {
       let _ = box_slot.box(fn(box) {
-        let _ = box.over_at(.By(fn() {
-          let s = state.get()
+        let _ = box.alpha(.By(fn() { mark.shown(box) })).over_at(.By(fn() {
+          let s = marked()
           let (x, y, _, _) = shown_bounds().unwrap_or((0.0, 0.0, 0.0, 0.0))
           (Some(x - s.ox), Some(y - s.oy), None, None)
         }))
@@ -385,7 +408,7 @@ pub fn point_ask_overlay_node(root : view::View, state : signals::Signal[PointAs
       })
     })
     let _ = host.box(fn(pill) {
-      let gap = comma_tokens::space_md; let pad = comma_tokens::space_lg; let py = comma_tokens::space_sm
+      let gap = comma_tokens::space_md; let (pad, py) = point_label_pad
       let room = fn() { root.laid_size_told().unwrap_or((comma_ui::tw(110.0),comma_ui::tw(80.0))) }
       let show_notice = fn() {
         let s = state.get()
@@ -395,22 +418,18 @@ pub fn point_ask_overlay_node(root : view::View, state : signals::Signal[PointAs
       let centered_top = comma_ui::tw(14.0)
       let _ = pill.padding(.Is((pad,py,pad,py))).max_width(.By(fn() {
           // max-w-[448px] (tw(112)) for regionNotice, max-w-80 (320px = tw(80)) otherwise
-          let cap = if show_notice() { comma_ui::tw(112.0) } else { comma_ui::tw(80.0) }
-          Some(point_clip(room().0-2.0*gap,0.0,cap))
+          Some(if show_notice() { point_clip(room().0-2.0*gap,0.0,comma_ui::tw(112.0)) } else { point_label_cap(room().0) })
         }))
         .points(.Is(false))
+        // (the panel has it now: it became the composer)
+        .alpha(.By(fn() { if taken.get() || unmark.get() is Some(_) { 0.0 } else { 1.0 } }))
         .over_at(.By(fn() {
           let s = state.get(); let (w,h) = room(); let (pw,ph) = pill.laid_size_told().unwrap_or((0.0,0.0))
           // (a regionNotice stays top-centered, never following the hover bounds: `b && !showRegionNotice`)
           match if show_notice() { None } else { shown_bounds() } {
-            Some((bx, by, _, bh)) => {
-              let top = by - s.oy; let preferred = if top >= ph+gap*2.0 { top-ph-gap } else if top+bh+ph+gap*2.0 <= h { top+bh+gap } else { top+gap }
-              let y = match s.input_top {
-                Some(t) if preferred+ph+gap > t && preferred < t+point_input_height()+gap =>
-                  if t < top && t >= ph+2.0*gap { t-ph-gap } else { t+point_input_height()+gap }
-                _ => preferred
-              }
-              (Some(point_clip(bx-s.ox,gap,w-pw-gap)),Some(point_clip(y,gap,h-ph-gap)),None,None)
+            Some((bx, by, bw, bh)) => {
+              let (x, y) = point_label_spot((bx - s.ox, by - s.oy, bw, bh), (w, h), (pw, ph))
+              (Some(x),Some(y),None,None)
             }
             None => (Some(point_clip((w - pw) * 0.5, gap, w - pw - gap)), Some(centered_top), None, None)
           }
@@ -441,13 +460,9 @@ pub fn point_floating_shadow_dark() -> Array[comma_tokens::ShadowLayer] {
   ]
 }
 
-fn point_floating_face(
-  v : view::View,
-  corner : () -> Double,
-  ground : () -> Int64,
-  edge : () -> (Double, Int64),
-  cut~ : () -> Double = fn() { 0.0 },
-) -> Unit {
+// (the surface's ground as `c` draws it; the label's own shadow and edge at the label's end)
+fn point_floating_face(v : view::View, c : PointCard) -> Unit {
+  let corner = if c.pill { comma_tokens::radius_full } else { comma_tokens::radius_2xl }
   let sh = fn() { comma_ui::elevation(point_floating_shadow_light, point_floating_shadow_dark) }
   let mut i = 2
   while i >= 0 {
@@ -459,91 +474,48 @@ fn point_floating_face(
         .points(.Is(false))
         .margin(.By(fn() {
           let l = layer()
-          (-l.spread + l.x, -l.spread, -l.spread - l.x, -l.spread + cut())
+          (-l.spread + l.x, -l.spread, -l.spread - l.x, -l.spread)
         }))
         .radius(.By(fn() {
-          let r = corner()
           let l = layer()
-          if r + l.spread > 0.0 { r + l.spread } else { 0.0 }
+          if corner + l.spread > 0.0 { corner + l.spread } else { 0.0 }
         }))
+        .ground_drawn(.By(fn() { c.ground(spread=layer().spread) }))
         .shadow(.By(fn() {
           let l = layer()
-          (l.blur / 2.0, l.y, l.color)
+          (l.blur / 2.0, l.y, comma_ui::alpha(l.color, c.open()))
         }))
         .shadow_outside(.Is(true))
     })
     i -= 1
   }
   let _ = v.box(fn(f : view::View) -> Unit {
-    let _ = f.over(.Is(true)).points(.Is(false)).margin(.By(fn() { (0.0, 0.0, 0.0, cut()) }))
-    comma_ui::face(f, corner, ground, edge~)
+    let _ = f.over(.Is(true)).points(.Is(false)).ground_drawn(.By(fn() { c.ground() }))
+    comma_ui::face(f, fn() { corner }, fn() { comma_ui::colors().main_panel_bg },
+      edge=fn() { (comma_tokens::border_width_default, comma_ui::mix(comma_ui::colors().border_primary, c.open(), comma_ui::colors().border_secondary)) },
+      shadow=fn() {
+        let o = c.open()
+        if o >= 1.0 { return [] }
+        let faded : Array[comma_tokens::ShadowLayer] = []
+        for l in comma_ui::elevation(comma_tokens::shadow_md, comma_tokens::shadow_dark_md) {
+          faded.push(comma_tokens::ShadowLayer::{ ..l, color: comma_ui::alpha(l.color, 1.0 - o) })
+        }
+        faded
+      })
   })
 }
 
 // Keep the 3-layer floating shadow outside the measured, anchored content rect (side 64, top 40, bottom 96).
 pub let point_shadow_insets : (Double,Double,Double) = (comma_tokens::space_7xl,comma_tokens::space_5xl,comma_tokens::space_9xl)
 
+///|
+/// The card with a transcript as tall as it gets: its header, the transcript, the composer and the gaps between.
+pub fn point_card_tallest() -> Double {
+  router_header_height + comma_ui::tw(64.0) + point_card_bar + 3.0 * comma_tokens::space_lg
+}
+
 pub fn point_input_height() -> Double {
   comma_tokens::space_6xl
-}
-
-// The compact pill's morph into the expanded card (PointToAskSurface.tsx startExpandMorph, #7532): the card's shape from
-// the pill's height and `19px` corner to its own height and `rounded-2xl` over 280ms on MORPH_EASE_DRAWER (drawer), while
-// the header, the first question, the thinking bubble and the composer come in on MORPH_EASE_OUT, each on its own
-// duration and delay. Only what is drawn moves: the card is laid out at its expanded height at once, so the window is
-// fitted once.
-struct PointMorph {
-  from_h : Double
-  shape : motion::Eased
-  header : motion::Eased
-  question : motion::Eased
-  thinking : motion::Eased
-  composer : motion::Eased
-}
-
-// (PointToAskSurface.tsx MORPH_EASE_OUT: cubic-bezier(0.23, 1, 0.32, 1))
-let point_morph_ease_out : comma_tokens::Bezier = comma_tokens::Bezier::{ x1: 0.23, y1: 1.0, x2: 0.32, y2: 1.0 }
-
-// (startExpandMorph's card keyframes: `borderRadius: "19px"` from the pill)
-let point_morph_from_corner : Double = 19.0
-
-fn point_morph_start(card : view::View, from_h : Double) -> PointMorph {
-  let m = PointMorph::{
-    from_h,
-    shape: motion::Eased::new(0.0),
-    header: motion::Eased::new(0.0),
-    question: motion::Eased::new(0.0),
-    thinking: motion::Eased::new(0.0),
-    composer: motion::Eased::new(0.0),
-  }
-  let go = fn(e : motion::Eased, ms : Double, ease : comma_tokens::Bezier, delay : Double) {
-    e.go_by(card, 1.0, motion::tween_to(duration=ms, ease=comma_ui::curve(ease), delay=delay))
-  }
-  // (startExpandMorph's specs: [element, from transform, duration, delay, from opacity, origin])
-  go(m.shape, 280.0, comma_tokens::ease_drawer, 0.0)
-  go(m.header, 150.0, point_morph_ease_out, 0.0)
-  go(m.question, 220.0, point_morph_ease_out, 20.0)
-  go(m.thinking, 220.0, point_morph_ease_out, 65.0)
-  go(m.composer, 200.0, point_morph_ease_out, 75.0)
-  m
-}
-
-// (every way put at its end at once: startExpandMorph's cancel, its inline locks let go)
-fn PointMorph::settle(self : PointMorph) -> Unit {
-  for e in [self.shape, self.header, self.question, self.thinking, self.composer] {
-    e.put(1.0)
-  }
-}
-
-// (`v` coming in on `e`: from `rise` lower (translateY), `from_scale` as big about `about` (transform-origin) and
-// `from_alpha` seen)
-fn point_morph_look(v : view::View, e : motion::Eased, rise : Double, from_alpha : Double, from_scale~ : Double = 1.0, about~ : view::Pivot = view::Pivot::At(0.5, 0.5)) -> Unit {
-  let _ = v
-    .alpha(.By(fn() { from_alpha + (1.0 - from_alpha) * e.shown(v) }))
-    .offset(.By(fn() { (0.0, rise * (1.0 - e.shown(v))) }))
-  if from_scale != 1.0 {
-    let _ = v.scale(.By(fn() { from_scale + (1.0 - from_scale) * e.shown(v) }), about=about)
-  }
 }
 
 fn point_fill_back_error_message(error : String) -> String {
@@ -696,14 +668,41 @@ fn point_assistant_bubble_actions(
   })
 }
 
-fn point_markdown_bubble(parent : view::View, text : String, model~ : Option[comma_app_state::AppModel] = None) -> Unit {
+// (`from`: the thinking bubble's size, and `grown`, `said`: how far the bubble has come from it and its words in,
+// startAnswerMorph)
+fn point_markdown_bubble(parent : view::View, text : String, from~ : () -> (Double, Double), grown~ : () -> Double, said~ : () -> Double, model~ : Option[comma_app_state::AppModel] = None) -> Unit {
   let items = static_md_blocks(text)
   let info = static_md_info(items)
   let _ = parent.box(fn(msg_box : view::View) -> Unit {
     let _ = msg_box.shrink(.Is(1.0)).min_width(.Is(Some(0.0))).padding(.Is((0.0, 0.0, 0.0, 7.0)))
-    markdown_static_node(msg_box, items, model?=model)
+    let laid = signals::signal((0.0, 0.0))
+    // (the words' own ground: a reply of one bubble is as wide as they are, not as the room it is in)
+    let parts : Array[view::View] = []
+    let wide = signals::signal(0.0)
+    let less = fn() -> (Double, Double) {
+      let p = grown()
+      let (w, h) = laid.get()
+      if p >= 1.0 || w <= 0.0 { return (0.0, 0.0) }
+      let (fw, fh) = from()
+      let to = if wide.get() > 0.0 { wide.get() } else { w }
+      (motion::mix(fw, to, p) - w, (fh - h) * (1.0 - p))
+    }
+    let shape = fn() { let (dw, dh) = less(); view::GroundShape::{ dx: 0.0, dy: 0.0, dw, dh, corners: None } }
+    let _ = msg_box.box(fn(body : view::View) -> Unit {
+      let _ = body.min_width(.Is(Some(0.0))).radius(.Is(20.0)).clips(.By(fn() { grown() < 1.0 })).ground_drawn(.By(shape))
+      body.reacts(fn() { body.laid_size_told() }, fn(size) { match size { Some(x) => laid.set(x); None => () } })
+      let _ = body.box(fn(under : view::View) -> Unit {
+        let _ = under.over(.Is(true)).points(.Is(false)).radius(.Is(20.0)).ground_drawn(.By(shape))
+          .ground(.By(fn() { if grown() < 1.0 { comma_ui::colors().markdown_bg_message } else { 0L } }))
+      })
+      let _ = body.box(fn(words : view::View) -> Unit {
+        let _ = words.min_width(.Is(Some(0.0))).alpha(.By(said))
+        markdown_static_node(words, items, model?=model, anchor_out=parts, bubble_wide=fn(w) { if parts.length() == 1 { wide.set(w) } })
+      })
+    })
     if info.last_is_prose {
       let _ = msg_box.box(fn(t : view::View) -> Unit {
+        let _ = t.offset(.By(fn() { (0.0, less().1) }))
         let _ = comma_ui::bubble_tail_node(t, comma_ui::BubbleSide::Others, fn() { comma_ui::colors().markdown_bg_message })
       })
     }
@@ -718,7 +717,15 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
   on_voice_guard~ : () -> Bool = fn() { true },
   on_fill_back~ : (String) -> Unit = fn(_) { () },
   on_copy~ : (String) -> Unit = fn(text) { ui::clipboard_set(text) },
-  ended~ : signals::Signal[Int] = signals::signal(0)) -> Unit {
+  ended~ : signals::Signal[Int] = signals::signal(0),
+  place~ : signals::Signal[Option[PointPlace]] = signals::signal(None),
+  opened~ : signals::Signal[Int] = signals::signal(0), on_opened~ : () -> Unit = fn() { () },
+  leaving~ : signals::Signal[Bool] = signals::signal(false), on_left~ : () -> Unit = fn() { () }) -> Unit {
+  // (what it shows as it leaves: the selection as it was, though the host has already let it go)
+  let host_state = state
+  let state = signals::signal(host_state.untracked())
+  root.reacts(fn() { (host_state.get(), leaving.get()) }, fn(now) { if !now.1 { state.set(now.0) } })
+  let ways = PointWays::new(root, place)
   let (side,top,bottom) = point_shadow_insets
   let pad = comma_tokens::space_xl; let gap = comma_tokens::space_lg
   let field = ui::Field::new()
@@ -769,8 +776,8 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
         if d.1 != "" && signals::untracked(ours) {
           voice_error.set("")
           let now = signals::untracked(fn() { field.text() })
-          let (a, _) = signals::untracked(fn() { field.selection() })
-          let (s, c) = insert_dictation(now, a, d.1)
+          let (a, b) = signals::untracked(fn() { field.selection() })
+          let (s, c) = insert_dictation_range(now, a, b, d.1)
           field.set(s)
           field.set_selection(c, c)
           field.focus()
@@ -792,7 +799,13 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
     None => ()
   }
   // (a panel kept for the next selection: none of the last one's words, dictation or error carried into it)
-  root.reacts(fn() { ended.get() }, fn(_) { cancel_voice(); field.set(""); voice_error.set("") }, at_start=false)
+  let let_go = fn() { field.set(""); voice_error.set(""); ways.hide() }
+  root.reacts(fn() { ended.get() }, fn(_) { cancel_voice(); if !leaving.untracked() { let_go() } }, at_start=false)
+  root.reacts(fn() { leaving.get() }, fn(on) { if on { cancel_voice(); ways.leave() } else { let_go() } }, at_start=false)
+  // (a panel made as its target was picked has not seen it told)
+  root.reacts(fn() { opened.get() }, fn(n) { if n > 0 && host_state.untracked().input_top is Some(_) { ways.pick() } })
+  root.reacts(fn() { place.get() is Some(_) && ways.open.shown(root) > 0.0 }, fn(on) { if on { on_opened() } }, at_start=false)
+  root.reacts(fn() { leaving.get() && ways.seen.shown(root) <= 0.0 }, fn(gone) { if gone { on_left() } }, at_start=false)
   let submit_wrapped = fn(text : String) -> Unit {
     cancel_voice()
     voice_error.set("")
@@ -810,8 +823,12 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
   // expanded card's height as laid out: where it goes)
   let was_first : signals::Ref[Option[Bool]] = signals::ref_new(None)
   let compact_h : signals::Ref[Double] = signals::ref_new(0.0)
-  let card_h : signals::Signal[Double] = signals::signal(0.0)
-  let _ = root.fill().padding(.Is((side,top,side,bottom))).on_key_first(fn(ev) {
+  let _ = root.fill().padding(.By(fn() {
+    match place.get() {
+      Some(p) => (p.card.0, p.card.1, root.laid_size_told().unwrap_or((p.card.0 + p.card.2, 0.0)).0 - p.card.0 - p.card.2, 0.0)
+      None => (side,top,side,bottom)
+    }
+  })).on_key_first(fn(ev) {
     if ev.code == ui::key_escape {
       // Preserve active IME composition; cancel active dictation before closing the panel.
       if field.composing() {
@@ -846,57 +863,45 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
     let was = was_first.v
     was_first.v = Some(first)
     let now = state.untracked()
-    let morph = if !first && was == Some(true) && compact_h.v > 0.0 && !ui::reduced_motion() && now.draft_text == "" && now.answer == "" {
-      Some(point_morph_start(card, compact_h.v))
+    let turn = if !first && was == Some(true) && compact_h.v > 0.0 && !ui::reduced_motion() && now.draft_text == "" && now.answer == "" {
+      Some(PointTurn::start(card))
     } else {
       None
     }
-    let shape = fn() { match morph { Some(m) => m.shape.shown(card); None => 1.0 } }
-    let corner = fn() {
-      if first {
-        comma_tokens::radius_full
-      } else {
-        point_morph_from_corner + (comma_tokens::radius_2xl - point_morph_from_corner) * shape()
-      }
-    }
-    // (how much shorter than its laid out height the card is drawn as it grows)
-    let cut = fn() {
-      match morph {
-        Some(m) => {
-          let c = (card_h.get() - m.from_h) * (1.0 - shape())
-          if c > 0.0 { c } else { 0.0 }
-        }
-        None => 0.0
-      }
-    }
-    point_floating_face(
-      card,
-      corner,
-      fn() { comma_ui::colors().main_panel_bg },
-      fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) },
-      cut~,
-    )
+    let c = PointCard::{ ways, card, pill: first, turn, laid: signals::signal((0.0, 0.0)), label: signals::signal((0.0, 0.0)), tall: motion::Eased::new(if turn is Some(_) { compact_h.v } else { 0.0 }) }
+    let open = fn() { c.open() }
+    let travel = fn() { c.travel() }
+    let _ = card.alpha(.By(fn() { if place.get() is Some(_) { ways.seen.shown(card) } else { 1.0 } }))
+      .offset(.By(fn() { let s = state.get(); c.off((s.bx - s.ox, s.by - s.oy, s.bw, s.bh)) }))
+    point_floating_face(card, c)
     card.reacts(fn() { card.laid_size_told() },fn(size) {
       match size {
-        Some((_,h)) => {
-          if first {
-            compact_h.v = h
-          } else {
-            card_h.set(h)
-            // (startExpandMorph: no morph to a card no taller than the pill)
-            match morph { Some(m) if h <= m.from_h + 4.0 => m.settle(); _ => () }
-          }
+        Some((w,h)) => {
+          if first { compact_h.v = h }
+          c.laid.set((w, h))
+          c.grown(h)
           fitted(h)
         }
         None => ()
       }
     })
-    match morph {
-      Some(m) => card.reacts(fn() { let s = state.get(); s.draft_text != "" || s.answer != "" }, fn(streaming) {
-        if streaming { m.settle() }
-      }, at_start=false)
-      None => ()
-    }
+    // (the label's words over the surface that is turning from or to the label; its logo is the pill's own)
+    let _ = card.show(fn() { place.get() is Some(_) }, fn(slot) {
+      let _ = slot.box(fn(ghost) {
+        let (gx, gy) = point_label_pad
+        let _ = ghost.over_at(.Is((Some(0.0), Some(0.0), None, None))).points(.Is(false)).hides(.Is(true)).padding(.Is((gx, gy, gx, gy)))
+          .max_width(.By(fn() { match place.get() { Some(p) => Some(point_label_cap(p.room.0)); None => None } }))
+          .alpha(.By(fn() { if first { ways.ghost.shown(card) } else { 0.0 } }))
+          .offset(.By(fn() { (0.0, (c.shape().1 - c.label.get().1) * 0.5) }))
+        point_label(ghost, state, logo_look=fn(l) { let _ = l.alpha(.Is(0.0)) })
+        ghost.reacts(fn() { ghost.laid_size_told() }, fn(size) { match size { Some(x) => c.label.set(x); None => () } })
+      })
+    })
+    // (what the card holds, cut to its shape while that moves)
+    let content = card.box(fn(v) {
+      let _ = v.radius(.Is(if first { comma_tokens::radius_full } else { comma_tokens::radius_2xl }))
+        .clips(.By(fn() { !c.still() })).ground_drawn(.By(fn() { c.ground() }))
+    })
     if first {
       let pointer_inside : signals::Ref[Bool] = signals::ref_new(false)
       let prev_voice_busy : signals::Ref[Bool] = signals::ref_new(false)
@@ -917,29 +922,68 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
           on_interactive(false)
         }
       }, at_start=false)
-      point_composer(card,state,field,voice_error,model,voice_busy,start_voice,submit_wrapped,auto_focus,true)
+      let _ = content.box(fn(row) {
+        // (the row's middle is the surface's)
+        let _ = row.offset(.By(fn() { let (_, h, _, still) = c.shape(); if still { (0.0, 0.0) } else { (0.0, (h - c.laid.get().1) * 0.5) } }))
+        point_composer(row,state,field,voice_error,model,voice_busy,start_voice,submit_wrapped,auto_focus,true,PointBarLook::{
+          logo: fn(l) {
+            let _ = l.offset(.By(fn() {
+                let less = 1.0 - open()
+                ((point_label_pad.0 - comma_tokens::space_xl) * less, (point_pill_logo - point_label_logo) * 0.5 * less)
+              }))
+              .scale(.By(fn() { motion::mix(point_label_logo / point_pill_logo, 1.0, open()) }), about=view::Pivot::At(0.0, 0.0))
+          },
+          field: fn() { c.words() },
+          end: fn(e) {
+            let _ = e.alpha(.By(fn() { c.words() })).offset(.By(fn() { let (w, _, _, still) = c.shape(); if still { (0.0, 0.0) } else { (w - c.laid.get().0, 0.0) } }))
+          },
+          face: fn() { 1.0 },
+        })
+      })
       return
     }
-    // (what the card holds, cut to its shape while it grows: startExpandMorph's inner, laid out at its full height)
-    let content = card.box(fn(c) {
-      match morph {
-        Some(_) => { let _ = c.radius(.By(corner)).clips(.By(fn() { cut() > 0.0 })).clips_past(.By(fn() { -cut() })) }
-        None => ()
+    // (a question the pill showed whole goes from there to its bubble; a longer one comes in where it is)
+    let asked = signals::signal((0.0, 0.0))
+    let one_line = fn() { asked.get().1 <= comma_tokens::type_small.line + 2.0 * user_bubble_pad_y + 0.5 }
+    // (the thinking bubble's size, and the answer's way from it)
+    let thought = signals::signal((0.0, 0.0))
+    let grown = motion::Eased::new(1.0)
+    let said = motion::Eased::new(1.0)
+    card.reacts(fn() { let s = state.get(); s.draft_text != "" || s.answer != "" }, fn(on) {
+      if on && thought.untracked().0 > 0.0 && !ui::reduced_motion() {
+        grown.go_from(card, 0.0, 1.0, point_out(point_grow_ms))
+        said.go_from(card, 0.0, 1.0, point_out(160.0, delay=40.0))
       }
-    })
+    }, at_start=false)
+    let bubble = fn(v : view::View, text : String) {
+      point_markdown_bubble(v, text, from=fn() { thought.get() }, grown=fn() { grown.shown(card) }, said=fn() { said.shown(card) }, model~)
+    }
     let _ = content.box(fn(header) {
       point_row(header)
       let _ = header.height(.Is(Some(router_header_height))).padding(.Is((pad,0.0,pad,0.0)))
-      let _ = header.box(fn(label) { let _ = label.grow(.Is(1.0)); point_label(label,state) })
+      let late = fn() { c.of_turn(fn(t) { t.late }) }
+      let _ = header.box(fn(label) {
+        // (what the header says is what the label says: it goes back there whole)
+        let _ = label.grow(.Is(1.0)).offset(.By(fn() {
+          let less = 1.0 - open()
+          if less <= 0.0 { (0.0, 0.0) } else { ((point_label_pad.0 - pad) * less, (c.label.get().1 - router_header_height) * 0.5 * less) }
+        }))
+        point_label(label,state,words_seen=late,logo_look=fn(l) {
+          let _ = l.offset(.By(fn() { (0.0, (compact_h.v - router_header_height + point_label_logo - point_pill_logo) * 0.5 * (1.0 - travel())) }))
+            .scale(.By(fn() { motion::mix(point_pill_logo / point_label_logo, 1.0, travel()) }), about=view::Pivot::At(0.0, 0.0))
+        })
+      })
       // (PointToAskSurface.tsx: `<CloseButton size="lg">`, 28 across with its 20 X)
-      let _ = comma_ui::close_button_node(header,fn() { msg("common_close") },close_wrapped,size=.CloseLg)
+      let _ = header.box(fn(x) {
+        let _ = x.shrink(.Is(0.0)).alpha(.By(fn() { late() * c.words() }))
+        let _ = comma_ui::close_button_node(x,fn() { msg("common_close") },close_wrapped,size=.CloseLg)
+      })
       let _ = header.box(fn(rule) {
         let _ = rule.over(.Is(true),edges=(Some(0.0),None,Some(0.0),Some(0.0))).height(.Is(Some(comma_tokens::border_width_default)))
-          .ground(.By(fn() { comma_ui::colors().border_secondary })).points(.Is(false))
+          .ground(.By(fn() { comma_ui::colors().border_secondary })).points(.Is(false)).alpha(.By(fn() { late() * c.words() }))
       })
-      match morph { Some(m) => point_morph_look(header, m.header, -2.0, 0.72); None => () }
     })
-    let body = content.box(fn(v) { let _ = v.padding(.Is((0.0,gap,0.0,gap))).gap(.Is(gap)) })
+    let body = content.box(fn(v) { let _ = v.padding(.Is((0.0,gap,0.0,gap))).gap(.Is(gap)).alpha(.By(fn() { c.words() })) })
     let show_thinking = fn() {
       let s = state.get()
       s.awaiting && s.draft_text == "" && s.answer == ""
@@ -951,22 +995,40 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
     let _ = body.show(has_transcript, fn(t_slot) {
       let scroll = view::Scroll::new()
       let _ = t_slot.box(fn(port) {
-        let _ = port.max_height(.Is(Some(comma_ui::tw(64.0)))).clips(.Is(true)).min_width(.Is(Some(0.0)))
+        // (the question starts in the pill's row, over the transcript)
+        let _ = port.max_height(.Is(Some(comma_ui::tw(64.0)))).min_width(.Is(Some(0.0)))
+          .clips_past(.By(fn() { -c.short() }))
           .scrolls(scroll, fn(inner) {
             let _ = inner.padding(.Is((pad, comma_tokens::space_xs, pad, comma_tokens::space_xs))).gap(.Is(gap)).min_width(.Is(Some(0.0)))
             let _ = inner.show(fn() { state.get().question != "" && !state.get().failed }, fn(q) {
               let _ = q.box(fn(row) {
                 let _ = row.row(.Is(true)).lies_along(.Is(.End)).padding(.Is((0.0,0.0,0.0,7.0))).min_width(.Is(Some(0.0)))
-                let ground = fn() { comma_ui::colors().bg_brand_solid }
+                let ground = fn() { comma_ui::alpha(comma_ui::colors().bg_brand_solid, if one_line() { c.of_turn(fn(t) { t.fill }) } else { 1.0 }) }
                 let _ = row.box(fn(b) {
+                  b.reacts(fn() { b.laid_size_told() }, fn(size) { match size { Some(x) => asked.set(x); None => () } })
                   let _ = b.shrink(.Is(1.0)).min_width(.Is(Some(50.0))).padding(.Is((user_bubble_pad_x,user_bubble_pad_y,user_bubble_pad_x,user_bubble_pad_y)))
                     .radius(.Is(20.0)).ground(.By(ground))
                     .words(.By(fn() { state.get().question }),look=comma_ui::words_in(comma_tokens::type_small, wrap=true))
-                    .ink(.By(fn() { comma_ui::colors().text_white }))
+                    .ink(.By(fn() {
+                      let c0 = comma_ui::colors()
+                      if one_line() { comma_ui::mix(c0.text_white, c.of_turn(fn(t) { t.ink }), c0.text_primary) } else { c0.text_white }
+                    }))
                   let _ = comma_ui::bubble_tail_node(b, comma_ui::BubbleSide::Mine, ground)
                 })
-                match morph {
-                  Some(m) => point_morph_look(row, m.question, 10.0, 0.0, from_scale=0.97, about=view::Pivot::At(1.0, 1.0))
+                match turn {
+                  Some(t) => {
+                    let long = fn() { if one_line() { 1.0 } else { t.long.shown(card) } }
+                    let _ = row.alpha(.By(long))
+                      .offset(.By(fn() {
+                        if !one_line() { return (0.0, 10.0 * (1.0 - long())) }
+                        let less = 1.0 - travel()
+                        // (from the pill's field: past its logo, in the middle of its row)
+                        let x = comma_tokens::space_xl + point_pill_logo + comma_tokens::space_md - (c.laid.get().0 - pad - asked.get().0 + user_bubble_pad_x)
+                        let y = (compact_h.v - comma_tokens::type_small.line) * 0.5 - (router_header_height + gap + comma_tokens::space_xs + user_bubble_pad_y)
+                        (x * less, y * less)
+                      }))
+                      .scale(.By(fn() { motion::mix(0.97, 1.0, long()) }), about=view::Pivot::At(1.0, 1.0))
+                  }
                   None => ()
                 }
               })
@@ -974,7 +1036,7 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
             let _ = inner.show(fn() { state.get().answer != "" }, fn(ans_slot) {
               ans_slot.switch_by(fn() { state.get().answer }, fn(v, text) {
                 if text != "" {
-                  point_markdown_bubble(v, text, model~)
+                  bubble(v, text)
                   point_assistant_bubble_actions(v, state, text, on_fill_back, on_copy)
                 }
               })
@@ -982,7 +1044,7 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
             let _ = inner.show(fn() { state.get().draft_text != "" }, fn(draft_slot) {
               draft_slot.switch_by(fn() { state.get().draft_text }, fn(v, text) {
                 if text != "" {
-                  point_markdown_bubble(v, text, model~)
+                  bubble(v, text)
                 }
               })
             })
@@ -1002,6 +1064,7 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
                 let _ = row.row(.Is(true)).lines_up(.Is(Some(.Middle))).padding(.Is((0.0,0.0,0.0,7.0))).min_width(.Is(Some(0.0)))
                 let _ = row.box(fn(b) {
                   let ground = fn() { comma_ui::colors().markdown_bg_message }
+                  b.reacts(fn() { b.laid_size_told() }, fn(size) { match size { Some(x) => thought.set(x); None => () } })
                   let _ = b.row(.Is(true)).lines_up(.Is(Some(.Middle))).gap(.Is(comma_tokens::space_sm))
                     .height(.Is(Some(comma_tokens::space_5xl))).shrink(.Is(1.0)).min_width(.Is(Some(0.0)))
                     .padding(.Is((13.0, 10.0, 13.0, 10.0)))
@@ -1020,13 +1083,14 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
                   let _ = comma_ui::product_mark_node(b, side=comma_tokens::space_xl, ink=fn() { comma_ui::colors().text_primary })
                   slot_words(b, thinking_label, thinking_label, true, scroll, [breath])
                 })
-                match morph {
-                  Some(m) => point_morph_look(row, m.thinking, 8.0, 0.0, from_scale=0.97, about=view::Pivot::At(0.0, 1.0))
+                match turn {
+                  Some(t) => point_come_in(row, fn() { t.thinking.shown(card) }, 8.0, 0.97, view::Pivot::At(0.0, 1.0))
                   None => ()
                 }
               })
             })
           }, bar=comma_ui::scroll_bar(), slop=ui::touch_slop())
+          .clips(.By(fn() { travel() >= 1.0 || !one_line() }))
         port.reacts(fn() {
           let s = state.get()
           (s.question, s.answer, s.draft_text, s.activity_summary, s.awaiting)
@@ -1061,15 +1125,24 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
     })
     let _ = body.show(fn() { state.get().notice.is_none() },fn(slot) {
       let _ = slot.padding(.Is((pad,0.0,pad,0.0)))
-      point_composer(slot,state,field,voice_error,model,voice_busy,start_voice,submit_wrapped,auto_focus,false)
-      match morph { Some(m) => point_morph_look(slot, m.composer, -6.0, 0.0); None => () }
+      // (the pill's row becomes the card's, at the foot of the card as it is drawn)
+      let _ = slot.offset(.By(fn() { (0.0, (gap - (compact_h.v - point_card_bar) * 0.5) * (1.0 - travel()) - c.short()) }))
+      point_composer(slot,state,field,voice_error,model,voice_busy,start_voice,submit_wrapped,auto_focus,false,PointBarLook::{
+        logo: fn(_) { () },
+        field: fn() { c.of_turn(fn(t) { t.field }) },
+        end: fn(e) { let _ = e.offset(.By(fn() { ((pad + comma_tokens::space_xs - comma_tokens::space_md) * (1.0 - travel()), 0.0) })) },
+        face: fn() { c.of_turn(fn(t) { t.late }) },
+      })
     })
   })
 }
 
+// (the composer's row in the card: `h-9.5`)
+let point_card_bar : Double = comma_ui::tw(9.5)
+
 fn point_composer(slot : view::View, state : signals::Signal[PointAskUiState], field : ui::Field,
   voice_error : signals::Signal[String], model : Option[comma_app_state::AppModel],
-  voice_busy : () -> Bool, start_voice : () -> Unit, on_submit : (String) -> Unit, auto_focus : Bool, first : Bool) -> Unit {
+  voice_busy : () -> Bool, start_voice : () -> Unit, on_submit : (String) -> Unit, auto_focus : Bool, first : Bool, look : PointBarLook) -> Unit {
   let waiting = fn() { state.get().awaiting }
   let filled = fn() { field.text().trim() != "" }
   let disabled = fn() { waiting() || !filled() }
@@ -1083,7 +1156,7 @@ fn point_composer(slot : view::View, state : signals::Signal[PointAskUiState], f
       voice_error.set("")
     }
   }, at_start=false)
-  let bar_height = if first { point_input_height() } else { comma_ui::tw(9.5) }
+  let bar_height = if first { point_input_height() } else { point_card_bar }
   let strip_inset = (bar_height - 30.0) * 0.5
   let _ = slot.box(fn(wrap) {
     let _ = wrap.gap(.Is(comma_tokens::space_sm)).min_width(.Is(Some(0.0)))
@@ -1091,14 +1164,17 @@ fn point_composer(slot : view::View, state : signals::Signal[PointAskUiState], f
       point_row(bar)
       if first {
         let _ = bar.height(.Is(Some(bar_height))).padding(.Is((comma_tokens::space_xl,0.0,comma_tokens::space_md,0.0)))
-        let _ = bar.show(fn() { !voice_busy() }, fn(lslot) { point_logo(lslot,state,comma_tokens::space_2xl) })
+        let _ = bar.show(fn() { !voice_busy() }, fn(lslot) { (look.logo)(lslot); point_logo(lslot,state,point_pill_logo) })
       } else {
-        composer_face(bar,fn() { false })
+        let _ = bar.box(fn(face) {
+          let _ = face.over(.Is(true)).points(.Is(false)).alpha(.By(look.face))
+          composer_face(face,fn() { false })
+        })
         let _ = bar.height(.Is(Some(bar_height))).padding(.Is((comma_tokens::space_lg,0.0,comma_tokens::space_xs,0.0)))
       }
       let _ = bar.box(fn(inner) {
         let _ = inner.grow(.Is(1.0)).shrink(.Is(1.0)).min_width(.Is(Some(0.0)))
-        let _ = inner.alpha(.By(fn() { if voice_busy() { 0.0 } else { 1.0 } }))
+        let _ = inner.alpha(.By(fn() { if voice_busy() { 0.0 } else { (look.field)() } }))
         let input = ui::field(inner,field,placeholder=msg("point_to_ask_placeholder"),label=msg("point_to_ask_question"),
           min_lines=1,max_lines=1,max_length=4096,enter_sends=true,submitted=fn(_) { send() },
           size_by=fn() { comma_tokens::type_small.size },line=comma_tokens::type_small.line,
@@ -1111,6 +1187,7 @@ fn point_composer(slot : view::View, state : signals::Signal[PointAskUiState], f
       })
       if voice_enabled {
         let _ = bar.show(fn() { !voice_busy() }, fn(ctrls) {
+          (look.end)(ctrls)
           let _ = ctrls.row(.Is(true)).lines_up(.Is(Some(.Middle))).gap(.Is(comma_tokens::space_md)).shrink(.Is(0.0))
           let _ = ctrls.show(filled, fn(v) {
             let _ = round_button(v, ic("MicrophoneFilledIcon"), fn() { msg("ui_ai_voice_input") }, start_voice,
@@ -1140,7 +1217,7 @@ fn point_composer(slot : view::View, state : signals::Signal[PointAskUiState], f
           None => ()
         }
       } else {
-        composer_send(bar,fn() { msg("common_send") },send,disabled)
+        let _ = bar.box(fn(end) { let _ = end.shrink(.Is(0.0)); (look.end)(end); composer_send(end,fn() { msg("common_send") },send,disabled) })
       }
     })
     let _ = wrap.show(fn() { voice_error.get() != "" }, fn(err_slot) {

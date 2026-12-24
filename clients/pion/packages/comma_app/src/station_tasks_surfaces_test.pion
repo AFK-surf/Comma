@@ -1,0 +1,93 @@
+// Which surfaces list a Task a station hosts, with one Salix and one station Task there: only the Tasks page and the Task
+// strip over Home's composer (TasksRoute.tsx and useChatCreatedTasks.ts, the readers of `hosted`); not the command
+// palette, Home's day, the tray menu or the composer's `@` menu.
+
+import "comma_app_state"
+import "comma_i18n"
+import "ui"
+import "view"
+
+fn sts_task(id : String, title : String, state : comma_app_state::TaskState, ago : Int) -> comma_app_state::TaskItem {
+  comma_app_state::TaskItem::{ id, title, state, assignee: "", priority: 0, updated_ms: comma_app_state::fixture_now_ms - ago.to_int64() * 60000L, report: "" }
+}
+
+// (the station's the newer, so a list cut short would keep it)
+fn sts_both(state : comma_app_state::TaskState) -> Array[comma_app_state::TaskItem] {
+  [sts_task("station:mac-mini-1:42", "Station build", state, 1), sts_task("t-salix", "Salix report", state, 5)]
+}
+
+fn sts_palette_tasks(m : comma_app_state::AppModel, words : String) -> Array[String] {
+  let out : Array[String] = []
+  for g in palette_groups_for(m, words) {
+    for e in g.entries {
+      match e {
+        comma_app_state::PaletteEntry::PaletteTask(id, _) => out.push(id)
+        _ => ()
+      }
+    }
+  }
+  out
+}
+
+test "command palette: the recent Tasks and the ones found by title are never a station's (AppCommandPalette.tsx:364)" {
+  let m = comma_app_state::AppModel::new(tasks=sts_both(comma_app_state::TaskState::InProgress))
+  let recent = sts_palette_tasks(m, "")
+  debug_assert(recent == ["t-salix"], "nothing typed: " + recent.join(","))
+  let named = sts_palette_tasks(m, "Salix")
+  debug_assert(named == ["t-salix"], "by title: " + named.join(","))
+  let station = sts_palette_tasks(m, "Station build")
+  debug_assert(station == [], "a station's by its title: " + station.join(","))
+}
+
+test "Home's day: the Tasks In progress and the Loops are never a station's (RouteScreens.tsx:923)" {
+  let tasks = sts_both(comma_app_state::TaskState::InProgress)
+  tasks.push(sts_task("station:mac-mini-1:43", "Station loop", comma_app_state::TaskState::Loops, 1))
+  tasks.push(sts_task("t-loop", "Salix loop", comma_app_state::TaskState::Loops, 5))
+  let m = comma_app_state::AppModel::new(tasks~)
+  let t = page(m)
+  t.run_shown(400.0)
+  debug_assert(shows(t, "Salix report") && shows(t, "Salix loop"), "the Workspace's own: \{joined(drawn_words(t))}")
+  debug_assert(!shows(t, "Station build") && !shows(t, "Station loop"), "no station's: \{joined(drawn_words(t))}")
+  t.dispose()
+}
+
+test "tray menu: In progress never lists a station's Task, and More tasks goes with the last own one (electron-main.module.ts:1640)" {
+  set_locale(comma_i18n::Locale::En)
+  let rows = fn(tasks : Array[comma_app_state::TaskItem]) -> Array[String] {
+    let m = tray_test_model()
+    let _ = m.dispatch(comma_app_state::AppAction::TasksLoaded(tasks))
+    let out : Array[String] = []
+    for id in tray_menu_snapshot(m, tray_test_extras()).row_ids {
+      if id.starts_with("task") || id == "action:more-tasks" {
+        out.push(id)
+      }
+    }
+    out
+  }
+  let both = rows(sts_both(comma_app_state::TaskState::InProgress))
+  debug_assert(both == ["tasks:header", "task:t-salix", "action:more-tasks"], "both there: " + both.join(","))
+  let alone = rows([sts_task("station:mac-mini-1:42", "Station build", comma_app_state::TaskState::InProgress, 1)])
+  debug_assert(alone == [], "a station's alone: " + alone.join(","))
+}
+
+test "`@` menu before its own list is read: never a station's Task (mention-tasks.ts reads the server's alone)" {
+  let m = comma_app_state::AppModel::new(tasks=sts_both(comma_app_state::TaskState::InProgress))
+  let secs = composer_sections(m, "home", ("@", ""), "@tasks", fn(_l : String, _w : String, _d : String) { () }, fn(_w : String) { () }, fn(_l : String) { () })
+  let labels = entry_labels(secs[0].1)
+  debug_assert(labels == ["Salix report"], "the Tasks offered: " + labels.join(","))
+}
+
+test "the Tasks page and the Task strip over Home's composer keep a station's Task (TasksRoute.tsx:164, useChatCreatedTasks.ts:378)" {
+  for v in [comma_app_state::TasksView::Board, comma_app_state::TasksView::List] {
+    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(v, None, None), tasks=sts_both(comma_app_state::TaskState::InProgress))
+    let t = page(m)
+    t.run_shown(400.0)
+    debug_assert(shows(t, "Salix report") && shows(t, "Station build"), "both on the Tasks page: \{joined(drawn_words(t))}")
+    t.dispose()
+  }
+  let m = comma_app_state::AppModel::new(tasks=sts_both(comma_app_state::TaskState::NeedsReview))
+  let t = page(m)
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Button, label=msg("chat_dock_attention_more_aria", args=[("formattedCount", "2")])) is Some(_), "both wait on the strip: \{joined(drawn_words(t))}")
+  t.dispose()
+}

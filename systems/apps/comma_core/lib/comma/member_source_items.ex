@@ -2533,6 +2533,19 @@ defmodule Comma.MemberSourceItems do
     next_at ++ due_at ++ prep_at
   end
 
+  @doc "Check both wake reasons in the periodic collection's existing pending query."
+  def proactive_work(profile, now) do
+    items = pending_items(profile.id)
+    threads = Comma.OpenThreads.due_query(profile, now)
+
+    Repo.one(
+      from(p in RecommendationProfile,
+        where: p.id == ^profile.id,
+        select: {exists(subquery(items)), exists(subquery(threads))}
+      )
+    ) || {false, false}
+  end
+
   @doc "Whether the profile has items no consumer outcome covers yet."
   def pending?(profile_id), do: Repo.exists?(pending_items(profile_id))
 

@@ -724,67 +724,198 @@ pub enum TaskPreviewStatus {
   Failed
 }
 
+pub struct TaskPreviewEntry {
+  pub group : String
+  pub conv : String
+  pub reveal : String
+  pub status : TaskPreviewStatus
+  pub version : String
+  pub expires_at : Int64
+  pub commit_seq : Int
+}
+
+struct PreviewInflight {
+  group : String
+  conv : String
+  reveal : String
+  seq : Int
+  mut req_id : Int
+  mut by_palette : Bool
+  mut by_default : Bool
+  version : String
+  ended : Bool
+}
+
+struct TaskPreviewPage {
+  group : String
+  conv : String
+  reveal : String
+  messages : Array[comma_protocol::SalixMessage]
+}
+
+let active_preview_keep_ms : Int64 = 20_000L
+let ended_preview_keep_ms : Int64 = 300_000L
+let task_preview_pages_kept : Int = 24
+let task_preview_contexts_kept : Int = 24
+
+///|
+/// Injective cache/dedup key for a `(group, conv, reveal)` preview slot.
+pub fn task_preview_key(group : String, conv : String, reveal : String) -> String {
+  "\{group.length()}:\{group}:\{conv.length()}:\{conv}:\{reveal.length()}:\{reveal}"
+}
+
+fn preview_status_ended(norm_status : String) -> Bool {
+  match norm_status {
+    "archived" | "canceled" | "cancelled" | "completed" | "done" | "escalated" | "failed" | "ready_for_review" | "succeeded" => true
+    _ => false
+  }
+}
+
+fn preview_meta_of(t : comma_protocol::TaskConversation) -> (String, Bool) {
+  let st = comma_protocol::normalize_task_status(t.status)
+  let ms = match t.updated_at {
+    Some(x) => (if x < 10000000000.0 { (x * 1000.0).to_int64() } else { x.to_int64() }).to_string()
+    None => "unknown"
+  }
+  (ms + "\u{0}" + st, preview_status_ended(st))
+}
+
+fn Core::preview_expected_version(self : Core, group : String, conv : String, hint : String) -> (String, Bool) {
+  let mut listed : Option[(String, Bool)] = None
+  for t in self.tasks.items { if t.group_id == group && t.id == conv { listed = Some(preview_meta_of(t)); break } }
+  if listed.is_none() {
+    for t in self.tasks.station_items { if t.group_id == group && t.id == conv { listed = Some(preview_meta_of(t)); break } }
+  }
+  match listed {
+    Some((ver, ended)) =>
+      if hint == "" || ver.starts_with(hint + "\u{0}") { (ver, ended) } else { (ver + "\u{0}" + hint, ended) }
+    None => (hint, false)
+  }
+}
+
+pub fn Core::task_preview_entries(self : Core) -> Array[TaskPreviewEntry] {
+  let out : Array[TaskPreviewEntry] = []
+  for k in self.live.task_previews.keys() { if self.live.task_previews.get(k) is Some(e) { out.push(e) } }
+  out
+}
+
 pub fn Core::task_previews(self : Core) -> Array[(String, TaskPreviewStatus)] {
+  let cur_g = self.current_group()
   let out : Array[(String, TaskPreviewStatus)] = []
   for k in self.live.task_previews.keys() {
-    match self.live.task_previews.get(k) {
-      Some(st) => out.push((k, st))
-      None => ()
-    }
+    match self.live.task_previews.get(k) { Some(e) if e.group == cur_g && e.reveal == "" => out.push((e.conv, e.status)); _ => () }
   }
   out
 }
 
-///|
-/// The Messages a preview read of conversation `conv` (those a person sees, oldest first), empty while none was read
-/// (TaskConversationPreview's conversation, as the core keeps it a while).
+fn Core::preview_page_msgs_raw(self : Core, group : String, conv : String, reveal : String) -> Option[Array[comma_protocol::SalixMessage]] {
+  for p in self.live.task_preview_pages { if p.group == group && p.conv == conv && p.reveal == reveal { return Some(p.messages) } }
+  None
+}
+
+pub fn Core::task_preview_messages_for(self : Core, group : String, conv : String, reveal : String) -> Array[comma_protocol::SalixMessage] {
+  let out : Array[comma_protocol::SalixMessage] = []
+  for m in self.preview_page_msgs_raw(group, conv, reveal).unwrap_or([]) { if !comma_protocol::hidden_runtime_message(m) { out.push(m) } }
+  out
+}
+
 pub fn Core::task_preview_messages(self : Core, conv : String) -> Array[comma_protocol::SalixMessage] {
-  for p in self.live.task_preview_pages {
-    if p.0 == conv {
-      let out : Array[comma_protocol::SalixMessage] = []
-      for m in p.1 {
-        if !comma_protocol::hidden_runtime_message(m) {
-          out.push(m)
-        }
-      }
-      return out
-    }
-  }
-  []
+  self.task_preview_messages_for(self.current_group(), conv, "")
 }
 
-///|
-/// Whether the Messages of `conv`'s preview are still kept (the latest 16 previews' are): a Ready preview past them reads
-/// none until it is read again.
+pub fn Core::task_preview_kept_for(self : Core, group : String, conv : String, reveal : String) -> Bool {
+  self.preview_page_msgs_raw(group, conv, reveal).is_some()
+}
+
 pub fn Core::task_preview_kept(self : Core, conv : String) -> Bool {
-  for p in self.live.task_preview_pages {
-    if p.0 == conv {
-      return true
-    }
-  }
-  false
+  self.task_preview_kept_for(self.current_group(), conv, "")
 }
 
-// (a preview's Messages kept, the latest 16 previews' at most)
-fn Core::keep_preview_page(self : Core, conv : String, messages : Array[comma_protocol::SalixMessage]) -> Unit {
+fn Core::active_preview_key(self : Core) -> String {
+  match self.live.task_preview_active { Some((g, c, r, _)) => task_preview_key(g, c, r); None => "" }
+}
+
+fn Core::preview_slot_protected(self : Core, key : String) -> Bool {
+  key == self.active_preview_key() || self.live.task_preview_inflight.contains(key) ||
+    (match self.live.task_preview_active { Some((g, c, r, _)) => r != "" && key == task_preview_key(g, c, ""); None => false })
+}
+
+fn replace_arr[T](dst : Array[T], src : Array[T]) -> Unit {
+  dst.clear()
+  for x in src { dst.push(x) }
+}
+
+fn Core::remove_preview_page(self : Core, key : String) -> Unit {
+  let kept : Array[TaskPreviewPage] = []
+  for p in self.live.task_preview_pages { if task_preview_key(p.group, p.conv, p.reveal) != key { kept.push(p) } }
+  if kept.length() != self.live.task_preview_pages.length() { replace_arr(self.live.task_preview_pages, kept) }
+}
+
+fn Core::touch_preview_page(self : Core, group : String, conv : String, reveal : String) -> Unit {
   let pages = self.live.task_preview_pages
-  let kept : Array[(String, Array[comma_protocol::SalixMessage])] = []
-  for p in pages {
-    if p.0 != conv {
-      kept.push(p)
-    }
-  }
-  kept.push((conv, messages))
-  let drop = if kept.length() > task_preview_pages_kept { kept.length() - task_preview_pages_kept } else { 0 }
-  pages.clear()
-  for i, p in kept {
-    if i >= drop {
-      pages.push(p)
-    }
+  let mut found : Option[TaskPreviewPage] = None
+  let kept : Array[TaskPreviewPage] = []
+  for p in pages { if p.group == group && p.conv == conv && p.reveal == reveal { found = Some(p) } else { kept.push(p) } }
+  if found is Some(hit) { kept.push(hit); replace_arr(pages, kept) }
+}
+
+fn Core::evict_preview_pages(self : Core) -> Unit {
+  let pages = self.live.task_preview_pages
+  while pages.length() > task_preview_pages_kept {
+    let mut victim = -1
+    for i, p in pages { if !self.preview_slot_protected(task_preview_key(p.group, p.conv, p.reveal)) { victim = i; break } }
+    if victim < 0 { break }
+    let _ = pages.remove(victim)
   }
 }
 
-let task_preview_pages_kept : Int = 16
+fn Core::touch_preview_ctx(self : Core, key : String) -> Unit {
+  match self.live.task_previews.get(key) {
+    Some(e) if e.status is TaskPreviewStatus::Ready(_) => ()
+    _ => return
+  }
+  let kept : Array[String] = []
+  for k in self.live.task_preview_ctx_order { if k != key { kept.push(k) } }
+  kept.push(key)
+  replace_arr(self.live.task_preview_ctx_order, kept)
+}
+
+fn Core::prune_failed_preview_contexts(self : Core) -> Unit {
+  let failed : Array[String] = []
+  for k in self.live.task_previews.keys() {
+    match self.live.task_previews.get(k) {
+      Some(e) if e.reveal != "" && e.status == TaskPreviewStatus::Failed && !self.preview_slot_protected(k) => failed.push(k)
+      _ => ()
+    }
+  }
+  let mut extra = failed.length() - task_preview_contexts_kept
+  let mut i = 0
+  while extra > 0 && i < failed.length() {
+    self.live.task_previews.remove(failed[i])
+    extra -= 1
+    i += 1
+  }
+}
+
+fn Core::evict_preview_contexts(self : Core) -> Unit {
+  let order = self.live.task_preview_ctx_order
+  while order.length() > task_preview_contexts_kept {
+    let mut victim = -1
+    for i, k in order { if !self.preview_slot_protected(k) { victim = i; break } }
+    if victim < 0 { break }
+    let k = order.remove(victim)
+    self.live.task_previews.remove(k)
+    self.remove_preview_page(k)
+  }
+}
+
+fn Core::keep_preview_page(self : Core, group : String, conv : String, reveal : String, messages : Array[comma_protocol::SalixMessage]) -> Unit {
+  let kept : Array[TaskPreviewPage] = []
+  for p in self.live.task_preview_pages { if !(p.group == group && p.conv == conv && p.reveal == reveal) { kept.push(p) } }
+  kept.push(TaskPreviewPage::{ group, conv, reveal, messages })
+  replace_arr(self.live.task_preview_pages, kept)
+  self.evict_preview_pages()
+}
 
 pub fn Core::version_task_previews(self : Core) -> Int {
   self.live.ver_task_previews
@@ -800,26 +931,46 @@ pub fn task_review_result_text(messages : Array[comma_protocol::SalixMessage]) -
   let mut i = messages.length() - 1
   while i >= 0 {
     let m = messages[i]
-    // (`actorRole === "router"`: the Task's Agent the server labels `delegator` (conversationChannel.ts
-    // `messageActorRole`))
     let is_router = m.actor_type == "agent" && m.role_label == Some("delegator")
     if m.actor_type != "user" && m.actor_type != "system" && !is_router {
       let clean = comma_protocol::strip_comma_protocol_markers(m.text()).trim().to_string()
-      if clean != "" && !is_agent_protocol_text(clean) {
-        return clean
-      }
+      if clean != "" && !is_agent_protocol_text(clean) { return clean }
     }
     i = i - 1
   }
   ""
 }
 
+fn Core::task_preview_group_gen(self : Core, group : String) -> Int {
+  self.live.task_preview_group_gen.get(group).unwrap_or(0)
+}
+
+fn Core::cancel_station_previews(self : Core, drop_group : (String) -> Bool) -> Unit {
+  self.cancel_station_calls(fn(p) {
+    match p { StationPurpose::TaskPreview(g, _, _, _, _, _, _, _, _) => drop_group(g); _ => false }
+  })
+}
+
+fn Core::cancel_inflight_entry(self : Core, inf : PreviewInflight) -> Unit {
+  if inf.req_id >= 0 { self.cancel_request(inf.req_id); return }
+  self.cancel_station_calls(fn(p) {
+    match p { StationPurpose::TaskPreview(g, c, r, _, _, s, _, _, _) => g == inf.group && c == inf.conv && r == inf.reveal && s == inf.seq; _ => false }
+  })
+}
+
 fn Core::clear_task_previews(self : Core) -> Unit {
+  for k in self.live.task_preview_inflight.keys() {
+    if self.live.task_preview_inflight.get(k) is Some(inf) { self.cancel_inflight_entry(inf) }
+  }
+  self.cancel_station_previews(fn(_g) { true })
   self.live.task_previews.clear()
   self.live.task_preview_pages.clear()
   self.live.task_preview_inflight.clear()
-  self.live.task_preview_ws_gen = self.live.task_preview_ws_gen + 1
-  self.live.ver_task_previews = self.live.ver_task_previews + 1
+  self.live.task_preview_default_seq.clear()
+  self.live.task_preview_ctx_order.clear()
+  self.live.task_preview_active = None
+  self.live.task_preview_ws_gen += 1
+  self.live.ver_task_previews += 1
 }
 
 fn Core::is_current_workspace_group(self : Core, group : String) -> Bool {
@@ -833,78 +984,290 @@ fn Core::is_current_workspace_group(self : Core, group : String) -> Bool {
   }
 }
 
-fn Core::load_task_preview(self : Core, group : String, conv : String) -> Unit {
-  if group == "" || conv == "" || comma_protocol::is_station_hosted_task_id(conv) || !self.is_current_workspace_group(group) {
-    return
+fn Core::prune_removed_task_previews(self : Core) -> Unit {
+  let removed : Array[String] = []
+  let gone = fn(g : String) {
+    let missing = self.workspace_for_group(g).is_none()
+    if missing && !removed.contains(g) { removed.push(g) }
+    missing
   }
-  // Deduplicate concurrent requests independently of cached Ready status so background refetches
-  // cannot fan out duplicate GETs or let an older response overwrite a newer preview.
-  if self.live.task_preview_inflight.get(conv).is_some() {
-    return
+  let mut changed = false
+  for k in self.live.task_previews.keys() {
+    match self.live.task_previews.get(k) { Some(e) if gone(e.group) => { self.live.task_previews.remove(k); changed = true }; _ => () }
   }
-  let already_ready = match self.live.task_previews.get(conv) {
-    Some(TaskPreviewStatus::Loading) => return
-    Some(TaskPreviewStatus::Ready(_)) => true
-    _ => false
+  for k in self.live.task_preview_inflight.keys() {
+    match self.live.task_preview_inflight.get(k) { Some(inf) if gone(inf.group) => { self.cancel_inflight_entry(inf); self.live.task_preview_inflight.remove(k); changed = true }; _ => () }
   }
-  // If the conversation is already loaded in memory, compute immediately without HTTP!
-  match self.chats.get(conv) {
-    Some(c) =>
-      if c.messages.length() > 0 {
-        self.live.task_previews.set(conv, TaskPreviewStatus::Ready(task_review_result_text(c.messages)))
-        self.keep_preview_page(conv, c.messages)
-        self.live.ver_task_previews = self.live.ver_task_previews + 1
-        return
-      }
-    None => ()
+  for k in self.live.task_preview_default_seq.keys() {
+    match self.live.task_preview_default_seq.get(k) { Some((g, _)) if gone(g) => { self.live.task_preview_default_seq.remove(k); changed = true }; _ => () }
   }
-  let ws_gen = self.live.task_preview_ws_gen
-  let seq = self.live.task_preview_seq + 1
-  if self.live_request("GET", comma_protocol::messages_path(group, conv, 20, None, None), None, LiveReq::TaskPreview(group, conv, ws_gen, seq)) {
-    self.live.task_preview_seq = seq
-    self.live.task_preview_inflight.set(conv, seq)
-    // Keep already-loaded preview text visible while refreshing in background instead of flashing back to skeleton.
-    if !already_ready {
-      self.live.task_previews.set(conv, TaskPreviewStatus::Loading)
-      self.live.ver_task_previews = self.live.ver_task_previews + 1
+  let kept_order : Array[String] = []
+  for k in self.live.task_preview_ctx_order { if self.live.task_previews.contains(k) { kept_order.push(k) } }
+  replace_arr(self.live.task_preview_ctx_order, kept_order)
+  match self.live.task_preview_active { Some((ag, _, _, _)) if gone(ag) => self.live.task_preview_active = None; _ => () }
+  let kept_pages : Array[TaskPreviewPage] = []
+  for p in self.live.task_preview_pages { if !gone(p.group) { kept_pages.push(p) } }
+  if kept_pages.length() != self.live.task_preview_pages.length() { replace_arr(self.live.task_preview_pages, kept_pages); changed = true }
+  self.cancel_station_previews(gone)
+  if !changed && removed.length() == 0 { return }
+  for g in removed { self.live.task_preview_group_gen.set(g, self.task_preview_group_gen(g) + 1) }
+  self.live.ver_task_previews += 1
+}
+
+fn Core::set_preview_ready(self : Core, group : String, conv : String, reveal : String, msgs : Array[comma_protocol::SalixMessage], version : String, ended : Bool, commit_seq : Int) -> Unit {
+  let key = task_preview_key(group, conv, reveal)
+  let expires_at = self.now_ms() + (if ended { ended_preview_keep_ms } else { active_preview_keep_ms })
+  self.live.task_previews.set(key, TaskPreviewEntry::{ group, conv, reveal, status: TaskPreviewStatus::Ready(task_review_result_text(msgs)), version, expires_at, commit_seq })
+  self.keep_preview_page(group, conv, reveal, msgs)
+  if reveal != "" { self.touch_preview_ctx(key); self.evict_preview_contexts() }
+}
+
+fn Core::commit_preview_ready(self : Core, group : String, conv : String, reveal : String, msgs : Array[comma_protocol::SalixMessage], seq : Int, version : String, ended : Bool) -> Unit {
+  if reveal == "" {
+    let def_key = task_preview_key(group, conv, "")
+    let cur = match self.live.task_preview_default_seq.get(def_key) { Some((_, s)) => s; None => 0 }
+    if seq < cur { return }
+    self.set_preview_ready(group, conv, "", msgs, version, ended, seq)
+    self.live.task_preview_default_seq.set(def_key, (group, seq))
+  } else {
+    self.set_preview_ready(group, conv, reveal, msgs, version, ended, seq)
+  }
+  self.live.ver_task_previews += 1
+}
+
+fn Core::commit_preview_fallback(self : Core, group : String, conv : String, reveal : String, msgs : Array[comma_protocol::SalixMessage], origin_seq : Int, version : String, ended : Bool) -> Unit {
+  if reveal == "" { self.commit_preview_ready(group, conv, "", msgs, origin_seq, version, ended); return }
+  self.set_preview_ready(group, conv, reveal, msgs, version, ended, origin_seq)
+  let def_key = task_preview_key(group, conv, "")
+  let cur = match self.live.task_preview_default_seq.get(def_key) { Some((_, s)) => s; None => 0 }
+  if cur <= origin_seq {
+    self.set_preview_ready(group, conv, "", msgs, version, ended, origin_seq)
+    self.live.task_preview_default_seq.set(def_key, (group, origin_seq))
+  }
+  self.live.ver_task_previews += 1
+}
+
+fn Core::fail_preview_if_unready(self : Core, group : String, conv : String, reveal : String, version : String) -> Unit {
+  let key = task_preview_key(group, conv, reveal)
+  match self.live.task_previews.get(key) {
+    Some(e) if e.status is TaskPreviewStatus::Ready(_) => ()
+    _ => {
+      self.live.task_previews.set(key, TaskPreviewEntry::{ group, conv, reveal, status: TaskPreviewStatus::Failed, version, expires_at: 0L, commit_seq: 0 })
+      if reveal != "" { self.prune_failed_preview_contexts() }
+      self.live.ver_task_previews += 1
     }
   }
 }
 
-fn Core::on_task_preview(self : Core, gen : Int, group : String, conv : String, ws_gen : Int, seq : Int, r : HttpResult, timed_out : Bool) -> Unit {
-  // Drop stale responses from a previous workspace, closed lease, or superseded request.
-  if ws_gen != self.live.task_preview_ws_gen || !self.is_current_workspace_group(group) {
-    return
+fn Core::mark_preview_inflight(self : Core, group : String, conv : String, reveal : String, seq : Int, req_id : Int, by_palette : Bool, by_default : Bool, version : String, ended : Bool, already_ready : Bool) -> Unit {
+  let key = task_preview_key(group, conv, reveal)
+  self.live.task_preview_seq = seq
+  self.live.task_preview_inflight.set(key, PreviewInflight::{ group, conv, reveal, seq, req_id, by_palette, by_default, version, ended })
+  if !already_ready {
+    self.live.task_previews.set(key, TaskPreviewEntry::{ group, conv, reveal, status: TaskPreviewStatus::Loading, version, expires_at: 0L, commit_seq: 0 })
+    self.live.ver_task_previews += 1
   }
-  if self.live.task_preview_inflight.get(conv) != Some(seq) {
-    return
+}
+
+fn Core::preview_reply_live(self : Core, group : String, conv : String, reveal : String, ws_gen : Int, group_gen : Int, seq : Int) -> Bool {
+  ws_gen == self.live.task_preview_ws_gen && group_gen == self.task_preview_group_gen(group) &&
+    self.workspace_for_group(group).is_some() &&
+    (match self.live.task_preview_inflight.get(task_preview_key(group, conv, reveal)) { Some(inf) => inf.group == group && inf.seq == seq; None => false })
+}
+
+fn Core::cancel_palette_preview(self : Core, only_key : String) -> Unit {
+  let targets : Array[String] = []
+  if only_key == "" {
+    self.live.task_preview_active = None
+    for k in self.live.task_preview_inflight.keys() {
+      match self.live.task_preview_inflight.get(k) { Some(inf) if inf.by_palette => targets.push(k); _ => () }
+    }
+  } else {
+    if only_key == self.active_preview_key() { self.live.task_preview_active = None }
+    if self.live.task_preview_inflight.contains(only_key) { targets.push(only_key) }
   }
-  self.live.task_preview_inflight.remove(conv)
-  self.on_product(gen, r, timed_out, fn(v : json::Json) {
-    match comma_protocol::decode_message_page(v, "$") {
-      Ok(page) => {
-        self.live.task_previews.set(conv, TaskPreviewStatus::Ready(task_review_result_text(page.messages)))
-        self.keep_preview_page(conv, page.messages)
-        self.live.ver_task_previews = self.live.ver_task_previews + 1
+  let mut changed = false
+  for k in targets {
+    if self.live.task_preview_inflight.get(k) is Some(inf) {
+      inf.by_palette = false
+      if !inf.by_default {
+        self.live.task_preview_inflight.remove(k)
+        self.cancel_inflight_entry(inf)
+        match self.live.task_previews.get(k) { Some(e) if e.status == TaskPreviewStatus::Loading => { self.live.task_previews.remove(k); changed = true }; _ => () }
       }
-      Err(_) =>
-        match self.live.task_previews.get(conv) {
-          Some(TaskPreviewStatus::Ready(_)) => ()
-          _ => {
-            self.live.task_previews.set(conv, TaskPreviewStatus::Failed)
-            self.live.ver_task_previews = self.live.ver_task_previews + 1
-          }
+    }
+  }
+  let prev_len = self.live.task_previews.length()
+  self.evict_preview_contexts()
+  self.evict_preview_pages()
+  self.prune_failed_preview_contexts()
+  if self.live.task_previews.length() != prev_len { changed = true }
+  if changed { self.live.ver_task_previews += 1 }
+}
+
+fn Core::focus_task_preview(self : Core, slot : Option[(String, String, String, String)]) -> Unit {
+  let prev = self.active_preview_key()
+  match slot {
+    Some((group, conv, reveal, ver_hint)) if group != "" && conv != "" => {
+      let next = task_preview_key(group, conv, reveal)
+      if prev != "" && prev != next { self.cancel_palette_preview(prev) }
+      if self.workspace_for_group(group).is_none() { self.live.task_preview_active = None; return }
+      self.live.task_preview_active = Some((group, conv, reveal, ver_hint))
+      self.touch_preview_page(group, conv, reveal)
+      if reveal != "" {
+        self.touch_preview_ctx(next)
+        if self.preview_page_msgs_raw(group, conv, "") is Some(bmsgs) && holds_message(bmsgs, reveal) {
+          self.touch_preview_page(group, conv, "")
         }
-    }
-  }, fn(_e : comma_protocol::ApiError) {
-    match self.live.task_previews.get(conv) {
-      Some(TaskPreviewStatus::Ready(_)) => ()
-      _ => {
-        self.live.task_previews.set(conv, TaskPreviewStatus::Failed)
-        self.live.ver_task_previews = self.live.ver_task_previews + 1
       }
+      self.load_task_preview(group, conv, reveal, by_palette=true, ver_hint~)
     }
+    _ => self.cancel_palette_preview("")
+  }
+}
+
+fn Core::recheck_active_preview(self : Core, only_on_change~ : Bool = false) -> Unit {
+  let (group, conv, reveal, ver_hint) = match self.live.task_preview_active { Some(s) => s; None => return }
+  if !self.phase_is("signed_in") || self.lease().is_none() || self.workspace_for_group(group).is_none() { return }
+  if only_on_change {
+    let key = task_preview_key(group, conv, reveal)
+    let cur_ver = self.preview_expected_version(group, conv, ver_hint).0
+    match self.live.task_previews.get(key) {
+      Some(e) if e.status == TaskPreviewStatus::Failed && e.version == cur_ver => return
+      _ => ()
+    }
+  }
+  self.load_task_preview(group, conv, reveal, by_palette=true, ver_hint~)
+}
+
+fn Core::settle_preview_msgs(self : Core, group : String, conv : String, reveal : String, msgs : Array[comma_protocol::SalixMessage], is_context : Bool, is_fallback : Bool, origin_seq : Int, seq : Int, start_fallback : () -> Unit) -> Unit {
+  if is_context && !is_fallback && reveal != "" && !holds_message(msgs, reveal) {
+    start_fallback()
+  } else {
+    let key = task_preview_key(group, conv, reveal)
+    let (ver, ended) = match self.live.task_preview_inflight.get(key) { Some(inf) => (inf.version, inf.ended); None => self.preview_expected_version(group, conv, "") }
+    self.live.task_preview_inflight.remove(key)
+    if is_fallback { self.commit_preview_fallback(group, conv, reveal, msgs, origin_seq, ver, ended) } else { self.commit_preview_ready(group, conv, reveal, msgs, seq, ver, ended) }
+  }
+}
+
+fn Core::load_task_preview(self : Core, group : String, conv : String, reveal : String, by_palette~ : Bool = false, ver_hint~ : String = "") -> Unit {
+  if group == "" || conv == "" { return }
+  let ws = match self.workspace_for_group(group) { Some(w) => w; None => return }
+  let key = task_preview_key(group, conv, reveal)
+  let (cur_ver, cur_ended) = self.preview_expected_version(group, conv, ver_hint)
+  let mut want_palette = by_palette
+  let mut want_default = !by_palette
+  match self.live.task_preview_inflight.get(key) {
+    Some(inf) => {
+      if inf.version == cur_ver {
+        if by_palette { inf.by_palette = true } else { inf.by_default = true }
+        return
+      }
+      want_palette = by_palette || inf.by_palette
+      want_default = !by_palette || inf.by_default
+      self.cancel_inflight_entry(inf)
+      self.live.task_preview_inflight.remove(key)
+    }
+    None => ()
+  }
+  let kept = self.task_preview_kept_for(group, conv, reveal)
+  let ctx_seq = match self.live.task_previews.get(key) { Some(e) => e.commit_seq; None => 0 }
+  let already_ready = match self.live.task_previews.get(key) {
+    Some(e) if e.status is TaskPreviewStatus::Ready(_) => {
+      if by_palette && kept && e.version == cur_ver && self.now_ms() < e.expires_at {
+        self.touch_preview_page(group, conv, reveal)
+        if reveal != "" { self.touch_preview_ctx(key) }
+        return
+      }
+      kept
+    }
+    _ => false
+  }
+  if by_palette && reveal != "" {
+    let base_key = task_preview_key(group, conv, "")
+    match (self.live.task_previews.get(base_key), self.preview_page_msgs_raw(group, conv, "")) {
+      (Some(be), Some(bmsgs)) if be.status is TaskPreviewStatus::Ready(_) && be.version == cur_ver && self.now_ms() < be.expires_at && be.commit_seq >= ctx_seq && holds_message(bmsgs, reveal) => {
+        self.touch_preview_page(group, conv, "")
+        return
+      }
+      _ => ()
+    }
+  }
+  let ws_gen = self.live.task_preview_ws_gen
+  let group_gen = self.task_preview_group_gen(group)
+  let seq = self.live.task_preview_seq + 1
+  if comma_protocol::is_station_hosted_task_id(conv) {
+    let (station, thread) = match station_chat_of(conv) { Some(p) => p; None => return }
+    let (query, is_context) = match if reveal == "" { None } else { station_preview_entry_seq(conv, reveal) } {
+      Some(n) => ("?from=\{if n > 25L { n - 25L } else { 1L }}&to=\{if n > 9223372036854775807L - 24L { 9223372036854775807L } else { n + 24L }}", true)
+      None => ("?limit=\{STATION_CHAT_PAGE}", false)
+    }
+    self.mark_preview_inflight(group, conv, reveal, seq, -1, want_palette, want_default, cur_ver, cur_ended, already_ready)
+    self.station_ask(ws, station, "GET", "/threads/" + comma_protocol::enc(thread) + "/entries" + query, None, "", StationPurpose::TaskPreview(group, conv, reveal, ws_gen, group_gen, seq, is_context, false, seq))
+    return
+  }
+  let (path, is_context) = if reveal == "" { (comma_protocol::messages_path(group, conv, 20, None, None), false) } else { (comma_protocol::message_context_path(group, conv, reveal), true) }
+  match self.live_request_id("GET", path, None, LiveReq::TaskPreview(group, conv, reveal, ws_gen, group_gen, seq, is_context, false, seq)) {
+    Some(req_id) => self.mark_preview_inflight(group, conv, reveal, seq, req_id, want_palette, want_default, cur_ver, cur_ended, already_ready)
+    None => ()
+  }
+}
+
+fn Core::on_task_preview(self : Core, gen : Int, group : String, conv : String, reveal : String, ws_gen : Int, group_gen : Int, seq : Int, is_context : Bool, is_fallback : Bool, origin_seq : Int, r : HttpResult, timed_out : Bool) -> Unit {
+  let live_now = fn() { gen == self.lease_gen() && self.phase_is("signed_in") && self.preview_reply_live(group, conv, reveal, ws_gen, group_gen, seq) }
+  if !live_now() { return }
+  let key = task_preview_key(group, conv, reveal)
+  let fail_now = fn() {
+    let ver = match self.live.task_preview_inflight.get(key) { Some(inf) => inf.version; None => self.preview_expected_version(group, conv, "").0 }
+    self.live.task_preview_inflight.remove(key)
+    self.fail_preview_if_unready(group, conv, reveal, ver)
+  }
+  let start_fallback = fn() {
+    if !live_now() { return }
+    match self.live_request_id("GET", comma_protocol::messages_path(group, conv, 20, None, None), None, LiveReq::TaskPreview(group, conv, reveal, ws_gen, group_gen, seq, false, true, origin_seq)) {
+      Some(req_id) => match self.live.task_preview_inflight.get(key) { Some(inf) => inf.req_id = req_id; None => () }
+      None => fail_now()
+    }
+  }
+  self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    if !live_now() { return }
+    match comma_protocol::decode_message_page(v, "$") {
+      Ok(page) => self.settle_preview_msgs(group, conv, reveal, page.messages, is_context, is_fallback, origin_seq, seq, start_fallback)
+      Err(_) => fail_now()
+    }
+  }, fn(e : comma_protocol::ApiError) {
+    if !live_now() { return }
+    if is_context && !is_fallback && e.status == Some(404) { start_fallback() } else { fail_now() }
   })
+}
+
+fn Core::on_station_task_preview(self : Core, group : String, conv : String, reveal : String, ws_gen : Int, group_gen : Int, seq : Int, is_context : Bool, is_fallback : Bool, origin_seq : Int, r : Result[json::Json, (String, String)]) -> Unit {
+  if !self.preview_reply_live(group, conv, reveal, ws_gen, group_gen, seq) { return }
+  let key = task_preview_key(group, conv, reveal)
+  let fail_now = fn() {
+    let ver = match self.live.task_preview_inflight.get(key) { Some(inf) => inf.version; None => self.preview_expected_version(group, conv, "").0 }
+    self.live.task_preview_inflight.remove(key)
+    self.fail_preview_if_unready(group, conv, reveal, ver)
+  }
+  let start_fallback = fn() {
+    match (self.workspace_for_group(group), station_chat_of(conv)) {
+      (Some(ws), Some((station, thread))) => {
+        match self.live.task_preview_inflight.get(key) { Some(inf) => inf.req_id = -1; None => () }
+        self.station_ask(ws, station, "GET", "/threads/" + comma_protocol::enc(thread) + "/entries?limit=\{STATION_CHAT_PAGE}", None, "", StationPurpose::TaskPreview(group, conv, reveal, ws_gen, group_gen, seq, false, true, origin_seq))
+      }
+      _ => fail_now()
+    }
+  }
+  match r {
+    Ok(v) =>
+      match v.get("entries") {
+        Some(json::Json::Array(xs)) => self.settle_preview_msgs(group, conv, reveal, self.station_preview_messages(conv, group, xs), is_context, is_fallback, origin_seq, seq, start_fallback)
+        _ => fail_now()
+      }
+    Err((code, _)) =>
+      if is_context && !is_fallback && code == "http_404" { start_fallback() } else { fail_now() }
+  }
 }
 
 // --- Per-group canonical Task board order (`clients/packages/core/src/task-order.ts`) ----------------------------------
@@ -972,12 +1335,36 @@ fn bucket_order_of(orders : Array[(String, Array[String])], bucket : String) -> 
   []
 }
 
+fn find_bucket_order(orders : Array[(String, Array[String])], bucket : String) -> Option[Array[String]] {
+  for entry in orders {
+    if entry.0 == bucket {
+      return Some(entry.1)
+    }
+  }
+  None
+}
+
+fn task_order_lane_key(group : String, bucket : String) -> String {
+  group.length().to_string() + ":" + group + ":" + bucket
+}
+
+fn Core::in_flight_task_order_buckets(self : Core, group : String) -> Array[String] {
+  let out : Array[String] = []
+  for entry in self.task_order(group) {
+    if self.live.task_order_lanes.get(task_order_lane_key(group, entry.0)).is_some() {
+      out.push(entry.0)
+    }
+  }
+  out
+}
+
 fn Core::load_task_order(self : Core, group : String) -> Unit {
   if group == "" {
     return
   }
   let drops = self.live.task_order_drops.get(group).unwrap_or(0)
-  let _ = self.live_request("GET", comma_protocol::task_order_path(group), None, LiveReq::TaskOrderRead(group, drops))
+  let in_flight = self.in_flight_task_order_buckets(group)
+  let _ = self.live_request("GET", comma_protocol::task_order_path(group), None, LiveReq::TaskOrderRead(group, drops, in_flight))
 }
 
 fn Core::set_task_order(self : Core, group : String, bucket : String, visible : Array[String]) -> Unit {
@@ -991,10 +1378,26 @@ fn Core::set_task_order(self : Core, group : String, bucket : String, visible : 
   self.live.task_order_drops.set(group, drops)
   self.live.task_orders.set(group, next)
   self.live.ver_task_orders = self.live.ver_task_orders + 1
-  let _ = self.live_request("PUT", comma_protocol::task_order_bucket_path(group, bucket), Some(comma_protocol::task_order_body(ids)), LiveReq::TaskOrderWrite(group, bucket, drops))
+  let key = task_order_lane_key(group, bucket)
+  match self.live.task_order_lanes.get(key) {
+    Some(lane) => {
+      lane.waiting = Some(ids)
+    }
+    None => {
+      let lane_gen = self.live.task_order_lane_gen
+      let seq = self.live.task_order_write_seq + 1
+      self.live.task_order_write_seq = seq
+      if self.live_request("PUT", comma_protocol::task_order_bucket_path(group, bucket), Some(comma_protocol::task_order_body(ids)), LiveReq::TaskOrderWrite(group, bucket, lane_gen, seq)) {
+        self.live.task_order_lanes.set(key, TaskOrderLane::{ in_flight_seq: seq, waiting: None })
+      } else if self.account_key != "" {
+        self.live.task_order_failures = self.live.task_order_failures + 1
+        self.live.ver_task_orders = self.live.ver_task_orders + 1
+      }
+    }
+  }
 }
 
-fn Core::on_task_order_read(self : Core, gen : Int, group : String, drops : Int, r : HttpResult, timed_out : Bool) -> Unit {
+fn Core::on_task_order_read(self : Core, gen : Int, group : String, drops : Int, in_flight : Array[String], r : HttpResult, timed_out : Bool) -> Unit {
   self.on_product(gen, r, timed_out, fn(v : json::Json) {
     // A drop since the read began is newer than what the server returned (`task-order.ts:164`).
     if self.live.task_order_drops.get(group).unwrap_or(0) != drops {
@@ -1002,7 +1405,13 @@ fn Core::on_task_order_read(self : Core, gen : Int, group : String, drops : Int,
     }
     match comma_protocol::decode_task_order(v, "$") {
       Ok(orders) => {
-        self.live.task_orders.set(group, orders)
+        let mut merged = orders
+        for entry in self.task_order(group) {
+          if in_flight.contains(entry.0) || self.live.task_order_lanes.get(task_order_lane_key(group, entry.0)).is_some() {
+            merged = set_bucket_order(merged, entry.0, entry.1)
+          }
+        }
+        self.live.task_orders.set(group, merged)
         self.live.ver_task_orders = self.live.ver_task_orders + 1
       }
       Err(_) => ()
@@ -1010,22 +1419,90 @@ fn Core::on_task_order_read(self : Core, gen : Int, group : String, drops : Int,
   }, fn(_e : comma_protocol::ApiError) { () })
 }
 
-fn Core::on_task_order_write(self : Core, gen : Int, group : String, _bucket : String, drops : Int, r : HttpResult, timed_out : Bool) -> Unit {
-  self.on_product(gen, r, timed_out, fn(v : json::Json) {
-    // Discard stale PUT replies when a newer drag-drop already superseded this write (`task-order.ts` `#drain`).
-    if self.live.task_order_drops.get(group).unwrap_or(0) != drops {
-      return
-    }
-    match comma_protocol::decode_task_order(v, "$") {
-      Ok(orders) => {
-        if orders.length() > 0 {
-          self.live.task_orders.set(group, orders)
+fn Core::on_task_order_write(self : Core, gen : Int, group : String, bucket : String, lane_gen : Int, seq : Int, r : HttpResult, timed_out : Bool) -> Unit {
+  if lane_gen != self.live.task_order_lane_gen {
+    return
+  }
+  let key = task_order_lane_key(group, bucket)
+  let lane = match self.live.task_order_lanes.get(key) {
+    Some(l) => l
+    None => return
+  }
+  if lane.in_flight_seq != seq {
+    return
+  }
+  if gen == self.lease_gen() {
+    self.on_product(gen, r, timed_out, fn(v : json::Json) {
+      if lane_gen != self.live.task_order_lane_gen {
+        return
+      }
+      match comma_protocol::decode_task_order(v, "$") {
+        Ok(orders) =>
+          if lane.waiting.is_none() {
+            match find_bucket_order(orders, bucket) {
+              Some(ids) =>
+                if ids.length() > 0 {
+                  self.live.task_orders.set(group, set_bucket_order(self.task_order(group), bucket, ids))
+                  self.live.ver_task_orders = self.live.ver_task_orders + 1
+                }
+              None => ()
+            }
+          }
+        Err(_) => {
+          self.live.task_order_failures = self.live.task_order_failures + 1
           self.live.ver_task_orders = self.live.ver_task_orders + 1
         }
       }
-      Err(_) => ()
+    }, fn(_e : comma_protocol::ApiError) {
+      if lane_gen != self.live.task_order_lane_gen {
+        return
+      }
+      // A drop's save not taken is counted, the cards kept where they were dropped (`task-order.ts` keeps the drop).
+      self.live.task_order_failures = self.live.task_order_failures + 1
+      self.live.ver_task_orders = self.live.ver_task_orders + 1
+    })
+  } else if lane.waiting.is_none() && self.account_key != "" {
+    let ok = match self.product_answer(r, timed_out, false) {
+      Ok(v) =>
+        match comma_protocol::decode_task_order(v, "$") {
+          Ok(_) => true
+          Err(_) => false
+        }
+      Err(_) => false
     }
-  }, fn(_e : comma_protocol::ApiError) { () })
+    if !ok {
+      self.live.task_order_failures = self.live.task_order_failures + 1
+      self.live.ver_task_orders = self.live.ver_task_orders + 1
+    }
+  }
+  // Re-check lane generation/identity in case 401/session-changed triggered `forget_live`.
+  if lane_gen != self.live.task_order_lane_gen {
+    return
+  }
+  let active = match self.live.task_order_lanes.get(key) {
+    Some(l) => l
+    None => return
+  }
+  if active.in_flight_seq != seq {
+    return
+  }
+  match active.waiting {
+    Some(next_ids) => {
+      active.waiting = None
+      let next_seq = self.live.task_order_write_seq + 1
+      self.live.task_order_write_seq = next_seq
+      if self.live_request("PUT", comma_protocol::task_order_bucket_path(group, bucket), Some(comma_protocol::task_order_body(next_ids)), LiveReq::TaskOrderWrite(group, bucket, lane_gen, next_seq)) {
+        active.in_flight_seq = next_seq
+      } else {
+        self.live.task_order_lanes.remove(key)
+        if self.account_key != "" {
+          self.live.task_order_failures = self.live.task_order_failures + 1
+          self.live.ver_task_orders = self.live.ver_task_orders + 1
+        }
+      }
+    }
+    None => self.live.task_order_lanes.remove(key)
+  }
 }
 
 // --- A Task's details: its status ended by hand, its labels, its run switched, what it runs on, its milestones -------
@@ -1037,6 +1514,7 @@ fn Core::on_task_order_write(self : Core, gen : Int, group : String, _bucket : S
 //   once; a refusal puts back what it had and is said (`labels_failed`).
 // - `SetTaskRun(conv, choice)`: the Task run on another model or place (`setTaskRun`, chat/http.ts:377); a refusal's
 //   reason is kept to be said (TaskRunDialog.tsx `taskRunRefusal`), a switch taken counted (`switched`).
+// - Each of these on a Task its station hosts is asked of its station instead (`StationTaskChange`).
 // - What a Task runs on and its Worker sessions come with the Tasks stream (`task_participant_statuses` `run`,
 //   `worker_sessions`) or with a Task's own answer (`run`).
 
@@ -1047,10 +1525,14 @@ struct TaskEditsState {
   mut ver : Int
   // Labels changes sent, counted: an answer to one a later change superseded is not applied.
   mut label_writes : Int
+  // The status and labels changes under way of the Tasks their stations host (`station_write_key`), and their count:
+  // it only grows, over workspaces and accounts.
+  station_writes : Map[String, StationWrites]
+  mut station_write_seq : Int
 }
 
 fn new_task_edits() -> TaskEditsState {
-  TaskEditsState::{ by: Map::new(), run_groups: Map::new(), ver: 0, label_writes: 0 }
+  TaskEditsState::{ by: Map::new(), run_groups: Map::new(), ver: 0, label_writes: 0, station_writes: Map::new(), station_write_seq: 0 }
 }
 
 ///|
@@ -1086,10 +1568,110 @@ pub let task_edit_none : TaskEdit = TaskEdit::{ status: "", status_seq: 0, label
 pub fn Core::task_edit(self : Core, conv : String) -> TaskEdit {
   let e = self.task_edits.by.get(conv).unwrap_or(task_edit_none)
   // (a held conversation's Task: where it runs and its Worker sessions are what the conversation shows of it)
-  match self.shown_task(conv) {
+  let base = match self.shown_task(conv) {
     Some(c) => TaskEdit::{ ..e, run: c.shown.run, workers: c.shown.workers }
     None => e
   }
+  if base.run.is_none() {
+    match self.station_task_run(conv) {
+      Some(run) => TaskEdit::{ ..base, run: Some(run) }
+      None => base
+    }
+  } else {
+    base
+  }
+}
+
+fn parse_station_thread_num(s : String) -> Option[Int64] {
+  if s == "" {
+    return None
+  }
+  let mut n = 0L
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return None
+    }
+    let d = (c - 48).to_int64()
+    if n > (9223372036854775807L - d) / 10L {
+      return None
+    }
+    n = n * 10L + d
+  }
+  Some(n)
+}
+
+// Where a station-hosted Task's chat says it runs when that is another station (`stations/chat.ts` `runsOn`): its live
+// row's word, else its summary's.
+fn Core::station_chat_runs_on(self : Core, conv : String) -> Option[comma_protocol::StationRunsOn] {
+  let (station, thread) = station_chat_of(conv)?
+  let row = match parse_station_thread_num(thread) {
+    Some(n) => self.station_row(station, n)
+    None => None
+  }
+  match row {
+    Some(r) =>
+      match r.raw.get("runsOn") {
+        Some(v) => comma_protocol::decode_station_runs_on(v)
+        None => None
+      }
+    None =>
+      match self.stations.open.get(conv) {
+        Some(o) => o.runs_on
+        None => None
+      }
+  }
+}
+
+// A station-hosted Task's run (`stations/chat.ts:622`, `stations/conversation.ts:272-297,602-621`):
+// live row `runsOn` wins (an empty row `runsOn` means moved back to its listed host, never falling back to a stale
+// summary); otherwise summary `runsOn`; otherwise listed `station_host` (`device_id` else `station_id`).
+// Returns None when none of those are known rather than guessing from `station:<A>:<thread>`.
+fn Core::station_task_run(self : Core, conv : String) -> Option[comma_protocol::TaskRunInfo] {
+  if station_chat_of(conv) is None {
+    return None
+  }
+  let ws = match self.stations.open.get(conv) {
+    Some(o) => o.ws
+    None => self.current_workspace.unwrap_or("")
+  }
+  let runs_on = self.station_chat_runs_on(conv)
+  let (device_id, name_id, runtime, model) = match runs_on {
+    Some(r) => (r.station, r.station, r.runtime, r.model)
+    None =>
+      match self.listed_task(conv) {
+        Some(t) =>
+          match t.station_host {
+            Some(h) => {
+              let dev = h.device_id.unwrap_or("")
+              let target = if dev != "" { dev } else { h.station_id }
+              if target == "" {
+                return None
+              }
+              (target, if h.station_id != "" { h.station_id } else { target }, h.runtime.unwrap_or(""), h.model.unwrap_or(""))
+            }
+            None => return None
+          }
+        None => return None
+      }
+  }
+  let place_name = match self.named_station(ws, name_id) {
+    Some(s) => s.name
+    None => ""
+  }
+  Some(comma_protocol::TaskRunInfo::{
+    place: "station",
+    device_id,
+    place_name,
+    sandbox_state: "",
+    sandbox_reason: "",
+    repo: "",
+    model_kind: if runtime != "" || model != "" { "runtime" } else { "" },
+    model_name: model,
+    model_provider: runtime,
+    vendor: "",
+    sandbox: None,
+  })
 }
 
 ///|
@@ -1189,9 +1771,507 @@ pub fn Core::took_task_run_event(self : Core, v : json::Json) -> Unit {
   }
 }
 
+// --- A Task its station hosts, changed on its station (`stations/tasks.ts` `StationTaskActions`) --------------------
+//
+// Its status, labels, archive and run are its station's, asked over the mesh (`station_ask`), never of Salix. What the
+// station answered is shown at once, until the next read of the station Tasks gives it again. An answer counts only while
+// the account and the workspace it was asked in stay open: once left, also come back to, it changes and says nothing.
+
+/// A station-hosted Task a change was asked of: the account open then and the workspace's epoch (`workspace_epoch`), its
+/// workspace, its chat, its id.
+struct StationTaskAt {
+  account : Int
+  epoch : Int
+  ws : String
+  station : String
+  thread : String
+  conv : String
+}
+
+enum StationTaskChange {
+  // (the first four: the write's number, `begin_station_write`)
+  // Ended by hand: the station status asked for.
+  Ended(Int, String)
+  // Its review accepted from the Task Feed, at the entry's version.
+  Accepted(Int, Int64)
+  // Archived (or taken out).
+  Archived(Int, Bool)
+  // Its labels: those asked for.
+  Labelled(Int, Array[String])
+  // Run on another station, or on its own again.
+  RanOn
+  // Its session's runtime (None: unchanged) and model ("": the runtime's default).
+  RunSet(Option[String], String)
+}
+
+/// What of a Task a write changes. Its end, its accept and its archive all write its status, so they are in one order.
+enum StationField {
+  Status
+  Labels
+}
+
+/// The writes under way to one field of a Task, in the order asked: each one's number and what it has shown at once (None:
+/// nothing before its answer). `kept` is what its station last said of the field, as of write `kept_at`: what is shown
+/// once no newer write is under way. A status is one word, in a Task's words.
+struct StationWrites {
+  mut under_way : Array[(Int, Option[Array[String]])]
+  mut newest : Int
+  // The newest write its station took.
+  mut taken : Int
+  mut kept : Array[String]
+  mut kept_at : Int
+  // The list's revision these hold for, and the value these last had it show.
+  mut rev : Option[Int64]
+  mut shown : Array[String]
+}
+
+fn station_field_of(t : comma_protocol::TaskConversation, field : StationField) -> Array[String] {
+  match field {
+    StationField::Status => [t.status]
+    StationField::Labels => t.labels
+  }
+}
+
+// (a Task is its workspace's: the same chat listed in two is two)
+fn station_write_key(at : StationTaskAt, field : StationField) -> String {
+  at.ws + "\n" + (match field { StationField::Status => "status"; StationField::Labels => "labels" }) + "\n" + at.conv
+}
+
+/// Where `conv` is changed: in `ws`, else the workspace its open chat is in, else the one shown.
+fn Core::station_task_at(self : Core, conv : String, ws : Option[String]) -> Option[StationTaskAt] {
+  let (station, thread) = station_chat_of(conv)?
+  if parse_station_thread_num(thread).unwrap_or(0L) <= 0L {
+    return None
+  }
+  let at_ws = match ws {
+    Some(w) => w
+    None =>
+      match self.stations.open.get(conv) {
+        Some(o) => o.ws
+        None => self.current_workspace.unwrap_or("")
+      }
+  }
+  if at_ws == "" {
+    return None
+  }
+  // (the workspace's epoch is counted from the first look at its areas)
+  let _ = self.extra_ws()
+  Some(StationTaskAt::{ account: self.account_open, epoch: self.extra.workspace_epoch, ws: at_ws, station, thread, conv })
+}
+
+// (asked in the account and workspace still open, neither left since)
+fn Core::station_task_stands(self : Core, at : StationTaskAt) -> Bool {
+  at.account == self.account_open && at.epoch == self.extra.workspace_epoch
+}
+
+fn station_task_rev(t : comma_protocol::TaskConversation) -> Option[Int64] {
+  match t.station_host {
+    Some(h) => h.rev
+    None => None
+  }
+}
+
+// (`t` is a newer revision than `rev`)
+fn station_task_newer(t : comma_protocol::TaskConversation, rev : Option[Int64]) -> Bool {
+  match (station_task_rev(t), rev) {
+    (Some(a), Some(b)) => a > b
+    (Some(_), None) => true
+    _ => false
+  }
+}
+
+// (the Task as the list shown keeps it, where that is its workspace's)
+fn Core::kept_station_task(self : Core, at : StationTaskAt) -> Option[comma_protocol::TaskConversation] {
+  if self.current_workspace != Some(at.ws) {
+    return None
+  }
+  for t in self.tasks.station_items {
+    if t.id == at.conv {
+      return Some(t)
+    }
+  }
+  None
+}
+
+fn Core::patch_station_task(self : Core, at : StationTaskAt, f : (comma_protocol::TaskConversation) -> comma_protocol::TaskConversation) -> Unit {
+  if self.current_workspace != Some(at.ws) {
+    return
+  }
+  for i, t in self.tasks.station_items {
+    if t.id == at.conv {
+      self.tasks.station_items[i] = f(t)
+      self.ver_tasks = self.ver_tasks + 1
+      // (the archived list holds those archived)
+      self.bump_extra()
+      return
+    }
+  }
+}
+
+fn Core::show_station_field(self : Core, at : StationTaskAt, field : StationField, v : Array[String]) -> Unit {
+  self.patch_station_task(at, fn(t) {
+    match field {
+      StationField::Status => comma_protocol::TaskConversation::{ ..t, status: if v.length() > 0 { v[0] } else { t.status } }
+      StationField::Labels => comma_protocol::TaskConversation::{ ..t, labels: v }
+    }
+  })
+}
+
+// (a newer revision read since says what stands: no write asked before it changes the list any more)
+fn StationWrites::follow(self : StationWrites, t : comma_protocol::TaskConversation, field : StationField) -> Unit {
+  if station_task_newer(t, self.rev) {
+    self.kept = station_field_of(t, field)
+    self.kept_at = self.newest
+    self.rev = station_task_rev(t)
+    self.shown = self.kept
+  }
+}
+
+/// A write to `field` is asked, `shown` at once where given: its number.
+fn Core::begin_station_write(self : Core, at : StationTaskAt, field : StationField, shown : Option[Array[String]]) -> Int {
+  let edits = self.task_edits
+  edits.station_write_seq = edits.station_write_seq + 1
+  let seq = edits.station_write_seq
+  let key = station_write_key(at, field)
+  let row = self.kept_station_task(at)
+  let w = match edits.station_writes.get(key) {
+    Some(w) => w
+    None => {
+      let (now, rev) = match row {
+        Some(t) => (station_field_of(t, field), station_task_rev(t))
+        None => ([], None)
+      }
+      let fresh = StationWrites::{ under_way: [], newest: seq - 1, taken: 0, kept: now, kept_at: seq - 1, rev, shown: now }
+      edits.station_writes.set(key, fresh)
+      fresh
+    }
+  }
+  match row {
+    Some(t) => w.follow(t, field)
+    None => ()
+  }
+  w.under_way.push((seq, shown))
+  w.newest = seq
+  match shown {
+    Some(v) => {
+      w.shown = v
+      self.show_station_field(at, field, v)
+    }
+    None => ()
+  }
+  seq
+}
+
+/// Write `seq` was answered: `took` by its station or not, which `said` what the field is now (None: nothing). The list
+/// shows the newest write still under way, else what the station last said, whatever order the answers come in. Whether
+/// `seq` was the newest, whether one newer than any taken is still under way, and whether its station's taking it says
+/// what stands (`won`: no newer write taken and no newer revision read before: the index keeps `fields` of it); None: it
+/// is not under way.
+fn Core::settle_station_write(self : Core, at : StationTaskAt, field : StationField, seq : Int, took : Bool, said : Option[Array[String]], fields : Array[(String, json::Json)]) -> Option[(Bool, Bool, Bool)] {
+  let writes = self.task_edits.station_writes
+  let key = station_write_key(at, field)
+  let w = writes.get(key)?
+  let rest : Array[(Int, Option[Array[String]])] = []
+  for x in w.under_way {
+    if x.0 != seq { rest.push(x) }
+  }
+  if rest.length() == w.under_way.length() {
+    return None
+  }
+  w.under_way = rest
+  let row = self.kept_station_task(at)
+  match row {
+    Some(t) => w.follow(t, field)
+    None => ()
+  }
+  let won = took && seq > w.kept_at
+  if won {
+    self.keep_station_row(at, fields)
+  }
+  match said {
+    Some(v) if seq > w.kept_at => {
+      w.kept = v
+      w.kept_at = seq
+    }
+    _ => ()
+  }
+  if took && seq > w.taken {
+    w.taken = seq
+  }
+  let mut next = w.kept
+  let mut busy = false
+  for x in rest {
+    match x.1 {
+      Some(v) if x.0 > w.kept_at => next = v
+      _ => ()
+    }
+    if x.0 > w.taken { busy = true }
+  }
+  match row {
+    // (a refusal puts back only what these writes had shown)
+    Some(t) if took || station_field_of(t, field) == w.shown => {
+      if station_field_of(t, field) != next {
+        self.show_station_field(at, field, next)
+      }
+      w.shown = next
+    }
+    _ => ()
+  }
+  if rest.length() == 0 {
+    writes.remove(key)
+  }
+  Some((seq == w.newest, busy, won))
+}
+
+// (a station's own status word, in a Task's words)
+fn station_status_value(status : String) -> Array[String] {
+  [comma_protocol::station_task_status(status, None)]
+}
+
+// (what its station said the status is now, else what was asked)
+fn station_status_said(r : Result[json::Json, (String, String)], asked : String) -> Option[Array[String]] {
+  match r {
+    Ok(v) => Some(station_status_value(v.get_str("status").unwrap_or(asked)))
+    Err(_) => None
+  }
+}
+
+fn Core::ask_station_task(self : Core, at : StationTaskAt, method : String, what : String, body : Option[String], change : StationTaskChange) -> Unit {
+  self.station_ask(at.ws, at.station, method, "/threads/" + comma_protocol::enc(at.thread) + what, body, "", StationPurpose::TaskChange(at, change))
+}
+
+fn Core::ask_station_task_status(self : Core, at : StationTaskAt, status : String, change : StationTaskChange) -> Unit {
+  self.ask_station_task(at, "PUT", "/status", Some(comma_protocol::encode(comma_protocol::jobj([("status", comma_protocol::jstr(status))]))), change)
+}
+
+fn Core::station_task_answered(self : Core, at : StationTaskAt, change : StationTaskChange, r : Result[json::Json, (String, String)]) -> Unit {
+  let fields = station_answer_fields(change, r)
+  if !self.station_task_stands(at) {
+    // (its workspace was left, and may be shown again; never its account: `stations_forget` drops what was asked in it)
+    self.take_station_change(at, fields)
+    return
+  }
+  let failed = match r { Ok(_) => None; Err((code, _)) => Some(code) }
+  match change {
+    StationTaskChange::Ended(seq, asked) =>
+      if self.settle_station_write(at, StationField::Status, seq, failed is None, station_status_said(r, asked), fields) is Some(_) {
+        self.edit_task(at.conv, fn(e) { TaskEdit::{ ..e, status: if failed is None { "" } else { "failed" }, status_seq: e.status_seq + 1 } })
+      }
+    StationTaskChange::Accepted(seq, version) =>
+      match self.settle_station_write(at, StationField::Status, seq, failed is None, station_status_said(r, "done"), fields) {
+        Some((_, _, won)) => self.station_task_accepted(at, version, failed, won)
+        None => ()
+      }
+    StationTaskChange::Archived(seq, archived) => self.station_task_archived(at, seq, archived, failed, fields)
+    StationTaskChange::Labelled(seq, asked) => self.station_task_labelled(at, seq, asked, r, fields)
+    StationTaskChange::RanOn =>
+      match r {
+        Ok(_) => {
+          self.station_task_run_taken(at)
+          self.refresh_station_chat(at.conv)
+        }
+        Err((code, _)) => self.station_task_run_refused(at.conv, code)
+      }
+    StationTaskChange::RunSet(_, _) =>
+      match r {
+        Ok(_) => {
+          // (`keepRun`: until its station says it)
+          self.take_station_change(at, fields)
+          self.station_task_run_taken(at)
+        }
+        Err((code, _)) => self.station_task_run_refused(at.conv, code)
+      }
+  }
+}
+
+/// The workspace changed: what was asked in the one left answers no one, so nothing of it stays under way.
+fn Core::leave_station_task_changes(self : Core) -> Unit {
+  self.task_edits.station_writes.clear()
+  for conv in self.task_edits.by.keys() {
+    if comma_protocol::is_station_hosted_task_id(conv) {
+      self.edit_task(conv, fn(e) { TaskEdit::{ ..e, status: "", labels_busy: false, labels_failed: false, switching: false, refusal: "", refusal_words: "" } })
+    }
+  }
+  self.leave_station_accepts()
+}
+
+/// The account changed: nor is anything known of the other's Tasks.
+fn Core::forget_station_task_changes(self : Core) -> Unit {
+  self.leave_station_task_changes()
+  for conv in self.task_edits.by.keys() {
+    if comma_protocol::is_station_hosted_task_id(conv) {
+      self.edit_task(conv, fn(e) { TaskEdit::{ ..task_edit_none, status_seq: e.status_seq, switched: e.switched } })
+    }
+  }
+}
+
+fn Core::set_station_task_status(self : Core, conv : String, status : String) -> Unit {
+  if status != "completed" && status != "cancelled" || self.task_edit(conv).status == "pending" {
+    return
+  }
+  match self.station_task_at(conv, None) {
+    Some(at) => {
+      let asked = if status == "completed" { "done" } else { "cancelled" }
+      self.edit_task(conv, fn(e) { TaskEdit::{ ..e, status: "pending" } })
+      let seq = self.begin_station_write(at, StationField::Status, None)
+      self.ask_station_task_status(at, asked, StationTaskChange::Ended(seq, asked))
+    }
+    None => self.edit_task(conv, fn(e) { TaskEdit::{ ..e, status: "failed", status_seq: e.status_seq + 1 } })
+  }
+}
+
+// (`t` as listed, `ids` its labels from now on: shown at once)
+fn Core::set_station_task_labels(self : Core, t : comma_protocol::TaskConversation, ids : Array[String]) -> Unit {
+  let at = match self.station_task_at(t.id, self.current_workspace) { Some(at) => at; None => return }
+  let seq = self.begin_station_write(at, StationField::Labels, Some(ids))
+  self.edit_task(t.id, fn(e) { TaskEdit::{ ..e, labels_busy: true, labels_failed: false } })
+  let list : Array[json::Json] = []
+  for id in ids {
+    list.push(comma_protocol::jstr(id))
+  }
+  self.ask_station_task(at, "PUT", "/labels", Some(comma_protocol::encode(comma_protocol::jobj([("labels", json::Json::Array(list))]))), StationTaskChange::Labelled(seq, ids))
+}
+
+// (what its station said the labels are now, else those asked for)
+fn station_labels_said(v : json::Json, asked : Array[String]) -> Array[String] {
+  match v.get("labels") {
+    Some(json::Json::Array(xs)) => {
+      let out : Array[String] = []
+      for x in xs {
+        match x { json::Json::Str(s) => out.push(s); _ => () }
+      }
+      out
+    }
+    _ => asked
+  }
+}
+
+fn Core::station_task_labelled(self : Core, at : StationTaskAt, seq : Int, asked : Array[String], r : Result[json::Json, (String, String)], fields : Array[(String, json::Json)]) -> Unit {
+  let said = match r {
+    Ok(v) => Some(station_labels_said(v, asked))
+    Err(_) => None
+  }
+  match self.settle_station_write(at, StationField::Labels, seq, said is Some(_), said, fields) {
+    // (an older one's refusal is not said: a later change stands)
+    Some((newest, busy, _)) => self.edit_task(at.conv, fn(e) { TaskEdit::{ ..e, labels_busy: busy, labels_failed: if newest { said is None } else { e.labels_failed } } })
+    None => ()
+  }
+}
+
+fn Core::station_task_run_taken(self : Core, at : StationTaskAt) -> Unit {
+  self.edit_task(at.conv, fn(e) { TaskEdit::{ ..e, switching: false, switched: e.switched + 1 } })
+}
+
+// (its code alone: only Comma's server gives a refusal with words to say (`taskRunRefusal`), else that it failed is said)
+fn Core::station_task_run_refused(self : Core, conv : String, code : String) -> Unit {
+  self.edit_task(conv, fn(e) { TaskEdit::{ ..e, switching: false, refusal: if code == "" { "failed" } else { code }, refusal_words: "" } })
+}
+
+/// Where it runs from its next turn, and with what (`stations/conversation.ts` `setTaskRun`): on another computer's
+/// station, or on its own, where its chat's session takes another runtime or model. Never inside Comma.
+fn Core::set_station_task_run(self : Core, conv : String, choice : comma_protocol::TaskRunChoice) -> Unit {
+  if choice.place != "station" || choice.model_kind == "catalog" {
+    self.station_task_run_refused(conv, "unsupported")
+    return
+  }
+  let at = match self.station_task_at(conv, None) {
+    Some(at) if choice.device_id != "" => at
+    _ => {
+      self.station_task_run_refused(conv, "invalid")
+      return
+    }
+  }
+  self.edit_task(conv, fn(e) { TaskEdit::{ ..e, switching: true, refusal: "", refusal_words: "" } })
+  let own = match self.listed_task(conv) {
+    Some(t) => match t.station_host { Some(h) => h.device_id; None => None }
+    None => None
+  }
+  if choice.device_id == at.station || own == Some(choice.device_id) {
+    self.run_station_task(at, at.station, choice)
+    return
+  }
+  // (a station named as itself: the one it runs on now, one of the workspace's, or its id's own form)
+  let runs_on = match self.station_chat_runs_on(conv) { Some(r) => r.station; None => "" }
+  if choice.device_id == runs_on || station_id_hex(choice.device_id) || self.named_station(at.ws, choice.device_id) is Some(_) {
+    self.run_station_task(at, choice.device_id, choice)
+    return
+  }
+  // (`#stationOf`: the station a computer runs, as Comma's server knows it)
+  let sent = match self.lease() {
+    Some(lease) => {
+      let mark = self.request_mark(lease)
+      self.api_request("GET", "/v1/comma/workspaces/" + comma_protocol::enc(at.ws) + "/devices/" + comma_protocol::enc(choice.device_id), None, Pending::Stations(mark.gen, StationsReq::TaskRunDevice(at, choice, mark)))
+    }
+    None => None
+  }
+  if sent is None {
+    self.station_task_run_refused(conv, "signed_out")
+  }
+}
+
+fn Core::on_station_task_run_device(self : Core, at : StationTaskAt, choice : comma_protocol::TaskRunChoice, mark : RequestMark, r : HttpResult, timed_out : Bool) -> Unit {
+  if !self.station_task_stands(at) {
+    return
+  }
+  self.on_product_alive(mark, r, timed_out, fn(v : json::Json) {
+    match v.get_str("station_id") {
+      Some(s) if s != "" => self.run_station_task(at, s, choice)
+      _ => self.station_task_run_refused(at.conv, "unsupported")
+    }
+  }, fn(e : comma_protocol::ApiError) { self.station_task_run_refused(at.conv, e.code) })
+}
+
+fn Core::run_station_task(self : Core, at : StationTaskAt, station : String, choice : comma_protocol::TaskRunChoice) -> Unit {
+  let runtime = if choice.model_kind == "runtime" && choice.provider != "" { Some(choice.provider) } else { None }
+  let named = if choice.model_kind == "runtime" { choice.model } else { "" }
+  let model = ("model", if named != "" { comma_protocol::jstr(named) } else { json::Json::Null })
+  let body : Array[(String, json::Json)] = []
+  if station != at.station || self.station_chat_runs_on(at.conv) is Some(_) {
+    if station != at.station {
+      body.push(("station", comma_protocol::jstr(station)))
+    }
+    match runtime {
+      Some(rt) => body.push(("runtime", comma_protocol::jstr(rt)))
+      None => ()
+    }
+    body.push(model)
+    self.ask_station_task(at, "POST", "/run", Some(comma_protocol::encode(comma_protocol::jobj(body))), StationTaskChange::RanOn)
+    return
+  }
+  let session = self.station_task_session(at)
+  if session == "" {
+    self.station_task_run_refused(at.conv, "not_found")
+    return
+  }
+  let listed = match self.listed_task(at.conv) {
+    Some(t) => match t.station_host { Some(h) => h.runtime; None => None }
+    None => None
+  }
+  // (another runtime goes on afresh, so it is named only where it changes)
+  let changed = if runtime != listed { runtime } else { None }
+  match changed {
+    Some(rt) => body.push(("runtime", comma_protocol::jstr(rt)))
+    None => ()
+  }
+  body.push(model)
+  self.station_ask(at.ws, at.station, "POST", "/sessions/" + comma_protocol::enc(session) + "/settings", Some(comma_protocol::encode(comma_protocol::jobj(body))), "", StationPurpose::TaskChange(at, StationTaskChange::RunSet(changed, named)))
+}
+
+// (its chat's session, as its station's chats say: the row's, else its first agent's; "" none known)
+fn Core::station_task_session(self : Core, at : StationTaskAt) -> String {
+  let row = match self.station_row(at.station, parse_station_thread_num(at.thread).unwrap_or(0L)) { Some(r) => r; None => return "" }
+  if row.session != "" {
+    return row.session
+  }
+  match row.raw.get("agents") {
+    Some(json::Json::Array(xs)) if xs.length() > 0 => xs[0].get_str("key").unwrap_or("")
+    _ => ""
+  }
+}
+
 fn Core::set_task_status(self : Core, conv : String, status : String) -> Unit {
   if comma_protocol::is_station_hosted_task_id(conv) {
-    self.edit_task(conv, fn(e) { TaskEdit::{ ..e, status: "failed", status_seq: e.status_seq + 1 } })
+    self.set_station_task_status(conv, status)
     return
   }
   if status != "completed" && status != "cancelled" || self.task_edit(conv).status == "pending" {
@@ -1257,9 +2337,6 @@ fn Core::on_task_status_set(self : Core, gen : Int, conv : String, inst : Int, r
 }
 
 fn Core::set_task_labels(self : Core, conv : String, labels : Array[String]) -> Unit {
-  if comma_protocol::is_station_hosted_task_id(conv) {
-    return
-  }
   let t = match self.listed_task(conv) { Some(t) => t; None => return }
   let ids : Array[String] = []
   for l in labels {
@@ -1268,6 +2345,10 @@ fn Core::set_task_labels(self : Core, conv : String, labels : Array[String]) -> 
     }
   }
   if ids == t.labels {
+    return
+  }
+  if comma_protocol::is_station_hosted_task_id(conv) {
+    self.set_station_task_labels(t, ids)
     return
   }
   // (shown at once; what it had kept to put back should the server refuse)
@@ -1302,8 +2383,12 @@ fn Core::on_task_labels_set(self : Core, gen : Int, conv : String, serial : Int,
 }
 
 fn Core::set_task_run(self : Core, conv : String, choice : comma_protocol::TaskRunChoice) -> Unit {
+  if self.task_edit(conv).switching {
+    return
+  }
   // (a Task its station hosts runs where its station says: never a Salix route for its id, as its status and labels)
-  if comma_protocol::is_station_hosted_task_id(conv) || self.task_edit(conv).switching {
+  if comma_protocol::is_station_hosted_task_id(conv) {
+    self.set_station_task_run(conv, choice)
     return
   }
   let t = match self.listed_task(conv) { Some(t) => t; None => return }
@@ -1429,8 +2514,16 @@ pub fn Core::task_turn_failed(self : Core, conv : String) -> Option[(String, com
       Some(tf) => return Some((m.message_id, tf))
       None => ()
     }
-    let is_worker = m.role_label == Some("worker") || (m.actor_type == "agent" && m.role_label != Some("delegator") && m.role_label != Some("router"))
-    if is_worker && m.text().trim(" ").to_string() != "" {
+    let is_worker = if comma_protocol::is_station_hosted_task_id(conv) {
+      let is_request = match m.raw.get("metadata") {
+        Some(md) => match md.get("task_request") { Some(json::Json::Bool(true)) => true; _ => false }
+        None => false
+      }
+      m.actor_type == "agent" && !is_request
+    } else {
+      m.role_label == Some("worker") || (m.actor_type == "agent" && m.role_label != Some("delegator") && m.role_label != Some("router"))
+    }
+    if is_worker && comma_protocol::trim_es_whitespace(m.text()) != "" {
       return None
     }
     i = i - 1
@@ -1478,6 +2571,48 @@ fn at_ms_of(at : Option[Double]) -> Int64 {
   }
 }
 
+fn raw_top_seq(raw : json::Json) -> Option[Int64] {
+  let max_safe = 9007199254740991L
+  match raw.get("seq") {
+    Some(json::Json::Int(i)) => if i >= -max_safe && i <= max_safe { Some(i) } else { None }
+    _ => None
+  }
+}
+
+fn is_loop_wake(m : comma_protocol::SalixMessage) -> Bool {
+  m.actor_type == "system" && (match m.raw.get("agent_input") {
+    Some(ai) => match ai.get("trusted_origin") {
+      Some(to) => to.get_str("provider") == Some("loop")
+      None => false
+    }
+    None => false
+  })
+}
+
+fn collect_loop_runs(c : ChatState) -> Array[(Int64, Int64)] {
+  let seen : Map[Int64, Bool] = Map::new()
+  let runs : Array[(Int64, Int64)] = []
+  // Match Electron `withLoopRuns`: newer transcript messages arrive before older activity pages, so first seen wins.
+  for src in [c.messages, c.activity_history] {
+    for m in src {
+      if !is_loop_wake(m) {
+        continue
+      }
+      match raw_top_seq(m.raw) {
+        Some(s) =>
+          if !seen.contains(s) {
+            seen.set(s, true)
+            runs.push((s, at_ms_of(m.created_at)))
+          }
+        None => ()
+      }
+    }
+  }
+  core_mergesort(runs, fn(a, b) {
+    if a.0 < b.0 { -1 } else if a.0 > b.0 { 1 } else { 0 }
+  })
+}
+
 ///|
 /// Task `conv`'s Activity and latest unsettled milestone, cached per chat message/history revision.
 pub fn Core::task_activity_and_live(self : Core, conv : String) -> (Array[TaskActivityGroup], String) {
@@ -1495,7 +2630,7 @@ pub fn Core::task_activity_and_live(self : Core, conv : String) -> (Array[TaskAc
 }
 
 ///|
-/// Task `conv`'s Activity (taskActivity.ts `readActivity`, without the Loop's runs): its milestones in order, grouped
+/// Task `conv`'s Activity (taskActivity.ts `readActivity`): its milestones in order, grouped
 /// under what each followed; a group with no milestone left out, but the brief's. Empty while the Task has none.
 pub fn Core::task_activity(self : Core, conv : String) -> Array[TaskActivityGroup] {
   self.task_activity_and_live(conv).0
@@ -1515,22 +2650,24 @@ fn Core::read_task_activity(self : Core, conv : String) -> (Array[TaskActivityGr
   // shown its result yet: (group, entry, its author, its participant))
   let mut last_shown = ""
   let awaiting : Array[(Int, Int, String, String)] = []
+  let runs = collect_loop_runs(c)
+  let mut next_run = 0
   // (the history read for it before what the transcript holds, then what it holds (conversationChannel.ts
   // `withActivityHistory`))
   for m in with_activity_history(c) {
-    let is_loop_wake = m.actor_type == "system" && (match m.raw.get("agent_input") {
-      Some(ai) => match ai.get("trusted_origin") {
-        Some(to) => to.get_str("provider") == Some("loop")
-        None => false
-      }
-      None => false
-    })
-    if is_loop_wake {
-      awaiting.clear()
-    }
     // (no message of the conversation's: a runtime notice, a Worker's input)
     if m.is_runtime_hidden() {
       continue
+    }
+    let mut run_at : Option[Int64] = None
+    match raw_top_seq(m.raw) {
+      Some(ms) if ms > 0L => {
+        while next_run < runs.length() && runs[next_run].0 < ms {
+          run_at = Some(runs[next_run].1)
+          next_run += 1
+        }
+      }
+      _ => ()
     }
     let (titles, standalone) = comma_protocol::agent_milestones(m)
     let shown = !standalone
@@ -1545,6 +2682,14 @@ fn Core::read_task_activity(self : Core, conv : String) -> (Array[TaskActivityGr
       let first = first_line(m.text())
       groups.push(TaskActivityGroup::{ request: if brief { "brief" } else { "follow_up" }, request_text: if brief { "" } else { first }, at_ms: at_ms_of(m.created_at), entries: [] })
       awaiting.clear()
+    } else {
+      match run_at {
+        Some(at) => {
+          groups.push(TaskActivityGroup::{ request: "run", request_text: "", at_ms: at, entries: [] })
+          awaiting.clear()
+        }
+        None => ()
+      }
     }
     let author = if m.actor_type == "agent" { m.agent_id.unwrap_or("") } else { "" }
     let participant = m.raw.get_str("participant_id").unwrap_or("")
@@ -1585,6 +2730,9 @@ fn Core::read_task_activity(self : Core, conv : String) -> (Array[TaskActivityGr
   }
   if !any {
     return ([], "")
+  }
+  if next_run < runs.length() {
+    awaiting.clear()
   }
   let live_milestone = if awaiting.length() > 0 {
     let (gi, ei, _, _) = awaiting[awaiting.length() - 1]

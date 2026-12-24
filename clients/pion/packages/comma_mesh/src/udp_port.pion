@@ -10,6 +10,9 @@ import "udp"
 /// Bytes the system had no room for that wait for it; what comes past them is lost, as on any network.
 let stuck_most : Int = 8388608
 let socket_buffer : Int64 = 4194304L
+/// The places a turn takes in, and the engine answers after each. A sender that measures the rate by what is acknowledged is
+/// told too little of when it came where one answer is for all that waits; what is left ends the next wait at once.
+let places : Int = 8
 /// The place of a datagram on Apple's systems, a byte longer than what is taken: their batched call says nothing of one it
 /// cut short, so one that fills its place is taken for that.
 let apple_slot : Int = 2049
@@ -30,8 +33,8 @@ struct Stuck {
 }
 
 struct UdpPort {
-  io : Int64
-  slot : Int
+  waiter : Waiter
+  heard : Heard
   sock : udp::UdpSocket
   /// The socket is IPv6's and takes IPv4 as well.
   dual : Bool
@@ -46,6 +49,8 @@ struct UdpPort {
   train : Bytes
   /// The datagrams of a run. 1 where the system cuts none.
   train_most : Int
+  /// How many packets the engine makes for a path before they go out (0: all it may send).
+  lot : Int
   /// Runs go out by the batched calls, not as one the system cuts.
   mut batched : Bool
   batch : udp::TxBatch
@@ -57,7 +62,7 @@ struct UdpPort {
 
 /// The endpoint's socket: IPv6's that takes IPv4 as well, or IPv4's alone where the machine has no other (`v4`: that one
 /// in any case).
-fn UdpPort::open(io : Int64, v4 : Bool) -> Result[UdpPort, String] {
+fn UdpPort::open(waiter : Waiter, v4 : Bool) -> Result[UdpPort, String] {
   let any6 = if v4 { Err(udp::UdpError::Os(0)) } else { udp::UdpSocket::bind(udp::SocketAddr::new(udp::IpAddr::V6(0L, 0L), 0), v6only=false) }
   let (sock, dual) = match any6 {
     Ok(s) => (s, true)
@@ -75,20 +80,22 @@ fn UdpPort::open(io : Int64, v4 : Bool) -> Result[UdpPort, String] {
       return Err("no port of the UDP socket: " + e.message())
     }
   }
-  let slot = c_udp(io, port, if dual { 1 } else { 0 })
-  if slot < 0 {
-    let _ = sock.close()
-    return Err("no UDP socket to wait on")
+  let heard = match waiter.add(sock) {
+    Ok(h) => h
+    Err(e) => {
+      let _ = sock.close()
+      return Err("no UDP socket to wait on: " + e.message())
+    }
   }
   let apple = sock.set_apple_fast_path(true) is Ok(_)
   let segments = sock.max_gso_segments().unwrap_or(1)
   Ok(UdpPort::{
-    io,
-    slot,
+    waiter,
+    heard,
     sock,
     dual,
     port,
-    bufs: if apple { udp::RecvBuffers::new(32, apple_slot) } else { udp::RecvBuffers::new(8, linux_slot) },
+    bufs: if apple { udp::RecvBuffers::new(places, apple_slot) } else { udp::RecvBuffers::new(places, linux_slot) },
     stuck: [],
     stuck_bytes: 0,
     tx_from: None,
@@ -97,6 +104,10 @@ fn UdpPort::open(io : Int64, v4 : Bool) -> Result[UdpPort, String] {
     rx_src: None,
     train: Bytes::new(65536),
     train_most: if segments > 64 { 64 } else if segments < 1 { 1 } else { segments },
+    // Where Linux cuts the runs, all that may leave would reach the other's socket at once and overrun its buffer; made
+    // and sent ten at a time (as noq does), the making spaces them. macOS cuts none and is the slower for it;
+    // Windows (which cuts up to 512) is not measured.
+    lot: if !apple && segments > 1 && segments <= 64 { 10 } else { 0 },
     batched: apple,
     batch: udp::TxBatch::new(),
     run_len: 0,
@@ -107,7 +118,7 @@ fn UdpPort::open(io : Int64, v4 : Bool) -> Result[UdpPort, String] {
 }
 
 fn UdpPort::close(self : UdpPort) -> Unit {
-  c_drop(self.io, self.slot)
+  self.waiter.drop(self.heard)
   let _ = self.sock.close()
 }
 
@@ -231,51 +242,42 @@ fn UdpPort::send(self : UdpPort, dst : netaddr::SocketAddr, ecn : Int, data : By
 
 fn UdpPort::flush(self : UdpPort) -> Unit {
   self.end_run()
-  c_want(self.io, self.slot, if self.stuck.length() > 0 { 1 } else { 0 })
+  self.waiter.want(self.heard, stuck=self.stuck.length() > 0)
 }
 
-/// What waits on the socket, into the engine: a few rounds, so that the engine's answers are not kept from going out.
-/// Whether any datagram came.
-fn UdpPort::take_in(self : UdpPort, ep : iroh_endpoint::IrohEndpoint, now : Int64) -> Bool {
-  let mut any = false
-  for _ in 0..<4 {
-    let n = self.sock.recv_status(self.bufs)
-    if n <= 0 {
-      return any
+/// What waits on the socket, into the engine: as much as `places` holds.
+fn UdpPort::take_in(self : UdpPort, ep : iroh_endpoint::IrohEndpoint, now : Int64) -> Unit {
+  let n = self.sock.recv_status(self.bufs)
+  for i in 0..<n {
+    let m = self.bufs.meta(i)
+    // One longer than its place is cut short: none of ours, and nothing the engine could read.
+    if m.len == 0 || m.truncated || m.len >= self.bufs.slot_size() {
+      continue
     }
-    for i in 0..<n {
-      let m = self.bufs.meta(i)
-      // One longer than its place is cut short: none of ours, and nothing the engine could read.
-      if m.len == 0 || m.truncated || m.len >= self.bufs.slot_size() {
-        continue
-      }
-      let same = match self.rx_from {
-        Some(a) => physical_equal(a, m.addr)
-        None => false
-      }
-      if !same {
-        self.rx_from = Some(m.addr)
-        self.rx_src = from_udp_addr(m.addr)
-      }
-      let src = match self.rx_src {
-        Some(a) => a
-        None => continue
-      }
-      any = true
-      let ecn = match m.ecn {
-        Some(c) => c.to_bits()
-        None => 0
-      }
-      let base = i * self.bufs.slot_size()
-      let all = self.bufs.data()
-      let step = if m.stride > 0 { m.stride } else { m.len }
-      let mut at = 0
-      while at < m.len {
-        let end = if at + step < m.len { at + step } else { m.len }
-        ep.ingest_udp_owned(now, src, ecn, all.slice(base + at, base + end))
-        at = end
-      }
+    let same = match self.rx_from {
+      Some(a) => physical_equal(a, m.addr)
+      None => false
+    }
+    if !same {
+      self.rx_from = Some(m.addr)
+      self.rx_src = from_udp_addr(m.addr)
+    }
+    let src = match self.rx_src {
+      Some(a) => a
+      None => continue
+    }
+    let ecn = match m.ecn {
+      Some(c) => c.to_bits()
+      None => 0
+    }
+    let base = i * self.bufs.slot_size()
+    let all = self.bufs.data()
+    let step = if m.stride > 0 { m.stride } else { m.len }
+    let mut at = 0
+    while at < m.len {
+      let end = if at + step < m.len { at + step } else { m.len }
+      ep.ingest_udp_owned(now, src, ecn, all.slice(base + at, base + end))
+      at = end
     }
   }
-  any
 }

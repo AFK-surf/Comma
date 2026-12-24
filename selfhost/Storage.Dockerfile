@@ -1,4 +1,4 @@
-FROM golang:1.26.11-bookworm AS build
+FROM golang:1.26.12-bookworm AS build
 ENV CGO_ENABLED=0
 WORKDIR /src
 

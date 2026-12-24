@@ -306,7 +306,6 @@ fn origin_brand_color(origin : String) -> Option[Int64] {
     "wechat" => Some(0x07C160FFL)
     "signal" => Some(0x3B45FDFFL)
     "feishu" | "lark" => Some(0x3370FFFFL)
-    "imessage" => Some(0x34C759FFL)
     "wecom" => Some(0x0082EFFFL)
     "monoid" => Some(0x1C1D20FFL)
     _ => None
@@ -319,6 +318,19 @@ fn origin_brand_color(origin : String) -> Option[Int64] {
 /// on `bg-fg-primary` (`dark:bg-utility-gray-300`).
 pub fn inbox_origin_avatar(parent : view::View, origin : String) -> view::View {
   let key = inbox_origin(origin)
+  if key == "imessage" {
+    return parent.box(fn(d : view::View) -> Unit {
+      let _ = d
+      .width(view::Live::Is(Some(tw(8.0))))
+      .height(view::Live::Is(Some(tw(8.0))))
+      .shrink(view::Live::Is(0.0))
+      .radius(view::Live::Is(comma_tokens::radius_full))
+      .clips(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .lies_along(view::Live::Is(view::Lies::Middle))
+      let _ = brand_logo_node(d, "IMessageProviderMark", tw(8.0))
+    })
+  }
   let brand = origin_brand_color(key)
   parent.box(fn(d : view::View) -> Unit {
     let _ = d
@@ -353,7 +365,6 @@ pub fn inbox_origin_avatar(parent : view::View, origin : String) -> view::View {
           None => ()
         }
       }
-      "imessage" => { let _ = brand_logo_node(d, "IMessageBubbleMark", mark, ink=white) }
       // (still.fail's mark is already white on dark: `size-5`)
       "monoid" => { let _ = brand_logo_node(d, "StillfailProviderLogo", tw(5.0)) }
       // (Comma's mark, `size-[18px]` over its `viewBox="2 2 16 16"`: the 20 mark drawn 22.5 across, centred)

@@ -26,3 +26,4 @@ url = { workspace = true }
 ui_svg = { workspace = true }
 svg = { workspace = true }
 player = { workspace = true }
+ecma_string = { workspace = true }

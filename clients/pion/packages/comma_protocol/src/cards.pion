@@ -195,6 +195,7 @@ pub fn send_question_answer_body(
   answer : QuestionAnswer,
   client_timezone : Option[String],
   client_location~ : Option[ClientLocation] = None,
+  client_device_id~ : Option[String] = None,
 ) -> json::Json {
   let content : Array[json::Json] = []
   if text != "" {
@@ -222,14 +223,7 @@ pub fn send_question_answer_body(
     ("client_request_id", jstr(question_answer_request_id(answer.question_message_id))),
     ("reply_to_message_id", jstr(answer.question_message_id)),
   ]
-  match client_timezone {
-    Some(tz) => if tz != "" { pairs.push(("client_timezone", jstr(tz))) }
-    None => ()
-  }
-  match client_location {
-    Some(loc) => if loc.read_at != "" { pairs.push(("client_location", client_location_json(loc))) }
-    None => ()
-  }
+  push_send_context(pairs, client_timezone, client_location, client_device_id)
   jobj(pairs)
 }
 

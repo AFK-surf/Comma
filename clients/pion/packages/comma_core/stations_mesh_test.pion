@@ -113,7 +113,7 @@ test "stations: a station that cannot be reached is offline, a build without the
   let w = signed_in_host()
   w.cmd(CoreCmd::ReadStationProfiles("", "mac-1"))
   debug_assert(w.respond("GET", "/v1/comma/stations/me", 200, ME), "me")
-  w.mesh_opened(w.mesh_opens[0].0, Err("unavailable: the mesh's library is not in this build"))
+  w.mesh_opened(w.mesh_opens[0].0, Err("unavailable: this device's mesh is not running"))
   match w.core.station_profiles_here("mac-1") {
     Some(v) => debug_assert(v.failed == "unavailable", "no mesh here: unavailable")
     None => debug_assert(false, "known")

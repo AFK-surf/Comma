@@ -1,22 +1,16 @@
-// Without the library the mesh is unavailable, and says so: nothing is pretended to answer.
-
-test "a library that is not there, or not the mesh's, loads no mesh" {
-  debug_assert(!mesh_load(""), "no path")
-  debug_assert(!mesh_load("/nonexistent/" + mesh_library_name("linux")), "no file")
-  debug_assert(mesh_library_name("macos") == "libcomma_mesh.dylib" && mesh_library_name("windows") == "comma_mesh.dll", "native.ts's names")
-}
+// What an endpoint is bound with.
 
 test "mesh_bind_args carries lookup only when requested" {
   let off = mesh_bind_args(["https://relay.example/"], true, "", false)
-  debug_assert(off.get("lookup") is None, "lookup omitted when false")
-  debug_assert(off.get("salixRelay") is Some(json::Json::Bool(true)), "salixRelay kept")
-  debug_assert(off.get("routePolicy") is None, "empty routePolicy omitted")
+  if !(off.get("lookup") is None) { panic("lookup omitted when false") }
+  if !(off.get("salixRelay") is Some(json::Json::Bool(true))) { panic("salixRelay kept") }
+  if !(off.get("routePolicy") is None) { panic("empty routePolicy omitted") }
 
   let on = mesh_bind_args(["https://relay.example/"], true, "relay-first", true)
-  debug_assert(on.get("lookup") is Some(json::Json::Bool(true)), "lookup sent when true")
+  if !(on.get("lookup") is Some(json::Json::Bool(true))) { panic("lookup sent when true") }
   let policy = match on.get("routePolicy") {
     Some(json::Json::Str(s)) => s
     _ => ""
   }
-  debug_assert(policy == "relay-first", "routePolicy kept")
+  if !(policy == "relay-first") { panic("routePolicy kept") }
 }

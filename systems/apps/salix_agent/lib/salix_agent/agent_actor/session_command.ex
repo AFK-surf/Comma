@@ -214,24 +214,33 @@ defmodule SalixAgent.AgentActor.SessionCommand do
         SalixAgent.ActivityEvent.idle(agent_id, session_id)
         clear_external_draft(agent_id, session_id)
 
+        case Keyword.get(opts, :source_message_ids, []) do
+          [_ | _] = ids -> SalixAgent.ExternalTurnSources.seen(agent_id, session_id, ids)
+          _ -> :ok
+        end
+
+        unsettled = SalixAgent.ExternalTurnSources.turn_ended(agent_id, session_id)
+        {:ok, %{"status" => "idle", "unsettled" => unsettled}}
+
       "working" when is_map(step) ->
         SalixAgent.ExternalTurnSources.touch(agent_id, session_id)
         SalixAgent.ActivityEvent.external(agent_id, session_id, {:tool, step})
+        {:ok, %{"status" => status}}
 
       "working" when is_binary(preview) and preview != "" ->
         SalixAgent.ExternalTurnSources.touch(agent_id, session_id)
         SalixAgent.ActivityEvent.external(agent_id, session_id, :typing)
         put_external_draft(agent_id, session_id, preview, Keyword.get(opts, :source))
+        {:ok, %{"status" => status}}
 
       "working" ->
         SalixAgent.ExternalTurnSources.touch(agent_id, session_id)
         SalixAgent.ActivityEvent.external(agent_id, session_id, :thinking)
+        {:ok, %{"status" => status}}
 
       _ ->
-        :ok
+        {:ok, %{"status" => status}}
     end
-
-    {:ok, %{"status" => status}}
   end
 
   @doc """

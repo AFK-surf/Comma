@@ -41,7 +41,7 @@ import {
   type ScreenAckTiming,
   type ScreenAsk,
 } from "@comma/mesh";
-import { Effect } from "effect";
+import { Cause, Effect, Exit, Fiber } from "effect";
 import { z } from "zod";
 import { route } from "./api.ts";
 import { deviceSchema } from "./comma/schemas.ts";
@@ -251,6 +251,16 @@ const unsupported = (message: string) => new CoreError("unsupported", message);
 
 /** How long a view waits for the mesh to reach the computer, before it says it did not. */
 const REACH_MS = 8_000;
+// A view whose connection went keeps its station linked this long: the page opens it again within it (after 8 s at the
+// most), on the connection that replaced the lost one instead of a new dial.
+const REOPEN_WITHIN_MS = 10_000;
+const LOST = new Set(["unreachable", "unavailable", "timeout"]);
+/** The view ended for its connection: not as the page closed it, and not by an answer of the station's. */
+const lost = (exit: Exit.Exit<unknown, unknown>) => {
+  if (!Exit.isFailure(exit)) return false;
+  const error = Cause.squash(exit.cause);
+  return error instanceof CoreError && LOST.has(error.code);
+};
 
 const string = (raw: unknown, name: string): string => {
   const value = (raw as Record<string, unknown> | null)?.[name];
@@ -598,6 +608,15 @@ export function registerScreenViews(ctx: Ctx, stations: Stations): void {
             unsupported("This app does not reach computers' screens.")
           );
         const account = yield* ctx.session.account();
+        // Read while a sandbox is asked for its screen, which is a round trip too; what that ask says comes first.
+        const reading = yield* Effect.forkChild(
+          ctx.api.request(
+            account,
+            "GET",
+            route`/v1/comma/workspaces/${workspace}/devices/${device}`,
+            deviceSchema
+          )
+        );
         // The screen of a Task's sandbox (`task`): the sandbox shows it only while it is asked to, so this view asks as
         // it opens, however it came to open (a press on the Task's row, or a page from before), and again until it
         // ends. One ask a minute for each open view of one, and none once it closed (coding.ts). It only looks.
@@ -618,12 +637,7 @@ export function registerScreenViews(ctx: Ctx, stations: Stations): void {
             )
           );
         }
-        const found = yield* ctx.api.request(
-          account,
-          "GET",
-          route`/v1/comma/workspaces/${workspace}/devices/${device}`,
-          deviceSchema
-        );
+        const found = yield* Fiber.join(reading);
         const station = found.station_id;
         if (!station)
           return yield* Effect.fail(unsupported("That computer runs no station."));
@@ -631,7 +645,14 @@ export function registerScreenViews(ctx: Ctx, stations: Stations): void {
         // the screen. A plain request, too, renews a credential that has expired, which the view's own stream cannot.
         // Held for as long as the view: a Task's sandbox is in no Devices list to keep it linked.
         const release = stations.holdComputer(workspace, station);
-        yield* Effect.addFinalizer(() => Effect.sync(release));
+        yield* Effect.addFinalizer((exit) =>
+          Effect.sync(() => {
+            if (!lost(exit)) return release();
+            ctx.runner.fork(
+              Effect.sleep(REOPEN_WITHIN_MS).pipe(Effect.andThen(Effect.sync(release)))
+            );
+          })
+        );
         const listed = yield* stations
           .ask(
             workspace,

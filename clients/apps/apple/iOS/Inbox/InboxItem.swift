@@ -385,18 +385,28 @@ struct InboxOriginAvatar: View {
     ]
 
     var body: some View {
-        let key = origin.flatMap { Self.brands[$0] != nil ? $0 : nil }
-        let brand = key.flatMap { Self.brands[$0] }.map { Color(hex: $0) }
-        mark(key)
-            .foregroundStyle(brand == nil ? CommaTheme.bgPrimary : .white)
-            .frame(width: InboxRowMetrics.avatar, height: InboxRowMetrics.avatar)
-            .background(brand ?? CommaTheme.fgPrimary, in: Circle())
-            .accessibilityHidden(true)
+        if origin == "imessage" {
+            Image("provider-imessage")
+                .resizable()
+                .interpolation(.high)
+                .scaledToFill()
+                .frame(width: InboxRowMetrics.avatar, height: InboxRowMetrics.avatar)
+                .clipShape(Circle())
+                .accessibilityHidden(true)
+        } else {
+            let key = origin.flatMap { Self.brands[$0] != nil ? $0 : nil }
+            let brand = key.flatMap { Self.brands[$0] }.map { Color(hex: $0) }
+            mark(key)
+                .foregroundStyle(brand == nil ? CommaTheme.bgPrimary : .white)
+                .frame(width: InboxRowMetrics.avatar, height: InboxRowMetrics.avatar)
+                .background(brand ?? CommaTheme.fgPrimary, in: Circle())
+                .accessibilityHidden(true)
+        }
     }
 
     @ViewBuilder private func mark(_ key: String?) -> some View {
         switch key {
-        case "slack", "linear", "telegram", "wechat", "imessage":
+        case "slack", "linear", "telegram", "wechat":
             glyph("inbox-origin-" + key!, size: 18)
         case "signal", "feishu", "lark", "wecom":
             // No one-colour glyph of these: their own logo, as a white silhouette.

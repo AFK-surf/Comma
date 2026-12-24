@@ -100,6 +100,26 @@ fn Core::upcoming_group_for(self : Core, ws : String) -> String {
   ""
 }
 
+fn valid_upcoming_meetings_json(v : json::Json) -> Bool {
+  match (v.get("calendar_connected"), v.get("meetings")) {
+    (Some(json::Json::Bool(_)), Some(json::Json::Array(arr))) => {
+      for item in arr {
+        match item {
+          json::Json::Object(_) =>
+            if item.get_str("id").unwrap_or("") == "" ||
+              item.get_str("start_at").unwrap_or("") == "" ||
+              item.get_str("end_at").unwrap_or("") == "" {
+              return false
+            }
+          _ => return false
+        }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
 fn Core::open_upcoming_meetings(self : Core, workspace : String) -> Unit {
   let ws = if workspace != "" { workspace } else { self.current_workspace.unwrap_or("") }
   let group = if ws != "" { self.upcoming_group_for(ws) } else { "" }
@@ -109,7 +129,7 @@ fn Core::open_upcoming_meetings(self : Core, workspace : String) -> Unit {
   self.cancel_upcoming_poll()
   let ver = self.upcoming.ver
   let epoch = self.upcoming.epoch
-  let dismissed = if self.upcoming.workspace == ws { self.upcoming.dismissed_keys } else { [] }
+  let dismissed = self.upcoming.dismissed_keys
   self.upcoming = new_upcoming_meetings_state()
   self.upcoming.ver = ver + 1
   self.upcoming.epoch = epoch + 1
@@ -120,7 +140,19 @@ fn Core::open_upcoming_meetings(self : Core, workspace : String) -> Unit {
   if group == "" {
     return
   }
-  self.upcoming.loading = true
+  let key = snapshot_key(ws, "upcoming_meetings", group)
+  match self.snapshot(key) {
+    Some(v) =>
+      if valid_upcoming_meetings_json(v) && comma_protocol::decode_upcoming_meetings(v, "$") is Ok(p) {
+        self.upcoming.calendar_connected = p.calendar_connected
+        self.upcoming.meetings = p.meetings
+        self.upcoming.loading = false
+      } else {
+        self.save_snapshot(key, None)
+        self.upcoming.loading = true
+      }
+    None => self.upcoming.loading = true
+  }
   self.read_upcoming_meetings()
 }
 
@@ -179,16 +211,22 @@ fn Core::on_upcoming_meetings_read(self : Core, gen : Int, ws : String, group : 
   if gen != self.lease_gen() {
     return
   }
+  let key = snapshot_key(ws, "upcoming_meetings", group)
   self.on_product(gen, r, timed_out, fn(v : json::Json) {
-    match comma_protocol::decode_upcoming_meetings(v, "$") {
-      Ok(p) => {
-        self.upcoming.calendar_connected = p.calendar_connected
-        self.upcoming.meetings = p.meetings
-        self.upcoming.error = false
-      }
-      Err(_) => self.upcoming.error = true
+    if valid_upcoming_meetings_json(v) && comma_protocol::decode_upcoming_meetings(v, "$") is Ok(p) {
+      self.upcoming.calendar_connected = p.calendar_connected
+      self.upcoming.meetings = p.meetings
+      self.upcoming.error = false
+      self.keep_upcoming_meetings(key, p)
+    } else {
+      self.upcoming.error = true
     }
-  }, fn(_e : comma_protocol::ApiError) {
+  }, fn(e : comma_protocol::ApiError) {
+    if access_lost(e) {
+      self.save_snapshot(key, None)
+      self.upcoming.meetings = []
+      self.upcoming.calendar_connected = false
+    }
     self.upcoming.error = true
   })
   self.bump_upcoming_meetings()
@@ -215,11 +253,13 @@ fn Core::reopen_upcoming_meetings(self : Core) -> Unit {
   }
 }
 
-fn Core::forget_upcoming_meetings(self : Core) -> Unit {
+fn Core::forget_upcoming_meetings(self : Core, clear_dismissed~ : Bool = false) -> Unit {
   self.cancel_upcoming_poll()
   let ver = self.upcoming.ver
   let epoch = self.upcoming.epoch
+  let dismissed = if clear_dismissed { [] } else { self.upcoming.dismissed_keys }
   self.upcoming = new_upcoming_meetings_state()
   self.upcoming.ver = ver + 1
   self.upcoming.epoch = epoch + 1
+  self.upcoming.dismissed_keys = dismissed
 }

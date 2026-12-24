@@ -159,6 +159,101 @@ defmodule SalixIM.MailInteraction do
   @max_interaction_receipts 200
   @max_interaction_receipt_key_bytes 600
   @valid_interaction_receipt_actions ~w(copied link_opened)
+  @max_card_feedback 32
+  @personal_signal_sensitive_re ~r/(\b(verification code|passcode|otp|one[- ]time|login code|security code|sign[- ]in (code|link)|magic link|login link|steam guard|reset (your )?password|password reset|two[- ]factor|2fa|authentication code|auth code|bank statement|debit card|credit card|wire transfer|tax return|patient portal|lab results?)\b|\b(sign[- ]?in|log[- ]?in|authenticate|access your account)\b.{0,40}\b\d{4,8}\b|\b\d{4,8}\b.{0,40}\b(sign[- ]?in|log[- ]?in|access your account|continue)\b|登录验证码|验证码|动态码|登录码|安全码|校验码|重置密码|银行账单|借记卡|信用卡|体检报告)/iu
+
+  @doc "Check the complete subject before shortening any feedback text."
+  def sensitive_subject?(subject) when is_binary(subject),
+    do: Regex.match?(@personal_signal_sensitive_re, String.replace(subject, ~r/\s+/u, " "))
+
+  def sensitive_subject?(_), do: false
+
+  @doc false
+  def card_url_digest(url) when is_binary(url) and url != "",
+    do: :crypto.hash(:sha256, url) |> Base.encode16(case: :lower)
+
+  def card_url_digest(_), do: nil
+
+  @doc "Latest verified Home dismissals by matter, separate from positive receipts."
+  def card_feedback(conversation, owner, now)
+      when is_map(conversation) and is_binary(owner) and owner != "" and is_integer(now) do
+    case get_in(conversation, ["metadata", "proactive", owner, "card_feedback"]) do
+      rows when is_list(rows) ->
+        Enum.filter(rows, fn
+          %{"at" => at, "action" => action, "key" => key}
+          when is_integer(at) and action in ~w(skipped dismissed) and is_binary(key) ->
+            at >= now - @interaction_receipt_ttl_ms and at <= now
+
+          _ ->
+            false
+        end)
+
+      _ ->
+        []
+    end
+  end
+
+  def card_feedback(_, _, _), do: []
+
+  # Keep verification outside the command. A generic replay can finish a
+  # verified reservation but cannot supply this marker in its payload.
+  defp record_card_feedback(
+         conversation,
+         key,
+         %{"state" => "handled", "automatic" => true} = entry,
+         now
+       ) do
+    owner = entry["owner_id"]
+    owners = get_in(conversation, ["metadata", "proactive"]) || %{}
+
+    with true <- is_nil(entry["pending"]),
+         %{"verified_card" => true} <- raw_entry(conversation, key)["pending"],
+         true <- map_size(owners) < 16 or Map.has_key?(owners, owner),
+         true <-
+           entry["pool"] not in ~w(code agent_code) and
+             get_in(entry, ["assessment", "code"]) != true and
+             get_in(entry, ["assessment", "code_expiry_guard"]) != true,
+         %{"kind" => "card_" <> action, "closed_at" => at}
+         when action in ~w(skipped dismissed) and is_integer(at) <-
+           entry["resolution"] do
+      display =
+        if get_in(entry, ["assessment", "reversible"]) == false or
+             sensitive_subject?(entry["subject"]) do
+          %{}
+        else
+          %{
+            "subject" => clip_text(entry["subject"], 120),
+            "source_url" => entry["source_url"],
+            "channel" => entry["channel"]
+          }
+        end
+
+      receipt =
+        Map.merge(display, %{
+          "key" => key,
+          "action" => action,
+          "at" => at,
+          "scope" => SalixIM.ProactiveScope.key_from_entry(entry),
+          "observation" => entry["message_id"],
+          "url_digest" => card_url_digest(entry["source_url"])
+        })
+        |> Map.reject(fn {field, value} ->
+          field not in ~w(key action at) and (not is_binary(value) or byte_size(value) > 512)
+        end)
+
+      rows =
+        [receipt | card_feedback(conversation, owner, now || at)]
+        |> Enum.sort_by(&{-&1["at"], &1["key"]})
+        |> Enum.uniq_by(& &1["key"])
+        |> Enum.take(@max_card_feedback)
+
+      put_owner(conversation, owners, owner, Map.put(owners[owner] || %{}, "card_feedback", rows))
+    else
+      _ -> conversation
+    end
+  end
+
+  defp record_card_feedback(conversation, _, _, _), do: conversation
 
   @doc """
   Returns unexpired strong interaction receipts (`copied`, `link_opened`) for
@@ -1188,6 +1283,11 @@ defmodule SalixIM.MailInteraction do
         conversation
 
       {:ok, next} ->
+        next =
+          if opts[:verified_card],
+            do: put_in(next, ["pending", "verified_card"], true),
+            else: next
+
         commit(conversation, command["key"], next, timestamp, now, opts)
 
       error ->
@@ -1627,11 +1727,13 @@ defmodule SalixIM.MailInteraction do
       |> compact_entries(now)
       |> fit(key, now, protected_keys)
 
-    metadata = Map.put(conversation["metadata"] || %{}, @key, values)
-
-    if map_size(values) <= @limit and byte_size(Jason.encode!(values)) <= @max_bytes,
-      do: conversation |> Map.put("metadata", metadata) |> Map.put("updated_at", timestamp),
-      else: {:error, :mail_tracking_capacity}
+    if map_size(values) <= @limit and byte_size(Jason.encode!(values)) <= @max_bytes do
+      updated = record_card_feedback(conversation, key, value, now)
+      metadata = Map.put(updated["metadata"] || %{}, @key, values)
+      updated |> Map.put("metadata", metadata) |> Map.put("updated_at", timestamp)
+    else
+      {:error, :mail_tracking_capacity}
+    end
   end
 
   # Every commit eagerly compacts finalized entries in place (digesting legacy

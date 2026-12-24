@@ -12,9 +12,11 @@
 //   and the Tasks it can go to (`collaborations.ts`, `collaboration-forwards.ts`, Cue #6411).
 //
 // Bounds: one request per file source in flight (a second ask joins it); at most 64 files and 48 MB kept; one search per
-// conversation (a newer query drops the older's answer); one skills read per workspace, fresh for five minutes; one
-// mention list read per Group, kept a minute, at most 128 Groups; a forward's targets read two lists per Team Workspace.
+// conversation (a newer query drops the older's answer); one skills read per workspace at a time, each kept fresh for
+// five minutes under its lease; one mention list read per Group, kept a minute, at most 128 Groups; a forward's targets
+// read two lists per Team Workspace.
 
+import "comma_i18n"
 import "comma_protocol"
 import "comma_workspace"
 import "json"
@@ -104,16 +106,17 @@ enum ChatXReq {
   // a picture of the web: (source key, the address read now, the redirects followed to it)
   Web(String, String, Int)
   Link(String)
-  // (conversation, query)
-  Search(String, String)
-  // (palette query)
-  PaletteTasks(String)
-  PaletteFiles(String)
+  // (conversation, gen, workspace, query)
+  Search(String, Int, String, String)
+  // (gen, workspace, group, palette query)
+  PaletteTasks(Int, String, String, String)
+  PaletteFiles(Int, String, String, String)
   Skills(String)
+  StationSkills(String, String)
   // (workspace, skill); (workspace, skill, path)
   SkillDetail(String, String)
   SkillFile(String, String, String)
-  Mentions(String)
+  Mentions(String, Int)
   // (workspace, the channels' list or the people's, the read's number); (workspace, channel)
   SlackPage(String, Bool, Int)
   SlackMembers(String, String)
@@ -124,7 +127,8 @@ enum ChatXReq {
   Roster(String, Bool)
   Removed(String)
   Resend(String)
-  Answer(String, String, String)
+  // (key, workspace, collab id, answer)
+  Answer(String, String, String, String)
   // (token, fallback_provider, workspace_id, replace_existing, attempt)
   ImClaimRedeem(String, String, Option[String], Bool, Int)
   // (history_gen, group, conversation, participant, before, slot: 0=panel, 1=cu, 2=preview)
@@ -293,15 +297,21 @@ struct ChatXState {
   // How far each download under way got, by its key (its bytes so far, all it has: -1 not said).
   download_progress : Map[String, (Int64, Int64)]
   searches : Map[String, ConversationSearch]
+  mut search_gen : Int
+  search_gens : Map[String, Int]
+  search_ws : Map[String, String]
   mut palette : Option[PaletteSearch]
-  // (the palette's wait: its timer, and which query it waits for)
+  // (the palette's wait: its timer, which query turn it waits for, and the workspace it belongs to)
   mut palette_timer : Option[Int]
   mut palette_gen : Int
+  mut palette_ws : String
+  station_file_tags : Map[String, (String, Array[String])]
   mut skills_ws : String
   mut skills : Option[Array[comma_protocol::Skill]]
-  mut skills_at : Int64
-  mut skills_loading : Bool
   mut skills_error : Bool
+  // Each workspace's skills read under this lease (when, what: SkillsCache.ts), and the workspaces being read.
+  skills_cache : Map[String, (Int64, Array[comma_protocol::Skill])]
+  skills_reading : Array[String]
   // The skill page open ("" none): its read under way, what it answered (None: not yet), whether it failed, the file
   // shown, and the files read for it, least recently shown first (path, how it stands) with their characters.
   mut skill_open : String
@@ -322,6 +332,10 @@ struct ChatXState {
   // Mention lists by Group, least recently shown first: group, until, tasks.
   mentions : Array[(String, Int64, Array[comma_protocol::MentionTask])]
   mentions_reading : Array[String]
+  mut mentions_shown : String
+  mut mentions_epoch : Int
+  // Cached pre-sorted `@` Drive catalog: (drive_ver, group, hosted_space, task_space, [(index_text, file)]).
+  mut drive_mention_cache : Option[(Int, String, String, String, Array[(String, DriveFile)])]
   mut targets : Option[Array[comma_protocol::ForwardTarget]]
   // The forward targets' read under way (a newer one drops an older's answers).
   mut targets_epoch : Int
@@ -376,14 +390,19 @@ fn new_chatx_state() -> ChatXState {
     download_ids: Map::new(),
     download_progress: Map::new(),
     searches: Map::new(),
+    search_gen: 0,
+    search_gens: Map::new(),
+    search_ws: Map::new(),
     palette: None,
     palette_timer: None,
     palette_gen: 0,
+    palette_ws: "",
+    station_file_tags: Map::new(),
     skills_ws: "",
     skills: None,
-    skills_at: 0L,
-    skills_loading: false,
     skills_error: false,
+    skills_cache: Map::new(),
+    skills_reading: [],
     skill_open: "",
     skill_reading: false,
     skill_detail: None,
@@ -393,6 +412,9 @@ fn new_chatx_state() -> ChatXState {
     skill_files_chars: 0,
     mentions: [],
     mentions_reading: [],
+    mentions_shown: "",
+    mentions_epoch: 0,
+    drive_mention_cache: None,
     slack: Map::new(),
     slack_order: [],
     slack_shown: "",
@@ -525,6 +547,8 @@ fn Core::forget_chat_more(self : Core) -> Unit {
   let e = self.chatx.epoch
   let v = self.chatx.ver
   let pver = self.chatx.public_ver
+  let sgen = self.chatx.search_gen
+  let pgen = self.chatx.palette_gen
   let ic_gen = self.chatx.im_claim_gen
   let ic_tok = self.chatx.im_claim_token
   let ic = match self.chatx.im_claim {
@@ -534,11 +558,20 @@ fn Core::forget_chat_more(self : Core) -> Unit {
   let ps_gen = self.chatx.public_share_gen
   let ps_tok = self.chatx.public_share_token
   let ps = self.chatx.public_share
+  match self.chatx.palette_timer {
+    Some(t) => {
+      self.cancel_timer(t)
+      self.chatx.palette_timer = None
+    }
+    None => ()
+  }
   self.close_history_stream(self.chatx.history)
   self.close_history_stream(self.chatx.cu_history)
   self.close_history_stream(self.chatx.preview_history)
   self.chatx = new_chatx_state()
   self.chatx.epoch = e + 1
+  self.chatx.search_gen = sgen + 1
+  self.chatx.palette_gen = pgen + 1
   self.chatx.ver = v + 1
   self.chatx.public_ver = pver + 1
   self.chatx.im_claim_gen = ic_gen
@@ -562,6 +595,7 @@ fn Core::close_chat_more(self : Core) -> Unit {
   x.web_waiting.clear()
   x.web_since.clear()
   x.mentions_reading.clear()
+  x.drive_mention_cache = None
   // (a Slack read under way stops: read again as the menu is used)
   for ws in x.slack_order {
     match x.slack.get(ws) {
@@ -575,7 +609,24 @@ fn Core::close_chat_more(self : Core) -> Unit {
       None => ()
     }
   }
-  x.skills_loading = false
+  // Nothing selected in the previous session can tag the next session's sends.
+  for ws in x.skills_cache.keys() {
+    let key = self.acct_key("skills:" + ws)
+    if self.kept.get(key).is_some() {
+      self.kept.remove(key)
+      self.emit(Effect::StoreDelete(key))
+    }
+  }
+  x.skills_cache.clear()
+  x.skills_reading.clear()
+  x.skills_ws = ""
+  x.skills = None
+  x.skills_error = false
+  for conv in self.stations.outboxes.keys() {
+    if self.stations.outboxes.get(conv) is Some(rows) {
+      for row in rows { row.reading = None }
+    }
+  }
   // (a skill page whose read stopped says it could not be read; its files under way are read again when chosen)
   if x.skill_reading {
     x.skill_reading = false
@@ -1350,22 +1401,62 @@ fn Core::media_link_ask(self : Core, src : comma_protocol::FileSource) -> Unit {
 
 // --- Search ------------------------------------------------------------------------------------------------------------
 
+fn Core::reset_searches(self : Core) -> Unit {
+  let x = self.chatx
+  match x.palette_timer {
+    Some(t) => {
+      self.cancel_timer(t)
+      x.palette_timer = None
+    }
+    None => ()
+  }
+  x.searches.clear()
+  x.search_gens.clear()
+  x.search_ws.clear()
+  x.palette = None
+  x.palette_ws = ""
+  x.search_gen = x.search_gen + 1
+  x.palette_gen = x.palette_gen + 1
+  self.bump_chatx()
+}
+
 ///|
 /// The search of a conversation, if one is shown.
 pub fn Core::conversation_search(self : Core, conv : String) -> Option[ConversationSearch] {
-  self.chatx.searches.get(conv)
+  if self.lost_ws.is_some() {
+    return None
+  }
+  let cur_ws = self.current_workspace.unwrap_or("")
+  match self.chatx.search_ws.get(conv) {
+    Some(ws) if ws != cur_ws => None
+    _ => self.chatx.searches.get(conv)
+  }
 }
 
 fn Core::search_conversation(self : Core, group : String, conv : String, query : String) -> Unit {
   let x = self.chatx
-  if !comma_protocol::search_query_ok(query) {
-    x.searches.set(conv, ConversationSearch::{ query, status: SearchStatus::SearchInvalid, ids: [], at: -1 })
+  if self.lost_ws.is_some() {
+    let gen = x.search_gen + 1
+    x.search_gen = gen
+    x.search_gens.set(conv, gen)
+    x.search_ws.remove(conv)
+    x.searches.remove(conv)
     return self.bump_chatx()
   }
-  if self.chatx_json("GET", comma_protocol::conversation_search_path(group, conv, query), None, ChatXReq::Search(conv, query)) {
-    x.searches.set(conv, ConversationSearch::{ query, status: SearchStatus::Searching, ids: [], at: -1 })
+  let q = comma_protocol::bounded_search_query(query)
+  let cur_ws = self.current_workspace.unwrap_or("")
+  let gen = x.search_gen + 1
+  x.search_gen = gen
+  x.search_gens.set(conv, gen)
+  x.search_ws.set(conv, cur_ws)
+  if q == "" || group == "" || conv == "" {
+    x.searches.set(conv, ConversationSearch::{ query: "", status: SearchStatus::SearchInvalid, ids: [], at: -1 })
+    return self.bump_chatx()
+  }
+  if self.chatx_json("GET", comma_protocol::conversation_search_path(group, conv, q), None, ChatXReq::Search(conv, gen, cur_ws, q)) {
+    x.searches.set(conv, ConversationSearch::{ query: q, status: SearchStatus::Searching, ids: [], at: -1 })
   } else {
-    x.searches.set(conv, ConversationSearch::{ query, status: SearchStatus::SearchError, ids: [], at: -1 })
+    x.searches.set(conv, ConversationSearch::{ query: q, status: SearchStatus::SearchError, ids: [], at: -1 })
   }
   self.bump_chatx()
 }
@@ -1373,16 +1464,33 @@ fn Core::search_conversation(self : Core, group : String, conv : String, query :
 ///|
 /// The command palette's search now, if words are typed in it.
 pub fn Core::palette_search(self : Core) -> Option[PaletteSearch] {
+  if self.lost_ws.is_some() || self.chatx.palette_ws != self.current_workspace.unwrap_or("") {
+    return None
+  }
   self.chatx.palette
 }
 
 // (the words changed: what was asked for the words before is let go; new words wait 180 ms before they are asked)
 fn Core::search_palette(self : Core, group : String, query : String) -> Unit {
   let x = self.chatx
+  if self.lost_ws.is_some() {
+    match x.palette_timer {
+      Some(t) => {
+        self.cancel_timer(t)
+        x.palette_timer = None
+      }
+      None => ()
+    }
+    x.palette_gen = x.palette_gen + 1
+    x.palette = None
+    x.palette_ws = ""
+    return self.bump_chatx()
+  }
   let q = comma_protocol::bounded_search_query(query)
-  // (the same words again: what was asked for them stands)
+  let cur_ws = self.current_workspace.unwrap_or("")
+  // (the same words again in the same workspace and group: what was asked for them stands)
   match x.palette {
-    Some(p) => if q != "" && p.query == q && p.group == group { return }
+    Some(p) => if q != "" && p.query == q && p.group == group && x.palette_ws == cur_ws { return }
     None => ()
   }
   match x.palette_timer {
@@ -1393,6 +1501,7 @@ fn Core::search_palette(self : Core, group : String, query : String) -> Unit {
     None => ()
   }
   x.palette_gen = x.palette_gen + 1
+  x.palette_ws = cur_ws
   if q == "" || group == "" {
     x.palette = None
     return self.bump_chatx()
@@ -1408,10 +1517,17 @@ fn Core::on_palette_wait(self : Core, epoch : Int, gen : Int) -> Unit {
     return
   }
   x.palette_timer = None
+  let cur_ws = self.current_workspace.unwrap_or("")
+  if self.lost_ws.is_some() || x.palette_ws != cur_ws {
+    x.palette = None
+    x.palette_ws = ""
+    x.palette_gen = x.palette_gen + 1
+    return self.bump_chatx()
+  }
   match x.palette {
     Some(p) => {
-      let tasks_went = self.chatx_json("GET", comma_protocol::task_search_path(p.group, p.query), None, ChatXReq::PaletteTasks(p.query))
-      let files_went = self.chatx_json("GET", comma_protocol::task_file_search_path(p.group, p.query), None, ChatXReq::PaletteFiles(p.query))
+      let tasks_went = self.chatx_json("GET", comma_protocol::task_search_path(p.group, p.query), None, ChatXReq::PaletteTasks(gen, cur_ws, p.group, p.query))
+      let files_went = self.chatx_json("GET", comma_protocol::task_file_search_path(p.group, p.query), None, ChatXReq::PaletteFiles(gen, cur_ws, p.group, p.query))
       x.palette = Some(PaletteSearch::{
         ..p,
         tasks: if tasks_went { SearchStatus::Searching } else { SearchStatus::SearchError },
@@ -1428,14 +1544,18 @@ fn search_status_of(code : Int) -> SearchStatus {
 }
 
 fn Core::search_step(self : Core, conv : String, by : Int) -> Unit {
-  match self.chatx.searches.get(conv) {
+  match self.conversation_search(conv) {
     Some(s) => {
       let n = s.ids.length()
       if n == 0 {
         return
       }
-      // (it wraps around, as stepping through matches does)
-      let at = ((s.at + by) % n + n) % n
+      // (it wraps around, as stepping through matches does; from -1 before/after the hits, Up lands on the last and Down on the first)
+      let at = if s.at < 0 {
+        if by > 0 { ((by - 1) % n + n) % n } else if by < 0 { ((n + by) % n + n) % n } else { -1 }
+      } else {
+        ((s.at + by) % n + n) % n
+      }
       self.chatx.searches.set(conv, ConversationSearch::{ ..s, at })
       self.bump_chatx()
     }
@@ -1450,15 +1570,33 @@ fn Core::search_step(self : Core, conv : String, by : Int) -> Unit {
 /// `deriveMentionedSkills(value, skills)`): what a message's `skills` carries so its Agent reads them (none while the
 /// catalog is not read).
 pub fn Core::mentioned_skills(self : Core, text : String) -> Array[String] {
+  if self.current_workspace != Some(self.chatx.skills_ws) { return [] }
   match self.chatx.skills {
     Some(ss) => comma_protocol::derive_mentioned_skills(text, ss)
     None => []
   }
 }
 
+fn Core::skills_for_chat(self : Core, c : ChatState, text : String) -> Array[String] {
+  if self.is_current_workspace_group(c.group_id) { self.mentioned_skills(text) } else { [] }
+}
+
 pub fn Core::skills(self : Core) -> SkillsView {
   let x = self.chatx
-  SkillsView::{ workspace: x.skills_ws, skills: x.skills, loading: x.skills_loading, error: x.skills_error }
+  SkillsView::{ workspace: x.skills_ws, skills: x.skills, loading: x.skills_reading.contains(x.skills_ws), error: x.skills_error }
+}
+
+// Selection alone never starts a read or uses a stale disk copy to tag messages.
+fn Core::select_skills(self : Core, ws : String) -> Unit {
+  let x = self.chatx
+  self.open_skill("")
+  x.skills_ws = ws
+  x.skills_error = false
+  x.skills = match x.skills_cache.get(ws) {
+    Some((at, list)) if self.now - at < comma_protocol::SKILLS_FRESH_MS => Some(list.copy())
+    _ => None
+  }
+  self.bump_chatx()
 }
 
 fn Core::open_skills(self : Core, ws : String, force : Bool) -> Unit {
@@ -1468,31 +1606,44 @@ fn Core::open_skills(self : Core, ws : String, force : Bool) -> Unit {
   }
   let x = self.chatx
   if w != x.skills_ws {
+    self.open_skill("")
     x.skills_ws = w
     x.skills = None
-    x.skills_at = 0L
     x.skills_error = false
-    x.skills_loading = false
-    // (what this device kept of it shows at once)
-    match self.kept_json("skills:" + w) {
-      Some(json::Json::Array(rows)) => {
-        let list : Array[comma_protocol::Skill] = []
-        for r in rows {
-          match comma_protocol::decode_skill(r, "$") {
-            Ok(s) => list.push(s)
-            Err(_) => ()
+    match x.skills_cache.get(w) {
+      Some((_, list)) => x.skills = Some(list.copy())
+      // (what this device kept of it shows at once)
+      None =>
+        match self.kept_json("skills:" + w) {
+          Some(json::Json::Array(rows)) => {
+            let list : Array[comma_protocol::Skill] = []
+            for r in rows {
+              match comma_protocol::decode_skill(r, "$") {
+                Ok(s) => list.push(s)
+                Err(_) => ()
+              }
+            }
+            x.skills = Some(list)
           }
+          _ => ()
         }
-        x.skills = Some(list)
-      }
-      _ => ()
     }
   }
-  let fresh = x.skills_at > 0L && self.now - x.skills_at < comma_protocol::SKILLS_FRESH_MS
-  if x.skills_loading || (fresh && !force) {
+  let fresh = match x.skills_cache.get(w) {
+    Some((at, _)) => self.now - at < comma_protocol::SKILLS_FRESH_MS
+    None => false
+  }
+  if x.skills_reading.contains(w) {
     return self.bump_chatx()
   }
-  x.skills_loading = self.chatx_json("GET", comma_protocol::skills_path(w), None, ChatXReq::Skills(w))
+  if fresh && !force {
+    x.skills_error = false
+    return self.bump_chatx()
+  }
+  if self.chatx_json("GET", comma_protocol::skills_path(w), None, ChatXReq::Skills(w)) {
+    x.skills_reading.push(w)
+    x.skills_error = false
+  }
   self.bump_chatx()
 }
 
@@ -1553,6 +1704,10 @@ fn skill_read_chars(r : SkillFileRead) -> Int {
   }
 }
 
+fn Core::skill_workspace(self : Core) -> String {
+  if self.chatx.skills_ws != "" { self.chatx.skills_ws } else { self.current_workspace.unwrap_or("") }
+}
+
 // One skill page at a time: another (or none) lets go of the one before, its files with it.
 fn Core::open_skill(self : Core, id : String) -> Unit {
   let x = self.chatx
@@ -1567,7 +1722,7 @@ fn Core::open_skill(self : Core, id : String) -> Unit {
   x.skill_files.clear()
   x.skill_files_chars = 0
   if id != "" {
-    let w = if x.skills_ws != "" { x.skills_ws } else { self.current_workspace.unwrap_or("") }
+    let w = self.skill_workspace()
     if w != "" {
       x.skill_reading = self.chatx_json("GET", comma_protocol::skill_detail_path(w, id), None, ChatXReq::SkillDetail(w, id))
     }
@@ -1598,7 +1753,7 @@ fn Core::open_skill_file(self : Core, path : String) -> Unit {
   }
   let entry = match kept {
     Some((_, SkillFileRead::SkillFileFailed)) | None => {
-      let w = if x.skills_ws != "" { x.skills_ws } else { self.current_workspace.unwrap_or("") }
+      let w = self.skill_workspace()
       let asked = w != "" && self.chatx_json("GET", comma_protocol::skill_file_path(w, x.skill_open, path), None, ChatXReq::SkillFile(w, x.skill_open, path))
       (path, if asked { SkillFileRead::SkillFileReading } else { SkillFileRead::SkillFileFailed })
     }
@@ -1650,8 +1805,55 @@ pub fn Core::mention_tasks(self : Core, group : String) -> Option[Array[comma_pr
   None
 }
 
+///|
+/// The Group whose `@` Task mention list is currently shown ("" when closed).
+pub fn Core::mention_tasks_shown(self : Core) -> String {
+  self.chatx.mentions_shown
+}
+
+///|
+/// Updates which Group's `@` Task mention list is currently shown without dispatching a fetch command.
+pub fn Core::set_mention_tasks_shown(self : Core, group : String) -> Unit {
+  self.chatx.mentions_shown = group
+}
+
+fn Core::cancel_mention_tasks_read(self : Core, group : String) -> Unit {
+  let ids : Array[Int] = []
+  for id in self.pending.keys() {
+    match self.pending.get(id) {
+      Some(Pending::ChatX(_, _, ChatXReq::Mentions(g, _))) =>
+        if group == "" || g == group {
+          ids.push(id)
+        }
+      _ => ()
+    }
+  }
+  for id in ids {
+    self.cancel_request(id)
+  }
+}
+
+// Each new sync of the main task list expires all cached mention_tasks and immediately refetches the shown Group.
+fn Core::invalidate_mention_tasks(self : Core) -> Unit {
+  let x = self.chatx
+  for i, e in x.mentions {
+    x.mentions[i] = (e.0, 0L, e.2)
+  }
+  x.mentions_epoch = x.mentions_epoch + 1
+  x.mentions_reading.clear()
+  self.cancel_mention_tasks_read("")
+  if x.mentions_shown != "" && self.lease().is_some() {
+    self.ask_mention_tasks(x.mentions_shown)
+  }
+}
+
 fn Core::ask_mention_tasks(self : Core, group : String) -> Unit {
   let x = self.chatx
+  if group == "" {
+    x.mentions_shown = ""
+    return
+  }
+  x.mentions_shown = group
   let keep : Array[(String, Int64, Array[comma_protocol::MentionTask])] = []
   let mut kept : Option[(String, Int64, Array[comma_protocol::MentionTask])] = None
   for e in x.mentions {
@@ -1664,7 +1866,7 @@ fn Core::ask_mention_tasks(self : Core, group : String) -> Unit {
   match kept {
     // Shown again within the minute: it goes to the back of the line.
     Some(e) =>
-      if e.1 > self.now {
+      if e.1 > self.now && e.1 > 0L {
         keep.push(e)
         x.mentions.clear()
         for k in keep {
@@ -1677,36 +1879,112 @@ fn Core::ask_mention_tasks(self : Core, group : String) -> Unit {
   if x.mentions_reading.contains(group) {
     return
   }
-  if self.chatx_json("GET", comma_protocol::mention_tasks_path(group), None, ChatXReq::Mentions(group)) {
+  if self.chatx_json("GET", comma_protocol::mention_tasks_path(group), None, ChatXReq::Mentions(group, x.mentions_epoch)) {
     x.mentions_reading.push(group)
   }
 }
 
+fn drive_str_cmp(a : String, b : String) -> Int {
+  if a == b {
+    return 0
+  }
+  if comma_i18n::name_after(a, b) {
+    1
+  } else if comma_i18n::name_after(b, a) {
+    -1
+  } else {
+    0
+  }
+}
+
 ///|
-/// The hosted Drive's files the `@` menu shows for `query`: the name starting with it, then containing it, then the
-/// folder containing it (any case), at most `limit`, and whether more match.
-pub fn Core::drive_mentions(self : Core, query : String, limit : Int) -> (Array[DriveFile], Bool) {
-  let q = comma_protocol::ascii_lower(query.trim())
-  let files : Array[DriveFile] = []
+/// Joins a Drive file's folder path and name into its catalog path (`drive-catalog.ts`).
+pub fn drive_mention_path(folder : String, name : String) -> String {
+  if folder == "" { name } else { folder + "/" + name }
+}
+
+///|
+/// Search index text for `@` Drive mentions (1:1 with `drive-catalog.ts:385-387`), lowercased via Unicode 17.0.
+pub fn drive_mention_index_text(space_name : String, path : String) -> String {
+  comma_protocol::unicode_lower(path + "\n" + space_name + " / " + path.replace("/", " / "))
+}
+
+///|
+/// Order of `@` Drive mentions (`drive-catalog.ts:50-53`): `mtime_ms` desc (missing/`<= 0L` after positive values),
+/// then `space_id` asc, then `path` asc via `comma_i18n::name_after` (host `localeCompare` when configured).
+pub fn drive_mention_compare(a_ms : Int64, a_space : String, a_path : String, b_ms : Int64, b_space : String, b_path : String) -> Int {
+  let ta = if a_ms > 0L { a_ms } else { 0L }
+  let tb = if b_ms > 0L { b_ms } else { 0L }
+  if ta != tb {
+    return if ta > tb { -1 } else { 1 }
+  }
+  let sc = drive_str_cmp(a_space, b_space)
+  if sc != 0 {
+    return sc
+  }
+  drive_str_cmp(a_path, b_path)
+}
+
+fn Core::drive_mention_index(self : Core, hosted_space : String, task_space : String) -> Array[(String, DriveFile)] {
+  let ver = self.version_drive()
+  let grp = self.live.drive.group
+  match self.chatx.drive_mention_cache {
+    Some((cv, cg, ch, ct, rows)) if cv == ver && cg == grp && ch == hosted_space && ct == task_space => return rows
+    _ => ()
+  }
+  let raw : Array[(String, String, DriveFile)] = []
+  let push_row = fn(f : DriveFile) {
+    let path = drive_mention_path(f.folder_path.unwrap_or(""), f.name)
+    let space_name = if f.space_id == comma_protocol::DRIVE_HOSTED_SPACE {
+      hosted_space
+    } else if f.space_id == comma_protocol::DRIVE_TASK_FILES_SPACE {
+      task_space
+    } else {
+      f.space_id
+    }
+    raw.push((path, drive_mention_index_text(space_name, path), f))
+  }
   for f in self.live.drive.hosted {
-    files.push(f)
+    push_row(f)
   }
   for f in self.live.drive.tasks {
-    files.push(f)
+    push_row(f)
   }
+  let sorted = core_mergesort(raw, fn(a, b) {
+    drive_mention_compare(a.2.modified_at, a.2.space_id, a.0, b.2.modified_at, b.2.space_id, b.0)
+  })
+  let indexed : Array[(String, DriveFile)] = Array::with_capacity(sorted.length())
+  for entry in sorted {
+    indexed.push((entry.1, entry.2))
+  }
+  self.chatx.drive_mention_cache = Some((ver, grp, hosted_space, task_space, indexed))
+  indexed
+}
+
+///|
+/// The hosted Drive's and Task Files' files the `@` menu shows for `query` (`drive-catalog.ts`: cached pre-sorted
+/// index over `${path}\n${spaceName} / ${path.replaceAll("/", " / ")}`, Unicode-lowercased ES-trimmed substring,
+/// `exclude` applied before truncating to `limit`), and whether more match.
+pub fn Core::drive_mentions(self : Core, query : String, limit : Int, exclude~ : Option[Map[String, Bool]] = None) -> (Array[DriveFile], Bool) {
+  let q = comma_protocol::unicode_lower(comma_protocol::trim_es_whitespace(query))
+  let hosted_space = if self.live.drive.hosted_name != "" { self.live.drive.hosted_name } else { "Drive" }
+  let task_space = self.meeting_text(comma_i18n::require_key("drive_task_files_space"))
+  let indexed = self.drive_mention_index(hosted_space, task_space)
+  let cap = if limit < 0 { 0 } else { limit }
   let out : Array[DriveFile] = []
   let mut more = false
-  for rank in 0..<3 {
-    for f in files {
-      let name = comma_protocol::ascii_lower(f.name)
-      let folder = comma_protocol::ascii_lower(f.folder_path.unwrap_or(""))
-      let r = if q == "" || name.starts_with(q) { 0 } else if name.contains(q) { 1 } else if folder.contains(q) { 2 } else { -1 }
-      if r == rank {
-        if out.length() < limit {
-          out.push(f)
-        } else {
-          more = true
-        }
+  for entry in indexed {
+    let f = entry.1
+    match exclude {
+      Some(ex) => if ex.contains(f.id) { continue }
+      None => ()
+    }
+    if q == "" || entry.0.contains(q) {
+      if out.length() < cap {
+        out.push(f)
+      } else {
+        more = true
+        break
       }
     }
   }
@@ -1809,6 +2087,9 @@ fn Core::on_chatx_cmd(self : Core, cmd : ChatMoreCmd) -> Unit {
     ChatMoreCmd::SearchStep(conv, by) => self.search_step(conv, by)
     ChatMoreCmd::SearchPalette(group, query) => self.search_palette(group, query)
     ChatMoreCmd::ClearSearch(conv) => {
+      x.search_gen = x.search_gen + 1
+      x.search_gens.set(conv, x.search_gen)
+      x.search_ws.remove(conv)
       x.searches.remove(conv)
       self.bump_chatx()
     }
@@ -1873,9 +2154,10 @@ fn Core::on_chatx_cmd(self : Core, cmd : ChatMoreCmd) -> Unit {
     }
     ChatMoreCmd::AnswerCollaboration(id, answer) => {
       let k = "answer:" + id
+      let ws = self.current_workspace.unwrap_or("")
       match comma_protocol::collaboration_answer_path(id, answer) {
         Some(p) =>
-          if self.chatx_json("POST", p, Some(comma_protocol::jobj([])), ChatXReq::Answer(k, id, answer)) {
+          if self.chatx_json("POST", p, Some(comma_protocol::jobj([])), ChatXReq::Answer(k, ws, id, answer)) {
             x.changes.set(k, SendState::Sending)
           }
         None => x.changes.set(k, SendState::SendFailed("invalid"))
@@ -1990,9 +2272,13 @@ fn Core::on_chatx_answer(self : Core, req : ChatXReq, r : Result[json::Json, (St
           }
         Err((c, _)) => x.failed.set(key + "#link", c)
       }
-    ChatXReq::Search(conv, query) =>
+    ChatXReq::Search(conv, gen, ws, query) => {
+      let cur_ws = self.current_workspace.unwrap_or("")
+      if self.lost_ws.is_some() || x.search_gens.get(conv) != Some(gen) || ws != cur_ws || x.search_ws.get(conv) != Some(ws) {
+        return
+      }
       match x.searches.get(conv) {
-        // (only the query shown takes its answer)
+        // (only the matching generation and query take their answer)
         Some(s) =>
           if s.query == query {
             let next = match r {
@@ -2008,11 +2294,16 @@ fn Core::on_chatx_answer(self : Core, req : ChatXReq, r : Result[json::Json, (St
           }
         None => ()
       }
-    // (only the words the palette shows take their answer)
-    ChatXReq::PaletteTasks(query) =>
+    }
+    // (only the matching generation, workspace, group, and query take their answer)
+    ChatXReq::PaletteTasks(gen, ws, group, query) => {
+      let cur_ws = self.current_workspace.unwrap_or("")
+      if self.lost_ws.is_some() || gen != x.palette_gen || ws != cur_ws || x.palette_ws != ws {
+        return
+      }
       match x.palette {
         Some(p) =>
-          if p.query == query {
+          if p.group == group && p.query == query {
             x.palette = Some(match r {
               Ok(v) =>
                 match comma_protocol::decode_task_search_hits(v, "$") {
@@ -2024,10 +2315,15 @@ fn Core::on_chatx_answer(self : Core, req : ChatXReq, r : Result[json::Json, (St
           }
         None => ()
       }
-    ChatXReq::PaletteFiles(query) =>
+    }
+    ChatXReq::PaletteFiles(gen, ws, group, query) => {
+      let cur_ws = self.current_workspace.unwrap_or("")
+      if self.lost_ws.is_some() || gen != x.palette_gen || ws != cur_ws || x.palette_ws != ws {
+        return
+      }
       match x.palette {
         Some(p) =>
-          if p.query == query {
+          if p.group == group && p.query == query {
             x.palette = Some(match r {
               Ok(v) =>
                 match comma_protocol::decode_task_files_page(v, "$") {
@@ -2039,30 +2335,39 @@ fn Core::on_chatx_answer(self : Core, req : ChatXReq, r : Result[json::Json, (St
           }
         None => ()
       }
+    }
+    ChatXReq::StationSkills(conv, id) => self.station_skills_answer(conv, id, r)
     ChatXReq::Skills(ws) => {
-      if ws != x.skills_ws {
-        return
-      }
-      x.skills_loading = false
-      match r {
+      // (kept for its workspace whichever is shown now; only the shown one's changes the view)
+      drop_from(x.skills_reading, ws)
+      let shown = ws == x.skills_ws
+      let page = match r {
         Ok(v) =>
           match comma_protocol::decode_page(v, "$", comma_protocol::decode_skill) {
             Ok(page) => {
-              x.skills = Some(page.data)
-              x.skills_at = self.now
-              x.skills_error = false
               match v.get("data") {
                 Some(d) => self.put_kept("skills:" + ws, d)
                 None => ()
               }
+              Some(page.data)
             }
-            Err(_) => x.skills_error = true
+            Err(_) => None
           }
-        Err(_) => x.skills_error = true
+        Err(_) => None
+      }
+      match page {
+        Some(list) => {
+          x.skills_cache.set(ws, (self.now, list))
+          if shown {
+            x.skills = Some(list.copy())
+            x.skills_error = false
+          }
+        }
+        None => if shown { x.skills_error = true }
       }
     }
-    ChatXReq::SkillDetail(_, skill) => {
-      if skill != x.skill_open || !x.skill_reading {
+    ChatXReq::SkillDetail(ws, skill) => {
+      if ws != self.skill_workspace() || skill != x.skill_open || !x.skill_reading {
         return
       }
       x.skill_reading = false
@@ -2075,8 +2380,8 @@ fn Core::on_chatx_answer(self : Core, req : ChatXReq, r : Result[json::Json, (St
         Err(_) => x.skill_failed = true
       }
     }
-    ChatXReq::SkillFile(_, skill, path) => {
-      if skill != x.skill_open {
+    ChatXReq::SkillFile(ws, skill, path) => {
+      if ws != self.skill_workspace() || skill != x.skill_open {
         return
       }
       let mut waited = false
@@ -2100,7 +2405,10 @@ fn Core::on_chatx_answer(self : Core, req : ChatXReq, r : Result[json::Json, (St
     }
     ChatXReq::SlackPage(ws, channels, epoch) => self.on_slack_page(ws, channels, epoch, r)
     ChatXReq::SlackMembers(ws, channel) => self.on_slack_members(ws, channel, r)
-    ChatXReq::Mentions(group) => {
+    ChatXReq::Mentions(group, epoch) => {
+      if epoch != x.mentions_epoch {
+        return
+      }
       drop_from(x.mentions_reading, group)
       let tasks = match r {
         Ok(v) => comma_protocol::mention_tasks_of(v, "$")
@@ -2190,9 +2498,23 @@ fn Core::on_chatx_answer(self : Core, req : ChatXReq, r : Result[json::Json, (St
     }
     ChatXReq::Resend(k) =>
       x.changes.set(k, match r { Ok(_) => SendState::Sent; Err(_) => SendState::SendFailed(failed()) })
-    ChatXReq::Answer(k, cid, answer) => {
+    ChatXReq::Answer(k, ws, cid, answer) => {
       x.changes.set(k, match r { Ok(_) => SendState::Sent; Err(_) => SendState::SendFailed(failed()) })
       if r is Ok(_) {
+        let changing = answer == "leave" || answer == "decline" || answer == "accept"
+        let same_ws = self.current_workspace.unwrap_or("") == ws
+        if changing {
+          if ws != "" {
+            self.save_snapshot(snapshot_key(ws, "memberships", ""), None)
+          }
+          if same_ws {
+            self.work.joined_gen = self.work.joined_gen + 1
+            self.work.joined_reading = false
+          }
+        }
+        if !same_ws {
+          return
+        }
         if answer == "accept" {
           // Ensure `work.joined` reflects the newly accepted collaboration BEFORE the UI opens the Task,
           // so the very first history GET hits the member route instead of a stale host group route.
@@ -2236,6 +2558,8 @@ fn Core::on_chatx_answer(self : Core, req : ChatXReq, r : Result[json::Json, (St
             }
             None => self.work.joined = None
           }
+          self.work.joined_live = false
+          self.refuse_host_group_surfaces()
           // (`memberships()` is read by version)
           self.bump_work()
           self.read_memberships(force=true)
@@ -2243,6 +2567,22 @@ fn Core::on_chatx_answer(self : Core, req : ChatXReq, r : Result[json::Json, (St
         // Bump mutation epoch so any older in-flight GET /collaborations cannot restore a left/declined row (#7080).
         self.extra.collabs_epoch = self.extra.collabs_epoch + 1
         if answer == "leave" || answer == "decline" {
+          self.work_follow()
+          match self.work.joined {
+            Some(ms) => {
+              let kept : Array[comma_protocol::Membership] = []
+              for m in ms {
+                if m.id != cid {
+                  kept.push(m)
+                }
+              }
+              self.work.joined = Some(kept)
+            }
+            None => ()
+          }
+          self.work.joined_live = false
+          self.bump_work()
+          self.read_memberships(force=true)
           match self.extra.collabs {
             Some(rows) => {
               let kept : Array[comma_protocol::PersonCollab] = []
@@ -2258,8 +2598,8 @@ fn Core::on_chatx_answer(self : Core, req : ChatXReq, r : Result[json::Json, (St
           }
         }
         match self.extra_ws() {
-          Some((ws, _)) => {
-            self.extra_read("collabs", comma_protocol::collaborations_of_path(ws), ExtraReq::Collabs(ws, self.extra.collabs_epoch))
+          Some((cur_ws, _)) => {
+            self.extra_read("collabs", comma_protocol::collaborations_of_path(cur_ws), ExtraReq::Collabs(cur_ws, self.extra.collabs_epoch))
             self.bump_extra()
           }
           None => ()

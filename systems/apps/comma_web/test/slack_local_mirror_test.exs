@@ -114,6 +114,12 @@ defmodule CommaWeb.SlackLocalMirrorTest do
     :ok
   end
 
+  defp register_public_channel(channel_id) do
+    SlackLocalMirror.register_directory_channels("T123", "UOWNER", [
+      %{"id" => channel_id, "name" => "release", "is_channel" => true, "is_private" => false}
+    ])
+  end
+
   test "serves covered public channel replies and history locally without hitting Slack API" do
     scope = %{
       "tenant_id" => "tnt_mirror",
@@ -123,6 +129,7 @@ defmodule CommaWeb.SlackLocalMirrorTest do
 
     assert {:ok, _} = SlackMirrorBackfillLedger.claim_channel(scope, 60_000)
     assert :ok = SlackMirrorBackfillLedger.mark_exhausted(scope)
+    register_public_channel(scope["channel_id"])
 
     replies_url =
       SlackWebAPI.url("conversations.replies", %{
@@ -177,6 +184,7 @@ defmodule CommaWeb.SlackLocalMirrorTest do
 
     assert {:ok, _} = SlackMirrorBackfillLedger.claim_channel(scope, 60_000)
     assert :ok = SlackMirrorBackfillLedger.mark_exhausted(scope)
+    register_public_channel(scope["channel_id"])
 
     request = fn "GET", url, _opts ->
       cond do
@@ -277,6 +285,19 @@ defmodule CommaWeb.SlackLocalMirrorTest do
                ~D[2026-11-18]
              )
 
+    for channel <- ["C_PRIV", "C_MISSING_FLAG"], cursor <- ["", "1795020000.000200"] do
+      url =
+        SlackWebAPI.url("conversations.replies", %{
+          "channel" => channel,
+          "ts" => "1795020000.000100",
+          "cursor" => cursor
+        })
+
+      assert :miss = SlackLocalMirror.fetch_url("tnt_priv", "T123", url)
+    end
+
+    refute_received {:reader_replies, _, _, _}
+
     # Direct C... channel ID bypass must also miss.
     assert :miss =
              SlackLocalMirror.fetch_target_search(
@@ -286,6 +307,34 @@ defmodule CommaWeb.SlackLocalMirrorTest do
                "C_PRIV",
                ~D[2026-11-18]
              )
+  end
+
+  test "a public channel must still be verified on the next page" do
+    scope = %{"tenant_id" => "tnt_change", "workspace_id" => "T123", "channel_id" => "C_CHANGE"}
+    assert {:ok, _} = SlackMirrorBackfillLedger.claim_channel(scope, 60_000)
+    assert :ok = SlackMirrorBackfillLedger.mark_exhausted(scope)
+    params = %{"channel" => "C_CHANGE", "ts" => "1795020000.000100"}
+    url = SlackWebAPI.url("conversations.replies", params)
+    assert :miss = SlackLocalMirror.fetch_url("tnt_change", "T123", url)
+    register_public_channel("C_CHANGE")
+    assert {:ok, _} = SlackLocalMirror.fetch_url("tnt_change", "T123", url)
+
+    SlackLocalMirror.register_directory_channels("T123", "UOWNER", [
+      %{"id" => "C_CHANGE", "is_channel" => true, "is_private" => true}
+    ])
+
+    next =
+      SlackWebAPI.url("conversations.replies", Map.put(params, "cursor", "1795020000.000200"))
+
+    assert :miss = SlackLocalMirror.fetch_url("tnt_change", "T123", next)
+
+    history =
+      SlackWebAPI.url("conversations.history", %{
+        "channel" => "C_CHANGE",
+        "oldest" => params["ts"]
+      })
+
+    assert :miss = SlackLocalMirror.fetch_url("tnt_change", "T123", history)
   end
 
   test "isolates registered public channels per user and serves thread replies with SlackMessageMirror.Reader.search/2" do
@@ -1021,6 +1070,7 @@ defmodule CommaWeb.SlackLocalMirrorTest do
     scope = %{"tenant_id" => "tnt_mirror", "workspace_id" => "T123", "channel_id" => channel_id}
     assert {:ok, _} = SlackMirrorBackfillLedger.claim_channel(scope, 60_000)
     assert :ok = SlackMirrorBackfillLedger.mark_exhausted(scope)
+    register_public_channel(scope["channel_id"])
 
     group_id = "grp_m_#{SystemsRuntime.Proc.unique_integer([:positive])}"
 
@@ -1087,6 +1137,22 @@ defmodule CommaWeb.SlackLocalMirrorTest do
                allow_mirror: false,
                retry: false
              )
+
+    SlackLocalMirror.register_directory_channels("T123", "UOWNER", [
+      %{"id" => channel_id, "name" => "release", "is_channel" => true, "is_private" => true}
+    ])
+
+    for cursor <- ["", "1795020500.000100"] do
+      url =
+        SlackWebAPI.url("conversations.replies", %{
+          "channel" => channel_id,
+          "ts" => "1795020000.000100",
+          "cursor" => cursor
+        })
+
+      assert {:ok, %{"messages" => [_, _, %{"text" => "Live reply"}]}} =
+               CommaWeb.RecommendationOAuthSource.member_get(workspace, "usr_m", source, url)
+    end
 
     refute_received {:reader_replies, ^scope, _, _}
   end

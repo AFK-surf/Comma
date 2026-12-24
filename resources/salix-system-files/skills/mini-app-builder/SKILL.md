@@ -109,6 +109,21 @@ The Router acts within its Workspace. It cannot read or change a member's
 private app, manage another Workspace's app, or undo a platform takedown.
 An installed app permits local grants and uninstall, not owner actions.
 
+## Sandbox audio, media and existing features
+
+The mini-app frontend runs in a sandboxed frame with no network and no built-in
+TTS SDK (`microphone` input is available through `comma.microphone`).
+
+- When migrating an existing HTML or web app, tell the Task in `content` which
+  working client-side features to keep (such as offline browser
+  `speechSynthesis`, feature-checked and verified in the target app). Do not
+  ban them over an unverified or missing Comma plugin.
+- For fixed text or narration, bundle offline audio files under `public/` and
+  load them with `comma.asset(...)` (`dist/` max 25 MiB, `dist/index.html` max
+  8 MiB). For live cloud TTS or other external APIs, use the optional
+  `worker/index.ts` backend (`egress` and `secrets` in `comma-app.json`;
+  response max 5 MiB).
+
 ## Refusals
 
 - No GitHub account connected, or it needs a new sign-in: nothing was made.

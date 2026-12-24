@@ -42,9 +42,9 @@ fn lr_show_preview(h : ProactivityHost, api : Array[(ProactivityApiCmd, (Proacti
   h.open_draft_preview(draft_id, Some(draft_rev))
   let now = 1797300000000L
   let mut at = api.length() - 1
-  while at > 0 && !(api[at].0 is ProactivityApiCmd::PreviewDraft(_, _, _, _)) { at -= 1 }
+  while at > 0 && !(api[at].0 is ProactivityApiCmd::PreviewDraft(_, _, _, _, _)) { at -= 1 }
   let x = api[at]
-  if x.0 is ProactivityApiCmd::PreviewDraft(pid, _, _, _) {
+  if x.0 is ProactivityApiCmd::PreviewDraft(pid, _, _, _, _) {
     {
       (x.1)(ProactivityApiEv::PreviewDone(pid, Ok(ProactiveDraftPreview::{
         draft_id, draft_rev, row_generation: 7, mail_key, intent_epoch: "ie-1", evidence_rev: "ev-1",

@@ -15,9 +15,10 @@ test "e2e: an Activity frame is the chat's live activity till its round's idle f
     Some(a) => debug_assert(a.phase == "execution" && a.status == "running" && a.tool_name == "web.search" && a.target == "pion", "the running call")
     None => debug_assert(false, "a running frame is the chat's activity")
   }
-  // (public prose past 200 code points breaks the frame's contract: dropped, the last frame stays)
+  // (public prose past 512 code points, aligned with Electron `PUBLIC_ACTIVITY_PROSE_MAX_CODEPOINTS`, breaks the frame's
+  // contract: dropped, the last frame stays)
   let mut long = ""
-  for _ in 0..<201 {
+  for _ in 0..<513 {
     long = long + "x"
   }
   let _ = h.stream_push(path, "event: activity\ndata: {\"type\":\"activity\",\"producer_epoch\":\"e1\",\"sequence\":2,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"public\",\"phase\":\"execution\",\"status\":\"running\",\"summary\":\"" + long + "\",\"tool_name\":\"fs.read_file\"}\n\n")
@@ -36,4 +37,253 @@ test "e2e: an Activity frame is the chat's live activity till its round's idle f
   let _ = h.stream_push(path, "event: activity\ndata: {\"type\":\"activity\",\"producer_epoch\":\"e1\",\"sequence\":4,\"response_key\":\"k2\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"generic\",\"phase\":\"thinking\",\"status\":\"failed\"}\n\n")
   let _ = h.stream_push(path, "event: activity\ndata: {\"type\":\"activity\",\"producer_epoch\":\"e1\",\"sequence\":5,\"response_key\":\"k2\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"none\",\"phase\":\"idle\",\"status\":\"idle\"}\n\n")
   debug_assert((match activity() { Some(a) => a.status; None => "" }) == "failed", "a failure frame stays past its round's idle frame")
+}
+
+test "e2e: activity idle requires exact conversation_id, response_key, and ordered source_message_ids (P-483)" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  debug_assert(h.answer_detail("g_1", "cnv_1", "{\"data\":[" + msg("A", 1, "user", "first", "") + "," + msg("B", 2, "user", "second", "") + "],\"has_older\":false}", kind="user_chat"), "history page")
+  let path = "/v1/comma/groups/g_1/conversations/cnv_1/events"
+  debug_assert(h.stream_accept(path + "?message_limit=24", 200, ""), "events stream")
+  let _ = h.stream_push(path, "event: snapshot\ndata: {\"type\":\"snapshot\",\"messages\":[]}\n\n")
+  let activity = fn() { match h.core.chat_view(CONV) { Some(v) => v.activity; None => None } }
+  let push_act = fn(conv : String, seq : Int, key : String, ids : String, class : String, phase : String, status : String, extra : String) {
+    let cid = if conv == "" { "" } else { "\"conversation_id\":\"" + conv + "\"," }
+    let _ = h.stream_push(path, "event: activity\ndata: {\"type\":\"activity\"," + cid + "\"producer_epoch\":\"e1\",\"sequence\":" + seq.to_string() + ",\"response_key\":\"" + key + "\",\"source_message_ids\":" + ids + ",\"summary_class\":\"" + class + "\",\"phase\":\"" + phase + "\",\"status\":\"" + status + "\"" + extra + "}\n\n")
+  }
+  let assert_bound = fn(label : String, expect_status : String, expect_key : String, expect_ids : Array[String]) {
+    match activity() {
+      Some(a) =>
+        debug_assert(
+          a.status == expect_status && a.response_key == expect_key && comma_protocol::same_ordered_ids(a.source_message_ids, expect_ids),
+          label + ": got status=" + a.status + " key=" + a.response_key
+        )
+      None => debug_assert(false, label + ": expected active activity")
+    }
+  }
+  // 1. running(K, [A, B]) must not be cleared by reversed, prefix, or empty idle frames.
+  push_act("cnv_1", 1, "K", "[\"A\",\"B\"]", "public", "execution", "running", ",\"summary\":\"Searching\",\"tool_name\":\"web.search\"")
+  assert_bound("initial running(K, [A, B])", "running", "K", ["A", "B"])
+  push_act("cnv_1", 2, "K", "[\"B\",\"A\"]", "none", "idle", "idle", "")
+  assert_bound("reversed idle(K, [B, A]) kept", "running", "K", ["A", "B"])
+  push_act("cnv_1", 3, "K", "[\"A\"]", "none", "idle", "idle", "")
+  assert_bound("prefix idle(K, [A]) kept", "running", "K", ["A", "B"])
+  push_act("cnv_1", 4, "K", "[]", "none", "idle", "idle", "")
+  assert_bound("empty idle(K, []) kept", "running", "K", ["A", "B"])
+  // Unbound running(K, []) must also be dropped.
+  push_act("cnv_1", 5, "K", "[]", "public", "execution", "running", ",\"summary\":\"Bad\",\"tool_name\":\"bad\"")
+  assert_bound("empty running(K, []) dropped", "running", "K", ["A", "B"])
+  // 4. Cross-conversation idle(K, [A, B]) and running must not affect cnv_1.
+  push_act("cnv_other", 6, "K", "[\"A\",\"B\"]", "none", "idle", "idle", "")
+  assert_bound("cross-conv idle kept", "running", "K", ["A", "B"])
+  push_act("cnv_other", 7, "K2", "[\"A\",\"B\"]", "public", "execution", "running", ",\"summary\":\"Other\",\"tool_name\":\"other\"")
+  assert_bound("cross-conv running ignored", "running", "K", ["A", "B"])
+  // 2. Exact ordered idle(K, [A, B]) clears the running activity.
+  push_act("cnv_1", 8, "K", "[\"A\",\"B\"]", "none", "idle", "idle", "")
+  debug_assert(activity() is None, "exact ordered idle(K, [A, B]) clears")
+  // 3. failed(K, [A, B]) is preserved across exact matching idle(K, [A, B]).
+  push_act("cnv_1", 9, "K", "[\"A\",\"B\"]", "generic", "thinking", "failed", "")
+  push_act("cnv_1", 10, "K", "[\"A\",\"B\"]", "none", "idle", "idle", "")
+  assert_bound("failed(K, [A, B]) preserved past idle", "failed", "K", ["A", "B"])
+  // 5. New running(K, [B, A]) replaces binding; idle(K, [A, B]) keeps it; idle(K, [B, A]) clears it.
+  push_act("cnv_1", 11, "K", "[\"B\",\"A\"]", "public", "execution", "running", ",\"summary\":\"Rebound\",\"tool_name\":\"fs.read\"")
+  assert_bound("rebound running(K, [B, A])", "running", "K", ["B", "A"])
+  push_act("cnv_1", 12, "K", "[\"A\",\"B\"]", "none", "idle", "idle", "")
+  assert_bound("stale-order idle(K, [A, B]) kept", "running", "K", ["B", "A"])
+  push_act("cnv_1", 13, "K", "[\"B\",\"A\"]", "none", "idle", "idle", "")
+  debug_assert(activity() is None, "exact ordered idle(K, [B, A]) clears rebound activity")
+}
+
+test "e2e: activity v2 enforces same-epoch sequence ordering, strict field validation, and empty conversation_id (P-494)" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  debug_assert(h.answer_detail("g_1", "cnv_1", "{\"data\":[" + msg("m1", 1, "user", "hi", "") + "],\"has_older\":false}", kind="user_chat"), "history page")
+  let path = "/v1/comma/groups/g_1/conversations/cnv_1/events"
+  debug_assert(h.stream_accept(path + "?message_limit=24", 200, ""), "events stream")
+  let _ = h.stream_push(path, "event: snapshot\ndata: {\"type\":\"snapshot\",\"messages\":[]}\n\n")
+  let activity = fn() { match h.core.chat_view(CONV) { Some(v) => v.activity; None => None } }
+  let push_raw = fn(fields : String) {
+    let _ = h.stream_push(path, "event: activity\ndata: {\"type\":\"activity\"," + fields + "}\n\n")
+  }
+  let assert_summary = fn(label : String, want : String) {
+    match activity() {
+      Some(a) => debug_assert(a.summary == want && a.status == "running", label + ": got status=" + a.status + " summary=" + a.summary)
+      None => debug_assert(false, label + ": expected running(" + want + ")")
+    }
+  }
+  // Base running(e1, seq=2)
+  push_raw("\"conversation_id\":\"cnv_1\",\"producer_epoch\":\"e1\",\"sequence\":2,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"public\",\"phase\":\"execution\",\"status\":\"running\",\"summary\":\"Second\"")
+  assert_summary("initial running(e1, 2)", "Second")
+  // Out-of-order idle(e1, seq=1) must be rejected and keep running.
+  push_raw("\"conversation_id\":\"cnv_1\",\"producer_epoch\":\"e1\",\"sequence\":1,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"none\",\"phase\":\"idle\",\"status\":\"idle\"")
+  assert_summary("out-of-order idle(e1, 1) rejected", "Second")
+  // Duplicate running(e1, seq=2) in the same incarnation must be rejected.
+  push_raw("\"conversation_id\":\"cnv_1\",\"producer_epoch\":\"e1\",\"sequence\":2,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"public\",\"phase\":\"execution\",\"status\":\"running\",\"summary\":\"Dup\"")
+  assert_summary("duplicate running(e1, 2) rejected", "Second")
+  // Invalid fields must be rejected without advancing or polluting the cursor.
+  push_raw("\"conversation_id\":\"cnv_1\",\"sequence\":10,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"public\",\"phase\":\"execution\",\"status\":\"running\",\"summary\":\"NoEpoch\"")
+  push_raw("\"conversation_id\":\"cnv_1\",\"producer_epoch\":\"\",\"sequence\":11,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"public\",\"phase\":\"execution\",\"status\":\"running\",\"summary\":\"EmptyEpoch\"")
+  push_raw("\"conversation_id\":\"cnv_1\",\"producer_epoch\":\"e1\",\"sequence\":0,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"public\",\"phase\":\"execution\",\"status\":\"running\",\"summary\":\"ZeroSeq\"")
+  push_raw("\"conversation_id\":\"cnv_1\",\"producer_epoch\":\"e1\",\"sequence\":-1,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"public\",\"phase\":\"execution\",\"status\":\"running\",\"summary\":\"NegSeq\"")
+  push_raw("\"conversation_id\":\"cnv_1\",\"producer_epoch\":\"e1\",\"sequence\":1.5,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"public\",\"phase\":\"execution\",\"status\":\"running\",\"summary\":\"FloatSeq\"")
+  push_raw("\"conversation_id\":\"cnv_1\",\"producer_epoch\":\"e1\",\"sequence\":3.5,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"public\",\"phase\":\"execution\",\"status\":\"running\",\"summary\":\"FloatSeq35\"")
+  push_raw("\"conversation_id\":\"cnv_1\",\"producer_epoch\":\"e1\",\"sequence\":\"12\",\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"public\",\"phase\":\"execution\",\"status\":\"running\",\"summary\":\"StrSeq\"")
+  push_raw("\"conversation_id\":\"cnv_1\",\"producer_epoch\":\"e1\",\"sequence\":9007199254740992,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"public\",\"phase\":\"execution\",\"status\":\"running\",\"summary\":\"UnsafeSeq\"")
+  push_raw("\"conversation_id\":\"cnv_1\",\"producer_epoch\":\"e1\",\"sequence\":13,\"response_key\":\"\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"public\",\"phase\":\"execution\",\"status\":\"running\",\"summary\":\"EmptyKey\"")
+  push_raw("\"conversation_id\":\"cnv_1\",\"producer_epoch\":\"e1\",\"sequence\":14,\"response_key\":\"k1\",\"source_message_ids\":[],\"summary_class\":\"public\",\"phase\":\"execution\",\"status\":\"running\",\"summary\":\"EmptyIds\"")
+  push_raw("\"conversation_id\":\"cnv_1\",\"producer_epoch\":\"e1\",\"sequence\":15,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\",\"\"],\"summary_class\":\"public\",\"phase\":\"execution\",\"status\":\"running\",\"summary\":\"BlankId\"")
+  push_raw("\"conversation_id\":\"cnv_1\",\"producer_epoch\":\"e1\",\"sequence\":99,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\",\"m1\"],\"summary_class\":\"public\",\"phase\":\"execution\",\"status\":\"running\",\"summary\":\"DupIds\"")
+  let mut id129 = ""
+  for _ in 0..<129 {
+    id129 = id129 + "a"
+  }
+  let mut prose513 = ""
+  for _ in 0..<513 {
+    prose513 = prose513 + "x"
+  }
+  let sent_before_bad_epoch = h.sent.length()
+  push_raw("\"conversation_id\":\"cnv_1\",\"producer_epoch\":\"e1\",\"sequence\":99,\"response_key\":\"" + id129 + "\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"public\",\"phase\":\"execution\",\"status\":\"running\",\"summary\":\"LongKey\"")
+  push_raw("\"conversation_id\":\"cnv_1\",\"producer_epoch\":\"" + id129 + "\",\"sequence\":99,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"public\",\"phase\":\"execution\",\"status\":\"running\",\"summary\":\"LongEpoch\"")
+  debug_assert(h.sent.length() == sent_before_bad_epoch, "overlong producer_epoch must be dropped without restarting SSE")
+  push_raw("\"conversation_id\":\"cnv_1\",\"producer_epoch\":\"e1\",\"sequence\":99,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"none\",\"phase\":\"idle\",\"status\":\"idle\",\"summary\":\"x\"")
+  push_raw("\"conversation_id\":\"cnv_1\",\"producer_epoch\":\"e1\",\"sequence\":99,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"none\",\"phase\":\"idle\",\"status\":\"idle\",\"summary\":null")
+  push_raw("\"conversation_id\":\"cnv_1\",\"producer_epoch\":\"e1\",\"sequence\":99,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"public\",\"phase\":\"execution\",\"status\":\"running\",\"summary\":\"BadAction\",\"action\":\"\"")
+  push_raw("\"conversation_id\":\"cnv_1\",\"producer_epoch\":\"e1\",\"sequence\":99,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"public\",\"phase\":\"execution\",\"status\":\"running\",\"summary\":\"NullAction\",\"action\":null")
+  push_raw("\"conversation_id\":\"cnv_1\",\"producer_epoch\":\"e1\",\"sequence\":99,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"public\",\"phase\":\"execution\",\"status\":\"running\",\"summary\":\"\\u00A0\"")
+  push_raw("\"conversation_id\":\"cnv_1\",\"producer_epoch\":\"e1\",\"sequence\":99,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"public\",\"phase\":\"execution\",\"status\":\"running\",\"summary\":\"" + prose513 + "\"")
+  push_raw("\"conversation_id\":\"cnv_1\",\"producer_epoch\":\"e1\",\"sequence\":99,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"generic\",\"phase\":\"thinking\",\"status\":\"running\",\"summary\":\"x\",\"action\":\"Thinking\"")
+  push_raw("\"conversation_id\":\"cnv_1\",\"producer_epoch\":\"e1\",\"sequence\":99,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"generic\",\"phase\":\"thinking\",\"status\":\"running\",\"summary\":\"Thinking\",\"action\":\"Thinking\",\"target\":\"x\"")
+  push_raw("\"conversation_id\":\"cnv_1\",\"producer_epoch\":\"e1\",\"sequence\":99,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"generic\",\"phase\":\"thinking\",\"status\":\"failed\",\"summary\":\"x\"")
+  push_raw("\"conversation_id\":\"cnv_1\",\"producer_epoch\":\"e1\",\"sequence\":16,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"bogus\",\"phase\":\"execution\",\"status\":\"running\",\"summary\":\"BadClass\"")
+  push_raw("\"conversation_id\":\"cnv_1\",\"producer_epoch\":\"e1\",\"sequence\":17,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"none\",\"phase\":\"execution\",\"status\":\"running\",\"summary\":\"BadCombo\"")
+  // Cross-conversation frames (running and idle) must be dropped without advancing cnv_1's cursor.
+  push_raw("\"conversation_id\":\"cnv_other\",\"producer_epoch\":\"e1\",\"sequence\":99,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"public\",\"phase\":\"execution\",\"status\":\"running\",\"summary\":\"OtherConv\"")
+  push_raw("\"conversation_id\":\"cnv_other\",\"producer_epoch\":\"e1\",\"sequence\":99,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"none\",\"phase\":\"idle\",\"status\":\"idle\"")
+  assert_summary("invalid and cross-conversation frames rejected", "Second")
+  // Cursor stayed at 2, so seq=3 is accepted.
+  push_raw("\"conversation_id\":\"cnv_1\",\"producer_epoch\":\"e1\",\"sequence\":3,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"public\",\"phase\":\"execution\",\"status\":\"running\",\"summary\":\"Third\"")
+  assert_summary("cursor unpolluted so seq=3 applies", "Third")
+  // conversation_id: "" is treated as the current conversation and clears on matching idle.
+  push_raw("\"conversation_id\":\"\",\"producer_epoch\":\"e1\",\"sequence\":4,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"none\",\"phase\":\"idle\",\"status\":\"idle\"")
+  debug_assert(activity() is None, "empty conversation_id idle clears matching running activity")
+}
+
+test "e2e: activity v2 enforces snapshot-first incarnation, reconnect replay slot, epoch switch restart, retirement, and close reset (P-494)" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  debug_assert(h.answer_detail("g_1", "cnv_1", "{\"data\":[" + msg("m1", 1, "user", "hi", "") + "],\"has_older\":false}", kind="user_chat"), "history page")
+  let path = "/v1/comma/groups/g_1/conversations/cnv_1/events"
+  let activity = fn() { match h.core.chat_view(CONV) { Some(v) => v.activity; None => None } }
+  let push_run = fn(epoch : String, seq : Int, summary : String) {
+    let _ = h.stream_push(path, "event: activity\ndata: {\"type\":\"activity\",\"conversation_id\":\"cnv_1\",\"producer_epoch\":\"" + epoch + "\",\"sequence\":" + seq.to_string() + ",\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"public\",\"phase\":\"execution\",\"status\":\"running\",\"summary\":\"" + summary + "\"}\n\n")
+  }
+  let push_snap = fn() {
+    let _ = h.stream_push(path, "event: snapshot\ndata: {\"type\":\"snapshot\",\"messages\":[]}\n\n")
+  }
+  let count_sse = fn() {
+    let mut n = 0
+    for r in h.sent {
+      if r.req.method == "GET" && r.req.path.starts_with(path) { n = n + 1 }
+    }
+    n
+  }
+  let assert_summary = fn(label : String, want : String) {
+    match activity() {
+      Some(a) => debug_assert(a.summary == want, label + ": got " + a.summary)
+      None => debug_assert(false, label + ": expected running(" + want + ")")
+    }
+  }
+  // 1. Snapshot-first on initial stream: activity before snapshot is dropped and does not consume seq=1.
+  debug_assert(h.stream_accept(path, 200, ""), "stream 1")
+  push_run("e1", 1, "PreSnap")
+  debug_assert(activity() is None, "activity before initial snapshot is rejected")
+  push_snap()
+  push_run("e1", 1, "PostSnap1")
+  assert_summary("seq=1 accepted after initial snapshot", "PostSnap1")
+  push_run("e1", 2, "Step2")
+  assert_summary("seq=2 accepted in stream 1", "Step2")
+  // 2. Reconnect opens a new incarnation: snapshot-first, rejected lower frame does not consume equal-seq slot.
+  debug_assert(h.stream_end(path, None), "end stream 1")
+  h.advance(4000L)
+  debug_assert(h.stream_accept(path, 200, ""), "stream 2")
+  push_run("e1", 3, "PreSnap2")
+  assert_summary("activity before stream 2 snapshot rejected", "Step2")
+  push_snap()
+  push_run("e1", 1, "LowerReplay")
+  assert_summary("lower replay seq=1 rejected", "Step2")
+  push_run("e1", 2, "EqualReplay")
+  assert_summary("equal replay seq=2 accepted once on new incarnation", "EqualReplay")
+  push_run("e1", 2, "EqualDup")
+  assert_summary("second equal seq=2 rejected in same incarnation", "EqualReplay")
+  push_run("e1", 3, "Step3")
+  assert_summary("seq=3 accepted after stream 2 snapshot", "Step3")
+  // 3. Mid-stream new epoch e2 is rejected and restarts SSE (exactly one new SSE GET, zero extra requests).
+  let sent_before = h.sent.length()
+  let sse_before = count_sse()
+  push_run("e2", 1, "MidStreamE2")
+  assert_summary("mid-stream e2 rejected", "Step3")
+  debug_assert(h.sent.length() == sent_before + 1 && count_sse() == sse_before + 1, "mid-stream e2 sends exactly one new SSE GET")
+  debug_assert(h.stream_accept(path, 200, ""), "stream 3 after restart")
+  push_run("e2", 1, "PreSnapE2")
+  assert_summary("e2 before stream 3 snapshot rejected", "Step3")
+  push_snap()
+  push_run("e2", 1, "SwitchedE2")
+  assert_summary("e2 accepted after stream 3 snapshot", "SwitchedE2")
+  push_run("e1", 999, "RetiredSameStream")
+  assert_summary("retired e1 rejected on stream 3", "SwitchedE2")
+  // 4. Retired e1 stays rejected even as first frame after another reconnect.
+  debug_assert(h.stream_end(path, None), "end stream 3")
+  h.advance(4000L)
+  debug_assert(h.stream_accept(path, 200, ""), "stream 4")
+  push_snap()
+  push_run("e1", 1000, "RetiredAfterReconnect")
+  assert_summary("retired e1 rejected after reconnect", "SwitchedE2")
+  push_run("e2", 2, "E2Continues")
+  assert_summary("active e2 continues", "E2Continues")
+  // 5. Closing and releasing the chat clears activity and resets cursor/retired epochs.
+  h.cmd(CoreCmd::CloseChat(CONV))
+  h.advance(31000L)
+  debug_assert(activity() is None, "activity cleared on chat release")
+  h.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  debug_assert(h.stream_accept(path, 200, ""), "stream 5 after reopen")
+  push_snap()
+  push_run("e1", 1, "FreshAfterClose")
+  assert_summary("e1 seq=1 accepted after close/release reset", "FreshAfterClose")
+  // 6. FIFO cap 32 on retired epochs: retiring e1..e33 evicts e1 so e2 stays retired while e1 can re-enter.
+  for i in 2..<35 {
+    debug_assert(h.stream_end(path, None), "end stream for epoch " + i.to_string())
+    h.advance(4000L)
+    debug_assert(h.stream_accept(path, 200, ""), "accept stream for epoch " + i.to_string())
+    push_snap()
+    push_run("e" + i.to_string(), 1, "Epoch" + i.to_string())
+  }
+  assert_summary("epoch 34 active", "Epoch34")
+  debug_assert(h.stream_end(path, None), "end stream after cap")
+  h.advance(4000L)
+  debug_assert(h.stream_accept(path, 200, ""), "accept stream after cap")
+  push_snap()
+  push_run("e2", 50, "StillRetiredE2")
+  assert_summary("e2 still retired within 32-entry FIFO", "Epoch34")
+  push_run("e1", 50, "EvictedE1")
+  assert_summary("e1 evicted after 33rd retirement", "EvictedE1")
+}
+
+test "e2e: activity v2 accepts integral float sequence 1.0 as watermark 1 (P-494)" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  debug_assert(h.answer_detail("g_1", "cnv_1", "{\"data\":[" + msg("m1", 1, "user", "hi", "") + "],\"has_older\":false}", kind="user_chat"), "history page")
+  let path = "/v1/comma/groups/g_1/conversations/cnv_1/events"
+  debug_assert(h.stream_accept(path + "?message_limit=24", 200, ""), "events stream")
+  let _ = h.stream_push(path, "event: snapshot\ndata: {\"type\":\"snapshot\",\"messages\":[]}\n\n")
+  let activity = fn() { match h.core.chat_view(CONV) { Some(v) => v.activity; None => None } }
+  let _ = h.stream_push(path, "event: activity\ndata: {\"type\":\"activity\",\"conversation_id\":\"cnv_1\",\"producer_epoch\":\"e1\",\"sequence\":1.0,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"public\",\"phase\":\"execution\",\"status\":\"running\",\"summary\":\"FloatOne\"}\n\n")
+  match activity() {
+    Some(a) => debug_assert(a.sequence == 1L && a.summary == "FloatOne", "expected seq=1 FloatOne")
+    None => debug_assert(false, "sequence 1.0 should be accepted after snapshot")
+  }
+  // Duplicate seq=1 in the same incarnation is rejected; seq=2 advances.
+  let _ = h.stream_push(path, "event: activity\ndata: {\"type\":\"activity\",\"conversation_id\":\"cnv_1\",\"producer_epoch\":\"e1\",\"sequence\":1,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"public\",\"phase\":\"execution\",\"status\":\"running\",\"summary\":\"DupOne\"}\n\n")
+  debug_assert((match activity() { Some(a) => a.summary; None => "" }) == "FloatOne", "duplicate seq=1 rejected after float 1.0")
+  let _ = h.stream_push(path, "event: activity\ndata: {\"type\":\"activity\",\"conversation_id\":\"cnv_1\",\"producer_epoch\":\"e1\",\"sequence\":2,\"response_key\":\"k1\",\"source_message_ids\":[\"m1\"],\"summary_class\":\"public\",\"phase\":\"execution\",\"status\":\"running\",\"summary\":\"StepTwo\"}\n\n")
+  debug_assert((match activity() { Some(a) => a.summary; None => "" }) == "StepTwo", "seq=2 accepted after float 1.0")
 }

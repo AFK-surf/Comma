@@ -148,30 +148,6 @@ fn is_han_cp(cp : Int) -> Bool {
     (cp >= 0x30000 && cp <= 0x323AF)
 }
 
-fn nfkc_fold_lower_cp(cp : Int) -> Int {
-  // Fullwidth ASCII variants (FF01..FF5E -> 21..7E) + ideographic space -> ASCII space + ASCII tolower
-  let c = if cp >= 0xFF01 && cp <= 0xFF5E {
-    cp - 0xFEE0
-  } else if cp == 0x3000 {
-    32
-  } else {
-    cp
-  }
-  if c >= 65 && c <= 90 {
-    c + 32
-  } else {
-    c
-  }
-}
-
-fn nfkc_lower(s : String) -> String {
-  let cps = proactivity_decode_codepoints(s)
-  for i in 0..<cps.length() {
-    cps[i] = nfkc_fold_lower_cp(cps[i])
-  }
-  proactivity_encode_codepoints(cps)
-}
-
 // --- Candidate file name truncation & local date ---
 
 pub fn truncate_candidate_file_name(
@@ -986,7 +962,7 @@ fn str_has_digit(s : String) -> Bool {
 }
 
 pub fn simple_token_overlap(text : String, file_name : String) -> Int {
-  token_overlap_lower(nfkc_lower(text), file_name)
+  token_overlap_lower(comma_protocol::normalize_nfkc_lower(text), file_name)
 }
 
 fn token_overlap_lower(haystack : String, file_name : String) -> Int {
@@ -996,7 +972,7 @@ fn token_overlap_lower(haystack : String, file_name : String) -> Int {
   } else {
     file_name
   }
-  let raw_stem = nfkc_lower(stem_raw)
+  let raw_stem = comma_protocol::normalize_nfkc_lower(stem_raw)
   if raw_stem == "" {
     return 0
   }
@@ -1016,21 +992,20 @@ fn token_overlap_lower(haystack : String, file_name : String) -> Int {
 }
 
 fn strip_redaction_tags(s : String) -> String {
-  let lower = nfkc_lower(s)
   let tags = ["[email]", "[phone]", "[token]", "[secret]"]
-  let mut cur = lower
+  let mut cur = s
+  let mut low = proactivity_ascii_lower(s)
   for tag in tags {
-    let mut next = cur
     while true {
-      let idx = next.index_of(tag)
+      let idx = low.index_of(tag)
       if idx < 0 {
         break
       }
-      next = next.slice(0, idx).to_string() + " " + next.slice(idx + tag.length(), next.length()).to_string()
+      cur = cur.slice(0, idx).to_string() + " " + cur.slice(idx + tag.length(), cur.length()).to_string()
+      low = low.slice(0, idx).to_string() + " " + low.slice(idx + tag.length(), low.length()).to_string()
     }
-    cur = next
   }
-  cur
+  comma_protocol::normalize_nfkc_lower(cur)
 }
 
 pub fn context_token_overlap(text : String, context : Option[String]) -> Int {
@@ -1038,7 +1013,7 @@ pub fn context_token_overlap(text : String, context : Option[String]) -> Int {
     Some(c) => if c == "" { return 0 } else { c }
     None => return 0
   }
-  let haystack = nfkc_lower(text)
+  let haystack = comma_protocol::normalize_nfkc_lower(text)
   let stripped = strip_redaction_tags(ctx)
   let words : Map[String, Bool] = Map::new()
   for w in ascii_alnum_runs(haystack) {
@@ -1846,7 +1821,7 @@ fn LaneFEngine::decide_unnamed_cloud(
     return k(LaneFDecision::Abstain("no_evidence", false))
   }
 
-  let text_lower = nfkc_lower(input.text)
+  let text_lower = comma_protocol::normalize_nfkc_lower(input.text)
   let probe_cap = LANE_F_MAX_CANDIDATES * 2
   let top : Array[ScoredHotFile] = []
   let mut any_fresh = false

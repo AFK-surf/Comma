@@ -96,7 +96,10 @@ defmodule SalixAgent.Tools.PluginInstall do
       {:error, {:unknown_plugin, plugins}} ->
         failure(
           "unknown_plugin",
-          "No plugin has that id. The plugins here: " <> Jason.encode!(plugins),
+          "No installable plugin in this Workspace's catalog has that id. " <>
+            "Built-in capabilities are not listed here (check your tools), and an id may differ from the plugin's display name (check the returned list). " <>
+            "If nothing matches and you told the user to add or wait for it, correct that plainly (and update any Task you already sent). " <>
+            "This Workspace's installable plugins: " <> Jason.encode!(plugins),
           plugins
         )
 

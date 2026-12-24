@@ -104,6 +104,7 @@ fn side_task_panel(p : view::View, f : Frame, id : String) -> Unit {
   let sw = signals::signal(false)
   let _ = p.box(fn(page : view::View) -> Unit {
     chat_in_sidebar.provide(page, view::Live::Is(true))
+    provide_outgoing_composer(page)
     task_turn_switch.provide(page, view::Live::Is(Some(fn() {
       m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReadTaskRunChoices)))
       comma_ui::cause(fn() { sw.set(true) })
@@ -362,6 +363,15 @@ pub fn screen_failure_retries(failure : String) -> Bool {
   match screen_failure_kind(failure) {
     ScreenFailureKind::FailureUnreachable | ScreenFailureKind::FailureOther => true
     _ => false
+  }
+}
+
+///|
+/// Whether a failure means the screen was never reached (`screenNotReached`): retried faster before first display.
+pub fn screen_not_reached(code : String) -> Bool {
+  match code {
+    "timeout" | "network" | "sandbox_unreachable" | "sandbox_has_no_screen" => true
+    _ => code != "" && screen_failure_kind(code) == ScreenFailureKind::FailureUnreachable
   }
 }
 

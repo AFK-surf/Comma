@@ -102,7 +102,7 @@ fn map_skydive_overlay(ov : skydive_client::SkydiveOverlayState) -> comma_app_st
     None => None
   }
   comma_app_state::QuickCuaOverlay::{
-    session_gen: ov.session_gen,
+    actions: [], session_gen: ov.session_gen,
     drafts: ov.drafts,
     step_copies: ov.step_copies,
     draft: ov.draft,
@@ -399,6 +399,21 @@ pub fn SkydiveHost::set_allow_sensitive(self : SkydiveHost, allow : Bool) -> Uni
   if self.link is Some(l) { l.write(skydive_client::skydive_allow_line(allow)) }
 }
 
+fn skydive_signed_out(os : DesktopOs) -> comma_app_state::QuickCuaOverlay {
+  let mac = os == DesktopOs::MacOS
+  let actions = [comma_app_state::QuickCuaAction::{ id: "open_debug_settings", label: "quick_control_computer_open_debug_settings", primary: true }]
+  if mac {
+    actions.push(comma_app_state::QuickCuaAction::{ id: "switch_live_control", label: "quick_control_computer_switch_live_control", primary: false })
+  }
+  let said = if mac { "quick_control_computer_skydive_signed_out_macos" } else { "quick_control_computer_skydive_signed_out" }
+  comma_app_state::QuickCuaOverlay::{
+    ..comma_app_state::quick_cua_closed, actions,
+    phase: comma_app_state::QuickCuaPhase::CuaRunning,
+    words: "quick_control_computer_failed",
+    steps: [comma_app_state::QuickCuaStep::{ text: "", said, state: comma_app_state::QuickCuaStepState::CuaFailed, task_id: "", workspace_id: "" }],
+  }
+}
+
 pub fn SkydiveHost::start(self : SkydiveHost, dry_run : Bool) -> Unit {
   self.dry_run = dry_run
   self.active = true
@@ -422,12 +437,7 @@ pub fn SkydiveHost::start(self : SkydiveHost, dry_run : Bool) -> Unit {
     return
   }
   if self.auth.status != "signed_in" {
-    self.overlay.set(comma_app_state::QuickCuaOverlay::{
-      ..comma_app_state::quick_cua_closed,
-      phase: comma_app_state::QuickCuaPhase::CuaRunning,
-      words: "quick_control_computer_failed",
-      steps: [comma_app_state::QuickCuaStep::{ text: "", said: "quick_control_computer_skydive_signed_out", state: comma_app_state::QuickCuaStepState::CuaFailed, task_id: "", workspace_id: "" }],
-    })
+    self.overlay.set(skydive_signed_out(desktop_os()))
     return
   }
   self.overlay.set(comma_app_state::QuickCuaOverlay::{

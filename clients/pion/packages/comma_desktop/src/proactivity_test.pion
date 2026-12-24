@@ -1448,7 +1448,7 @@ test "proactivity_api_request_bytes encodes POST body, GET empty body, bearer au
   debug_assert(post_raw.contains("\r\nx-comma-client-capabilities: proactive-image,proactive-demo\r\n"), "POST capabilities header exact")
   debug_assert(post_raw.ends_with("\r\n\r\n{\"input_text\":\"send file\"}"), "POST JSON body")
 
-  let get_cmd = ProactivityApiCmd::ListDrafts("ws-1")
+  let get_cmd = ProactivityApiCmd::ListDrafts("ws-1", 0)
   let get_raw = match proactivity_api_request_bytes(origin, get_cmd, "test-token") {
     Ok(s) => s
     Err(e) => { debug_assert(false, "GET encode failed: " + e); "" }
@@ -3905,7 +3905,7 @@ test "proactivity R2-P1: SSE stream handles >64KiB PRD/Demo/Image, >256KiB cap, 
   debug_assert(sse_img.length() > 300_000, "image SSE payload > 300 KiB")
   let live = Mutex::new(ProactivityLiveGate::{
     auth_epoch: 1, privacy_epoch: 0, workspace_id: "ws-1", proposals_enabled: true, preferences_enabled: true, sse_enabled: true,
-    roots_gen: 0, roots: [], spotlight_id: 0, cli_gen: 0, cli_vetoed: [], closed: false,
+    roots_gen: 0, roots: [], spotlight_id: 0, cli_gen: 0, cli_vetoed: [], closed: false, api_call: None, inline_call: None, preview_cut: 0, preview_keep: [],
   })
   // (asked under this very account and workspace: a draft call is held to what it was asked under)
   let r2_stamp = Some(LiveStamp::{
@@ -4513,14 +4513,14 @@ test "proactivity R2-P7: DiskFull save error survives worker.drain sync_preview_
     stale_unverified: false, discussion_updated: false, contributing_sources: [].to_imm(),
   }
   host.open_draft_preview("d-save", Some(1))
-  let open_id = match api_ctx.recv() { Some(ProactivityApiCmd::PreviewDraft(id, _, _, _)) => id; _ => 0 }
+  let open_id = match api_ctx.recv() { Some(ProactivityApiCmd::PreviewDraft(id, _, _, _, _)) => id; _ => 0 }
   api_ctx.emit(ProactivityApiEv::PreviewDone(open_id, Ok(sample)))
   host.drain()
   // Click Save Local -> poll_save_wait picks /tmp/out.md -> verify_live calls PreviewDraft -> DiskFull!
   let cb = host.preview_callbacks()
   (cb.on_save_local)()
   host.drain() // picks path and sends verify_live PreviewDraft
-  let verify_id = match api_ctx.recv() { Some(ProactivityApiCmd::PreviewDraft(id, _, _, _)) => id; _ => 0 }
+  let verify_id = match api_ctx.recv() { Some(ProactivityApiCmd::PreviewDraft(id, _, _, _, _)) => id; _ => 0 }
   api_ctx.emit(ProactivityApiEv::PreviewDone(verify_id, Ok(sample)))
   host.drain() // answer triggers DiskFull -> sets action_error -> sync_preview_state_to_window runs!
   debug_assert(host.preview_window_model.action_error.untracked() != "", "DiskFull action_error must NOT be cleared by sync_preview_state_to_window")
@@ -4544,7 +4544,7 @@ test "proactivity R2-P8: PreviewDiscardDone from explicit discard and system win
       stale_unverified: false, discussion_updated: false, contributing_sources: [].to_imm(),
     }
     host.open_draft_preview("d-disc", Some(2))
-    let open_id = match api_ctx.recv() { Some(ProactivityApiCmd::PreviewDraft(id, _, _, _)) => id; _ => 0 }
+    let open_id = match api_ctx.recv() { Some(ProactivityApiCmd::PreviewDraft(id, _, _, _, _)) => id; _ => 0 }
     api_ctx.emit(ProactivityApiEv::PreviewDone(open_id, Ok(sample)))
     host.drain()
     if via_close {
@@ -4613,7 +4613,7 @@ test "proactivity R2-P8: PreviewDiscardDone from explicit discard and system win
       stale_unverified: false, discussion_updated: false, contributing_sources: [].to_imm(),
     }
     host.open_draft_preview("d-old", Some(1))
-    let open_id = match api_ctx.recv() { Some(ProactivityApiCmd::PreviewDraft(id, _, _, _)) => id; _ => 0 }
+    let open_id = match api_ctx.recv() { Some(ProactivityApiCmd::PreviewDraft(id, _, _, _, _)) => id; _ => 0 }
     api_ctx.emit(ProactivityApiEv::PreviewDone(open_id, Ok(sample)))
     host.drain()
     let cb = host.preview_callbacks()
@@ -4827,7 +4827,7 @@ test "proactivity host (R1-C3 / P1-B / P2-4 / P2-5 / P2-6): worker pre-validatio
   }
   let d2 = ProactiveDraftPreview::{ ..d1, draft_id: "d-next-2", title: "Second draft" }
   h2.open_draft_preview("d-fail-1", Some(1))
-  let id1 = match api_ctx.recv() { Some(ProactivityApiCmd::PreviewDraft(id, _, _, _)) => id; _ => 0 }
+  let id1 = match api_ctx.recv() { Some(ProactivityApiCmd::PreviewDraft(id, _, _, _, _)) => id; _ => 0 }
   debug_assert(id1 > 0, "first PreviewDraft request id > 0")
   api_ctx.emit(ProactivityApiEv::PreviewDone(id1, Ok(d1)))
   h2.drain()
@@ -4840,7 +4840,7 @@ test "proactivity host (R1-C3 / P1-B / P2-4 / P2-5 / P2-6): worker pre-validatio
   h2.drain()
   debug_assert(h2.preview_window_model.undo_state.untracked() is None && !h2.service.has_undo_banner(), "failed discard produces no ghost undo")
   h2.open_draft_preview("d-next-2", Some(1))
-  let id2 = match api_ctx.recv() { Some(ProactivityApiCmd::PreviewDraft(id, _, _, _)) => id; _ => 0 }
+  let id2 = match api_ctx.recv() { Some(ProactivityApiCmd::PreviewDraft(id, _, _, _, _)) => id; _ => 0 }
   debug_assert(id2 > 0, "second PreviewDraft request id > 0")
   api_ctx.emit(ProactivityApiEv::PreviewDone(id2, Ok(d2)))
   h2.drain()

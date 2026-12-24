@@ -1,0 +1,913 @@
+// Wave P-W2-CHAT parity tests (P-412, P-420, P-421):
+// - P-412: sent quote block (max-w 240, bg-popup-primary, border-primary bar, hover full-text card),
+//          sent attached text pill (single-line snippet_title, bg-popup-primary, brand logo / FileTextIcon, hover card),
+//          voice recording timer tabular-nums, composer send button pending spinner.
+// - P-420: Router Threads enabled retains blocked member reply link and opens sidebar thread on click;
+//          disabled preserves previous behavior (no preview rendered).
+// - P-421: Reply chain hover/focus highlights chain (1.0) and dims unrelated rows/lines (0.25),
+//          never fetches history on hover, and clears on leave / thread switch.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+fn w2_find_drawn(t : ui::Tester, needle : String) -> Option[view::Drawn] {
+  for d in t.drawn() {
+    if d.words.contains(needle) && d.w > 0.0 && d.h > 0.0 {
+      return Some(d)
+    }
+  }
+  None
+}
+
+fn w2_alpha_of(t : ui::Tester, needle : String) -> Double {
+  match w2_find_drawn(t, needle) {
+    Some(d) => d.alpha
+    None => -1.0
+  }
+}
+
+fn w2_has_button(t : ui::Tester, label : String) -> Bool {
+  t.query(view::Role::Button, label~) is Some(_)
+}
+
+fn w2_make_home(msgs : Array[comma_app_state::Message], rt_on~ : Bool = false) -> comma_app_state::AppModel {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, chat=msgs)
+  if rt_on {
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::router_threads_pref, "true"))))
+  }
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Target("ws-1/g-1/c-1", "ws-1")))
+  cas_live(m, [comma_app_state::ChatLive::{ thread: "home", status: None, activity: None, older: true, older_cursor: "", reply: comma_app_state::ReplyWait::NotAwaited }])
+  m
+}
+
+test "P-412: sent quote block uses max-w 240, popup-primary ground, and opens full-text hover card" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let long_quote = "First quoted sentence for review. Second quoted sentence that continues far beyond three visible lines so the full text must appear inside the hover card preview when the pointer rests over the sent quote pill."
+  let msgs = [ctc_msg("u-q1", "", 0L, [
+    comma_app_state::Part::Quote(long_quote),
+    comma_app_state::Part::Said("Thoughts?"),
+  ])]
+  let m = w2_make_home(msgs)
+  let t = page(m)
+  t.run_for(400.0)
+  let q_label = msg("ui_ai_quoted_text_named", args=[("text", long_quote)])
+  match t.query(view::Role::Button, label=q_label) {
+    Some(q_btn) => {
+      let (qx, qy, qw, qh) = q_btn.rect
+      debug_assert(qw <= 240.5, "quote block max-width <= 240, got \{qw}")
+      let bg = comma_ui::colors().bg_popup_primary
+      let mut found_bg = false
+      for d in t.drawn() {
+        if d.ground == bg && d.x >= qx - 1.0 && d.x <= qx + 1.0 && d.w <= 240.5 && d.y >= qy - 1.0 && d.y <= qy + 1.0 {
+          found_bg = true
+        }
+      }
+      debug_assert(found_bg, "quote block must sit on bg_popup_primary")
+      t.move_to(qx + qw * 0.5, qy + qh * 0.5)
+      t.run_for(400.0)
+      debug_assert(w2_find_drawn(t, msg("ui_ai_quoted_text")) is Some(_), "hover card shows Quoted text title")
+      debug_assert(t.all(view::Role::Group, label=msg("ui_ai_quoted_text")).length() > 0, "hover card group open")
+      t.move_to(5.0, 5.0)
+      t.run_for(350.0)
+      debug_assert(t.all(view::Role::Group, label=msg("ui_ai_quoted_text")).length() == 0, "hover card closes after pointer leaves")
+    }
+    None => debug_assert(false, "quote block is a labelled button for accessibility and hover card")
+  }
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "P-412: sent attached text renders as a single-line pill on popup-primary with hover card" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let body = "Release checklist summary\nSecond hidden detail line that must only show in hover card"
+  let msgs = [ctc_msg("u-a1", "", 0L, [
+    comma_app_state::Part::AttachedText("GitHub", body),
+    comma_app_state::Part::Said("Please inspect"),
+  ])]
+  let m = w2_make_home(msgs)
+  let t = page(m)
+  t.run_for(400.0)
+  match t.query(view::Role::Button, label="Release checklist summary") {
+    Some(p_btn) => {
+      let (px, py, pw, ph) = p_btn.rect
+      debug_assert(w2_find_drawn(t, "Second hidden detail line") is None, "second line must not draw inline in the pill")
+      let bg = comma_ui::colors().bg_popup_primary
+      let mut found_bg = false
+      for d in t.drawn() {
+        if d.ground == bg && d.x >= px - 1.0 && d.x <= px + 1.0 && d.y >= py - 1.0 && d.y <= py + 1.0 && d.h <= 48.0 {
+          found_bg = true
+        }
+      }
+      debug_assert(found_bg, "attached text pill must sit on bg_popup_primary")
+      t.move_to(px + pw * 0.5, py + ph * 0.5)
+      t.run_for(400.0)
+      debug_assert(w2_find_drawn(t, "Second hidden detail line") is Some(_), "hover card reveals full attached text")
+      // Unmount / switch route clears hover card.
+      m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+      t.run_for(400.0)
+      debug_assert(t.all(view::Role::Group, label="GitHub").length() == 0, "hover card clears on conversation switch")
+    }
+    None => debug_assert(false, "attached text is a single-line pill button titled by snippet_title")
+  }
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "P-412: voice dictation duration timer uses tabular digits" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home)
+  let field = ui::Field::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = compact_composer(root, field, fn(_s) { () }, model=m, thread="home")
+  }, w=600.0, h=120.0, theme=comma_ui::ui_theme, platform=0)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Start)))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Ticket)))
+  t.run_for(200.0)
+  let mut found = false
+  for d in t.drawn() {
+    if d.words.contains("0:0") {
+      found = true
+      debug_assert(d.words_look.tabular == Some(true), "voice dictation timer must enable tabular numerals")
+    }
+  }
+  debug_assert(found, "voice dictation timer must be drawn")
+  t.dispose()
+}
+
+test "P-412: composer send button stays primary with sending label while pending even when empty" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home)
+  let field = ui::Field::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = compact_composer(root, field, fn(_s) { () }, model=m, thread="home", pending=fn() { true })
+  }, w=600.0, h=120.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(200.0)
+  debug_assert(w2_has_button(t, msg("ui_ai_sending_message")), "pending composer exposes Sending message button even when empty")
+  let primary = comma_ui::colors().button_primary_bg
+  let mut has_primary_circle = false
+  for d in t.drawn() {
+    if d.ground == primary && d.w >= 29.0 && d.w <= 31.0 && d.h >= 29.0 && d.h <= 31.0 {
+      has_primary_circle = true
+    }
+  }
+  debug_assert(has_primary_circle, "pending send button keeps button_primary_bg fill")
+  t.dispose()
+}
+
+test "P-420: Router Threads enabled retains blocked member reply link and opens sidebar thread" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let msgs = [
+    ctc_said("r1", 0L, "Thread root message"),
+    ctc_reply("a1", 5L, "Router reply one"),
+    ctc_said("r2", 10L, "Other thread start"),
+    ctc_reply("a2", 15L, "Other thread answer"),
+    ctc_said("u1", 20L, "Member follow-up inside r1"),
+  ]
+  let links = [
+    comma_app_state::ReplyLink::{ message: "a1", reply_to: "r1", thread_root: "r1" },
+    comma_app_state::ReplyLink::{ message: "a2", reply_to: "r2", thread_root: "r2" },
+    comma_app_state::ReplyLink::{ message: "u1", reply_to: "a1", thread_root: "r1" },
+  ]
+  let senders = [
+    ctc_sender("r1", "self", root="r1"),
+    ctc_sender("a1", "router", root="r1"),
+    ctc_sender("r2", "self", root="r2"),
+    ctc_sender("a2", "router", root="r2"),
+    ctc_sender("u1", "self", root="r1"),
+  ]
+  // Off: blocked member reply keeps no preview.
+  let m_off = w2_make_home(msgs, rt_on=false)
+  ctc_fed(m_off, comma_app_state::MoreFeed::ChatSenders(senders))
+  ctc_fed(m_off, comma_app_state::MoreFeed::ChatReplies(links))
+  let t_off = page(m_off)
+  t_off.run_for(400.0)
+  debug_assert(!w2_has_button(t_off, msg("chat_reply_view", args=[("message", "Router reply one")])), "when Router Threads OFF, blocked member reply shows no preview")
+  t_off.dispose()
+  // On: blocked member reply keeps compact preview and clicking opens the thread sidebar.
+  let m_on = w2_make_home(msgs, rt_on=true)
+  ctc_fed(m_on, comma_app_state::MoreFeed::ChatSenders(senders))
+  ctc_fed(m_on, comma_app_state::MoreFeed::ChatReplies(links))
+  let t_on = page(m_on)
+  t_on.run_for(400.0)
+  let preview_label = msg("chat_reply_view", args=[("message", "Router reply one")])
+  debug_assert(w2_has_button(t_on, preview_label), "when Router Threads ON, blocked member reply retains preview link")
+  t_on.click(view::Role::Button, label=preview_label)
+  t_on.run_for(300.0)
+  debug_assert(m_on.rt_open_root() == "r1", "clicking retained member reply preview opens sidebar thread r1")
+  t_on.dispose()
+}
+
+test "P-421: hovering reply preview highlights chain and dims unrelated rows to 0.25 without fetching" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let msgs = [
+    ctc_said("r1", 0L, "Chain alpha root"),
+    ctc_said("r2", 5L, "Unrelated beta row"),
+    ctc_reply("a2", 10L, "Unrelated beta reply"),
+    ctc_reply("a1", 15L, "Chain alpha follow-up"),
+  ]
+  let links = [
+    comma_app_state::ReplyLink::{ message: "a2", reply_to: "r2", thread_root: "r2" },
+    comma_app_state::ReplyLink::{ message: "a1", reply_to: "r1", thread_root: "r1" },
+  ]
+  let senders = [
+    ctc_sender("r1", "self", root="r1"),
+    ctc_sender("r2", "self", root="r2"),
+    ctc_sender("a2", "router", root="r2"),
+    ctc_sender("a1", "router", root="r1"),
+  ]
+  let m = w2_make_home(msgs)
+  ctc_fed(m, comma_app_state::MoreFeed::ChatSenders(senders))
+  ctc_fed(m, comma_app_state::MoreFeed::ChatReplies(links))
+  let fx = cas_effects(m)
+  let t = page(m)
+  t.run_for(400.0)
+  let before_fx = fx.length()
+  let preview_label = msg("chat_reply_view", args=[("message", "Chain alpha root")])
+  let btn = match t.query(view::Role::Button, label=preview_label) {
+    Some(b) => b
+    None => {
+      debug_assert(false, "reply preview button for a1 must be mounted")
+      ui::set_pointing(None)
+      t.dispose()
+      return
+    }
+  }
+  let (bx, by, bw, bh) = btn.rect
+  t.move_to(bx + bw * 0.5, by + bh * 0.5)
+  t.run_for(300.0)
+  let a_chain = w2_alpha_of(t, "Chain alpha follow-up")
+  let a_root = w2_alpha_of(t, "Chain alpha root")
+  let a_other = w2_alpha_of(t, "Unrelated beta row")
+  debug_assert(a_chain >= 0.99 && a_root >= 0.99, "active chain stays at 1.0 (got \{a_root}, \{a_chain})")
+  debug_assert(a_other > 0.2 && a_other < 0.3, "unrelated row dims to 0.25 (got \{a_other})")
+  // Hover must never trigger network/context requests.
+  let mut saw_ctx = false
+  for i in before_fx..<fx.length() {
+    match fx[i] {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::MessageContext(_, _)) => saw_ctx = true
+      _ => ()
+    }
+  }
+  debug_assert(!saw_ctx, "hover must not emit MessageContext requests")
+  // Leaving restores full opacity.
+  t.move_to(5.0, 5.0)
+  t.run_for(300.0)
+  let a_restored = w2_alpha_of(t, "Unrelated beta row")
+  debug_assert(a_restored >= 0.99, "unrelated row restores to 1.0 on leave (got \{a_restored})")
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "P-419: message_reply_preview renders matched server ReplyPreview, ignores mismatch, switches to real message, and keeps reveal click" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let server_preview = comma_protocol::ReplyPreview::{
+    message_id: "m-out",
+    role: "user",
+    actor_type: "user",
+    text: "Out-of-window server summary",
+    actor_role: None,
+    user_id: Some("u-sam"),
+    author_name: Some("Sam"),
+    attachment_name: None,
+  }
+  let clicked = signals::ref_new("")
+  // Matched server preview when target is None (even when can_load is true: shows excerpt, not Load earlier).
+  let t1 = ui::Tester::tree(fn(root : view::View) {
+    message_reply_preview(root, "m-out", None, fn(id) { clicked.v = id }, preview=Some(server_preview), can_load=fn() { true })
+  }, w=600.0, h=120.0, theme=comma_ui::ui_theme, platform=0)
+  t1.run_for(200.0)
+  debug_assert(w2_find_drawn(t1, "Out-of-window server summary") is Some(_), "matched preview excerpt shown")
+  debug_assert(w2_find_drawn(t1, "Sam") is Some(_), "matched preview author shown")
+  debug_assert(w2_find_drawn(t1, msg("chat_reply_load_earlier")) is None, "Load earlier replaced by server preview")
+  t1.click(view::Role::Button, label=msg("chat_reply_view", args=[("message", "Sam: Out-of-window server summary")]))
+  t1.run_for(100.0)
+  debug_assert(clicked.v == "m-out", "P-389 click-to-reveal preserved on server preview")
+  t1.dispose()
+
+  // Mismatched message_id falls back to Load earlier.
+  let t2 = ui::Tester::tree(fn(root : view::View) {
+    message_reply_preview(root, "m-other", None, fn(_id) { () }, preview=Some(server_preview), can_load=fn() { true })
+  }, w=600.0, h=120.0, theme=comma_ui::ui_theme, platform=0)
+  t2.run_for(200.0)
+  debug_assert(w2_find_drawn(t2, "Out-of-window server summary") is None, "mismatched preview ignored")
+  debug_assert(w2_find_drawn(t2, msg("chat_reply_load_earlier")) is Some(_), "mismatch falls back to Load earlier")
+  t2.dispose()
+
+  // Loaded real message replaces server preview automatically.
+  let real_msg = ctc_said("m-out", 0L, "Full real target message")
+  let t3 = ui::Tester::tree(fn(root : view::View) {
+    message_reply_preview(root, "m-out", Some(real_msg), fn(_id) { () }, preview=Some(server_preview), can_load=fn() { true })
+  }, w=600.0, h=120.0, theme=comma_ui::ui_theme, platform=0)
+  t3.run_for(200.0)
+  debug_assert(w2_find_drawn(t3, "Full real target message") is Some(_), "real target replaces server preview")
+  debug_assert(w2_find_drawn(t3, "Out-of-window server summary") is None, "server excerpt hidden once target loaded")
+  t3.dispose()
+
+  // Attachment-only fallback: attachment_name first, then chat_reply_attachment.
+  let att_named = comma_protocol::ReplyPreview::{ ..server_preview, text: "   ", attachment_name: Some("diagram.png") }
+  debug_assert(reply_preview_excerpt(att_named) == "diagram.png", "attachment_name fallback")
+  let att_bare = comma_protocol::ReplyPreview::{ ..server_preview, text: "", attachment_name: None }
+  debug_assert(reply_preview_excerpt(att_bare) == msg("chat_reply_attachment"), "unnamed attachment fallback")
+
+  // End-to-end thread feed: MoreFeed::ChatReplyPreviews populates out-of-window reply preview in thread_scroller,
+  // and loading the real target message replaces it automatically.
+  let m = w2_make_home([ctc_reply("a-end", 5L, "Follow-up after gap")])
+  ctc_fed(m, comma_app_state::MoreFeed::ChatSenders([ctc_sender("a-end", "router", root="m-out")]))
+  ctc_fed(m, comma_app_state::MoreFeed::ChatReplies([comma_app_state::ReplyLink::{ message: "a-end", reply_to: "m-out", thread_root: "m-out" }]))
+  ctc_fed(m, comma_app_state::MoreFeed::ChatReplyPreviews([("a-end", server_preview)]))
+  let t4 = page(m)
+  t4.run_for(350.0)
+  debug_assert(w2_find_drawn(t4, "Out-of-window server summary") is Some(_), "end-to-end ChatReplyPreviews renders excerpt")
+  m.act(comma_app_state::AppAction::ChatLoaded("home", [ctc_said("m-out", 0L, "Now loaded target"), ctc_reply("a-end", 5L, "Follow-up after gap")]))
+  t4.run_for(350.0)
+  debug_assert(w2_find_drawn(t4, "Now loaded target") is Some(_), "real target replaces fed preview")
+  t4.dispose()
+}
+
+test "P-421: click-to-reveal holds chain highlight for 200ms after arrival and clears on scope switch" {
+  let msgs = [
+    ctc_said("r1", 0L, "Alpha root"),
+    ctc_said("r2", 5L, "Beta row"),
+    ctc_reply("a2", 7L, "Beta reply"),
+    ctc_reply("a1", 10L, "Alpha reply"),
+  ]
+  let links = [
+    comma_app_state::ReplyLink::{ message: "a2", reply_to: "r2", thread_root: "r2" },
+    comma_app_state::ReplyLink::{ message: "a1", reply_to: "r1", thread_root: "r1" },
+  ]
+  let senders = [
+    ctc_sender("r1", "self", root="r1"),
+    ctc_sender("r2", "self", root="r2"),
+    ctc_sender("a2", "router", root="r2"),
+    ctc_sender("a1", "router", root="r1"),
+  ]
+  let m = w2_make_home(msgs)
+  ctc_fed(m, comma_app_state::MoreFeed::ChatSenders(senders))
+  ctc_fed(m, comma_app_state::MoreFeed::ChatReplies(links))
+  let t = page(m)
+  t.run_for(400.0)
+  let preview_label = msg("chat_reply_view", args=[("message", "Alpha root")])
+  t.click(view::Role::Button, label=preview_label)
+  t.run_for(120.0)
+  let a_during = w2_alpha_of(t, "Beta row")
+  debug_assert(a_during < 0.8, "chain stays active during 200ms arrival hold (got \{a_during})")
+  t.run_for(350.0)
+  let a_after = w2_alpha_of(t, "Beta row")
+  debug_assert(a_after >= 0.99, "chain clears after 200ms arrival hold + transition (got \{a_after})")
+  t.dispose()
+
+  // Unit check: scope switch and hover-during-reveal suppression.
+  let cs = ReplyChainState::new("home:c1")
+  let tok = cs.begin_reveal("a1")
+  cs.hover("r2")
+  debug_assert(cs.active.get() == "a1", "hover cannot override active reveal")
+  cs.set_scope("home:c2")
+  debug_assert(cs.active.get() == "", "scope switch clears reveal")
+  cs.cancel_reveal(tok)
+  debug_assert(cs.active.get() == "", "stale cancel is a no-op")
+}
+
+test "P-421: reply_chain_roots maps collaborative worker replies transitively and isolates unrelated rows" {
+  let msgs = [
+    ctc_said("r1", 0L, "Root"),
+    ctc_reply("w1", 5L, "Worker reply"),
+    ctc_said("r2", 10L, "Other"),
+  ]
+  let links = [comma_app_state::ReplyLink::{ message: "w1", reply_to: "r1", thread_root: "" }]
+  let senders = [
+    ctc_sender("r1", "self", root=""),
+    ctc_sender("w1", "worker", root=""),
+    ctc_sender("r2", "self", root=""),
+  ]
+  let roots = reply_chain_roots(msgs, links, senders, always_preview_assistant=true)
+  debug_assert(reply_chain_role(roots, "w1", "r1") == 1, "worker reply joins r1 chain")
+  debug_assert(reply_chain_role(roots, "w1", "w1") == 1, "self is active")
+  debug_assert(reply_chain_role(roots, "w1", "r2") == 2, "unrelated row is muted")
+  debug_assert(reply_chain_role(roots, "", "r2") == 0, "no highlight -> role 0")
+}
+
+fn w2_server_preview(id : String, text : String, user_id~ : String = "u-sam", author_name~ : String = "Sam") -> comma_protocol::ReplyPreview {
+  comma_protocol::ReplyPreview::{
+    message_id: id,
+    role: "user",
+    actor_type: "user",
+    text,
+    actor_role: None,
+    user_id: Some(user_id),
+    author_name: Some(author_name),
+    attachment_name: None,
+  }
+}
+
+fn w2_question_part(id : String, prompt : String) -> comma_app_state::Part {
+  comma_app_state::Part::Card(comma_app_state::Card::Question(id, prompt, [
+    comma_app_state::Choice::{ id: "yes", label: "Yes", detail: "", recommended: true },
+    comma_app_state::Choice::{ id: "no", label: "No", detail: "", recommended: false },
+  ], comma_app_state::QuestionMeta::{ multi: false, allow_other: true, dismiss: true }))
+}
+
+test "P-421 R2: clicking loaded question citation while out-of-window reply loads releases chain highlight" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let msgs = [
+    ctc_msg("q1", "Comma", 0L, [w2_question_part("q1", "Ship release?")]),
+    ctc_said("u-ans", 2L, "Yes"),
+    ctc_said("r2", 5L, "Unrelated beta row"),
+    ctc_reply("a1", 10L, "Out-of-window follow-up"),
+  ]
+  let m = w2_make_home(msgs)
+  ctc_fed(m, comma_app_state::MoreFeed::ChatSenders([
+    ctc_sender("q1", "router", root="q1"),
+    ctc_sender("u-ans", "self", root="q1"),
+    ctc_sender("r2", "self", root="r2"),
+    ctc_sender("a1", "router", root="m-out"),
+  ]))
+  ctc_fed(m, comma_app_state::MoreFeed::ChatReplies([
+    comma_app_state::ReplyLink::{ message: "u-ans", reply_to: "q1", thread_root: "q1" },
+    comma_app_state::ReplyLink::{ message: "a1", reply_to: "m-out", thread_root: "m-out" },
+  ]))
+  ctc_fed(m, comma_app_state::MoreFeed::ChatReplyPreviews([("a1", w2_server_preview("m-out", "Earlier target"))]))
+  let t = page(m)
+  t.run_for(350.0)
+  t.click(view::Role::Button, label=msg("chat_reply_view", args=[("message", "Sam: Earlier target")]))
+  t.run_for(200.0)
+  let a_dim = w2_alpha_of(t, "Unrelated beta row")
+  debug_assert(a_dim < 0.35, "unrelated row dims while out-of-window reply loads (got \{a_dim})")
+  // External jump to loaded question citation cancels in-flight reveal and releases dimming.
+  t.click(view::Role::Button, label=msg("chat_reply_view", args=[("message", "Ship release?")]))
+  t.run_for(450.0)
+  let a_restored = w2_alpha_of(t, "Unrelated beta row")
+  debug_assert(a_restored >= 0.99, "question citation click must release stale reveal highlight (got \{a_restored})")
+  t.dispose()
+}
+
+test "P-421 R2: out-of-order reply-context completion for stale target does not cancel newer reveal" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let msgs = [
+    ctc_said("r2", 5L, "Unrelated beta row"),
+    ctc_reply("a1", 10L, "Reply to A"),
+    ctc_reply("a2", 15L, "Reply to B"),
+  ]
+  let m = w2_make_home(msgs)
+  ctc_fed(m, comma_app_state::MoreFeed::ChatSenders([
+    ctc_sender("r2", "self", root="r2"),
+    ctc_sender("a1", "router", root="m-a"),
+    ctc_sender("a2", "router", root="m-b"),
+  ]))
+  ctc_fed(m, comma_app_state::MoreFeed::ChatReplies([
+    comma_app_state::ReplyLink::{ message: "a1", reply_to: "m-a", thread_root: "m-a" },
+    comma_app_state::ReplyLink::{ message: "a2", reply_to: "m-b", thread_root: "m-b" },
+  ]))
+  ctc_fed(m, comma_app_state::MoreFeed::ChatReplyPreviews([
+    ("a1", w2_server_preview("m-a", "Target A")),
+    ("a2", w2_server_preview("m-b", "Target B")),
+  ]))
+  let t = page(m)
+  t.run_for(350.0)
+  t.click(view::Role::Button, label=msg("chat_reply_view", args=[("message", "Sam: Target A")]))
+  ctc_fed(m, comma_app_state::MoreFeed::Change("reply-context:home", "loading:1:m-a"))
+  t.run_for(50.0)
+  t.click(view::Role::Button, label=msg("chat_reply_view", args=[("message", "Sam: Target B")]))
+  ctc_fed(m, comma_app_state::MoreFeed::Change("reply-context:home", "loading:2:m-b"))
+  t.run_for(200.0)
+  // Stale failure for A arrives out of order while B is still loading.
+  ctc_fed(m, comma_app_state::MoreFeed::Change("reply-context:home", "failed:1:m-a"))
+  t.run_for(250.0)
+  let a_still = w2_alpha_of(t, "Unrelated beta row")
+  debug_assert(a_still < 0.35, "stale A completion must not cancel newer reveal B (got \{a_still})")
+  // Now B arrives and releases after the 200ms arrival hold + 150ms fade.
+  ctc_fed(m, comma_app_state::MoreFeed::Change("reply-context:home", "ready:2:m-b"))
+  m.act(comma_app_state::AppAction::ChatLoaded("home", [ctc_said("m-b", 0L, "Loaded B"), msgs[0], msgs[1], msgs[2]]))
+  t.run_for(500.0)
+  let a_done = w2_alpha_of(t, "Unrelated beta row")
+  debug_assert(a_done >= 0.99, "arrival of B releases highlight (got \{a_done})")
+  t.dispose()
+}
+
+test "P-421 R2: ready reply-context without target in index releases highlight after grace timeout" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let msgs = [
+    ctc_said("r2", 5L, "Unrelated beta row"),
+    ctc_reply("a1", 10L, "Reply to missing"),
+  ]
+  let m = w2_make_home(msgs)
+  ctc_fed(m, comma_app_state::MoreFeed::ChatSenders([
+    ctc_sender("r2", "self", root="r2"),
+    ctc_sender("a1", "router", root="m-miss"),
+  ]))
+  ctc_fed(m, comma_app_state::MoreFeed::ChatReplies([
+    comma_app_state::ReplyLink::{ message: "a1", reply_to: "m-miss", thread_root: "m-miss" },
+  ]))
+  ctc_fed(m, comma_app_state::MoreFeed::ChatReplyPreviews([("a1", w2_server_preview("m-miss", "Missing target"))]))
+  let t = page(m)
+  t.run_for(350.0)
+  t.click(view::Role::Button, label=msg("chat_reply_view", args=[("message", "Sam: Missing target")]))
+  ctc_fed(m, comma_app_state::MoreFeed::Change("reply-context:home", "loading:1:m-miss"))
+  t.run_for(200.0)
+  debug_assert(w2_alpha_of(t, "Unrelated beta row") < 0.35, "dimmed while loading")
+  // ready reported without target entering the loaded message index.
+  ctc_fed(m, comma_app_state::MoreFeed::Change("reply-context:home", "ready:1:m-miss"))
+  t.run_for(600.0)
+  let a_after = w2_alpha_of(t, "Unrelated beta row")
+  debug_assert(a_after >= 0.99, "ready without indexed target must release highlight (got \{a_after})")
+  t.dispose()
+}
+
+test "P-419 R2: collaborative reply preview targeting direct parent P != thread_root R displays" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let msgs = [ctc_reply("w1", 10L, "Worker answering Sam")]
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-col")), threads=[("t-col", msgs)])
+  ctc_fed(m, comma_app_state::MoreFeed::Together(["t-col"]))
+  ctc_fed(m, comma_app_state::MoreFeed::ChatSenders([ctc_sender("w1", "worker", root="r0")]))
+  ctc_fed(m, comma_app_state::MoreFeed::ChatReplies([comma_app_state::ReplyLink::{ message: "w1", reply_to: "p1", thread_root: "r0" }]))
+  ctc_fed(m, comma_app_state::MoreFeed::ChatReplyPreviews([("w1", w2_server_preview("p1", "Direct parent prompt"))]))
+  let t = page(m)
+  t.run_for(350.0)
+  debug_assert(w2_find_drawn(t, "Direct parent prompt") is Some(_), "collab preview matches direct parent P when R != P")
+  debug_assert(w2_find_drawn(t, "Sam") is Some(_), "collab preview author shown")
+  t.dispose()
+}
+
+test "P-421 R2: pending reply via chat_reply_joins inherits parent root and stationary rows update" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let msgs = [
+    ctc_said("r1", 0L, "Alpha root"),
+    ctc_said("r2", 5L, "Beta row"),
+    ctc_reply("a2", 7L, "Beta reply"),
+    ctc_reply("a1", 10L, "Alpha reply"),
+    ctc_said("crid-1", 15L, "Pending follow-up in alpha"),
+  ]
+  let m = w2_make_home(msgs)
+  ctc_fed(m, comma_app_state::MoreFeed::ChatSenders([
+    ctc_sender("r1", "self", root="r1"),
+    ctc_sender("r2", "self", root="r2"),
+    ctc_sender("a2", "router", root="r2"),
+    ctc_sender("a1", "router", root="r1"),
+  ]))
+  ctc_fed(m, comma_app_state::MoreFeed::ChatReplies([
+    comma_app_state::ReplyLink::{ message: "a2", reply_to: "r2", thread_root: "r2" },
+    comma_app_state::ReplyLink::{ message: "a1", reply_to: "r1", thread_root: "r1" },
+  ]))
+  ctc_fed(m, comma_app_state::MoreFeed::ChatReplyJoins([
+    comma_app_state::ReplyLink::{ message: "crid-1", reply_to: "a1", thread_root: "" },
+  ]))
+  let t = page(m)
+  t.run_for(350.0)
+  let preview_label = msg("chat_reply_view", args=[("message", "Alpha root")])
+  match t.query(view::Role::Button, label=preview_label) {
+    Some(b) => {
+      let (bx, by, bw, bh) = b.rect
+      t.move_to(bx + bw * 0.5, by + bh * 0.5)
+      t.run_for(300.0)
+      let a_pending = w2_alpha_of(t, "Pending follow-up in alpha")
+      let a_other = w2_alpha_of(t, "Beta row")
+      debug_assert(a_pending >= 0.99, "pending row joining alpha stays at 1.0 (got \{a_pending})")
+      debug_assert(a_other > 0.2 && a_other < 0.3, "unrelated row dims to 0.25 (got \{a_other})")
+      // Re-parent pending row to beta while highlight remains active: stationary row updates reactively.
+      ctc_fed(m, comma_app_state::MoreFeed::ChatReplyJoins([
+        comma_app_state::ReplyLink::{ message: "crid-1", reply_to: "r2", thread_root: "" },
+      ]))
+      t.run_for(300.0)
+      let a_moved = w2_alpha_of(t, "Pending follow-up in alpha")
+      debug_assert(a_moved > 0.2 && a_moved < 0.3, "stationary pending row re-evaluates via chain_roots_ver (got \{a_moved})")
+    }
+    None => debug_assert(false, "reply preview button for a1 must be mounted")
+  }
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "P-419 R2: Home out-of-window reply preview keeps author name without rendering avatar" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let msgs = [ctc_reply("a-home", 5L, "Home follow-up")]
+  let m = w2_make_home(msgs)
+  ctc_fed(m, comma_app_state::MoreFeed::ChatSenders([ctc_sender("a-home", "router", root="m-out")]))
+  ctc_fed(m, comma_app_state::MoreFeed::ChatReplies([comma_app_state::ReplyLink::{ message: "a-home", reply_to: "m-out", thread_root: "m-out" }]))
+  ctc_fed(m, comma_app_state::MoreFeed::ChatReplyPreviews([("a-home", w2_server_preview("m-out", "Home out-of-window summary"))]))
+  let t = page(m)
+  t.run_for(350.0)
+  let preview_label = msg("chat_reply_view", args=[("message", "Sam: Home out-of-window summary")])
+  let btn = match t.query(view::Role::Button, label=preview_label) {
+    Some(b) => b
+    None => {
+      debug_assert(false, "Home preview button with Sam author label must be mounted")
+      t.dispose()
+      return
+    }
+  }
+  debug_assert(w2_find_drawn(t, "Sam") is Some(_), "author name Sam remains visible on Home")
+  let (bx, by, _bw, bh) = btn.rect
+  let mut saw_avatar_initial = false
+  for d in t.drawn() {
+    if d.words == "S" && d.x < bx && d.x >= bx - 36.0 && d.y >= by - 8.0 && d.y <= by + bh + 8.0 {
+      saw_avatar_initial = true
+    }
+  }
+  debug_assert(!saw_avatar_initial, "Home/Router must not render avatar next to out-of-window reply preview")
+  t.dispose()
+}
+
+test "P-421 R2: reply lines, caps, and preview bubble ease opacity over 150ms" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let msgs = [
+    ctc_said("r1", 0L, "Alpha root"),
+    ctc_said("r2", 5L, "Beta root"),
+    ctc_reply("a2", 10L, "Beta reply"),
+    ctc_reply("a1", 15L, "Alpha reply"),
+  ]
+  let m = w2_make_home(msgs)
+  ctc_fed(m, comma_app_state::MoreFeed::ChatSenders([
+    ctc_sender("r1", "self", root="r1"),
+    ctc_sender("r2", "self", root="r2"),
+    ctc_sender("a2", "router", root="r2"),
+    ctc_sender("a1", "router", root="r1"),
+  ]))
+  ctc_fed(m, comma_app_state::MoreFeed::ChatReplies([
+    comma_app_state::ReplyLink::{ message: "a2", reply_to: "r2", thread_root: "r2" },
+    comma_app_state::ReplyLink::{ message: "a1", reply_to: "r1", thread_root: "r1" },
+  ]))
+  let line_shapes = fn(t : ui::Tester) -> Array[paint::Shape] {
+    for d in t.drawn() {
+      if d.shapes.length() >= 2 && d.w > 200.0 && d.h > 100.0 {
+        return d.shapes
+      }
+    }
+    []
+  }
+  let t = page(m)
+  t.run_for(400.0)
+  let s_idle = line_shapes(t)
+  debug_assert(!s_idle.is_empty(), "reply lines overlay draws shapes")
+  let preview_label = msg("chat_reply_view", args=[("message", "Alpha root")])
+  let btn = match t.query(view::Role::Button, label=preview_label) {
+    Some(b) => b
+    None => {
+      debug_assert(false, "preview button mounted")
+      ui::set_pointing(None)
+      t.dispose()
+      return
+    }
+  }
+  let (bx, by, bw, bh) = btn.rect
+  t.move_to(bx + bw * 0.5, by + bh * 0.5)
+  t.run_shown(50.0)
+  let s_mid = line_shapes(t)
+  let a_mid_row = w2_alpha_of(t, "Beta root")
+  let mut a_mid_bub = -1.0
+  for d in t.drawn() {
+    if d.words.contains("Alpha root") && d.x >= bx - 2.0 && d.x <= bx + bw + 2.0 && d.y >= by - 2.0 && d.y <= by + bh + 2.0 {
+      a_mid_bub = d.alpha
+    }
+  }
+  t.run_for(250.0)
+  let s_end = line_shapes(t)
+  debug_assert(a_mid_row > 0.26 && a_mid_row < 0.99, "row eases over 150ms (mid=\{a_mid_row})")
+  debug_assert(a_mid_bub > 0.70 && a_mid_bub < 1.0, "preview bubble eases over 150ms (mid=\{a_mid_bub})")
+  debug_assert(s_idle != s_mid && s_mid != s_end && s_idle != s_end, "reply line and caps ease smoothly over 150ms")
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "P-420 R2: out-of-window question answer with Router Threads ON loads card instead of opening sidebar" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let msgs = [ctc_said("u-ans", 10L, "Yes, ship it")]
+  let m = w2_make_home(msgs, rt_on=true)
+  ctc_fed(m, comma_app_state::MoreFeed::ChatSenders([ctc_sender("u-ans", "self", root="q0")]))
+  ctc_fed(m, comma_app_state::MoreFeed::ChatReplies([comma_app_state::ReplyLink::{ message: "u-ans", reply_to: "q0", thread_root: "q0" }]))
+  ctc_fed(m, comma_app_state::MoreFeed::ChatQuestionAnswers(["u-ans"]))
+  ctc_fed(m, comma_app_state::MoreFeed::ChatReplyPreviews([("u-ans", comma_protocol::ReplyPreview::{
+    message_id: "q0", role: "assistant", actor_type: "agent", actor_role: Some("router"),
+    text: "Ship release?", user_id: None, author_name: None, attachment_name: None,
+  })]))
+  let fx = cas_effects(m)
+  let t = page(m)
+  t.run_for(350.0)
+  let label = msg("chat_reply_view", args=[("message", "Ship release?")])
+  debug_assert(w2_has_button(t, label), "out-of-window question answer renders preview button")
+  let before = fx.length()
+  t.click(view::Role::Button, label~)
+  t.run_for(150.0)
+  debug_assert(m.rt_open_root() == "", "out-of-window question answer must not open Router Threads sidebar")
+  let mut saw_ctx = false
+  for i in before..<fx.length() {
+    match fx[i] {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::MessageContext("home", "q0")) => saw_ctx = true
+      _ => ()
+    }
+  }
+  debug_assert(saw_ctx, "clicking out-of-window question answer dispatches MessageContext for q0")
+  t.dispose()
+}
+
+test "P-420 R3: same mounted question answer switches from server summary to loaded prompt and highlights chain" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let ans_msg = ctc_said("u-ans", 10L, "Yes, ship it")
+  let other_msg = ctc_said("r2", 5L, "Unrelated beta row")
+  let m = w2_make_home([other_msg, ans_msg], rt_on=true)
+  ctc_fed(m, comma_app_state::MoreFeed::ChatSenders([
+    ctc_sender("r2", "self", root="r2"),
+    ctc_sender("u-ans", "self", root="q0"),
+  ]))
+  ctc_fed(m, comma_app_state::MoreFeed::ChatReplies([
+    comma_app_state::ReplyLink::{ message: "u-ans", reply_to: "q0", thread_root: "q0" },
+  ]))
+  ctc_fed(m, comma_app_state::MoreFeed::ChatQuestionAnswers(["u-ans"]))
+  ctc_fed(m, comma_app_state::MoreFeed::ChatReplyPreviews([("u-ans", comma_protocol::ReplyPreview::{
+    message_id: "q0", role: "assistant", actor_type: "agent", actor_role: Some("router"),
+    text: "Old summary", user_id: None, author_name: None, attachment_name: None,
+  })]))
+  let t = page(m)
+  t.run_for(350.0)
+  debug_assert(w2_find_drawn(t, "Old summary") is Some(_), "initially shows out-of-window server summary")
+  // Load question card q0 with a different real prompt without changing u-ans or its timestamp.
+  let q_msg = ctc_msg("q0", "Comma", 0L, [w2_question_part("q0", "Ship release?")])
+  ctc_fed(m, comma_app_state::MoreFeed::ChatSenders([
+    ctc_sender("q0", "router", root="q0"),
+    ctc_sender("r2", "self", root="r2"),
+    ctc_sender("u-ans", "self", root="q0"),
+  ]))
+  m.act(comma_app_state::AppAction::ChatLoaded("home", [q_msg, other_msg, ans_msg]))
+  t.run_for(250.0)
+  debug_assert(w2_find_drawn(t, "Old summary") is None, "same mounted row drops stale server summary immediately")
+  let label = msg("chat_reply_view", args=[("message", "Ship release?")])
+  let btn = match t.query(view::Role::Button, label~) {
+    Some(b) => b
+    None => {
+      debug_assert(false, "same mounted question answer updates to loaded prompt 'Ship release?'")
+      ui::set_pointing(None)
+      t.dispose()
+      return
+    }
+  }
+  let (bx, by, bw, bh) = btn.rect
+  t.move_to(bx + bw * 0.5, by + bh * 0.5)
+  t.run_for(300.0)
+  let a_other_hover = w2_alpha_of(t, "Unrelated beta row")
+  debug_assert(a_other_hover > 0.2 && a_other_hover < 0.3, "hovering unified question preview dims unrelated row (got \{a_other_hover})")
+  t.move_to(2.0, 2.0)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label~)
+  t.run_for(120.0)
+  debug_assert(m.rt_open_root() == "", "loaded question answer must never open Router Threads sidebar")
+  let a_other_click = w2_alpha_of(t, "Unrelated beta row")
+  debug_assert(a_other_click < 0.5, "clicking unified question preview highlights chain during arrival hold (got \{a_other_click})")
+  t.run_for(400.0)
+  let a_restored = w2_alpha_of(t, "Unrelated beta row")
+  debug_assert(a_restored >= 0.99, "question preview reveal hold releases cleanly (got \{a_restored})")
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "P-421 R3: 15s reply-context load timeout clears disabled button and allows immediate retry" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let msgs = [
+    ctc_said("r2", 5L, "Unrelated beta row"),
+    ctc_reply("a1", 10L, "Reply to stuck target"),
+  ]
+  let m = w2_make_home(msgs)
+  ctc_fed(m, comma_app_state::MoreFeed::ChatSenders([
+    ctc_sender("r2", "self", root="r2"),
+    ctc_sender("a1", "router", root="m-stuck"),
+  ]))
+  ctc_fed(m, comma_app_state::MoreFeed::ChatReplies([
+    comma_app_state::ReplyLink::{ message: "a1", reply_to: "m-stuck", thread_root: "m-stuck" },
+  ]))
+  ctc_fed(m, comma_app_state::MoreFeed::ChatReplyPreviews([("a1", w2_server_preview("m-stuck", "Stuck target"))]))
+  let fx = cas_effects(m)
+  let t = page(m)
+  t.run_for(350.0)
+  let label = msg("chat_reply_view", args=[("message", "Sam: Stuck target")])
+  let count_ctx = fn(from : Int) -> Int {
+    let mut n = 0
+    for i in from..<fx.length() {
+      match fx[i] {
+        comma_app_state::Effect::More(comma_app_state::MoreCmd::MessageContext("home", "m-stuck")) => n += 1
+        _ => ()
+      }
+    }
+    n
+  }
+  let b0 = fx.length()
+  t.click(view::Role::Button, label~)
+  ctc_fed(m, comma_app_state::MoreFeed::Change("reply-context:home", "loading:1:m-stuck"))
+  t.run_for(200.0)
+  debug_assert(count_ctx(b0) == 1, "first click dispatches MessageContext once")
+  let b_mid = fx.length()
+  t.click(view::Role::Button, label~)
+  t.run_for(50.0)
+  debug_assert(count_ctx(b_mid) == 0, "button stays disabled while loading before 15s timeout")
+  // Move pointer off the button so hover cannot re-trigger when the button re-enables at 15s.
+  t.move_to(2.0, 2.0)
+  t.run_for(200.0)
+  debug_assert(w2_alpha_of(t, "Unrelated beta row") < 0.35, "reveal keeps unrelated row dimmed while loading even after pointer leaves")
+  // Exceed the 15s loading timeout while bridge remains stuck at loading:1:m-stuck.
+  t.run_for(15100.0)
+  let a_after = w2_alpha_of(t, "Unrelated beta row")
+  debug_assert(a_after >= 0.99, "15s timeout releases highlight (got \{a_after})")
+  let b_retry = fx.length()
+  t.click(view::Role::Button, label~)
+  t.run_for(100.0)
+  debug_assert(count_ctx(b_retry) == 1, "after 15s timeout button is re-enabled and retry dispatches MessageContext")
+  t.dispose()
+}
+
+test "P-421 R4: clicking loaded citation while out-of-window load is stuck unlocks first button immediately and after 15s" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let msgs = [
+    ctc_said("r-loaded", 2L, "Loaded target B"),
+    ctc_said("r2", 5L, "Unrelated beta row"),
+    ctc_reply("a-stuck", 10L, "Reply to stuck target A"),
+    ctc_reply("a-loaded", 15L, "Reply to loaded target B"),
+  ]
+  let m = w2_make_home(msgs)
+  ctc_fed(m, comma_app_state::MoreFeed::ChatSenders([
+    ctc_sender("r-loaded", "self", root="r-loaded"),
+    ctc_sender("r2", "self", root="r2"),
+    ctc_sender("a-stuck", "router", root="m-stuck-a"),
+    ctc_sender("a-loaded", "router", root="r-loaded"),
+  ]))
+  ctc_fed(m, comma_app_state::MoreFeed::ChatReplies([
+    comma_app_state::ReplyLink::{ message: "a-stuck", reply_to: "m-stuck-a", thread_root: "m-stuck-a" },
+    comma_app_state::ReplyLink::{ message: "a-loaded", reply_to: "r-loaded", thread_root: "r-loaded" },
+  ]))
+  ctc_fed(m, comma_app_state::MoreFeed::ChatReplyPreviews([("a-stuck", w2_server_preview("m-stuck-a", "Stuck target A"))]))
+  let fx = cas_effects(m)
+  let t = page(m)
+  t.run_for(350.0)
+  let label_a = msg("chat_reply_view", args=[("message", "Sam: Stuck target A")])
+  let label_b = msg("chat_reply_view", args=[("message", "Loaded target B")])
+  let count_ctx = fn(from : Int, target : String) -> Int {
+    let mut n = 0
+    for i in from..<fx.length() {
+      match fx[i] {
+        comma_app_state::Effect::More(comma_app_state::MoreCmd::MessageContext("home", tid)) if tid == target => n += 1
+        _ => ()
+      }
+    }
+    n
+  }
+  let b0 = fx.length()
+  t.click(view::Role::Button, label=label_a)
+  ctc_fed(m, comma_app_state::MoreFeed::Change("reply-context:home", "loading:1:m-stuck-a"))
+  t.run_for(200.0)
+  debug_assert(count_ctx(b0, "m-stuck-a") == 1, "clicking out-of-window A dispatches MessageContext")
+  let b_dup = fx.length()
+  t.click(view::Role::Button, label=label_a)
+  t.run_for(50.0)
+  debug_assert(count_ctx(b_dup, "m-stuck-a") == 0, "A stays disabled while actively wanted and loading")
+  // Switch to loaded B: cancels A's reveal timer and clears wanted without sending MessageContext.
+  let b_switch = fx.length()
+  t.click(view::Role::Button, label=label_b)
+  t.move_to(2.0, 2.0)
+  t.run_for(500.0)
+  debug_assert(count_ctx(b_switch, "r-loaded") == 0, "loaded B never dispatches MessageContext")
+  let a_after_b = w2_alpha_of(t, "Unrelated beta row")
+  debug_assert(a_after_b >= 0.99, "loaded B reveal releases highlight cleanly (got \{a_after_b})")
+  // Immediately retrying A must work even though bridge remained stuck at loading:1:m-stuck-a.
+  let b_retry_now = fx.length()
+  t.click(view::Role::Button, label=label_a)
+  t.run_for(50.0)
+  debug_assert(count_ctx(b_retry_now, "m-stuck-a") == 1, "A is immediately unlocked after switching to loaded B")
+  // Switch to loaded B again, wait past 15s, and confirm A is still unlocked and B unaffected.
+  t.click(view::Role::Button, label=label_b)
+  t.move_to(2.0, 2.0)
+  t.run_for(15200.0)
+  let a_after_15s = w2_alpha_of(t, "Unrelated beta row")
+  debug_assert(a_after_15s >= 0.99, "after 15s highlight stays released (got \{a_after_15s})")
+  let b_retry_15s = fx.length()
+  t.click(view::Role::Button, label=label_a)
+  t.run_for(50.0)
+  debug_assert(count_ctx(b_retry_15s, "m-stuck-a") == 1, "A remains unlocked after 15s when bridge stayed stuck at loading:1:m-stuck-a")
+  debug_assert(count_ctx(b_retry_15s, "r-loaded") == 0, "B stays unaffected on A retry")
+  t.dispose()
+}
+

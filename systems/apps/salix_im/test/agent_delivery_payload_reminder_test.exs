@@ -65,6 +65,7 @@ defmodule SalixIM.AgentDeliveryPayloadReminderTest do
                source_message_id: "im_provider:slack:sl1:app:C1:10.000"
              )
 
+    assert mentioned["trusted_origin"]["provider_context"]["bot_mentioned"] == true
     assert mentioned["content"] =~ "\nbot_mentioned=true\n"
     assert mentioned["content"] =~ "\napp_authored=true\n"
 
@@ -77,8 +78,20 @@ defmodule SalixIM.AgentDeliveryPayloadReminderTest do
                source_message_id: "im_provider:slack:sl1:ev-2"
              )
 
+    assert unmentioned["trusted_origin"]["provider_context"]["bot_mentioned"] == false
     assert unmentioned["content"] =~ "\nbot_mentioned=false\n"
     refute unmentioned["content"] =~ "app_authored="
+
+    dm =
+      Map.merge(base, %{"channel_id" => "D1", "channel_type" => "im", "bot_mentioned" => false})
+
+    assert {:ok, direct} =
+             AgentDeliveryPayload.provider_router_delivery(group, router, "Hi", dm,
+               source_message_id: "im_provider:slack:sl1:ev-3"
+             )
+
+    assert %{"channel_type" => "im", "bot_mentioned" => false} =
+             direct["trusted_origin"]["provider_context"]
   end
 
   test "a group triage source keeps whether its batch holds an app's message, either way" do

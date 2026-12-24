@@ -11,6 +11,7 @@ import "comma_protocol"
 import "json"
 
 pub let RECONNECT_MS : FixedArray[Int64] = [1000L, 2000L, 4000L, 8000L, 15000L]
+pub let STREAM_STEADY_MS : Int64 = 30000L
 pub let BACKGROUND_RECONCILE_MS : FixedArray[Int64] = [1000L, 3000L, 10000L, 30000L]
 pub let BOOTSTRAP_MAX_RETRY_S : Int64 = 10L
 pub let HISTORY_PAGE : Int = 50
@@ -65,7 +66,7 @@ enum Pending {
   SendMsg(Int, String, String)
   TaskList(Int, String, Int)
   TaskSummaries(Int, Int, String, Array[String])
-  StationTaskList(Int, String, Int)
+  StationTaskList(Int, String, Int, Bool)
   // The requests of this wave's areas (live.pion).
   Live(Int, LiveReq)
   // Stations' control-plane requests (stations.pion).
@@ -142,6 +143,10 @@ enum Timer {
   StationRowsWrite
   // An open view of a Task's sandbox asks for its screen again (station_duplex.pion): the view's key and number.
   SandboxScreen(String, Int)
+  // A screen view's station hold released after a lost connection (`REOPEN_WITHIN_MS`): (mesh_epoch, ws, station).
+  ComputerRelease(Int, String, String)
+  // Re-dials a held station link after a disconnect while a screen view still holds it.
+  ComputerReconnect(Int, String, String)
   // A workspace's next ticket for its socket through Salix (station_relay.pion).
   StationRelay(String)
   Reprobe(Int, Int)
@@ -157,6 +162,10 @@ enum Timer {
   TasksReconnect(String, Int)
   // A failed task-list read retried with backoff while the list's stream may stay up: (lease_gen, workspace, seq).
   TaskListRetry(Int, String, Int)
+  // A failed station-tasks read retried with backoff: (lease_gen, workspace, ws_gen, seq).
+  StationTaskListRetry(Int, String, Int, Int)
+  // A failed visible non-streamed Task Feed read retried with backoff (task_feed.pion): (retry_epoch).
+  FeedRetry(Int)
   CaptchaTimeout(Int)
   Live(LiveTimer)
   Conn(ConnTimer)
@@ -239,6 +248,8 @@ pub struct PendingSend {
 }
 
 pub struct ChatState {
+  mut draft_tick : Int
+  mut stream_history : Option[StreamHistory]
   pub group_id : String
   pub conversation_id : String
   mut messages : Array[comma_protocol::SalixMessage]
@@ -267,6 +278,7 @@ pub struct ChatState {
   // The round's live Activity frame (conversationChannel.ts `activity`): set by a running or failed frame, gone with
   // the round's idle frame, its reply landing, or the stream opened again.
   mut activity : Option[comma_protocol::ChatActivity]
+  mut activity_cursor : ActivityCursor
   // A Task's history before what the transcript holds, read for its Activity alone (conversationChannel.ts
   // `activityHistory`, `readActivityHistory`): the messages read, oldest first; the seq the next page reads before
   // (`activityBefore`); a read under way; read back to its first message; and where reading it stands for the Activity
@@ -403,14 +415,25 @@ pub struct TasksState {
   mut station_loading : Bool
   mut station_dirty : Bool
   mut station_ws_gen : Int
+  mut station_etag : String
+  mut station_live : Bool
+  mut station_failed : Bool
+  mut station_retry : Int
+  mut station_retry_seq : Int
+  mut station_retry_timer : Option[Int]
   mut loading : Bool
   mut error : Option[String]
   mut stream_id : Option[Int]
   mut stream_group : String
+  mut stream_opened_at : Option[Int64]
+  mut stream_swarm : Bool
+  mut stream_team : Bool
+  mut stream_retry_timer : Option[Int]
   mut stream_reader : comma_protocol::SseReader
   mut retry : Int
   // Request generation and backoff retry state for first-page task list reads (separate from the SSE stream's `retry`).
   mut list_req_gen : Int
+  mut list_dirty : Bool
   mut list_retry : Int
   mut list_retry_seq : Int
   mut list_retry_timer : Option[Int]
@@ -497,6 +520,7 @@ pub struct Core {
   mut workspaces : Array[comma_protocol::Workspace]
   mut workspaces_error : Option[String]
   mut workspaces_retry : Int
+  mut workspaces_dirty : Bool
   mut workspaces_timer : Option[Int]
   // The lease generation the workspace list was last answered under (-1 none: `workspaces_answered`).
   mut workspaces_answered : Int
@@ -538,6 +562,12 @@ pub struct Core {
   mut ver_session : Int
   mut ver_account : Int
   mut ver_chats : Int
+  // Composer edits and pure streaming chunks move the aggregate chat signal without moving structural readers.
+  mut ver_drafts : Int
+  mut ver_home_drafts : Int
+  // (work counted for `chat_projection_counts`: only tests read it)
+  mut projected_rows : Int
+  mut home_reads : Int
   mut ver_tasks : Int
   mut ver_settings : Int
   // What the store kept, read at start; an account's part is applied when that account opens.
@@ -635,6 +665,12 @@ pub struct Core {
   mut direct_sends : Array[DirectSend]
   // Latest device coordinates reported by the host when Share location is enabled (P1-267).
   mut client_location : Option[comma_protocol::ClientLocation]
+  // Optional IANA timezone offset resolver `(timezone, instant_ms) -> offset_seconds` (positive east of UTC),
+  // supplied by the platform host for scheduled daily recommendations delivery (`recommendations.pion`).
+  mut tz_offset_sec : Option[(String, Int64) -> Option[Int]]
+  // Per-workspace SettingsPatch sequence so predated GET/Dismiss receipts never clobber confirmed settings
+  // even after switching workspaces.
+  mut rec_settings_seq : Map[String, Int]
 }
 
 pub fn default_settings() -> Settings {
@@ -653,13 +689,24 @@ fn new_tasks_state() -> TasksState {
     station_loading: false,
     station_dirty: false,
     station_ws_gen: 0,
+    station_etag: "",
+    station_live: false,
+    station_failed: false,
+    station_retry: 0,
+    station_retry_seq: 0,
+    station_retry_timer: None,
     loading: false,
     error: None,
     stream_id: None,
     stream_group: "",
+    stream_opened_at: None,
+    stream_swarm: false,
+    stream_team: false,
+    stream_retry_timer: None,
     stream_reader: comma_protocol::SseReader::new(),
     retry: 0,
     list_req_gen: 0,
+    list_dirty: false,
     list_retry: 0,
     list_retry_seq: 0,
     list_retry_timer: None,
@@ -732,6 +779,7 @@ pub fn Core::new(info : HostInfo, direct_media~ : Bool = true) -> Core {
     workspaces: [],
     workspaces_error: None,
     workspaces_retry: 0,
+    workspaces_dirty: false,
     workspaces_timer: None,
     workspaces_answered: -1,
     point_to_ask_enabled: false,
@@ -761,6 +809,10 @@ pub fn Core::new(info : HostInfo, direct_media~ : Bool = true) -> Core {
     ver_session: 0,
     ver_account: 0,
     ver_chats: 0,
+    ver_drafts: 0,
+    ver_home_drafts: 0,
+    projected_rows: 0,
+    home_reads: 0,
     ver_tasks: 0,
     ver_settings: 0,
     kept: Map::new(),
@@ -815,6 +867,8 @@ pub fn Core::new(info : HostInfo, direct_media~ : Bool = true) -> Core {
     sent_ids: Map::new(),
     direct_sends: [],
     client_location: None,
+    tz_offset_sec: None,
+    rec_settings_seq: Map::new(),
   }
   core.snapshot = comma_protocol::SessionSnapshot::{ ..core.snapshot, authority_instance_id: core.random_id("auth") }
   core
@@ -1103,6 +1157,7 @@ pub fn Core::step(self : Core, now : Int64, input : Input) -> Array[Effect] {
     Input::MeshChunk(id, bytes) => self.on_mesh_chunk(id, bytes)
     Input::MeshWrote(id, n) => self.on_mesh_wrote(id, n)
     Input::MeshVia(link, via, epoch) => self.on_mesh_via(link, via, epoch)
+    Input::MeshHoldFailed(link, refused, code, message, epoch) => self.on_mesh_hold_failed(link, refused, code, message, epoch)
     Input::MeshCarried(id, r) => self.on_mesh_carried(id, r)
     Input::MeshCarryEnded(id) => self.on_mesh_carry_ended(id)
     Input::IdleRead(id, s) => self.on_idle_read(id, s)
@@ -1112,6 +1167,7 @@ pub fn Core::step(self : Core, now : Int64, input : Input) -> Array[Effect] {
   }
   self.legacy_settings_settle()
   self.compute_settle()
+  self.meeting_persist_settle()
   // (the shown suggestions follow their conversation's tail and busy state, whatever moved it)
   self.observe_suggestions()
   // (the shown Task Feed follows the workspace's Tasks)
@@ -1247,6 +1303,8 @@ fn Core::on_timer(self : Core, id : Int) -> Unit {
     Timer::ChatRelease(conv, inst) => self.on_chat_release(conv, inst, id)
     Timer::TasksReconnect(group, retry) => self.on_tasks_reconnect(group, retry)
     Timer::TaskListRetry(gen, ws, seq) => self.on_task_list_retry(gen, ws, seq)
+    Timer::StationTaskListRetry(gen, ws, ws_gen, seq) => self.on_station_task_list_retry(gen, ws, ws_gen, seq)
+    Timer::FeedRetry(epoch) => self.on_feed_retry(epoch)
     Timer::CaptchaTimeout(epoch) => self.on_captcha_timeout(epoch)
     Timer::Live(t) => self.on_live_timer(t)
     Timer::StationChatPoll(conv, id) => self.poll_station_chat(conv, id)
@@ -1254,6 +1312,8 @@ fn Core::on_timer(self : Core, id : Int) -> Unit {
     Timer::StationFollow(station, attempt) => self.station_follow_again(station, attempt)
     Timer::StationRowsWrite => self.write_station_rows()
     Timer::SandboxScreen(key, gen) => self.sandbox_again(key, gen)
+    Timer::ComputerRelease(epoch, ws, station) => self.on_computer_release(id, epoch, ws, station)
+    Timer::ComputerReconnect(epoch, ws, station) => self.on_computer_reconnect(id, epoch, ws, station)
     Timer::StationRelay(ws) => self.on_station_relay_timer(ws, id)
     Timer::Conn(t) => self.on_conn_timer(t)
     Timer::ImClaimRetry(gen, attempt) => self.on_im_claim_retry(gen, attempt)
@@ -1331,12 +1391,14 @@ fn Core::on_http_result(self : Core, id : Int, r : HttpResult, timed_out : Bool)
       fn(_e : comma_protocol::ApiError) { self.desktop_flag_answer(id, json::Json::Null) })
     Pending::Workspaces(gen) => self.on_product(gen, r, timed_out, fn(v : json::Json) {
       self.on_workspaces(v, request=id)
+      self.drain_workspaces_dirty()
     }, fn(e : comma_protocol::ApiError) {
       let retry = match r {
         HttpResult::Answered(_, headers, _) => comma_protocol::header_value(headers, "retry-after")
         _ => None
       }
       self.on_workspaces_error(e, request=id, retry_after=retry)
+      self.drain_workspaces_dirty()
     })
     Pending::Bootstrap(gen) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_bootstrap(v) }, fn(e : comma_protocol::ApiError) { self.on_bootstrap_error(e) })
     Pending::AheadList(gen, ws, group, kind) => self.ahead_list_done(id, gen, ws, group, kind, r, timed_out)
@@ -1352,7 +1414,7 @@ fn Core::on_http_result(self : Core, id : Int, r : HttpResult, timed_out : Bool)
       fn(v) { self.finish_task_summaries(serial, group, ids, v.get_array("data")) },
       fn(_) { self.finish_task_summaries(serial, group, ids, None) })
     Pending::TaskList(gen, ws, req_gen) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_task_list(ws, req_gen, v) }, fn(e : comma_protocol::ApiError) { self.on_task_list_error(ws, req_gen, e) })
-    Pending::StationTaskList(gen, ws, ws_gen) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_station_task_list(ws, ws_gen, v) }, fn(_e : comma_protocol::ApiError) { self.on_station_task_list_error(ws, ws_gen) })
+    Pending::StationTaskList(gen, ws, ws_gen, had_etag) => self.on_station_task_list_http(gen, ws, ws_gen, had_etag, r, timed_out)
     Pending::Live(gen, req) => self.on_live_http(gen, req, r, timed_out)
     Pending::Stations(gen, req) => self.on_stations_http(gen, req, r, timed_out)
     Pending::PanelDismissals(gen, sent, account) => self.on_panel_dismissals(gen, sent, account, r, timed_out)

@@ -603,6 +603,19 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
             }
           })
 
+        "/api/conversations.info" ->
+          assert conn.query_params["channel"] == "C1"
+
+          Req.Test.json(conn, %{
+            "ok" => true,
+            "channel" => %{
+              "id" => "C1",
+              "name" => "alerts",
+              "is_channel" => true,
+              "is_private" => false
+            }
+          })
+
         "/api/conversations.replies" ->
           assert %{"channel" => "C1", "ts" => "1.000001"} = conn.query_params
 
@@ -629,6 +642,7 @@ defmodule CommaWeb.RecommendationMemberSourceTest do
     assert {:ok, [own], %{"handle" => "member", "provider_user_id" => "UMEMBER"}} =
              RecommendationOAuthSource.own_slack_messages(ctx.workspace, "user", source)
 
+    assert own["public"]
     assert own["text"] == "Renewed the token"
     assert own["thread"] == "Patrol failed: 401 token"
     assert own["channel"] == "alerts"

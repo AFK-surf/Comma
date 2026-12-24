@@ -37,3 +37,20 @@ test "skill markdown: the body without its front matter; portable Markdown fence
   debug_assert(portable_skill_markdown("Notes", "---\nname: x\n---") == "# Notes\n\n```yaml\nname: x\n```\n", "front matter alone")
   debug_assert(skill_markdown_body("No front matter") == "No front matter", "as it is")
 }
+
+test "skills catalog (P-452): Unicode case folding and ES whitespace trimming" {
+  let rows = [
+    sct_row("c1", "custom", name="Café Guide", description="Pour-over notes"),
+    sct_row("s1", "system", name="Über Tools", description="Power workflows"),
+    sct_row("s2", "system", name="Ω Metrics", description="Latency budgets"),
+  ]
+  debug_assert(skill_family_shown(rows, "system", "\u{3000}\t\n") == "system", "pure ES whitespace keeps chosen family")
+  debug_assert(skill_family_shown(rows, "system", "\u{3000}CAFÉ\u{3000}") == "", "non-ASCII query spans all families")
+  let cafe = skills_listed(rows, "system", "\u{3000}café\u{3000}")
+  debug_assert(cafe.length() == 1 && cafe[0].id == "c1", "café matches Café across families")
+  let uber = skills_listed(rows, "custom", "ü")
+  debug_assert(uber.length() == 1 && uber[0].id == "s1", "ü matches Über across families")
+  let omega = skills_listed(rows, "custom", "ω metrics")
+  debug_assert(omega.length() == 1 && omega[0].id == "s2", "ω matches Ω across families")
+  debug_assert(skills_listed(rows, "custom", "Ｃａｆé").length() == 0, "fullwidth query does not fold in Skills filter (toLocaleLowerCase, not NFKC/NFKD)")
+}

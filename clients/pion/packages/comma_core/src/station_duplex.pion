@@ -14,8 +14,16 @@ import "json"
 
 /// How long a view waits for the mesh to reach the computer's list (`REACH_MS`).
 let SCREEN_REACH_MS : Int = 8000
+/// How long a view ended by connection loss keeps its station held for a quick reopen (`REOPEN_WITHIN_MS`).
+let SCREEN_REOPEN_WITHIN_MS : Int64 = 10000L
 /// The most of a refusal's body read for the station's words (`MAX_ANSWER_BYTES`).
 let DUPLEX_REFUSAL_BYTES : Int = 65536
+
+fn screen_lost_code(code : String) -> Bool {
+  code == "unreachable" || code == "unavailable" || code == "timeout" || code == "disconnected"
+}
+
+let COMPUTER_RECONNECT_MS : Array[Int64] = [1000L, 2000L, 5000L, 10000L]
 
 ///|
 /// Where a two-way stream is: its station being read, its list asked, it opening, open, ended by the station (or its
@@ -59,6 +67,12 @@ struct DuplexState {
   mut renew : Int
   // Its ask of the sandbox under way (-1 none): given up as it closes.
   mut asking : Int
+  // Any device lookup error deferred until the sandbox answer arrives.
+  mut device_err : Option[(String, String)]
+  // Its `holdComputer` ownership ("" none), transferred to a delayed release timer on connection loss.
+  mut hold_ws : String
+  mut hold_station : String
+  mut hold_epoch : Int
   mut station : String
   screen : String
   path : String
@@ -144,6 +158,17 @@ fn Core::duplex_fail(self : Core, key : String, code : String, message : String)
         self.cancel_timer(d.renew)
         d.renew = -1
       }
+      if d.asking >= 0 {
+        self.cancel_request(d.asking)
+        d.asking = -1
+      }
+      let lost = screen_lost_code(code)
+      let hold_ws = d.hold_ws
+      let hold_station = d.hold_station
+      self.release_duplex_hold(d, lost)
+      if lost && hold_station != "" {
+        self.schedule_computer_reconnect(hold_ws, hold_station)
+      }
       d.error = code
       d.message = message
       d.out.clear()
@@ -153,9 +178,214 @@ fn Core::duplex_fail(self : Core, key : String, code : String, message : String)
   }
 }
 
+fn Core::station_followed_on(self : Core, ws : String, station : String) -> Bool {
+  match self.stations.followed.get(station) {
+    Some(f) => f.ws == ws
+    None => false
+  }
+}
+
+fn Core::ensure_computer_hold(self : Core, ws : String, station : String) -> Unit {
+  if ws == "" || station == "" {
+    return
+  }
+  let link = comma_protocol::station_link(ws, station)
+  if self.stations.computer_linked.contains(link) || self.stations.computer_hold_pending.contains(link) {
+    return
+  }
+  self.stations.computer_hold_pending.set(link, (ws, station))
+  self.stations_pump()
+}
+
+fn Core::pump_computer_holds(self : Core, me : comma_protocol::StationsMe) -> Unit {
+  let st = self.stations
+  if st.endpoint == "" {
+    return
+  }
+  for link in st.computer_hold_pending.keys() {
+    let (ws, station) = match st.computer_hold_pending.get(link) {
+      Some(p) => p
+      None => continue
+    }
+    if st.computer_holds.get(link).unwrap_or(0) <= 0 {
+      st.computer_hold_pending.remove(link)
+      continue
+    }
+    match self.station_credential(ws) {
+      Some(cred) => {
+        st.computer_hold_pending.remove(link)
+        st.computer_linked.set(link, cred)
+        st.computer_mesh_held.set(link, true)
+        let (relays, ips) = self.station_link_reach(ws, station, me)
+        self.emit(Effect::MeshHold(link, station, relays, ips, cred))
+      }
+      None => self.request_station_credential(ws, st.endpoint)
+    }
+  }
+}
+
+fn Core::schedule_computer_reconnect(self : Core, ws : String, station : String) -> Unit {
+  if ws == "" || station == "" {
+    return
+  }
+  let st = self.stations
+  let link = comma_protocol::station_link(ws, station)
+  if st.computer_holds.get(link).unwrap_or(0) <= 0 {
+    return
+  }
+  st.computer_linked.remove(link)
+  st.computer_hold_pending.remove(link)
+  if st.computer_reconnect_timers.contains(link) {
+    return
+  }
+  let tries = st.computer_reconnect_tries.get(link).unwrap_or(0)
+  let idx = if tries < COMPUTER_RECONNECT_MS.length() { tries } else { COMPUTER_RECONNECT_MS.length() - 1 }
+  st.computer_reconnect_tries.set(link, tries + 1)
+  let t = self.set_timer(Timer::ComputerReconnect(st.mesh_epoch, ws, station), COMPUTER_RECONNECT_MS[idx])
+  st.computer_reconnect_timers.set(link, t)
+}
+
+fn Core::on_computer_reconnect(self : Core, id : Int, epoch : Int, ws : String, station : String) -> Unit {
+  let st = self.stations
+  let link = comma_protocol::station_link(ws, station)
+  if st.computer_reconnect_timers.get(link) == Some(id) {
+    st.computer_reconnect_timers.remove(link)
+  }
+  if epoch != st.mesh_epoch || st.computer_holds.get(link).unwrap_or(0) <= 0 {
+    return
+  }
+  self.ensure_computer_hold(ws, station)
+}
+
+fn Core::maybe_drop_computer_link(self : Core, ws : String, station : String) -> Unit {
+  let st = self.stations
+  let link = comma_protocol::station_link(ws, station)
+  if st.computer_holds.get(link).unwrap_or(0) <= 0 && !self.station_followed_on(ws, station) && st.computer_mesh_held.contains(link) && st.endpoint != "" {
+    st.computer_mesh_held.remove(link)
+    self.emit(Effect::MeshDrop(link))
+  }
+}
+
+fn Core::on_mesh_hold_failed(self : Core, link : String, refused : Bool, code : String, _message : String, epoch : Int) -> Unit {
+  let st = self.stations
+  if epoch != st.mesh_epoch || st.computer_holds.get(link).unwrap_or(0) <= 0 {
+    return
+  }
+  let (ws, station) = match st.computer_hold_targets.get(link) {
+    Some(p) => p
+    None => return
+  }
+  let sent_cred = st.computer_linked.get(link)
+  st.computer_linked.remove(link)
+  if st.refusing.contains(link) {
+    return
+  }
+  if refused {
+    if st.computer_hold_retried.contains(link) {
+      st.refusing.set(link, true)
+      return
+    }
+    st.computer_hold_retried.set(link, true)
+    match (sent_cred, st.creds.get(ws)) {
+      (Some(sc), Some((cur, _))) if sc == cur => st.creds.remove(ws)
+      _ => ()
+    }
+    st.computer_hold_pending.remove(link)
+    self.ensure_computer_hold(ws, station)
+    return
+  }
+  if code == "credential_expired" {
+    if st.computer_hold_retried.contains(link) {
+      self.schedule_computer_reconnect(ws, station)
+      return
+    }
+    st.computer_hold_retried.set(link, true)
+    match (sent_cred, st.creds.get(ws)) {
+      (Some(sc), Some((cur, _))) if sc == cur => st.creds.remove(ws)
+      _ => ()
+    }
+    st.computer_hold_pending.remove(link)
+    self.ensure_computer_hold(ws, station)
+    return
+  }
+  if screen_lost_code(code) {
+    self.schedule_computer_reconnect(ws, station)
+  }
+}
+
+fn Core::hold_computer(self : Core, ws : String, station : String) -> Unit {
+  if ws == "" || station == "" {
+    return
+  }
+  let link = comma_protocol::station_link(ws, station)
+  self.stations.computer_hold_targets.set(link, (ws, station))
+  let prev = self.stations.computer_holds.get(link).unwrap_or(0)
+  self.stations.computer_holds.set(link, prev + 1)
+  if prev == 0 {
+    self.ensure_computer_hold(ws, station)
+  }
+}
+
+fn Core::release_computer(self : Core, epoch : Int, ws : String, station : String) -> Unit {
+  if epoch != self.stations.mesh_epoch || ws == "" || station == "" {
+    return
+  }
+  let st = self.stations
+  let link = comma_protocol::station_link(ws, station)
+  let count = st.computer_holds.get(link).unwrap_or(0)
+  if count <= 1 {
+    st.computer_holds.remove(link)
+    st.computer_hold_targets.remove(link)
+    st.computer_hold_pending.remove(link)
+    st.computer_linked.remove(link)
+    st.computer_hold_retried.remove(link)
+    st.computer_reconnect_tries.remove(link)
+    match st.computer_reconnect_timers.get(link) {
+      Some(t) => {
+        self.cancel_timer(t)
+        st.computer_reconnect_timers.remove(link)
+      }
+      None => ()
+    }
+    self.maybe_drop_computer_link(ws, station)
+  } else {
+    st.computer_holds.set(link, count - 1)
+  }
+}
+
+fn Core::release_duplex_hold(self : Core, d : DuplexState, delay : Bool) -> Unit {
+  if d.hold_station == "" {
+    return
+  }
+  let (epoch, ws, station) = (d.hold_epoch, d.hold_ws, d.hold_station)
+  d.hold_ws = ""
+  d.hold_station = ""
+  d.hold_epoch = -1
+  if epoch != self.stations.mesh_epoch {
+    return
+  }
+  if delay {
+    let t = self.set_timer(Timer::ComputerRelease(epoch, ws, station), SCREEN_REOPEN_WITHIN_MS)
+    self.stations.computer_release_timers.set(t, (epoch, ws, station))
+  } else {
+    self.release_computer(epoch, ws, station)
+  }
+}
+
+fn Core::on_computer_release(self : Core, id : Int, epoch : Int, ws : String, station : String) -> Unit {
+  self.stations.computer_release_timers.remove(id)
+  self.release_computer(epoch, ws, station)
+}
+
+///|
+/// Active `holdComputer` refcount for `station` in `ws` (including delayed connection-loss holds).
+pub fn Core::computer_hold_count(self : Core, ws : String, station : String) -> Int {
+  self.stations.computer_holds.get(comma_protocol::station_link(ws, station)).unwrap_or(0)
+}
+
 fn Core::new_duplex(self : Core, ws : String, station : String, screen : String, path : String, headers : Array[(String, String)], phase : DuplexPhase, timeout_ms~ : Int = comma_protocol::STATION_TIMEOUT_MS) -> DuplexState {
   self.stations.duplex_gen = self.stations.duplex_gen + 1
-  DuplexState::{ gen: self.stations.duplex_gen, ws, device: "", task: "", sandbox_ok: false, renew: -1, asking: -1, station, screen, path, lists: true, asks: None, headers, phase, screens: [], listed: json::Json::Null, answer_headers: [], error: "", message: "", id: -1, out: [], out_closed: false, body_sent: false, close_sent: false, written: 0L, paced: false, timeout_ms, inbox: [], refused: Bytes::new(0), status: 0 }
+  DuplexState::{ gen: self.stations.duplex_gen, ws, device: "", task: "", sandbox_ok: false, renew: -1, asking: -1, device_err: None, hold_ws: "", hold_station: "", hold_epoch: -1, station, screen, path, lists: true, asks: None, headers, phase, screens: [], listed: json::Json::Null, answer_headers: [], error: "", message: "", id: -1, out: [], out_closed: false, body_sent: false, close_sent: false, written: 0L, paced: false, timeout_ms, inbox: [], refused: Bytes::new(0), status: 0 }
 }
 
 /// Whether `screen` names a device of the computer's (an Android phone or a simulator: `isDevice`).
@@ -320,6 +550,10 @@ fn Core::on_screen_device(self : Core, key : String, gen : Int, mark : RequestMa
       _ => ""
     }
     if station == "" {
+      if d.task != "" && !d.sandbox_ok {
+        d.device_err = Some(("unsupported", "That computer runs no station."))
+        return
+      }
       self.duplex_fail(key, "unsupported", "That computer runs no station.")
       return
     }
@@ -336,12 +570,28 @@ fn Core::on_screen_device(self : Core, key : String, gen : Int, mark : RequestMa
       }
       None => if d.lists { self.duplex_list(key, d) } else { self.duplex_send(key, d) }
     }
-  }, fn(e : comma_protocol::ApiError) { if self.resolving_duplex(key, gen) is Some(_) { self.duplex_fail(key, e.code, e.message) } })
+  }, fn(e : comma_protocol::ApiError) {
+    match self.resolving_duplex(key, gen) {
+      Some(d) =>
+        if d.task != "" && !d.sandbox_ok {
+          d.device_err = Some((e.code, e.message))
+        } else {
+          self.duplex_fail(key, e.code, e.message)
+        }
+      None => ()
+    }
+  })
 }
 
 // (a station from before takes a view for a request whose body never ends: it is asked only of one that lists the
 // screen; a plain request renews a credential that expired, which the view's own stream cannot)
 fn Core::duplex_list(self : Core, key : String, d : DuplexState) -> Unit {
+  if d.hold_station == "" && d.station != "" {
+    self.hold_computer(d.ws, d.station)
+    d.hold_ws = d.ws
+    d.hold_station = d.station
+    d.hold_epoch = self.stations.mesh_epoch
+  }
   d.phase = DuplexPhase::Listing
   self.duplex_bump()
   let list = if screen_is_device(d.screen) { "/screens?devices=1" } else { "/screens" }
@@ -425,8 +675,11 @@ fn Core::sandbox_answered(self : Core, key : String, gen : Int, r : Result[Strin
       Err((code, message)) => return self.duplex_fail(key, code, message)
     }
     d.sandbox_ok = true
-    if d.phase == DuplexPhase::Resolving && d.station != "" {
-      self.duplex_list(key, d)
+    if d.phase == DuplexPhase::Resolving {
+      match d.device_err {
+        Some((code, message)) => return self.duplex_fail(key, code, message)
+        None => if d.station != "" { self.duplex_list(key, d) }
+      }
     }
   }
   d.renew = self.set_timer(Timer::SandboxScreen(key, gen), SANDBOX_SCREEN_EVERY_MS)
@@ -507,6 +760,9 @@ fn Core::duplex_head(self : Core, id : Int, call : StationCall, key : String, st
   d.id = id
   d.phase = DuplexPhase::Open
   d.answer_headers = headers
+  let link = comma_protocol::station_link(d.ws, d.station)
+  self.stations.computer_reconnect_tries.remove(link)
+  self.stations.computer_hold_retried.remove(link)
   self.duplex_flush(d)
   self.duplex_bump()
 }
@@ -530,6 +786,7 @@ fn Core::duplex_ended(self : Core, key : String, r : MeshResult) -> Unit {
     MeshResult::MeshAnswered(_, _, _) =>
     match self.stations.duplexes.get(key) {
       Some(d) => {
+        self.release_duplex_hold(d, false)
         d.phase = DuplexPhase::Ended
         d.id = -1
         self.duplex_bump()
@@ -588,7 +845,7 @@ fn Core::duplex_close_write(self : Core, key : String) -> Unit {
 ///|
 /// Closes two-way stream `key` (both its sides), and forgets it: what is under way for it is given up.
 fn Core::duplex_close(self : Core, key : String) -> Unit {
-  match self.stations.duplexes.get(key) {
+  let closing = match self.stations.duplexes.get(key) {
     Some(d) => {
       if d.renew >= 0 {
         self.cancel_timer(d.renew)
@@ -596,6 +853,7 @@ fn Core::duplex_close(self : Core, key : String) -> Unit {
       if d.asking >= 0 {
         self.cancel_request(d.asking)
       }
+      d
     }
     None => return
   }
@@ -627,12 +885,21 @@ fn Core::duplex_close(self : Core, key : String) -> Unit {
   for c in keep {
     st.queue.push(c)
   }
+  self.release_duplex_hold(closing, false)
   self.duplex_bump()
 }
 
 /// The account changed: each stream fails `cancelled` (the mesh let its links go).
 fn Core::duplex_forget(self : Core) -> Unit {
   for key in self.stations.duplexes.keys() {
+    match self.stations.duplexes.get(key) {
+      Some(d) => {
+        d.hold_ws = ""
+        d.hold_station = ""
+        d.hold_epoch = -1
+      }
+      None => ()
+    }
     self.duplex_fail(key, "cancelled", "")
   }
 }

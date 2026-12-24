@@ -30,12 +30,14 @@ const PRICES: [string, Price][] = [
   ["claude-mythos-5-1", { input: 10.0, output: 50.0, cacheRead: 0.25 }],
   ["claude-fable-5", { input: 10.0, output: 50.0, cacheRead: 1.0 }],
   ["claude-mythos-5", { input: 10.0, output: 50.0, cacheRead: 1.0 }],
+  ["claude-opus-5-6", { input: 4.0, output: 20.0, cacheRead: 0.2 }],
   ["claude-opus-5-5", { input: 4.0, output: 20.0, cacheRead: 0.2 }],
   ["claude-opus-5", { input: 5.0, output: 25.0, cacheRead: 0.5 }],
   ["claude-opus-4-8", { input: 5.0, output: 25.0, cacheRead: 0.5 }],
   ["claude-opus-4-7", { input: 5.0, output: 25.0, cacheRead: 0.5 }],
   ["claude-opus-4-6", { input: 5.0, output: 25.0, cacheRead: 0.5 }],
   ["claude-opus-4-5", { input: 5.0, output: 25.0, cacheRead: 0.5 }],
+  ["claude-sonnet-5-6", { input: 2.0, output: 10.0, cacheRead: 0.1 }],
   ["claude-sonnet-5-5", { input: 2.0, output: 10.0, cacheRead: 0.2 }],
   ["claude-sonnet-5", { input: 2.0, output: 10.0, cacheRead: 0.2 }],
   ["claude-sonnet-4-6", { input: 3.0, output: 15.0, cacheRead: 0.3 }],
@@ -65,7 +67,8 @@ export function modelKey(spelled: string): string {
 /// model without a list price here.
 export function price(model: string): Price | null {
   const name = modelKey(model);
-  return PRICES.find(([prefix]) => name === prefix || (name.startsWith(prefix) && name.slice(prefix.length).startsWith("[")))?.[1] ?? null;
+  const normalized = name.startsWith("claude-") ? name.replace(/(?<=\d)\.(?=\d)/g, "-") : name;
+  return PRICES.find(([prefix]) => normalized === prefix || (normalized.startsWith(prefix) && normalized.slice(prefix.length).startsWith("[")))?.[1] ?? null;
 }
 
 /// cost: what a day's calls of one model would cost at its API prices, in dollars (in the Rust's order of operations).

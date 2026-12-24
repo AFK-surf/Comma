@@ -18,7 +18,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gunzipSync, inflateRawSync } from "node:zlib";
 
-export const SKYDIVE_RELEASE_TAG = "v0.2.1";
+export const SKYDIVE_RELEASE_TAG = "v0.2.3";
 export const SKYDIVE_RELEASE_BASE_URL = `https://monoid.garden/s3/afk-ai/skydive-releases/${SKYDIVE_RELEASE_TAG}`;
 
 const MAX_ARCHIVE_BYTES = 128 * 1024 * 1024;
@@ -26,24 +26,24 @@ const MAX_EXTRACTED_BYTES = 256 * 1024 * 1024;
 
 export const SKYDIVE_RELEASE_ARCHIVES = Object.freeze({
   "darwin/arm64": Object.freeze({
-    archive: "skydive-v0.2.1-darwin-arm64.tar.gz",
-    sha256: "3f61e64242e235d9e35820e2b23ff0a7e8f8ee2afde251e8cecf597fa3d6746b",
+    archive: "skydive-v0.2.3-darwin-arm64.tar.gz",
+    sha256: "f63b7e24c16cbcffebe82039fbfd8baa615c17cc2ef2aee8d75500d6d2533af1",
     host: "SkydiveHost",
-    rtc: "libskydive_rtc.dylib",
+    notices: "THIRD_PARTY_NOTICES",
     format: "tar.gz",
   }),
   "win32/x64": Object.freeze({
-    archive: "skydive-v0.2.1-windows-x64.zip",
-    sha256: "3f6baa1fcd4256a6cb38b864f8da7a2ec73f6b922b4dad0b7f5fb4c23d675654",
+    archive: "skydive-v0.2.3-windows-x64.zip",
+    sha256: "1eb5e238ce61b1d0be09338f8abc7c795818a9d82832ce0271cc2defd395c1eb",
     host: "SkydiveHost.exe",
-    rtc: "skydive_rtc.dll",
+    notices: "THIRD_PARTY_NOTICES",
     format: "zip",
   }),
   "linux/x64": Object.freeze({
-    archive: "skydive-v0.2.1-linux-x64.tar.gz",
-    sha256: "d4991a0f58068ed002dcf235b9fae013422631bc27a82d11f285dac2a34fb45f",
+    archive: "skydive-v0.2.3-linux-x64.tar.gz",
+    sha256: "b9a772312157f93efca541f567b59136f8081c450330fd72765f3cbcc10e1969",
     host: "SkydiveHost",
-    rtc: "libskydive_rtc.so",
+    notices: "THIRD_PARTY_NOTICES",
     format: "tar.gz",
   }),
 });
@@ -337,12 +337,13 @@ export function extractVerifiedSkydiveArchive(archivePath, spec, outDir) {
     spec.format === "zip"
       ? extractZipEntries(archiveBytes)
       : extractTarGzEntries(archiveBytes);
-  const findByBase = (target) => {
+  const findByBase = (target, required = true) => {
     const matches = [];
     for (const [entryPath, entry] of entries) {
       if (entry.base === target) matches.push({ entryPath, bytes: entry.bytes });
     }
     if (matches.length === 0) {
+      if (!required) return null;
       throw new Error(`${spec.archive} is missing required file ${target}.`);
     }
     if (matches.length > 1) {
@@ -352,16 +353,21 @@ export function extractVerifiedSkydiveArchive(archivePath, spec, outDir) {
     }
     return matches[0].bytes;
   };
-  const hostBytes = findByBase(spec.host);
-  const rtcBytes = findByBase(spec.rtc);
-  if (hostBytes.length === 0 || rtcBytes.length === 0) {
+  const hostBytes = findByBase(spec.host, true);
+  if (hostBytes.length === 0) {
     throw new Error(`${spec.archive} contains an empty Skydive binary.`);
   }
   const hostPath = join(outDir, spec.host);
-  const rtcPath = join(outDir, spec.rtc);
   atomicWriteFile(hostPath, hostBytes, 0o755);
-  atomicWriteFile(rtcPath, rtcBytes, 0o755);
-  return { hostPath, rtcPath };
+  let noticesPath;
+  if (spec.notices) {
+    const noticesBytes = findByBase(spec.notices, false);
+    if (noticesBytes && noticesBytes.length > 0) {
+      noticesPath = join(outDir, spec.notices);
+      atomicWriteFile(noticesPath, noticesBytes, 0o644);
+    }
+  }
+  return noticesPath ? { hostPath, noticesPath } : { hostPath };
 }
 
 export async function downloadSkydiveAsset(
@@ -387,7 +393,6 @@ export async function fetchSkydiveRelease({
   outDir,
   cacheDir,
   hostOverride,
-  rtcOverride,
   env = process.env,
   fetch: request = fetch,
   allowNetwork = true,
@@ -398,18 +403,14 @@ export async function fetchSkydiveRelease({
   }
   const spec = releaseSpec ?? skydiveReleaseArchive(platform, arch);
   const hostSrc = (hostOverride ?? env.COMMA_SKYDIVE_HOST ?? "").trim();
-  const rtcSrc = (rtcOverride ?? env.COMMA_SKYDIVE_RTC ?? "").trim();
   const hostOut = join(outDir, spec.host);
-  const rtcOut = join(outDir, spec.rtc);
 
-  if (hostSrc && rtcSrc) {
+  if (hostSrc) {
     atomicCopyFile(hostSrc, hostOut, 0o755);
-    atomicCopyFile(rtcSrc, rtcOut, 0o755);
     return {
       tag: SKYDIVE_RELEASE_TAG,
       archive: spec.archive,
       hostPath: hostOut,
-      rtcPath: rtcOut,
       source: "override",
     };
   }
@@ -450,15 +451,13 @@ export async function fetchSkydiveRelease({
     source = "download";
   }
 
-  extractVerifiedSkydiveArchive(cachedArchive, spec, outDir);
-  if (hostSrc) atomicCopyFile(hostSrc, hostOut, 0o755);
-  if (rtcSrc) atomicCopyFile(rtcSrc, rtcOut, 0o755);
+  const extracted = extractVerifiedSkydiveArchive(cachedArchive, spec, outDir);
   return {
     tag: SKYDIVE_RELEASE_TAG,
     archive: spec.archive,
-    hostPath: hostOut,
-    rtcPath: rtcOut,
-    source: hostSrc || rtcSrc ? `${source}+override` : source,
+    hostPath: extracted.hostPath,
+    ...(extracted.noticesPath ? { noticesPath: extracted.noticesPath } : {}),
+    source,
   };
 }
 
@@ -469,7 +468,6 @@ function parseArgs(argv) {
     outDir: "",
     cacheDir: "",
     hostOverride: undefined,
-    rtcOverride: undefined,
     json: false,
     allowNetwork: process.env.COMMA_SKYDIVE_FETCH !== "0",
   };
@@ -496,9 +494,6 @@ function parseArgs(argv) {
       case "--host":
         opts.hostOverride = next();
         break;
-      case "--rtc":
-        opts.rtcOverride = next();
-        break;
       case "--offline":
         opts.allowNetwork = false;
         break;
@@ -519,8 +514,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       if (opts.json) {
         process.stdout.write(`${JSON.stringify(result)}\n`);
       } else {
+        const suffix = result.noticesPath ? `, ${result.noticesPath}` : "";
         console.log(
-          `Skydive ${result.tag} ready (${result.source}): ${result.hostPath}, ${result.rtcPath}`
+          `Skydive ${result.tag} ready (${result.source}): ${result.hostPath}${suffix}`
         );
       }
     })

@@ -43,6 +43,18 @@ defmodule SalixAgent.MigrationNoticeTest do
     assert MigrationNotice.payloads_since(current_version) == []
   end
 
+  test "payloads_since(0) excludes superseded contradictory versions and retains active contracts" do
+    versions = MigrationNotice.payloads_since(0) |> Enum.map(& &1["version"])
+
+    for superseded <- [36, 38, 53, 55, 56, 60, 61, 63, 64] do
+      refute superseded in versions, "expected superseded version #{superseded} to be excluded"
+    end
+
+    for retained <- [45, 48, 52, 77] do
+      assert retained in versions, "expected active contract version #{retained} to be retained"
+    end
+  end
+
   test "a fresh session adopts the current notice version without earlier notices" do
     session = %{
       "context_provider_states" => %{},

@@ -43,13 +43,15 @@ pub fn lost_workspace_dialog(f : Frame) -> Unit {
     }
   })
   let lost_act = fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LostAct))) }
+  let is_lost = fn() { match m.more.lost.get() { comma_app_state::LostWorkspace::Lost(_, _, _) => true; _ => false } }
+  let shown_lost = comma_ui::latched(is_lost, fn() { m.more.lost.get() })
   comma_ui::dialog_node(f.layer, open, fn() { msg("workspace_lost_title") }, description=fn() {
-    match m.more.lost.get() {
+    match shown_lost() {
       comma_app_state::LostWorkspace::Lost(w, _, _) => msg("workspace_lost_body", args=[("orgName", if w.org_name != "" { w.org_name } else { w.name })])
       _ => ""
     }
   }, actions=fn(a : view::View) {
-    a.switch_by(fn() { (comma_app_state::lost_workspace_action(m.more.lost.get()), locale()) }, fn(row : view::View, k : (Option[(String, String)], comma_i18n::Locale)) -> Unit {
+    a.switch_by(fn() { (comma_app_state::lost_workspace_action(shown_lost()), locale()) }, fn(row : view::View, k : (Option[(String, String)], comma_i18n::Locale)) -> Unit {
       let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md))
       match k.0 {
         Some((key, name)) => {
@@ -57,7 +59,7 @@ pub fn lost_workspace_dialog(f : Frame) -> Unit {
           let label = if name == "" { msg(key) } else { msg(key, args=[("name", name)]) }
           // (LostWorkspaceDialog: the switch's action disabled while it is under way; a dialog's action
           // (DialogActions.tsx): `h-8 px-3`, wearing its keycap, ↵ on the primary, ESC on Close)
-          let _ = comma_ui::dialog_action_node(row, fn() { label }, lost_act, hierarchy=if close { comma_ui::Hierarchy::SecondaryGray } else { comma_ui::Hierarchy::Primary }, disabled=busy)
+          let _ = comma_ui::dialog_action_node(row, fn() { label }, lost_act, hierarchy=if close { comma_ui::Hierarchy::SecondaryGray } else { comma_ui::Hierarchy::Primary }, disabled=busy, pending=fn() { !close && busy() })
         }
         None => ()
       }
@@ -84,9 +86,10 @@ pub fn app_reset_dialog(f : Frame) -> Unit {
       _ => false
     }
   }
-  let unavailable = fn() { m.more.reset.get() == comma_app_state::AppReset::ResetFailed("unavailable") }
+  let shown_reset = comma_ui::latched(fn() { m.more.reset.get() != comma_app_state::AppReset::Idle }, fn() { m.more.reset.get() })
+  let unavailable = fn() { shown_reset() == comma_app_state::AppReset::ResetFailed("unavailable") }
   comma_ui::dialog_node(f.layer, open, fn() { msg("settings_reset_title") }, description=fn() {
-    match m.more.reset.get() {
+    match shown_reset() {
       comma_app_state::AppReset::ResetFailed(why) =>
         if why == "unavailable" { msg("settings_reset_unavailable") } else { msg("settings_reset_failed", args=[("reason", why)]) }
       _ => msg("settings_reset_description")
@@ -101,7 +104,7 @@ pub fn app_reset_dialog(f : Frame) -> Unit {
         comma_app_state::AppReset::Confirming => step(comma_app_state::ResetEvent::Confirm)
         _ => ()
       }
-    }, hierarchy=comma_ui::Hierarchy::Destructive, disabled=fn() { busy() || unavailable() })
+    }, hierarchy=comma_ui::Hierarchy::Destructive, disabled=fn() { busy() || unavailable() }, pending=busy)
   }, dismissable=false)
 }
 
@@ -140,10 +143,10 @@ fn status_pill(parent : view::View, label : String, body : (view::View) -> Unit)
 }
 
 // (a pill's words: a text-sm title and its text-xs line beside it, first-line aligned)
-fn pill_words(p : view::View, title : () -> String, detail : () -> String, ink~ : () -> Int64 = fn() { comma_ui::colors().text_primary }) -> Unit {
+fn pill_words(p : view::View, title : () -> String, detail : () -> String, ink~ : () -> Int64 = fn() { comma_ui::colors().text_primary }, tabular~ : Bool = false) -> Unit {
   let _ = p.box(fn(w : view::View) -> Unit {
     let _ = w.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-    let _ = words_node(w, title, comma_tokens::type_small, ink, weight=comma_tokens::weight_medium, max_lines=1)
+    let _ = words_node(w, title, comma_tokens::type_small, ink, weight=comma_tokens::weight_medium, max_lines=1, tabular?=if tabular { Some(true) } else { None })
     w.show(fn() { detail() != "" }, fn(d : view::View) -> Unit {
       let _ = d.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
       let _ = words_node(d, detail, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
@@ -174,7 +177,7 @@ pub fn call_bar(parent : view::View, f : Frame) -> Unit {
             let _ = comma_ui::button_node(p, fn() { msg("voice_call_end") }, fn() { call(comma_app_state::CallEvent::HangUp) }, hierarchy=comma_ui::Hierarchy::Destructive, size=comma_ui::Size::Small)
           }
           comma_app_state::VoiceCall::InCall(at, muted) => {
-            pill_words(p, fn() { elapsed_words(m, at) }, fn() { "" })
+            pill_words(p, fn() { elapsed_words(m, at) }, fn() { "" }, tabular=true)
             let _ = comma_ui::icon_button_node(p, ic(if muted { "MicrophoneOffIcon" } else { "MicrophoneIcon" }), fn() { msg(if muted { "voice_call_unmute" } else { "voice_call_mute" }) }, fn() { call(comma_app_state::CallEvent::Mute(!muted)) }, size=comma_ui::Size::Small)
             let _ = comma_ui::button_node(p, fn() { msg("voice_call_end") }, fn() { call(comma_app_state::CallEvent::HangUp) }, hierarchy=comma_ui::Hierarchy::Destructive, size=comma_ui::Size::Small)
           }
@@ -384,6 +387,64 @@ fn file_name_of(path : String) -> String {
   let last = if parts.length() == 0 { path } else { parts[parts.length() - 1] }
   let win = last.split("\\")
   if win.length() == 0 { last } else { win[win.length() - 1] }
+}
+
+fn valid_saved_tid(tid : String) -> Bool {
+  tid != "" && !tid.contains(":") && !tid.contains("/") && !tid.contains("\\") && !tid.contains(" ") && !tid.contains("\n") && !tid.contains("\r") && !tid.contains("\t")
+}
+
+fn parse_saved_task(saved_ref : String) -> Option[(String, String)] {
+  if !saved_ref.starts_with("task:") {
+    return None
+  }
+  let parts = saved_ref.split(":")
+  if parts.length() != 3 {
+    return None
+  }
+  let ws = parts[1]
+  let tid = parts[2]
+  if ws == "" || !valid_saved_tid(tid) {
+    return None
+  }
+  Some((ws, tid))
+}
+
+fn saved_file_target(saved_ref : String, local_path : String) -> String {
+  if local_path != "" {
+    local_path
+  } else if saved_ref.starts_with("path:") {
+    saved_ref.slice(5, saved_ref.length())
+  } else if saved_ref != "" && !saved_ref.starts_with("task:") && (saved_ref.contains("/") || saved_ref.contains("\\")) {
+    saved_ref
+  } else {
+    ""
+  }
+}
+
+fn saved_task_target(m : comma_app_state::AppModel, saved_ref : String) -> (String, String) {
+  match parse_saved_task(saved_ref) {
+    Some(pair) => return pair
+    None => ()
+  }
+  // Never guess bare strings as task IDs; for local-path fallbacks, require a unique match in the active workspace.
+  let local_path = m.more.meeting_local_path.get()
+  let fallback_path = saved_file_target(saved_ref, local_path)
+  if fallback_path == "" {
+    return ("", "")
+  }
+  let cur_ws = m.ui.workspace_id.get()
+  let mut found : Option[(String, String)] = None
+  for it in m.more.meeting_pending_syncs.get() {
+    let same_path = it.local_path != "" && (it.local_path == local_path || it.local_path == fallback_path)
+    let same_ws = cur_ws != "" && it.workspace_id == cur_ws
+    if same_path && same_ws && valid_saved_tid(it.task_id) {
+      match found {
+        None => found = Some((it.workspace_id, it.task_id))
+        Some(prev) => if prev != (it.workspace_id, it.task_id) { return ("", "") }
+      }
+    }
+  }
+  found.unwrap_or(("", ""))
 }
 
 // (`.comma-shiny-text` on the title while it records or saves (styles.css): text-quaternary at rest, toward
@@ -980,24 +1041,40 @@ pub fn meeting_bar(parent : view::View, f : Frame, at~ : RecorderAt = RecorderAt
               }
               RecShows::RecSaved(path, issue) => {
                 let local_path = signals::untracked(fn() { m.more.meeting_local_path.get() })
-                let reveal_target = if local_path != "" { local_path } else { path }
+                let file_target = saved_file_target(path, local_path)
+                let shown_task = comma_ui::latched(local_shown, fn() { saved_task_target(m, path) })
+                let can_jump = fn() {
+                  let (ws, tid) = shown_task()
+                  ws != "" && tid != "" && ws == m.ui.workspace_id.get()
+                }
                 if issue != "" {
                   let _ = words_node(copy, fn() { msg("recording_partial_saved", args=[("reason", issue)]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true, max_lines=2)
-                } else if reveal_target != "" {
-                  let _ = words_node(copy, fn() { file_name_of(reveal_target) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, max_lines=1)
+                } else if file_target != "" {
+                  let _ = words_node(copy, fn() { file_name_of(file_target) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, max_lines=1)
                 }
-                if reveal_target != "" || issue != "" {
+                copy.show(fn() { can_jump() || file_target != "" || issue != "" }, fn(acts_wrap : view::View) -> Unit {
                   // (`mt-sm flex flex-wrap gap-md`: the saved file's actions)
-                  let _ = copy.box(fn(acts : view::View) -> Unit {
-                    let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md)).margin(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, 0.0)))
-                    if issue != "" {
-                      let _ = comma_ui::button_node(acts, fn() { msg("ui_meeting_recorder_start") }, fn() { meet(comma_app_state::MeetingEvent::StartManual(signals::untracked(fn() { m.clock.get() }))) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Small)
-                    }
-                    if reveal_target != "" {
-                      let _ = comma_ui::button_node(acts, fn() { msg("file_download_show_in_folder") }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RevealPath(reveal_target)))) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small)
-                    }
+                  let _ = acts_wrap.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_md))).gap(view::Live::Is(comma_tokens::space_md)).margin(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, 0.0)))
+                  if issue != "" {
+                    let _ = comma_ui::button_node(acts_wrap, fn() { msg("ui_meeting_recorder_start") }, fn() { meet(comma_app_state::MeetingEvent::StartManual(signals::untracked(fn() { m.clock.get() }))) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Small)
+                  }
+                  acts_wrap.show(can_jump, fn(js : view::View) -> Unit {
+                    let _ = comma_ui::button_node(js, fn() {
+                      if m.pref("meetingSmartSummary", "true") == "false" { msg("recording_view_meeting") } else { msg("recording_check_summary") }
+                    }, fn() {
+                      let (ws, tid) = signals::untracked(shown_task)
+                      let cur_ws = signals::untracked(fn() { m.ui.workspace_id.get() })
+                      if ws != "" && tid != "" && ws == cur_ws {
+                        let tv = signals::untracked(fn() { m.tasks_view.get() })
+                        m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(tv, None, Some(tid))))
+                        meet(comma_app_state::MeetingEvent::Acknowledge)
+                      }
+                    }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small)
                   })
-                }
+                  if file_target != "" {
+                    let _ = comma_ui::button_node(acts_wrap, fn() { msg("file_download_show_in_folder") }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RevealPath(file_target)))) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small)
+                  }
+                })
               }
               RecShows::RecFailed(why) => {
                 let local_path = signals::untracked(fn() { m.more.meeting_local_path.get() })
@@ -1762,6 +1839,43 @@ fn upcoming_segment(
   made[0]
 }
 
+// (UpcomingMeetingReminderCard.tsx:740-758 while `isSendingBot`: spinning LoadingCircleIcon in `text-tertiary` and
+// `.comma-shiny-text` label, disabled so duplicate dispatches cannot fire, preserving the split/standalone geometry)
+fn upcoming_sending_button(parent : view::View, label : () -> String, split~ : Bool) -> view::View {
+  let r = comma_tokens::radius_md
+  let made : Array[view::View] = []
+  let _ = parent.box(fn(cell : view::View) -> Unit {
+    let _ = cell.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+    let b = headless::button(cell, label, fn(_v : view::View) { () }, disabled=fn() { true }, fn(v : view::View, _bt : headless::Button) -> Unit {
+      let _ = v
+      .fills_across(view::Live::Is(true))
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .lies_along(view::Live::Is(view::Lies::Middle))
+      .gap(view::Live::Is(comma_ui::tw(1.0)))
+      .height(view::Live::Is(Some(comma_tokens::space_4xl)))
+      .shrink(view::Live::Is(0.0))
+      .cursor(view::Live::By(fn() { comma_ui::interactive_cursor(disabled=fn() { true }) }))
+      .padding(view::Live::By(fn() {
+        let edge = comma_ui::default_border_width(v)
+        if split { (comma_ui::tw(1.5) + edge, 0.0, comma_ui::tw(2.0), 0.0) } else { (comma_ui::tw(2.0) + edge, 0.0, comma_ui::tw(2.0) + edge, 0.0) }
+      }))
+      if split {
+        let _ = v.corners(view::Live::Is(Some((r, 0.0, 0.0, r))))
+      } else {
+        comma_ui::face(v, fn() { r }, fn() { comma_ui::colors().button_secondary_bg }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().button_secondary_border) })
+      }
+      spins(comma_ui::icon_node(v, comma_icons::outlined_loading_circle, comma_ui::tw(4.0), fn() { comma_ui::colors().text_tertiary }))
+      let _ = v.box(fn(w : view::View) -> Unit {
+        let _ = w.padding(view::Live::Is((comma_ui::tw(0.5), 0.0, comma_ui::tw(0.5), 0.0))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = w.words(view::Live::By(label), look=comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium, max_lines=1)).ink(view::Live::By(fn() { shine_ink(w, fn() { true }) }))
+      })
+    })
+    made.push(b)
+  })
+  made[0]
+}
+
 ///|
 /// The meetings that are due (UpcomingMeetingReminderHost.tsx) as UpcomingMeetingReminderCard.tsx and
 /// upcoming-meeting-reminder.css draw them, at the window's top right (`.comma-upcoming-meeting-host`: meeting-recorder-
@@ -2166,7 +2280,11 @@ pub fn upcoming_meeting_reminder_host(f : Frame) -> Unit {
                     .gap(view::Live::Is(0.0))
                     .lines_up(view::Live::Is(None))
                     .says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("upcoming_meeting_reminder_label")))))
-                    let bot = upcoming_segment(rail, send_label, send_bot, start=true, glyph=comma_ui::tw(4.0), leading=upcoming_mark, leading_ink=mark_ink, disabled=off)
+                    let bot = if sending_bot {
+                      upcoming_sending_button(rail, send_label, split=true)
+                    } else {
+                      upcoming_segment(rail, send_label, send_bot, start=true, glyph=comma_ui::tw(4.0), leading=upcoming_mark, leading_ink=mark_ink, disabled=off)
+                    }
                     let _ = rail.box(fn(rule : view::View) -> Unit {
                       let _ = rule.width(view::Live::By(fn() { Some(comma_ui::default_border_width(rule)) })).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::colors().button_secondary_border }))
                     })
@@ -2181,7 +2299,11 @@ pub fn upcoming_meeting_reminder_host(f : Frame) -> Unit {
                       insets=fn() { comma_ui::surface_insets(comma_ui::Surface::Flat, held(), comma_ui::is_dark()) },
                     )
                   } else if can_send {
-                    upcoming_button(rail, send_label, send_bot, glyph=comma_ui::tw(4.0), leading=upcoming_mark, leading_ink=mark_ink, disabled=off)
+                    if sending_bot {
+                      let _ = upcoming_sending_button(rail, send_label, split=false)
+                    } else {
+                      upcoming_button(rail, send_label, send_bot, glyph=comma_ui::tw(4.0), leading=upcoming_mark, leading_ink=mark_ink, disabled=off)
+                    }
                   } else {
                     upcoming_button(rail, fn() { msg("upcoming_meeting_record_locally") }, record, leading=ic("MicrophoneIcon"), disabled=off)
                   }

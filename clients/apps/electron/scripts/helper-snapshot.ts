@@ -35,7 +35,6 @@ import {
   proactiveFileCardHostDistPath,
   quickChatHostDistPath,
   skydiveHostDistPath,
-  skydiveRtcDistPath,
   sleepGuardDistPath,
 } from "./native-paths";
 
@@ -107,12 +106,7 @@ export function helperKey(repo: string, includeSkydive: boolean, tools = toolcha
     "NODE_ENV",
     "COMMA_BUILD_FLAVOR",
     ...(includeSkydive
-      ? [
-          "COMMA_REQUIRE_SKYDIVE_HOST",
-          "COMMA_SKYDIVE_HOST",
-          "COMMA_SKYDIVE_RTC",
-          "SKYDIVE_RELEASE_BASE_URL",
-        ]
+      ? ["COMMA_REQUIRE_SKYDIVE_HOST", "COMMA_SKYDIVE_HOST", "SKYDIVE_RELEASE_BASE_URL"]
       : []),
     "COMMA_TARGET_ARCH",
     "COMMA_TARGET_PLATFORM",
@@ -229,7 +223,6 @@ function distPath(path: string) {
 const menu = distPath(menuBarHostDistAppPath(electron));
 const computer = distPath(computerUseDistAppPath(electron, "darwin", "arm64"));
 const skydiveHost = distPath(skydiveHostDistPath(electron, "darwin", "arm64"));
-const skydiveRtc = distPath(skydiveRtcDistPath(electron, "darwin", "arm64"));
 const programs = [
   notchHostDistPath,
   macAppsHostDistPath,
@@ -239,7 +232,7 @@ const programs = [
   sleepGuardDistPath,
 ].map((path) => distPath(path(electron)));
 const macHelpers = [...programs, menu].map((path) => basename(path));
-const skydiveFiles = [skydiveHost, skydiveRtc];
+const skydiveFiles = [skydiveHost];
 type Snapshot = Pick<ReturnType<typeof helperKey>, "key" | "includeSkydive">;
 
 function verifyLayout(native: string, includeSkydive: boolean) {
@@ -265,7 +258,6 @@ function verifyHelpers(native: string, { includeSkydive }: Snapshot) {
   for (const file of programs) executable(join(native, file));
   if (includeSkydive) {
     executable(join(native, skydiveHost));
-    assert(lstatSync(join(native, skydiveRtc)).isFile(), skydiveRtc);
   }
   verifyApp(join(native, menu), menuBarAppName, "surf.comma.desktop.staging.side-chat");
   verifyApp(

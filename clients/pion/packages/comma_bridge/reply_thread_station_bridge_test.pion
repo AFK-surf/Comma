@@ -67,8 +67,8 @@ fn Rts::asks(self : Rts) -> String {
 }
 
 // (signed in on a host that reaches stations, the Task its station `mac-1` hosts open on its latest page)
-fn rts_opened(latest : String) -> Rts {
-  let o = oan_signed_in()
+fn rts_opened(latest : String, loc~ : String = "") -> Rts {
+  let o = oan_signed_in(loc~)
   o.host.core.set_station_mesh(true)
   let _ = o.host.respond("GET", "/v1/comma/groups/g_p/conversations?archive=include", 200, "{\"data\":[]}")
   let _ = o.host.respond("GET", "/v1/comma/groups/g_p/station-tasks", 200, "{\"tasks\":[{\"station_id\":\"mac-1\",\"device_id\":\"dev_mac_1\",\"thread\":\"7\",\"task\":null,\"title\":\"Local build\",\"status\":\"active\",\"created_by\":\"u_oan\",\"created_at\":100,\"last_activity_at\":500,\"runtime\":\"claude\",\"model\":\"sonnet\",\"labels\":[],\"url\":null,\"rev\":3}]}")
@@ -153,7 +153,14 @@ test "reply thread station e2e: opened on a person's message quoting one on a pa
   let latest = rts_pages(101, 151, fn(n : Int) -> (String, String) {
     if n == 110 { ("person", "\"quotes\":[{\"ts\":\"t60\",\"text\":\"Station message\"}]") } else { ("person", "") }
   })
-  let r = rts_opened(latest)
+  // (scoped to this file's `loc` so package-wide `""` bar used by home_calendar_test is never loosened;
+  // ReplyThreadOverlay uses Electron's 0.72-opacity blurred backdrop (chat-messages.css:1708-1711), which sits below
+  // `words_over`'s opaque threshold — same reason as reply_thread_history_bridge_test.pion:58-60. Aligning sent
+  // quotes to `p-lg` / `max-w-60` (MessageQuoteBlocks.tsx) shifted the overlay's 「User」 label vertically over the
+  // blurred background row 「Station message 150 here」 during motion (t=2183.33ms) and 「Station message 149 here」
+  // at steady state.)
+  ui::words_over_known([("reply_thread_station_bridge_test.pion", 1)])
+  let r = rts_opened(latest, loc="reply_thread_station_bridge_test.pion")
   let o = r.o
   o.b.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{ thread: rts_conv, message_id: rts_conv + ":110", from: "p", excerpt: "Station message 110" }))
   for _ in 0..<40 {
@@ -172,4 +179,43 @@ test "reply thread station e2e: opened on a person's message quoting one on a pa
   debug_assert(rts_gathered(o, "Station message 60 here") && rts_gathered(o, "Station message 110 here"), "the message quoted and the one quoting it gathered")
   debug_assert(o.b.model.take_reply_to(rts_conv) == Some(rts_conv + ":110"), "a send answers the message picked, never a name not held")
   o.t.dispose()
+  // Re-mount the settled conversation with `words_over_held=false` so Pion's real `words_over` engine records steady-
+  // state frames after the enter animation settles: assert zero intra-overlay / same-layer overlap (any pair at
+  // steady state must strictly be a non-thread background transcript row behind the 0.72 blurred backdrop).
+  let settled_t = ui::Tester::tree(fn(root : view::View) { render_app(root, o.b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0, words_over_held=false)
+  settled_t.run_for(100.0)
+  o.b.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{ thread: rts_conv, message_id: rts_conv + ":110", from: "p", excerpt: "Station message 110" }))
+  settled_t.run_for(2400.0)
+  debug_assert(settled_t.all(view::Role::ScrollArea, label=comma_app::msg("chat_reply_thread")).length() == 1, "settled reply thread still open (root=" + o.b.model.reply_thread_root(rts_conv).unwrap_or("<none>") + ")")
+  let (lx, ly, lw, lh) = settled_t.get(view::Role::ScrollArea, label=comma_app::msg("chat_reply_thread")).rect
+  let mut saw_overlay_msg = false
+  let mut saw_overlay_user = false
+  for d in settled_t.drawn() {
+    if d.alpha > 0.5 && d.x >= lx && d.x < lx + lw && d.y >= ly && d.y < ly + lh {
+      if d.words.contains("Station message 110 here") { saw_overlay_msg = true }
+      if d.words.contains("User") { saw_overlay_user = true }
+    }
+  }
+  debug_assert(saw_overlay_msg && saw_overlay_user, "settled reply thread overlay visibly rendered (msg=\{saw_overlay_msg}, user=\{saw_overlay_user})")
+  let mut intra_pairs = 0
+  let mut bg_pairs : Array[String] = []
+  let mut bad_samples : Array[String] = []
+  for f in settled_t.words_over_frames() {
+    if f.at >= 2000.0 {
+      let is_bg_under = f.under == "Station message 149 here" || f.under == "Station message 150 here"
+      let is_overlay_over = f.over == "User" || f.over == "Station message 60 here" || f.over == "Station message 110 here"
+      if is_bg_under && is_overlay_over {
+        let key = f.under + " / " + f.over
+        if !bg_pairs.contains(key) {
+          bg_pairs.push(key)
+        }
+      } else {
+        intra_pairs += 1
+        bad_samples.push("\{f.at}: 「\{f.under}」 / 「\{f.over}」")
+      }
+    }
+  }
+  debug_assert(intra_pairs == 0, "settled state must have zero intra-layer words_over pairs (found \{intra_pairs}: " + bad_samples.join(" | ") + ")")
+  debug_assert(bg_pairs.length() <= 1, "at most 1 cross-layer 0.72-backdrop pair expected at steady state (found \{bg_pairs.length()}: " + bg_pairs.join(" | ") + ")")
+  settled_t.dispose()
 }

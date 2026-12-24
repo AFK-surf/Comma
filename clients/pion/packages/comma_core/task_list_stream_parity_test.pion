@@ -1,0 +1,493 @@
+// P-444 & P-445: task list SSE subscription parity (`?with=station_tasks,task_requests[,swarm_task_requests][,team_colleagues,team_org]`),
+// capability-upgrade reopen when `ws_meta` arrives late, strict contract/group validation (disconnect + backoff + stop
+// processing remaining frames in chunk), org/list dirty coalescing, team colleague write-gen fencing, workspace-switch
+// backoff reset, RefreshTasks-during-backoff guard, workspace_lost stream shutdown, and steady-duration backoff (30 s).
+
+import "comma_protocol"
+import "json"
+
+fn tls_ws_json(ws_id : String, group_id : String, kind : String, org_name~ : String = "Acme") -> String {
+  let k = if kind == "" { "" } else { ",\"kind\":\"" + kind + "\"" }
+  let org = if kind == "team" { ",\"org_id\":\"org_1\",\"org_name\":\"" + org_name + "\"" } else { "" }
+  "{\"data\":[{\"group_id\":\"" + group_id + "\",\"id\":\"" + ws_id + "\",\"name\":\"Workspace\",\"status\":\"ready\"" + k + org + "}]}"
+}
+
+fn tls_flush(h : FakeHost) -> Unit {
+  let out = h.core.out.copy()
+  h.core.out.clear()
+  for e in out {
+    h.run(e)
+  }
+  h.pump()
+}
+
+fn tls_overview_json() -> String {
+  "{\"organization\":{\"id\":\"org_1\",\"name\":\"Acme\",\"slug\":\"acme\",\"role\":\"owner\"},\"members\":{\"total\":1,\"active\":1,\"pending\":0}}"
+}
+
+fn tls_task_page(group : String, id : String, title : String) -> String {
+  "{\"data\":[{\"group_id\":\"" + group + "\",\"id\":\"" + id + "\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"" + title + "\",\"updated_at\":50}]}"
+}
+
+fn tls_host(ws_json : String) -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, session_json("s_1", "bearer-1")), "verify")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, PROFILE), "profile")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, ws_json), "workspaces")
+  debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, BOOTSTRAP), "bootstrap")
+  h
+}
+
+fn tls_has_pending_exact(h : FakeHost, path : String) -> Bool {
+  for r in h.waiting() {
+    if r.req.method == "GET" && r.req.path == path {
+      return true
+    }
+  }
+  false
+}
+
+fn tls_count_pending_exact(h : FakeHost, path : String) -> Int {
+  let mut n = 0
+  for r in h.waiting() {
+    if r.req.method == "GET" && r.req.path == path {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn tls_pending_ids(h : FakeHost, path : String) -> Array[Int] {
+  let ids : Array[Int] = []
+  for r in h.waiting() {
+    if r.req.method == "GET" && r.req.path == path {
+      ids.push(r.id)
+    }
+  }
+  ids
+}
+
+fn tls_count_sent_get(h : FakeHost, path : String) -> Int {
+  let mut n = 0
+  for r in h.sent {
+    if r.req.method == "GET" && r.req.path == path {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn tls_has_exact_stream(h : FakeHost, path : String) -> Bool {
+  for k in h.streams.keys() {
+    if h.streams.get(k) == Some(path) {
+      return true
+    }
+  }
+  false
+}
+
+// Drains every GET issued by `task_requests.pion`'s `requests_read_lists` so a subsequent `requests_changed()` starts a
+// fresh round instead of coalescing into an unfinished read.
+fn tls_drain_requests_gets(h : FakeHost, ws : String) -> Int {
+  let incoming = comma_protocol::incoming_task_requests_path(ws, None)
+  let grants = comma_protocol::task_request_grants_path(ws)
+  let targets = comma_protocol::task_request_targets_path(ws)
+  let sent = comma_protocol::sent_task_requests_path(ws)
+  let links = comma_protocol::PROVIDER_LINKS_PATH
+  let own = comma_protocol::task_request_own_path(ws)
+  let swarm_sent = comma_protocol::swarm_requests_path(ws)
+  let swarm_targets = comma_protocol::cft_swarm_targets_path(ws)
+  let cft_links = comma_protocol::CFT_PERSONAL_LINKS_PATH
+  let blocks = comma_protocol::task_request_blocks_path(ws)
+  let mut total = 0
+  let mut progress = true
+  while progress {
+    progress = false
+    for r in h.waiting() {
+      if r.req.method != "GET" { continue }
+      let p = r.req.path
+      if p == incoming || p == grants || p == targets || p == sent || p == links || p == own || p == swarm_sent || p == swarm_targets || p == cft_links || p == blocks {
+        let body = if p == swarm_targets { "{\"targets\":[]}" } else if p == swarm_sent { "{\"requests\":[]}" } else { "{\"data\":[]}" }
+        h.answer_id(r.id, 200, [], body.to_bytes())
+        total = total + 1
+        progress = true
+      }
+    }
+  }
+  total
+}
+
+test "P-444: subscription URL matches workspace capabilities and upgrades when ws_meta arrives late" {
+  debug_assert(
+    comma_protocol::conversation_list_events_path("g_1") == "/v1/comma/groups/g_1/conversations/events?with=station_tasks,task_requests",
+    "legacy/personal default path",
+  )
+  debug_assert(
+    comma_protocol::conversation_list_events_path("g_1", swarm=true) == "/v1/comma/groups/g_1/conversations/events?with=station_tasks,task_requests,swarm_task_requests",
+    "standard swarm path",
+  )
+  debug_assert(
+    comma_protocol::conversation_list_events_path("g_1", swarm=true, team=true) == "/v1/comma/groups/g_1/conversations/events?with=station_tasks,task_requests,swarm_task_requests,team_colleagues,team_org",
+    "team full path",
+  )
+
+  let h_leg = tls_host(tls_ws_json("ws_1", "g_1", ""))
+  let base_path = "/v1/comma/groups/g_1/conversations/events?with=station_tasks,task_requests"
+  debug_assert(tls_has_exact_stream(h_leg, base_path), "unnamed workspace opens base stream")
+
+  h_leg.core.request_workspaces()
+  tls_flush(h_leg)
+  debug_assert(h_leg.respond("GET", "/v1/comma/workspaces", 200, tls_ws_json("ws_1", "g_1", "team")), "workspaces upgrade to team")
+  let team_path = "/v1/comma/groups/g_1/conversations/events?with=station_tasks,task_requests,swarm_task_requests,team_colleagues,team_org"
+  debug_assert(!tls_has_exact_stream(h_leg, base_path), "old base stream closed on capability upgrade")
+  debug_assert(tls_has_exact_stream(h_leg, team_path), "upgraded team stream opened")
+
+  let h_std = tls_host(tls_ws_json("ws_1", "g_1", "standard"))
+  debug_assert(
+    tls_has_exact_stream(h_std, "/v1/comma/groups/g_1/conversations/events?with=station_tasks,task_requests,swarm_task_requests"),
+    "standard workspace opens swarm stream",
+  )
+
+  let h_gst = tls_host(tls_ws_json("ws_1", "g_1", "guest"))
+  debug_assert(tls_has_exact_stream(h_gst, base_path), "guest workspace opens base stream")
+}
+
+test "P-444: valid events refresh exact endpoints, fence stale member GET, and coalesce org workspace refreshes" {
+  let h = tls_host(tls_ws_json("ws_1", "g_1", "team", org_name="Old Org"))
+  let team_stream = "/v1/comma/groups/g_1/conversations/events?with=station_tasks,task_requests,swarm_task_requests,team_colleagues,team_org"
+  let list_path = "/v1/comma/groups/g_1/conversations?archive=include&limit=50"
+  let members_path = "/v1/comma/workspaces/ws_1/team-admin/members?limit=50"
+  let incoming_path = "/v1/comma/workspaces/ws_1/task-requests?status=all"
+  let swarm_path = "/v1/comma/workspaces/ws_1/swarm-requests"
+  let ws_path = "/v1/comma/workspaces"
+  debug_assert(h.stream_accept(team_stream, 200, ""), "team stream accepted")
+  debug_assert(h.respond("GET", list_path, 200, TASKS), "initial task list answered")
+
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("")))
+  let _ = tls_drain_requests_gets(h, "ws_1")
+  h.cmd(CoreCmd::Team(TeamCmd::OpenTeamAdmin("ws_1", 50, 0, "")))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/team-admin/overview", 200, tls_overview_json()), "overview answered")
+  debug_assert(h.respond("GET", members_path, 200, tme_page("admin", ["u1"], 1, 50, 0, "")), "members answered")
+
+  // 1) task_requests_invalidated -> exact task-requests GET.
+  debug_assert(h.stream_push(team_stream, "data: {\"type\":\"task_requests_invalidated\",\"group_id\":\"g_1\"}\n\n"), "task_requests_invalidated pushed")
+  debug_assert(tls_has_pending_exact(h, incoming_path), "task_requests_invalidated requested exact incoming path")
+  let _ = tls_drain_requests_gets(h, "ws_1")
+
+  // 2) swarm_task_requests_invalidated in swarm-capable workspace (real wire shape omits group_id, router.ex:11602-11604).
+  debug_assert(h.stream_push(team_stream, "data: {\"type\":\"swarm_task_requests_invalidated\"}\n\n"), "swarm_task_requests_invalidated pushed")
+  debug_assert(tls_has_exact_stream(h, team_stream), "swarm event keeps stream open in swarm workspace")
+  debug_assert(tls_has_pending_exact(h, swarm_path), "swarm event requested exact swarm-requests path")
+  let _ = tls_drain_requests_gets(h, "ws_1")
+
+  // 3) team_colleagues_invalidated while an older members GET is in flight: write_gen fences stale response.
+  h.cmd(CoreCmd::Team(TeamCmd::ReadTeamMembers("ws_1", 50, 0, "")))
+  let old_m = tls_pending_ids(h, members_path)
+  debug_assert(old_m.length() == 1, "stale members GET in flight")
+  debug_assert(h.stream_push(team_stream, "data: {\"type\":\"team_colleagues_invalidated\",\"group_id\":\"g_1\"}\n\n"), "team_colleagues_invalidated pushed")
+  debug_assert(h.core.team_members("ws_1").is_none(), "cached members cleared")
+  debug_assert(tls_has_pending_exact(h, incoming_path), "team_colleagues_invalidated also requested incoming task requests")
+  let _ = tls_drain_requests_gets(h, "ws_1")
+  let all_m = tls_pending_ids(h, members_path)
+  debug_assert(all_m.length() == 2, "fresh members GET issued alongside stale one")
+  // Answer fresh GET first, then stale GET late -> stale GET must NOT overwrite fresh member list.
+  h.answer_id(all_m[1], 200, [], tme_page("admin", ["u_new"], 1, 50, 0, "").to_bytes())
+  h.answer_id(old_m[0], 200, [], tme_page("admin", ["u_old"], 1, 50, 0, "").to_bytes())
+  debug_assert(tme_ids(h.core.team_members("ws_1")) == "u_new", "write_gen fenced late stale members response")
+
+  // 4) team_org_invalidated coalesces onto in-flight GET /v1/comma/workspaces (success drain updates org_name).
+  let ws_before = tls_count_sent_get(h, ws_path)
+  debug_assert(h.stream_push(team_stream, "data: {\"type\":\"team_org_invalidated\",\"group_id\":\"g_1\"}\n\n"), "org invalidation #1")
+  debug_assert(tls_count_sent_get(h, ws_path) == ws_before + 1, "first org invalidation starts workspaces GET")
+  debug_assert(h.stream_push(team_stream, "data: {\"type\":\"team_org_invalidated\",\"group_id\":\"g_1\"}\n\n"), "org invalidation #2 while in flight")
+  debug_assert(tls_count_sent_get(h, ws_path) == ws_before + 1, "second org invalidation coalesces into dirty flag")
+  debug_assert(h.respond("GET", ws_path, 200, tls_ws_json("ws_1", "g_1", "team", org_name="Old Org")), "first workspaces answer returns old org")
+  debug_assert(tls_count_sent_get(h, ws_path) == ws_before + 2, "dirty org invalidation drained after success")
+  debug_assert(h.respond("GET", ws_path, 200, tls_ws_json("ws_1", "g_1", "team", org_name="New Org")), "follow-up workspaces answer returns new org")
+  debug_assert(h.core.workspace_org_name("ws_1") == "New Org", "org name updated to New Org")
+
+  // 5) team_org_invalidated dirty flag also drains after failed in-flight GET /v1/comma/workspaces.
+  let ws_before_err = tls_count_sent_get(h, ws_path)
+  debug_assert(h.stream_push(team_stream, "data: {\"type\":\"team_org_invalidated\",\"group_id\":\"g_1\"}\n\n"), "org invalidation before error")
+  debug_assert(h.stream_push(team_stream, "data: {\"type\":\"team_org_invalidated\",\"group_id\":\"g_1\"}\n\n"), "org invalidation during failing GET")
+  debug_assert(tls_count_sent_get(h, ws_path) == ws_before_err + 1, "single GET in flight")
+  debug_assert(h.respond("GET", ws_path, 500, "{\"error\":\"boom\"}"), "in-flight GET fails")
+  debug_assert(tls_count_sent_get(h, ws_path) == ws_before_err + 2, "dirty org invalidation drained after error")
+  debug_assert(h.respond("GET", ws_path, 200, tls_ws_json("ws_1", "g_1", "team", org_name="After Err")), "follow-up after error succeeds")
+  debug_assert(h.core.workspace_org_name("ws_1") == "After Err", "org name updated after error drain")
+
+  // 6) Same-version conversation_list_resync_required bypasses dedup; in-flight GET sets list_dirty and drains.
+  debug_assert(h.stream_push(team_stream, "data: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"g_1\",\"kind\":\"agent_task\",\"version\":\"v2\"}\n\n"), "seed v2")
+  debug_assert(h.core.tasks.version == "v2", "version v2 stored")
+  let list_ids = tls_pending_ids(h, list_path)
+  debug_assert(list_ids.length() == 1, "v2 list GET in flight")
+  let ws_before_resync = tls_count_sent_get(h, ws_path)
+  debug_assert(h.stream_push(team_stream, "data: {\"type\":\"conversation_list_resync_required\",\"group_id\":\"g_1\",\"kind\":\"agent_task\",\"version\":\"v2\"}\n\n"), "same-version resync pushed")
+  debug_assert(tls_has_pending_exact(h, incoming_path), "resync refreshes incoming requests")
+  debug_assert(tls_has_pending_exact(h, members_path), "resync refreshes open team members")
+  debug_assert(tls_count_sent_get(h, ws_path) == ws_before_resync + 1, "resync refreshes org workspaces")
+  // Old in-flight list GET returns old data -> dirty flag immediately triggers follow-up GET with new data.
+  h.answer_id(list_ids[0], 200, [], tls_task_page("g_1", "t_old", "Old").to_bytes())
+  debug_assert(tls_count_pending_exact(h, list_path) == 1, "list_dirty drained with follow-up GET")
+  debug_assert(h.respond("GET", list_path, 200, tls_task_page("g_1", "t_new", "New")), "follow-up list GET returns new task")
+  debug_assert(h.core.tasks.items.length() == 1 && h.core.tasks.items[0].title == "New", "new task loaded after resync drain")
+}
+
+test "P-444: wrong group, unauthorized swarm event, and bad decode disconnect immediately and stop chunk" {
+  let team_stream = "/v1/comma/groups/g_1/conversations/events?with=station_tasks,task_requests,swarm_task_requests,team_colleagues,team_org"
+  let ws_path = "/v1/comma/workspaces"
+
+  // Wrong group on team_org_invalidated closes stream, clears version, and ignores trailing valid frame in same chunk.
+  let h1 = tls_host(tls_ws_json("ws_1", "g_1", "team"))
+  debug_assert(h1.stream_accept(team_stream, 200, ""), "h1 stream open")
+  h1.core.tasks.version = "v7"
+  let ws_before1 = tls_count_sent_get(h1, ws_path)
+  let bad_chunk1 = "data: {\"type\":\"team_org_invalidated\",\"group_id\":\"g_other\"}\n\ndata: {\"type\":\"team_org_invalidated\",\"group_id\":\"g_1\"}\n\n"
+  debug_assert(h1.stream_push(team_stream, bad_chunk1), "wrong group org chunk")
+  debug_assert(!tls_has_exact_stream(h1, team_stream), "wrong group org closes stream")
+  debug_assert(h1.core.tasks.version == "", "wrong group org clears version")
+  debug_assert(tls_count_sent_get(h1, ws_path) == ws_before1, "trailing valid frame in chunk skipped")
+
+  // Wrong group on team_colleagues_invalidated closes stream immediately.
+  let h2 = tls_host(tls_ws_json("ws_1", "g_1", "team"))
+  debug_assert(h2.stream_accept(team_stream, 200, ""), "h2 stream open")
+  h2.core.tasks.version = "v8"
+  debug_assert(h2.stream_push(team_stream, "data: {\"type\":\"team_colleagues_invalidated\",\"group_id\":\"g_other\"}\n\n"), "wrong group colleagues")
+  debug_assert(!tls_has_exact_stream(h2, team_stream) && h2.core.tasks.version == "", "wrong group colleagues disconnects")
+
+  // Wrong group on conversation_list_resync_required closes stream, clears version, and skips trailing valid frame.
+  let h2b = tls_host(tls_ws_json("ws_1", "g_1", "team"))
+  debug_assert(h2b.stream_accept(team_stream, 200, ""), "h2b stream open")
+  h2b.core.tasks.version = "v8b"
+  let ws_before2b = tls_count_sent_get(h2b, ws_path)
+  let bad_resync = "data: {\"type\":\"conversation_list_resync_required\",\"group_id\":\"g_other\",\"kind\":\"agent_task\",\"version\":\"v99\"}\n\ndata: {\"type\":\"team_org_invalidated\",\"group_id\":\"g_1\"}\n\n"
+  debug_assert(h2b.stream_push(team_stream, bad_resync), "wrong group resync chunk")
+  debug_assert(!tls_has_exact_stream(h2b, team_stream) && h2b.core.tasks.version == "", "wrong group resync disconnects and clears version")
+  debug_assert(tls_count_sent_get(h2b, ws_path) == ws_before2b, "trailing valid frame after wrong group resync skipped")
+
+  // Bad decode frame closes stream and skips trailing frame.
+  let h3 = tls_host(tls_ws_json("ws_1", "g_1", "team"))
+  debug_assert(h3.stream_accept(team_stream, 200, ""), "h3 stream open")
+  h3.core.tasks.version = "v9"
+  let ws_before3 = tls_count_sent_get(h3, ws_path)
+  debug_assert(h3.stream_push(team_stream, "data: {\"type\":\"unknown_future_event\"}\n\ndata: {\"type\":\"team_org_invalidated\",\"group_id\":\"g_1\"}\n\n"), "bad frame chunk")
+  debug_assert(!tls_has_exact_stream(h3, team_stream) && h3.core.tasks.version == "", "bad decode disconnects")
+  debug_assert(tls_count_sent_get(h3, ws_path) == ws_before3, "trailing frame after bad decode skipped")
+
+  // Non-swarm (guest) workspace receiving real wire-shape swarm_task_requests_invalidated (no group_id) disconnects immediately.
+  let h4 = tls_host(tls_ws_json("ws_1", "g_1", "guest"))
+  let base_stream = "/v1/comma/groups/g_1/conversations/events?with=station_tasks,task_requests"
+  debug_assert(h4.stream_accept(base_stream, 200, ""), "h4 stream open")
+  h4.core.tasks.version = "v10"
+  debug_assert(h4.stream_push(base_stream, "data: {\"type\":\"swarm_task_requests_invalidated\"}\n\n"), "unauth swarm event")
+  debug_assert(!tls_has_exact_stream(h4, base_stream) && h4.core.tasks.version == "", "non-swarm disconnects on swarm event")
+  h4.advance(999L)
+  debug_assert(!tls_has_exact_stream(h4, base_stream), "non-swarm waits 1s backoff")
+  h4.advance(1L)
+  debug_assert(tls_has_exact_stream(h4, base_stream), "non-swarm reconnects after 1s")
+
+  // Non-team (standard) workspace receiving team_org_invalidated disconnects immediately.
+  let h5 = tls_host(tls_ws_json("ws_1", "g_1", "standard"))
+  let std_stream = "/v1/comma/groups/g_1/conversations/events?with=station_tasks,task_requests,swarm_task_requests"
+  debug_assert(h5.stream_accept(std_stream, 200, ""), "h5 stream open")
+  let ws_before5 = tls_count_sent_get(h5, ws_path)
+  debug_assert(h5.stream_push(std_stream, "data: {\"type\":\"team_org_invalidated\",\"group_id\":\"g_1\"}\n\n"), "unauth org event")
+  debug_assert(!tls_has_exact_stream(h5, std_stream), "non-team disconnects on team_org_invalidated")
+  debug_assert(tls_count_sent_get(h5, ws_path) == ws_before5, "non-team does not refresh workspaces")
+}
+
+test "P-445: normal EOF backs off 1/2/4/8/15s, non-2xx backs off, 30s steady resets, RefreshTasks does not bypass" {
+  let h = tls_host(tls_ws_json("ws_1", "g_1", "standard"))
+  let stream = "/v1/comma/groups/g_1/conversations/events?with=station_tasks,task_requests,swarm_task_requests"
+  let list_path = "/v1/comma/groups/g_1/conversations?archive=include&limit=50"
+  debug_assert(h.stream_accept(stream, 200, ""), "initial stream open")
+  debug_assert(h.respond("GET", list_path, 200, TASKS), "initial list")
+  debug_assert(h.stream_push(stream, "data: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"g_1\",\"kind\":\"agent_task\",\"version\":\"v10\"}\n\n"), "seed v10")
+  debug_assert(h.core.tasks.version == "v10", "version v10 stored")
+  debug_assert(h.respond("GET", list_path, 200, TASKS), "drain v10 list")
+
+  let expected : Array[Int64] = [1000L, 2000L, 4000L, 8000L, 15000L]
+  for delay in expected {
+    h.advance(1000L)
+    debug_assert(h.stream_end(stream, None), "normal EOF")
+    debug_assert(!tls_has_exact_stream(h, stream), "no zero-wait reopen on normal EOF")
+    debug_assert(h.core.tasks.version == "v10", "normal EOF preserves tasks.version")
+    h.advance(delay - 1L)
+    debug_assert(!tls_has_exact_stream(h, stream), "still waiting before backoff expires")
+    h.advance(1L)
+    debug_assert(tls_has_exact_stream(h, stream), "reopened after backoff")
+    debug_assert(h.stream_accept(stream, 200, ""), "reopened stream accepted")
+  }
+
+  // Normal EOF preserves non-empty version; subsequent non-2xx open (500) clears version itself and waits 15s cap.
+  debug_assert(h.stream_push(stream, "data: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"g_1\",\"kind\":\"agent_task\",\"version\":\"v11\"}\n\n"), "seed v11")
+  let mut drained_v11 = 0
+  while h.respond("GET", list_path, 200, TASKS) {
+    drained_v11 = drained_v11 + 1
+  }
+  debug_assert(drained_v11 > 0, "drain v11 list")
+  debug_assert(h.stream_end(stream, None), "normal EOF preserves v11")
+  debug_assert(h.core.tasks.version == "v11", "v11 preserved across normal EOF")
+  // RefreshTasks during backoff sends exactly one new HTTP list GET WITHOUT bypassing stream timer.
+  let list_before = tls_count_sent_get(h, list_path)
+  h.cmd(CoreCmd::RefreshTasks)
+  debug_assert(tls_count_sent_get(h, list_path) == list_before + 1, "RefreshTasks sent one fresh HTTP list GET")
+  debug_assert(!tls_has_exact_stream(h, stream), "RefreshTasks does not bypass stream backoff")
+  debug_assert(h.respond("GET", list_path, 200, TASKS), "drain RefreshTasks list")
+  h.advance(14999L)
+  debug_assert(!tls_has_exact_stream(h, stream), "stream still respects 15s cap")
+  h.advance(1L)
+  debug_assert(h.stream_accept(stream, 500, "{\"error\":\"unavailable\"}"), "non-2xx 500 open")
+  debug_assert(h.core.tasks.version == "", "non-2xx 500 open cleared v11 itself")
+  h.advance(14999L)
+  debug_assert(!tls_has_exact_stream(h, stream), "500 waits 15s cap")
+  h.advance(1L)
+  debug_assert(h.stream_accept(stream, 200, ""), "accepted before 29_999ms test")
+
+  h.advance(29999L)
+  debug_assert(h.stream_end(stream, None), "EOF at 29_999ms")
+  h.advance(14999L)
+  debug_assert(!tls_has_exact_stream(h, stream), "29_999ms did not reset backoff")
+  h.advance(1L)
+  debug_assert(h.stream_accept(stream, 200, ""), "accepted before 30_000ms test")
+
+  h.advance(30000L)
+  debug_assert(h.stream_end(stream, None), "EOF at 30_000ms")
+  h.advance(999L)
+  debug_assert(!tls_has_exact_stream(h, stream), "waiting 1s after steady reset")
+  h.advance(1L)
+  debug_assert(tls_has_exact_stream(h, stream), "30_000ms reset backoff to 1s")
+}
+
+test "P-445: workspace switch resets down/version/backoff, workspace_lost stops active & backing-off, sign-out & account switch" {
+  let two_ws = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"One\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Two\",\"kind\":\"team\",\"status\":\"ready\",\"org_id\":\"org_2\",\"org_name\":\"TwoOrg\"}]}"
+  let h = tls_host(two_ws)
+  let s1 = "/v1/comma/groups/g_1/conversations/events?with=station_tasks,task_requests,swarm_task_requests"
+  let s2 = "/v1/comma/groups/g_2/conversations/events?with=station_tasks,task_requests,swarm_task_requests,team_colleagues,team_org"
+  debug_assert(h.stream_accept(s1, 200, ""), "s1 accepted")
+  // Escalate ws_1 backoff to 15s cap and leave it DOWN with 15s reconnect timer in flight.
+  for delay in [1000L, 2000L, 4000L, 8000L] {
+    h.advance(1000L)
+    debug_assert(h.stream_end(s1, Some("eof")), "s1 error EOF")
+    h.advance(delay)
+    debug_assert(h.stream_accept(s1, 200, ""), "s1 reopened")
+  }
+  h.advance(1000L)
+  debug_assert(h.stream_end(s1, Some("eof")), "s1 error EOF leaves down=true and 15s timer pending")
+  let back_before_switch = h.core.connection_back()
+  // Switch to ws_2 while s1 is down & waiting 15s -> ws_2 resets down, version, and backoff, and s1 never reconnects.
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(!tls_has_exact_stream(h, s1), "s1 closed on switch")
+  debug_assert(h.stream_accept(s2, 200, ""), "s2 accepted")
+  debug_assert(h.core.connection_back() == back_before_switch, "ws_2 open did not inherit ws_1 down/back")
+  h.advance(1000L)
+  debug_assert(h.stream_end(s2, None), "s2 short EOF")
+  h.advance(999L)
+  debug_assert(!tls_has_exact_stream(h, s2), "s2 waits 1s (not 15s)")
+  h.advance(1L)
+  debug_assert(tls_has_exact_stream(h, s2), "s2 reopened after 1s reset backoff")
+  debug_assert(h.stream_accept(s2, 200, ""), "s2 accepted again")
+  h.advance(20000L)
+  debug_assert(!tls_has_exact_stream(h, s1), "stale s1 15s timer never fired")
+
+  // Switching workspace from healthy stream with non-empty version clears version.
+  h.core.tasks.version = "v_keep"
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  debug_assert(h.core.tasks.version == "", "workspace switch cleared tasks.version")
+  debug_assert(h.stream_accept(s1, 200, ""), "s1 accepted again")
+
+  // Lose team workspace ws_2 (a) while stream is active -> immediately closes stream.
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(h.stream_accept(s2, 200, ""), "s2 active before loss")
+  h.core.request_workspaces()
+  tls_flush(h)
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, tls_ws_json("ws_1", "g_1", "standard")), "ws_2 removed (active)")
+  debug_assert(h.core.current_workspace().is_none() && !tls_has_exact_stream(h, s2), "workspace_lost immediately closes active s2")
+
+  // Restore ws_2, then lose it (b) while backing off -> cancels pending timer, never reconnects.
+  h.core.request_workspaces()
+  tls_flush(h)
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, two_ws), "ws_2 restored")
+  debug_assert(h.stream_accept(s2, 200, ""), "s2 reopened after restore")
+  h.advance(1000L)
+  debug_assert(h.stream_end(s2, None), "s2 backing off")
+  h.core.request_workspaces()
+  tls_flush(h)
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, tls_ws_json("ws_1", "g_1", "standard")), "ws_2 removed (backoff)")
+  debug_assert(h.core.current_workspace().is_none(), "ws_2 lost during backoff")
+  h.advance(20000L)
+  debug_assert(!tls_has_exact_stream(h, s2) && !tls_has_exact_stream(h, s1), "no reconnect after workspace_lost during backoff")
+
+  // Sign-out cancels pending reconnect timer cleanly.
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  debug_assert(h.stream_accept(s1, 200, ""), "s1 open before sign-out")
+  h.advance(1000L)
+  debug_assert(h.stream_end(s1, None), "s1 backoff before sign-out")
+  h.cmd(CoreCmd::SignOut)
+  let sent_after_signout = h.sent.length()
+  h.advance(20000L)
+  debug_assert(h.sent.length() == sent_after_signout, "sign-out drops pending reconnect timer")
+}
+
+test "P-445: account switch resets down/version/backoff via stop_tasks_stream" {
+  let h = tls_host(tls_ws_json("ws_1", "g_1", "standard"))
+  let s1 = "/v1/comma/groups/g_1/conversations/events?with=station_tasks,task_requests,swarm_task_requests"
+  debug_assert(h.stream_accept(s1, 200, ""), "acct A stream open")
+  h.core.tasks.version = "v_acct_a"
+  debug_assert(h.stream_end(s1, Some("eof")), "acct A error EOF sets down=true")
+  h.core.tasks.version = "v_acct_a"
+  let back_before = h.core.connection_back()
+  // Switch to account B (different user_id) -> forget_account_state resets down, version, retry, and timer.
+  h.core.forget_account_state()
+  debug_assert(h.core.tasks.version == "" && !h.core.tasks.down && h.core.tasks.retry == 0, "account switch cleared version/down/retry")
+  h.core.account_key = "u_2"
+  let ws_b = match json::parse("{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"B\",\"kind\":\"standard\",\"status\":\"ready\"}") {
+    Ok(v) => match comma_protocol::decode_workspace(v, "$") {
+      Ok(ws) => ws
+      Err(_) => panic("decode ws_2 failed")
+    }
+    Err(_) => panic("parse ws_2 failed")
+  }
+  h.core.workspaces = [ws_b]
+  h.core.current_workspace = Some("ws_2")
+  h.core.ws_meta.set("ws_2", ("standard", "", ""))
+  h.core.refresh_tasks()
+  tls_flush(h)
+  let s2 = "/v1/comma/groups/g_2/conversations/events?with=station_tasks,task_requests,swarm_task_requests"
+  debug_assert(h.stream_accept(s2, 200, ""), "acct B stream opened")
+  debug_assert(h.core.connection_back() == back_before, "acct B open did not falsely increment connection_back")
+}
+
+test "P-444/P-445: auto-recovering workspace disappearing to empty list and returning stops and auto-resumes stream" {
+  let h = tls_host(tls_ws_json("ws_1", "g_1", "standard"))
+  let s1 = "/v1/comma/groups/g_1/conversations/events?with=station_tasks,task_requests,swarm_task_requests"
+  let empty_ws = "{\"data\":[]}"
+  // (a) Active stream -> empty list stops stream -> returning auto-resumes without manual RefreshTasks.
+  debug_assert(h.stream_accept(s1, 200, ""), "active s1")
+  h.core.request_workspaces()
+  tls_flush(h)
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, empty_ws), "workspaces empty (active)")
+  debug_assert(!tls_has_exact_stream(h, s1), "empty list stopped active stream")
+  h.core.request_workspaces()
+  tls_flush(h)
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, tls_ws_json("ws_1", "g_1", "standard")), "workspace returned (active)")
+  debug_assert(tls_has_exact_stream(h, s1), "stream auto-resumed without manual RefreshTasks")
+
+  // (b) Backing-off stream -> empty list cancels timer -> returning auto-resumes immediately.
+  debug_assert(h.stream_accept(s1, 200, ""), "s1 open before backoff")
+  h.advance(1000L)
+  debug_assert(h.stream_end(s1, None), "s1 backing off")
+  h.core.request_workspaces()
+  tls_flush(h)
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, empty_ws), "workspaces empty (backoff)")
+  h.advance(20000L)
+  debug_assert(!tls_has_exact_stream(h, s1), "cancelled backoff timer did not fire on empty list")
+  h.core.request_workspaces()
+  tls_flush(h)
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, tls_ws_json("ws_1", "g_1", "standard")), "workspace returned (backoff)")
+  debug_assert(tls_has_exact_stream(h, s1), "stream auto-resumed after returning from empty list during backoff")
+}

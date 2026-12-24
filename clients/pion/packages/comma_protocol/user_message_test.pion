@@ -77,3 +77,98 @@ test "strip_comma_protocol_markers and hidden system/context messages" {
   let ctx_msg = parse_msg_json("{\"message_id\":\"m3\",\"kind\":\"text\",\"actor_type\":\"agent\",\"content\":[{\"type\":\"text\",\"text\":\"[[comma-context]] internal handoff\"}]}")
   debug_assert(ctx_msg.is_hidden_in_chat(), "comma-context message is hidden")
 }
+
+test "format_user_mentions and parse_slack_mention_at: Slack HTTPS links, legacy comma:slack/, edges, and non-Slack links" {
+  let ch = "[Slack #comma-app](https://app.slack.com/client/T1/C1)"
+  let member = "[Slack @CatsJuice](https://app.slack.com/team/U1)"
+  let direct = "[Slack DM @Amy Li](https://app.slack.com/team/U2)"
+  let mixed = ch + " " + member + " check " + ch + " and " + direct + " plus [Docs](https://example.com) and [Docs](https://app.slack.com/client/T1/C1) and [Other](https://app.slack.com/other/T1/C1) and https://app.slack.com/team/U1"
+  let formatted = format_user_mentions(mixed)
+  let want = "#comma-app @CatsJuice check #comma-app and @Amy Li plus [Docs](https://example.com) and [Docs](https://app.slack.com/client/T1/C1) and [Other](https://app.slack.com/other/T1/C1) and https://app.slack.com/team/U1"
+  debug_assert(formatted == want, "mixed slack mentions:\n got:  \{formatted}\n want: \{want}")
+
+  // Channel followed by DM stays two separate mentions (optional member suffix requires `[Slack @`, not `[Slack DM @`).
+  let ch_then_dm = ch + " " + direct
+  debug_assert(format_user_mentions(ch_then_dm) == "#comma-app @Amy Li", "channel + DM stays separate")
+  match parse_slack_mention_at(ch_then_dm, 0) {
+    Some(sm) => debug_assert(sm.channel_name == "comma-app" && sm.person_name == "" && sm.end == ch.length() && sm.label() == "#comma-app", "channel stops before DM")
+    None => debug_assert(false, "expected channel span")
+  }
+  match parse_slack_mention_at(ch + " " + member, 0) {
+    Some(sm) => debug_assert(sm.channel_name == "comma-app" && sm.channel_id == "C1" && sm.team_id == "T1" && sm.person_name == "CatsJuice" && sm.person_id == "U1" && sm.label() == "#comma-app · CatsJuice" && sm.words() == "#comma-app @CatsJuice", "channel+member span")
+    None => debug_assert(false, "expected channel+member span")
+  }
+  match parse_slack_mention_at(direct, 0) {
+    Some(sm) => debug_assert(sm.channel_name == "" && sm.person_name == "Amy Li" && sm.person_id == "U2" && sm.label() == "Amy Li" && sm.words() == "@Amy Li", "dm span")
+    None => debug_assert(false, "expected dm span")
+  }
+
+  // CJK, spaces, parentheses, emoji, and legacy comma:slack/ together with comma:task/.
+  let zh_mixed = "[Slack #研发 (Core)](https://app.slack.com/client/T1/C9) [Slack @张三 🚀](https://app.slack.com/team/U9) and [Slack DM @李 四 (Ops)](https://app.slack.com/team/U8) plus [#ops](comma:slack/channel/C7) [王五](comma:slack/user/U7) -> [Fix bug](comma:task/cnv_42)"
+  let zh_got = format_user_mentions(zh_mixed)
+  let zh_want = "#研发 (Core) @张三 🚀 and @李 四 (Ops) plus #ops @王五 -> [Fix bug](comma:task/cnv_42)"
+  debug_assert(zh_got == zh_want, "cjk+emoji+legacy:\n got:  \{zh_got}\n want: \{zh_want}")
+
+  // Malformed, empty-label, bad-id, and non-matching URLs must remain untouched.
+  let negatives = [
+    "[Slack #](https://app.slack.com/client/T1/C1)",
+    "[Slack DM @](https://app.slack.com/team/U1)",
+    "[Slack @](https://app.slack.com/team/U1)",
+    "[Slack #eng](https://app.slack.com/other/T1/C1)",
+    "[Slack DM @Alice](https://app.slack.com/other/U1)",
+    "[Slack DM @Alice](https://example.com/team/U1)",
+    "[Slack DM @Alice](https://app.slack.com/team/U1?tab=1)",
+    "[Slack DM @Alice](https://app.slack.com/team/U-1)",
+    "[Slack DM @Alice](https://app.slack.com/team/)",
+    "[Slack #eng](https://app.slack.com/client/T1/C1/thread/123)",
+    "[Slack #eng](https://app.slack.com/client/T1/)",
+    "[Slack #eng\nnext](https://app.slack.com/client/T1/C1)",
+  ]
+  for neg in negatives {
+    debug_assert(parse_slack_mention_at(neg, 0) is None && format_user_mentions(neg) == neg, "negative stayed untouched: \{neg}")
+  }
+
+  // Channel with malformed trailing member keeps the channel mention and leaves the malformed suffix intact.
+  let bad_member = ch + " [Slack @](https://app.slack.com/team/U1)"
+  debug_assert(format_user_mentions(bad_member) == "#comma-app [Slack @](https://app.slack.com/team/U1)", "malformed suffix kept")
+
+  // 200 Unicode code points allowed; 201 rejected (matching JS RegExp(..., "gu") `[^\]\n]{1,200}`).
+  let sb200 = StringBuilder::new()
+  for _ in 0..<200 {
+    sb200.write_string("a")
+  }
+  let n200 = sb200.to_string()
+  let ok200 = "[Slack DM @" + n200 + "](https://app.slack.com/team/U1)"
+  let bad201 = "[Slack DM @" + n200 + "b](https://app.slack.com/team/U1)"
+  debug_assert(format_user_mentions(ok200) == "@" + n200, "200 chars accepted")
+  debug_assert(format_user_mentions(bad201) == bad201, "201 chars rejected")
+
+  // 199 ASCII + emoji (200 code points / 201 UTF-16) accepted; 200 ASCII + emoji (201 code points) rejected.
+  let sb199 = StringBuilder::new()
+  for _ in 0..<199 {
+    sb199.write_string("a")
+  }
+  let ok_emoji = "[Slack DM @" + sb199.to_string() + "🚀](https://app.slack.com/team/U1)"
+  let bad_emoji = "[Slack DM @" + n200 + "🚀](https://app.slack.com/team/U1)"
+  debug_assert(format_user_mentions(ok_emoji) == "@" + sb199.to_string() + "🚀", "199 + emoji (200 code points / 201 UTF-16) accepted")
+  debug_assert(format_user_mentions(bad_emoji) == bad_emoji, "200 + emoji (201 code points) rejected")
+
+  // Nested Slack-like prefix is only formatted in a single pass (no double-parse).
+  let nested = "[Slack #x[Slack @a](https://app.slack.com/team/U)](https://app.slack.com/client/T/C)"
+  debug_assert(format_user_mentions(nested) == "[Slack #x@a](https://app.slack.com/client/T/C)", "single pass leaves outer link intact")
+  // 64 alnum ID chars accepted; 65 rejected.
+  let id64 = "1234567890123456789012345678901234567890123456789012345678901234"
+  debug_assert(format_user_mentions("[Slack DM @Al](https://app.slack.com/team/" + id64 + ")") == "@Al", "64-char id accepted")
+  let bad_id65 = "[Slack DM @Al](https://app.slack.com/team/" + id64 + "5)"
+  debug_assert(format_user_mentions(bad_id65) == bad_id65, "65-char id rejected")
+
+  // Bracketed fake prefix followed by a real DM recovers at the real DM.
+  let after_bad = "[Slack #bad [Slack DM @Mia](https://app.slack.com/team/U2)"
+  debug_assert(format_user_mentions(after_bad) == "[Slack #bad @Mia", "recovers after malformed prefix")
+
+  // Standalone `[Slack @Name](...)` (without `DM `) also formats to `@Name`.
+  debug_assert(format_user_mentions(member) == "@CatsJuice", "standalone member link")
+
+  // Multi-byte UTF-8 text outside mentions with a `comma:` mention stays intact.
+  debug_assert(format_user_mentions("请找 [Lin](comma:share/usr_1) 确认发布") == "请找 @Lin 确认发布", "cjk around comma mention")
+}

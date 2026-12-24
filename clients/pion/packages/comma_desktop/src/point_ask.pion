@@ -29,6 +29,7 @@ extern "C" fn comma_point_fill_back(gen : Int, pid : Int, wid : Int, bx : Double
   text : Ptr, text_len : Int64, len : Ptr) -> Ptr
 extern "C" fn comma_point_app_icon(bundle_id : Ptr, len : Ptr) -> Ptr
 extern "C" fn comma_point_free(p : Ptr) -> Unit
+extern "C" fn comma_point_release_key() -> Unit
 
 pub let point_ask_hotkey : String = "point-ask"
 pub let point_ask_overlay_what : String = "point-ask-overlay:main"
@@ -57,14 +58,34 @@ fn pa_win_spec(what : String, role : String, rect : (Double, Double, Double, Dou
 pub fn point_ask_overlay_spec(full : (Double, Double, Double, Double)) -> String { pa_win_spec(point_ask_overlay_what, "point-ask-overlay", full) }
 pub fn point_ask_panel_spec(rect : (Double, Double, Double, Double)) -> String { pa_win_spec(point_ask_panel_what, "point-ask-panel", rect) }
 
-pub fn point_ask_panel_rect(target : (Double, Double, Double, Double), work : (Double, Double, Double, Double), height : Double) -> (Double, Double, Double, Double) {
-  let (tx, ty, tw, th) = target; let (wx, wy, ww, wh) = work
+// (the panel's gap to its target, and to the edges of the work area)
+let point_ask_gap : (Double, Double) = (8.0, 12.0)
+
+///|
+/// Which side of `target` the panel stands on, chosen once as it is picked: where a whole card has room, else where the
+/// composer has, else over the foot of the work area. The edge it stands on, and whether it grows up from there.
+pub fn point_ask_side(target : (Double, Double, Double, Double), work : (Double, Double, Double, Double)) -> (Double, Bool) {
+  let (_, ty, _, th) = target; let (_, wy, _, wh) = work
+  let (gap, edge) = point_ask_gap
+  let below = ty + th + gap; let above = ty - gap
+  for h in [comma_app::point_card_tallest(), comma_app::point_input_height()] {
+    if below + h <= wy + wh - edge { return (below, false) }
+    if above - h >= wy + edge { return (above, true) }
+  }
+  (wy + wh - edge, true)
+}
+
+///|
+/// The panel `height` tall on its `side` (point_ask_side): it grows away from the target, and into it only where the
+/// work area ends.
+pub fn point_ask_panel_rect(target : (Double, Double, Double, Double), work : (Double, Double, Double, Double), side : (Double, Bool), height : Double) -> (Double, Double, Double, Double) {
+  let (tx, _, tw, _) = target; let (wx, wy, ww, wh) = work
+  let edge = point_ask_gap.1
   let width = comma_app_state::router_compact_size.0
-  let pw = if ww - 24.0 < width { ww - 24.0 } else { width }; let ph = if wh - 24.0 < height { wh - 24.0 } else { height }
-  let min_x = wx + 12.0; let max_x = wx + ww - pw - 12.0; let raw_x = tx + (tw - pw) * 0.5
-  let min_y = wy + 12.0; let max_y = wy + wh - ph - 12.0
-  let raw_y = if ty + th + 8.0 <= max_y { ty + th + 8.0 } else if ty - ph - 8.0 >= min_y { ty - ph - 8.0 } else { max_y }
-  (if raw_x < min_x { min_x } else if raw_x > max_x { max_x } else { raw_x }, if raw_y < min_y { min_y } else if raw_y > max_y { max_y } else { raw_y }, pw, ph)
+  let pw = if ww - 2.0 * edge < width { ww - 2.0 * edge } else { width }; let ph = if wh - 2.0 * edge < height { wh - 2.0 * edge } else { height }
+  let within = fn(v : Double, low : Double, high : Double) { if v < low { low } else if v > high { high } else { v } }
+  let y = if side.1 { side.0 - ph } else { side.0 }
+  (within(tx + (tw - pw) * 0.5, wx + edge, wx + ww - pw - edge), within(y, wy + edge, wy + wh - ph - edge), pw, ph)
 }
 
 fn point_bounds(j : json::Json) -> Option[comma_protocol::ScreenBounds] {
@@ -175,7 +196,17 @@ pub struct PointAskHost {
   state : signals::Signal[comma_app::PointAskUiState]
   // (`warm` and `kept`: the panel and the overlay kept hidden, letting every click through, for the next selection of
   // `kept_for`'s account; `ended` told to their views as a selection ends, so none keeps its words or drag)
-  mut warm : Int; mut kept : Int; mut kept_for : String; ended : signals::Signal[Int]; mut overlay : Int; mut panel : Int; mut picking : Bool; mut selecting_region : Bool; mut hit : (Int, Int)
+  mut warm : Int; mut kept : Int; mut kept_for : String; ended : signals::Signal[Int]; mut overlay : Int; mut panel : Int;
+  // (the panel's window is one column of the display for the whole selection, never moved or resized: `room` the
+  // display's size, `side` the panel's, `place` where its card is in it; `opened` told as a target is picked, `taken`
+  // once the panel draws the label the overlay had)
+  mut room : (Double, Double); mut side : (Double, Bool); mut column : (Double, Double, Double, Double)
+  place : signals::Signal[Option[comma_app::PointPlace]]; opened : signals::Signal[Int]; taken : signals::Signal[Bool]
+  // (`going`: the panel of the selection just ended, on its way back to the label till `leave_until`)
+  leaving : signals::Signal[Bool]; mut going : Int; mut leave_until : Int64; mut release_key : () -> Unit
+  // (`fading`: the overlay whose target needs no more marking, its box fading as `unmark` says till `fade_until`)
+  unmark : signals::Signal[Option[comma_app::PointMark]]; mut fading : Int; mut fade_until : Int64
+  mut picking : Bool; mut selecting_region : Bool; mut hit : (Int, Int)
   mut fill_target : Option[(Int, Int, Double, Double, Double, Double)]
   fill : comma_core::PointFillState
   mut answer_id : String
@@ -220,33 +251,38 @@ pub fn install_point_ask(bridge : comma_bridge::Bridge, core : comma_core::Core,
     schedule_auto_close: fn(delay_ms) { ui::wake_after(delay_ms.to_double()) },
     prepare_screenshot: fn(_, _, done) { done(Err("station_unavailable")) },
     state: signals::signal(comma_app::point_ask_closed_ui), warm: 0, kept: 0, kept_for: "", ended: signals::signal(0), overlay: 0, panel: 0,
+    room: (0.0,0.0), side: (0.0,false), column: (0.0,0.0,0.0,0.0), place: signals::signal(None), opened: signals::signal(0), taken: signals::signal(false),
+    leaving: signals::signal(false), going: 0, leave_until: 0L, release_key: fn() { comma_point_release_key() },
+    unmark: signals::signal(None), fading: 0, fade_until: 0L,
     picking: false, selecting_region: false, hit: (0,0), fill_target: None, fill: comma_core::PointFillState::new(), answer_id: "",
     notice_until_ms: 0L, prev_region_bundle_id: "", context: None, region_png: None, region_file: None, region_preparing: false, region_required: false, region_gen: 0,
     account: "", ws: "", home: "", request: "", turn: None,
     ids: [], parent: None, seen: (-1,-1,-1), endpoint:None, driving:None, last_point:None, driven_work:None, messages:0, before_submit:None, icon_tried: Map::new(), thread_root: "", thread_group: "", round_root: "" }
   // (read by the overlay's and the panel's trees, each a window of its own)
   host.state.set_broadcast(true); host.ended.set_broadcast(true)
-  comma_host::window_kind("point-ask-overlay", fn(root, _, _) {
+  host.place.set_broadcast(true); host.opened.set_broadcast(true); host.taken.set_broadcast(true); host.leaving.set_broadcast(true)
+  host.unmark.set_broadcast(true)
+  comma_host::window_kind("point-ask-overlay", fn(root, wid, _) {
     comma_app::point_ask_overlay_node(root, host.state, fn() { host.read(false) }, fn() { host.read(true) }, fn() { host.cancel() },
-      on_select_region=fn(rect) { host.select_region(rect) }, ended=host.ended)
+      on_select_region=fn(rect) { host.select_region(rect) }, ended=host.ended, taken=host.taken,
+      unmark=host.unmark, on_unmarked=fn() { if host.fading == wid { host.finish_fade() } })
   })
   comma_host::window_kind("point-ask-panel", fn(root, wid, _) {
     comma_app::point_ask_panel_node(root, host.state, fn(text) { host.submit(text) }, fn() {
       host.cancel(); window_to_front(); bridge.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
     }, fn() { host.cancel() }, fitted=fn(h) {
-      if host.panel == wid {
-        let (x,y,w,height) = host.frame(h)
-        hostapi::window_set_frame(wid,x,y,w,height)
-        let (side,top,bottom) = comma_app::point_shadow_insets
-        ui::window_set_hit_rects(wid,[(side,top,w-2.0*side,height-top-bottom)])
-      }
+      if host.panel == wid { host.put_card(h) }
     }, model=Some(bridge.model), on_voice_guard=fn() {
       host.can_start_voice()
-    }, on_fill_back=fn(msg_id) { host.fill_back(msg_id) }, ended=host.ended)
+    }, on_fill_back=fn(msg_id) { host.fill_back(msg_id) }, ended=host.ended,
+      place=host.place, opened=host.opened, on_opened=fn() { if host.panel == wid { host.taken.set(true) } },
+      leaving=host.leaving, on_left=fn() { if host.going == wid { host.finish_leave() } })
   })
   ui::when_window_closed(fn(wid) {
     if wid == host.warm { host.warm = 0 }
     if wid == host.kept { host.kept = 0 }
+    if wid > 0 && wid == host.going { host.finish_leave() }
+    if wid > 0 && wid == host.fading { host.finish_fade() }
     if wid > 0 && (wid == host.panel || wid == host.overlay) {
       if wid == host.panel { host.panel = 0 } else { host.overlay = 0 }
       host.cancel()
@@ -287,11 +323,33 @@ fn PointAskHost::on_screenshot_prepared(self : PointAskHost, gen : Int, res : Re
   }
 }
 
-fn PointAskHost::frame(self : PointAskHost, h : Double) -> (Double,Double,Double,Double) {
+fn PointAskHost::card(self : PointAskHost, h : Double) -> (Double,Double,Double,Double) {
   let st = self.state.untracked()
-  let (x,y,w,height) = point_ask_panel_rect((st.bx,st.by,st.bw,st.bh), self.work, h)
-  let (side,top,bottom) = comma_app::point_shadow_insets
-  (x-side,y-top,w+2.0*side,height+top+bottom)
+  point_ask_panel_rect((st.bx,st.by,st.bw,st.bh), self.work, self.side, h)
+}
+
+// The panel's side and its column of the display for the target in state: wide enough for the card and for the label it
+// comes from and goes back to, each with its shadow.
+fn PointAskHost::choose_place(self : PointAskHost) -> Unit {
+  let st = self.state.untracked()
+  self.side = point_ask_side((st.bx,st.by,st.bw,st.bh), self.work)
+  let (x,_,w,_) = self.card(comma_app::point_input_height())
+  let (from,to) = comma_app::point_label_reach(st.bx-st.ox, self.room.0)
+  let inset = comma_app::point_shadow_insets.0
+  let left = (if x-st.ox < from { x-st.ox } else { from }) - inset
+  let right = (if x-st.ox+w > to { x-st.ox+w } else { to }) + inset
+  let left = if left < 0.0 { 0.0 } else { left }
+  let right = if right > self.room.0 { self.room.0 } else { right }
+  self.column = (st.ox+left,st.oy,right-left,self.room.1)
+}
+
+// The card `h` tall in the panel's window: only where it is drawn and takes clicks changes, never the window.
+fn PointAskHost::put_card(self : PointAskHost, h : Double) -> Unit {
+  let st = self.state.untracked()
+  let (x,y,w,height) = self.card(h)
+  let (cx,cy,_,_) = self.column
+  self.place.set(Some(comma_app::PointPlace::{ card: (x-cx,y-cy,w), overlay: (st.ox-cx,st.oy-cy), room: self.room }))
+  ui::window_set_hit_rects(self.panel,[(x-cx,y-cy,w,height)])
 }
 
 fn PointAskHost::advance(self : PointAskHost) -> Int {
@@ -347,13 +405,14 @@ pub fn PointAskHost::enter_selection(self : PointAskHost, bridge~ : Bool = false
     }
     (self.close_cua)()
   }
-  self.cancel()
+  self.cancel(); self.finish_leave(); self.finish_fade()
   self.open_source = if bridge { "bridge" } else { "user" }
   self.account = self.core.account_key(); self.ws = self.core.current_workspace().unwrap_or("")
   self.home = self.core.point_home()
   comma_point_begin_session()
   if !self.valid() || (self.revoked)() { self.cancel(); return }
   let full = (self.full)()
+  self.room = (full.2,full.3); self.taken.set(false); self.unmark.set(None)
   self.state.set(comma_app::PointAskUiState::{ ..comma_app::point_ask_closed_ui, bridge_owned: bridge, ox: full.0, oy: full.1 })
   if self.kept_for != self.account { self.close_kept() }
   self.kept_for = self.account
@@ -376,13 +435,14 @@ fn PointAskHost::open_panel_for(self : PointAskHost, st : comma_app::PointAskUiS
   comma_point_drop_preview()
   comma_host::aux_window_mouse(self.overlay,true)
   self.work = self.driven_work.unwrap_or(ui::screen_work_area_at_cursor())
-  let frame = self.frame(comma_app::point_input_height())
-  self.state.set(comma_app::PointAskUiState::{ ..st, input_top: Some(frame.1+comma_app::point_shadow_insets.1-st.oy) })
+  self.choose_place()
+  let frame = self.column
+  self.state.set(comma_app::PointAskUiState::{ ..st, input_top: Some(self.card(comma_app::point_input_height()).1-st.oy) })
   if point_kept(self.warm, point_ask_panel_what) {
     self.panel = self.warm; self.warm = 0
     hostapi::window_set_frame(self.panel,frame.0,frame.1,frame.2,frame.3)
-    let (side,top,bottom) = comma_app::point_shadow_insets
-    ui::window_set_hit_rects(self.panel,[(side,top,frame.2-2.0*side,frame.3-top-bottom)])
+    self.put_card(comma_app::point_input_height())
+    self.opened.set(self.opened.untracked() + 1)
     hostapi::window_set_visible(self.panel,true)
     // (the warm panel was made letting every click through while hidden: it takes its own from now)
     comma_host::aux_window_mouse(self.panel,false)
@@ -390,6 +450,8 @@ fn PointAskHost::open_panel_for(self : PointAskHost, st : comma_app::PointAskUiS
     self.warm = 0
     self.panel = ui::window_open_here(point_ask_panel_spec(frame))
     if self.panel <= 0 { self.cancel(); return }
+    self.put_card(comma_app::point_input_height())
+    self.opened.set(self.opened.untracked() + 1)
   }
   let _ = ui::window_front_here(self.panel, activate=false)
   if !self.core.point_ready() { (self.dispatch)(comma_core::CoreCmd::OpenHomeChat) }
@@ -639,7 +701,8 @@ fn PointAskHost::accept(self : PointAskHost, ev : PointEv) -> Unit {
   // One hidden panel, letting every click through till it shows, kept for the selections after; its field emptied as each ends.
   if !point_kept(self.warm, point_ask_panel_what) && next.bw > 0.0 && !next.protected_target {
     self.work = ui::screen_work_area_at_cursor()
-    self.warm = ui::window_open_here(pa_win_spec(point_ask_panel_what,"point-ask-panel",self.frame(comma_app::point_input_height()),hidden=true))
+    self.choose_place()
+    self.warm = ui::window_open_here(pa_win_spec(point_ask_panel_what,"point-ask-panel",self.column,hidden=true))
   }
 }
 
@@ -656,9 +719,36 @@ fn point_hide(wid : Int) -> Unit {
   }
 }
 
-fn PointAskHost::clear_overlay(self : PointAskHost) -> Unit {
+// Whether a window of the selection may stay in sight for its way out, or is to go at once.
+fn PointAskHost::may_linger(self : PointAskHost) -> Bool {
+  !ui::reduced_motion() && self.valid() && !(self.revoked)() && !(self.locked)()
+}
+
+// The overlay is the selection's no more: it takes no click from now. The box round a picked target fades first (`asked`:
+// a question was sent; else the panel closes); with none it is hidden at once.
+fn PointAskHost::clear_overlay(self : PointAskHost, asked~ : Bool = false) -> Unit {
   let old = self.overlay; self.overlay = 0
-  if point_kept(old, point_ask_overlay_what) { point_hide(old); self.kept = old }
+  if !point_kept(old, point_ask_overlay_what) { return }
+  let st = self.state.untracked()
+  if st.input_top.is_none() || st.bw <= 0.0 || st.bh <= 0.0 || !self.may_linger() { point_hide(old); self.kept = old; return }
+  self.finish_fade()
+  let mark = if asked { comma_app::PointMark::asked(st) } else { comma_app::PointMark::closed(st) }
+  self.unmark.set(Some(mark))
+  self.fading = old; self.fade_until = (self.now_ms)() + mark.ms().to_int64() + 100L
+  comma_host::aux_window_mouse(old, true)
+  if ui::window_focused_of(old) { (self.release_key)() }
+  ui::wake_after(mark.ms() + 100.0)
+}
+
+// Its box is gone (or must be now): hidden, and kept for the next selection, which marks anew (`enter_selection`).
+fn PointAskHost::finish_fade(self : PointAskHost) -> Unit {
+  if self.fading <= 0 { return }
+  let w = self.fading
+  self.fading = 0
+  if point_kept(w, point_ask_overlay_what) {
+    point_hide(w)
+    if self.kept <= 0 { self.kept = w } else if self.kept != w { comma_host::close_aux_window(w) }
+  }
 }
 
 // Both windows really closed: Point to Ask turned off, the account changed or gone, the app reset or quit.
@@ -671,6 +761,7 @@ fn PointAskHost::close_kept(self : PointAskHost) -> Unit {
 
 pub fn PointAskHost::close_windows(self : PointAskHost) -> Unit {
   self.cancel()
+  self.finish_leave(); self.finish_fade()
   self.close_kept()
 }
 
@@ -680,13 +771,42 @@ pub fn PointAskHost::on_blur(self : PointAskHost, wid : Int) -> Unit {
   }
 }
 
+// The panel of the selection just ended goes back to its label, though the selection is over: it takes no click, and
+// gives the keys back to the app below at once. False where it is to go at once.
+fn PointAskHost::leave(self : PointAskHost) -> Bool {
+  let w = self.panel
+  if !point_kept(w, point_ask_panel_what) || !self.may_linger() { return false }
+  self.finish_leave()
+  // (told before the state is let go: the panel shows the selection as it was)
+  self.leaving.set(true)
+  // (no longer the panel: losing the keys is no blur of it)
+  self.panel = 0; self.going = w; self.leave_until = (self.now_ms)() + comma_app::point_close_ms.to_int64() + 100L
+  comma_host::aux_window_mouse(w, true)
+  if ui::window_focused_of(w) { (self.release_key)() }
+  ui::wake_after(comma_app::point_close_ms + 100.0)
+  true
+}
+
+// It is back (or must be gone now): hidden, and kept for the next selection.
+fn PointAskHost::finish_leave(self : PointAskHost) -> Unit {
+  if self.going <= 0 { return }
+  let w = self.going
+  self.going = 0
+  if point_kept(w, point_ask_panel_what) {
+    point_hide(w)
+    if self.warm <= 0 { self.warm = w } else if self.warm != w { comma_host::close_aux_window(w) }
+  }
+  self.leaving.set(false)
+}
+
 pub fn PointAskHost::cancel(self : PointAskHost) -> Unit {
+  let leaves = self.panel > 0 && self.leave()
   self.open_source = ""
   let _ = self.advance()
   self.last_point = None; self.driven_work = None; self.messages = 0
   self.clear_overlay()
   comma_point_end_session()
-  let w = if self.panel > 0 { self.panel } else { self.warm }
+  let w = if self.panel > 0 && !leaves { self.panel } else { self.warm }
   self.warm = if point_kept(w, point_ask_panel_what) { point_hide(w); w } else { 0 }
   self.panel = 0; self.hit = (0,0); self.fill_target = None; self.fill.clear(); self.answer_id = ""; self.picking = false; self.selecting_region = false; self.notice_until_ms = 0L; self.prev_region_bundle_id = ""
   if self.request != "" { self.core.drop_point_request(self.request) }
@@ -729,7 +849,7 @@ fn PointAskHost::submit(self : PointAskHost, text : String) -> Unit {
   match self.driving {
     Some(job) if job.command.op == "submit" => self.before_submit = Some(st)
     Some(_) => return
-    None => self.clear_overlay()
+    None => self.clear_overlay(asked=true)
   }
   self.messages = self.messages + 1
   self.fill.on_new_question()
@@ -751,6 +871,9 @@ pub fn PointAskHost::sync_from_core(self : PointAskHost) -> Unit {
 }
 
 fn PointAskHost::sync_selection(self : PointAskHost) -> Unit {
+  // (its frames stopped, or the screen locked meanwhile)
+  if self.going > 0 && ((self.now_ms)() >= self.leave_until || (self.revoked)() || (self.locked)()) { self.finish_leave() }
+  if self.fading > 0 && ((self.now_ms)() >= self.fade_until || (self.revoked)() || (self.locked)()) { self.finish_fade() }
   if !self.enabled() {
     if self.active || self.account != "" { self.disable() }
   } else if !self.active {
@@ -810,7 +933,7 @@ fn PointAskHost::sync_selection(self : PointAskHost) -> Unit {
         }
         _ => ()
       }
-      if self.before_submit.is_some() { self.clear_overlay(); self.before_submit = None }
+      if self.before_submit.is_some() { self.clear_overlay(asked=true); self.before_submit = None }
       self.request = id; self.turn = Some(comma_core::PointTurn::new(cv.rows))
       (self.dispatch)(comma_core::CoreCmd::QuickChatSend(self.ws, id, st.question))
       return
@@ -1021,6 +1144,7 @@ fn PointAskHost::move_to_point(self : PointAskHost, x : Double, y : Double) -> U
   let p = ptr_alloc(64L)
   if comma_point_display(x,y,p) != 0 {
     let ox = ptr_read_f64(p,0L); let oy = ptr_read_f64(p,8L)
+    self.room = (ptr_read_f64(p,16L),ptr_read_f64(p,24L))
     self.driven_work = Some((ptr_read_f64(p,32L),ptr_read_f64(p,40L),ptr_read_f64(p,48L),ptr_read_f64(p,56L)))
     let st = self.state.untracked()
     if st.ox != ox || st.oy != oy {

@@ -25,6 +25,7 @@ sign_only="0"
 stop_running="0"
 build_only="0"
 package_only="0"
+bin_dir=""
 arch_args=()
 
 usage() {
@@ -48,6 +49,7 @@ Options:
   --sign-only              Sign an existing app without rebuilding it.
   --build-only             Build Swift outputs without replacing the app.
   --package-only           Package existing Swift outputs without compiling.
+  --bin-dir PATH           With --package-only, read outputs from PATH without invoking swift build.
 USAGE
 }
 
@@ -117,6 +119,10 @@ while [ "$#" -gt 0 ]; do
       package_only="1"
       shift
       ;;
+    --bin-dir)
+      bin_dir="$2"
+      shift 2
+      ;;
     --sign-only)
       sign_only="1"
       shift
@@ -135,6 +141,11 @@ done
 
 if [ "$((build_only + package_only + sign_only))" -gt 1 ]; then
   echo "Select only one of --build-only, --package-only, or --sign-only." >&2
+  exit 1
+fi
+
+if [ -n "$bin_dir" ] && [ "$package_only" = "0" ]; then
+  echo "--bin-dir requires --package-only." >&2
   exit 1
 fi
 
@@ -273,8 +284,17 @@ build_app() {
     swift build "${build_args[@]}"
   fi
   [ "$build_only" = "1" ] && return 0
-  bin_dir="$(swift build "${build_args[@]}" --show-bin-path)"
+  if [ -z "$bin_dir" ]; then
+    bin_dir="$(swift build "${build_args[@]}" --show-bin-path)"
+  elif [ ! -d "$bin_dir" ]; then
+    echo "Missing Swift build output directory: $bin_dir" >&2
+    exit 1
+  fi
   binary_path="$bin_dir/$product"
+  if [ ! -x "$binary_path" ]; then
+    echo "Missing executable $product in $bin_dir" >&2
+    exit 1
+  fi
 
   contents_dir="$app_path/Contents"
   macos_dir="$contents_dir/MacOS"

@@ -5,6 +5,8 @@
 // richText.ts `filterAiInputMenuGroups`). Every value made up.
 
 import "comma_app_state"
+import "comma_icons"
+import "comma_protocol"
 import "comma_ui"
 import "pixels"
 import "signals"
@@ -554,4 +556,68 @@ test "forward: New collaboration lists the People of the Team Workspace it start
   t.run_for(300.0)
   debug_assert(shows(t, "Mia Chen") && shows(t, "Ada Park") && !shows(t, "Bo Blocked"), "the Team Workspace's People, the blocked left out: \{joined(drawn_words(t))}")
   t.dispose()
+}
+
+test "P-478: Slack menu write-end round-trips through user_message readback, message_node render, Copy text, and composer project_tokens" {
+  let m = slack_home()
+  more_fed(m, comma_app_state::MoreFeed::SlackMembers("C1", ["U1"]))
+  let picked : Array[(String, String)] = []
+  let take = fn(l : String, w : String, _d : String) { picked.push((l, w)) }
+  let dms = composer_sections(m, "home", ("@", "mia"), "", take, fn(_w : String) { () }, fn(_l : String) { () })
+  for s in dms {
+    if s.0 == msg("chat_menu_slack_dms_group") {
+      (s.1[0].press)()
+    }
+  }
+  let secs = composer_sections(m, "home", ("@", ""), "@slack-channel:C1", take, fn(_w : String) { () }, fn(_l : String) { () })
+  (secs[0].1[0].press)()
+  (secs[1].1[0].press)()
+  debug_assert(picked.length() == 3, "picked DM, channel, and channel+member")
+  let wire = picked[0].1 + " and " + picked[1].1 + " plus " + picked[2].1 + " see [Docs](https://example.com) and [Other](https://app.slack.com/other/T1/C1)"
+  let want_words = "@Mia Chen and #general plus #general @Mia Chen see [Docs](https://example.com) and [Other](https://app.slack.com/other/T1/C1)"
+
+  // 1) Bridge-decoded message holds formatted display text in Said and raw body in CopyBody (single decode boundary).
+  let decoded = comma_protocol::decode_user_message(wire)
+  let formatted = comma_protocol::format_user_mentions(decoded.body)
+  debug_assert(formatted == want_words, "decoded wire formatted")
+  let decoded_msg = comma_app_state::Message::{ id: "u-slack", from: "", at_ms: 0L, parts: [comma_app_state::Part::Said(formatted), comma_app_state::Part::CopyBody(decoded.body)] }
+  debug_assert(message_words(decoded_msg) == want_words, "display words match formatted mentions: \{message_words(decoded_msg)}")
+  debug_assert(message_copy_words(decoded_msg) == wire, "copy words preserve raw wire: \{message_copy_words(decoded_msg)}")
+
+  // 2) Message bubble renders readable `@Mia Chen` / `#general @Mia Chen`, never raw Slack mention markdown; Copy button puts raw wire on clipboard.
+  ui::clipboard_set("")
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let acts = RowActions::{ model: m, thread: "home", now: fn() { decoded_msg }, row: root, forward: false, labeled: false }
+    let _ = message_node(root, decoded_msg, [], tail=false, actions=acts)
+  }, w=480.0, h=200.0)
+  t.draw()
+  let drawn = joined(drawn_words(t))
+  debug_assert(drawn.contains("@Mia Chen") && drawn.contains("#general @Mia Chen") && !drawn.contains("[Slack ") && !drawn.contains("https://app.slack.com/client/"), "bubble rendered clean mentions: \{drawn}")
+  t.act(view::Role::Button, view::Action::Activate, label=msg("chat_copy_message"))
+  debug_assert(t.clipboard() == wire, "Copy button preserves raw wire: \{t.clipboard()}")
+  t.dispose()
+
+  // 3) Nested Slack-like text already decoded once is not double-parsed by message_node or message_words.
+  let once = "[Slack #x@a](https://app.slack.com/client/T/C)"
+  let once_raw = "[Slack #x[Slack @a](https://app.slack.com/team/U)](https://app.slack.com/client/T/C)"
+  let once_msg = comma_app_state::Message::{ id: "u-nest", from: "", at_ms: 0L, parts: [comma_app_state::Part::Said(once), comma_app_state::Part::CopyBody(once_raw)] }
+  debug_assert(message_words(once_msg) == once && message_copy_words(once_msg) == once_raw, "single-pass display and raw copy kept")
+  let t_nest = ui::Tester::tree(fn(root : view::View) { let _ = message_node(root, once_msg, [], tail=false) }, w=480.0, h=200.0)
+  t_nest.draw()
+  let drawn_nest = joined(drawn_words(t_nest))
+  debug_assert(drawn_nest.contains(once), "bubble keeps single-pass text without double-parse: \{drawn_nest}")
+  t_nest.dispose()
+
+  // 4) Reply excerpt preserves leading # on Part::Said.
+  debug_assert(outline_words(comma_app_state::Message::{ id: "u-ops", from: "", at_ms: 0L, parts: [comma_app_state::Part::Said("#ops")] }) == "#ops", "outline_words preserves #ops")
+
+  // 5) Composer draft restoration projects all three Slack mention forms into Slack-logo tokens and round-trips wire text.
+  let (shown, toks) = project_tokens(wire)
+  debug_assert(toks.length() == 3, "three projected Slack tokens: \{toks.length()}")
+  debug_assert(toks[0].label == "Mia Chen" && toks[1].label == "#general" && toks[2].label == "#general · Mia Chen", "projected labels match Electron")
+  debug_assert(wire_words(shown, toks) == wire, "wire round-trips identically")
+  let slack_svg = comma_icons::brand_logo("SlackProviderLogo")
+  for tok in toks {
+    debug_assert(Some(token_glyph(tok.wire)) == slack_svg, "projected Slack token keeps Slack logo")
+  }
 }

@@ -150,27 +150,40 @@ defmodule SalixAgent.ToolDisclosure do
     end
   end
 
+  def prompt_section(nil, _runtime_kind), do: nil
+
   def prompt_section(disclosure, runtime_kind) when is_map(disclosure) do
     entries =
       disclosure
-      |> Map.fetch!("tools")
+      |> Map.get("tools")
+      |> List.wrap()
       |> Enum.reject(&(&1["prompt_visibility"] == @hidden))
 
     if entries == [] do
       nil
     else
-      rendered = render_entries(entries, runtime_kind)
+      has_router_only? = Enum.any?(entries, &(&1["router_only"] == true))
+      rendered = render_entries(entries, runtime_kind, strip_router_only_note: has_router_only?)
+
+      router_only_preamble =
+        if has_router_only? do
+          " Tools marked [router-only] cannot be called by a Worker; call them yourself and pass the result in the Task."
+        else
+          ""
+        end
 
       """
       ## Tool Disclosure
 
-      #{runtime_call_instruction(runtime_kind)} Every listed tool is callable and has a help manual unless a line under it says otherwise. A tool listed with one line and no schema: read it with help before its first call in this session.
+      #{runtime_call_instruction(runtime_kind)} Every listed tool is callable and has a help manual unless a line under it says otherwise. A tool listed with one line and no schema: read it with help before its first call in this session.#{router_only_preamble}
 
       #{rendered}
       """
       |> String.trim()
     end
   end
+
+  def prompt_section(_disclosure, _runtime_kind), do: nil
 
   @doc """
   Renders disclosure entries as Tool Disclosure lines. A `manual` entry, or
@@ -179,20 +192,23 @@ defmodule SalixAgent.ToolDisclosure do
   """
   def render_entries(entries, runtime_kind \\ :internal, opts \\ []) when is_list(entries) do
     full? = Keyword.get(opts, :full, false)
+    strip_router_only_note? = Keyword.get(opts, :strip_router_only_note, false)
 
     Enum.map_join(entries, "\n", fn entry ->
+      tag = if entry["router_only"] == true, do: " [router-only]", else: ""
+
       lines =
         if full? or entry["prompt_visibility"] == @manual do
           [
-            "- #{entry["name"]}: #{entry["summary"]}",
+            "- #{entry["name"]}#{tag}: #{entry["summary"]}",
             restriction_line(entry),
-            manual_line(entry),
+            manual_line(entry, strip_router_only_note?),
             "  schema: " <> Jason.encode!(entry_schema(entry) || %{}),
             examples_line(entry, runtime_kind)
           ]
         else
           [
-            "- #{entry["name"]}: #{first_sentence(entry["summary"])}",
+            "- #{entry["name"]}#{tag}: #{first_sentence(entry["summary"])}",
             restriction_line(entry)
           ]
         end
@@ -234,25 +250,28 @@ defmodule SalixAgent.ToolDisclosure do
         fn {_key, value} -> value != false end
       )
 
-    flags =
-      case restricted do
-        [] -> nil
-        flags -> "  " <> Enum.map_join(flags, ", ", fn {key, _} -> "#{key}=false" end)
-      end
-
-    router_only = if entry["router_only"] == true, do: "  Router only: a Worker cannot call it."
-
-    case Enum.reject([flags, router_only], &is_nil/1) do
+    case restricted do
       [] -> nil
-      lines -> Enum.join(lines, "\n")
+      flags -> "  " <> Enum.map_join(flags, ", ", fn {key, _} -> "#{key}=false" end)
     end
   end
 
   # Registry manuals are the summary itself and dynamic manuals begin with
   # it, so only the part the summary does not already say is printed.
-  defp manual_line(entry) do
+  defp manual_line(entry, strip_router_only_note?) do
     summary = to_string(entry["summary"] || "")
     manual = to_string(entry["manual"] || "")
+
+    manual =
+      if strip_router_only_note? and entry["router_only"] == true do
+        note = router_only_note()
+
+        manual
+        |> String.replace_suffix("\n" <> note, "")
+        |> String.replace_suffix(note, "")
+      else
+        manual
+      end
 
     remainder =
       manual
@@ -1027,7 +1046,7 @@ defmodule SalixAgent.ToolDisclosure do
 
   defp default_visibility(_candidate, _role, true), do: @hidden
 
-  defp default_visibility(%{"name" => "ui.create"}, "router", false), do: @manual
+  defp default_visibility(%{"name" => "ui.create"}, "router", false), do: @summary
 
   defp default_visibility(%{"name" => name}, "router", false)
        when name in @router_summary_im_tools,
@@ -1058,12 +1077,11 @@ defmodule SalixAgent.ToolDisclosure do
   # Other dynamic entries, such as MCP tools, have their own discovery tools.
   defp default_visibility(%{"__source__" => :dynamic}), do: @hidden
 
-  # A person asks for a Comma plugin in chat far more often than an Agent
-  # manages one, so the install request is disclosed without a
-  # `help("plugin")` round. It answers `installed` for an installed plugin
-  # and the catalog for an unknown id. Plugin definitions stay hidden.
-  defp default_visibility(%{"name" => "plugin.request_install"}), do: @manual
-  defp default_visibility(%{"name" => "task.request_create"}), do: @manual
+  # Listed as a one-line summary so the Router discovers it without a
+  # `help("plugin")` round, then reads its schema with `help` before its first
+  # call. Plugin definitions stay hidden.
+  defp default_visibility(%{"name" => "plugin.request_install"}), do: @summary
+  defp default_visibility(%{"name" => "task.request_create"}), do: @summary
 
   defp default_visibility(%{"name" => "personal_im.send_message"}), do: @manual
 

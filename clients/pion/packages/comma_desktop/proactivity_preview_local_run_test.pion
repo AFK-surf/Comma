@@ -930,7 +930,7 @@ test "proactivity_host E2E Wave 3C: preview over the API worker -> atomic save -
     let (method, path, _) = encode_proactivity_api_request(cmd)
     paths.push(method + " " + path)
     let body = match cmd {
-      ProactivityApiCmd::PreviewDraft(_, _, did, rev) =>
+      ProactivityApiCmd::PreviewDraft(_, _, did, rev, _) =>
         "{\"draft_id\":\"" + did + "\",\"draft_rev\":" + rev.unwrap_or(2).to_string() + ",\"row_generation\":7,\"valid_until_ms\":" + (clock.now_ms + 12000L).to_string() +
         ",\"expires_at_ms\":" + (clock.now_ms + 60000L).to_string() + ",\"stale_unverified\":false,\"discussion_updated\":false,\"root_key\":\"rk\",\"mail_key\":\"mk-1\",\"intent_epoch\":\"ie-1\"," +
         "\"title\":\"Q4 Rollout\",\"body_markdown\":\"# Plan\",\"evidence_rev\":\"ev-1\",\"snapshot_at_ms\":1000,\"contributing_sources\":[{\"source_id\":\"s-1\",\"toolkit\":\"slack\",\"label\":\"#eng\",\"url\":\"https://example.com/thread\",\"read_status\":\"unread\"}]}"
@@ -1314,7 +1314,7 @@ fn preview_api(clock : FakeClock, paths : Array[String]) -> ui::Worker[Proactivi
     let (method, path, _) = encode_proactivity_api_request(cmd)
     paths.push(method + " " + path)
     let body = match cmd {
-      ProactivityApiCmd::PreviewDraft(_, _, did, rev) =>
+      ProactivityApiCmd::PreviewDraft(_, _, did, rev, _) =>
         "{\"draft_id\":\"" + did + "\",\"draft_rev\":" + rev.unwrap_or(2).to_string() + ",\"row_generation\":7,\"valid_until_ms\":" + (clock.now_ms + 12000L).to_string() +
         ",\"expires_at_ms\":" + (clock.now_ms + 60000L).to_string() + ",\"stale_unverified\":false,\"discussion_updated\":false,\"root_key\":\"rk\",\"mail_key\":\"mk-1\",\"intent_epoch\":\"ie-1\"," +
         "\"title\":\"Q4 Rollout\",\"body_markdown\":\"# Plan\\nhttps://example.com/spec\",\"evidence_rev\":\"ev-1\",\"snapshot_at_ms\":1000,\"contributing_sources\":[{\"source_id\":\"s-1\",\"toolkit\":\"slack\",\"label\":\"#eng\",\"url\":\"https://example.com/thread\",\"read_status\":\"unread\"}]}"

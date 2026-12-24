@@ -1,5 +1,5 @@
 // The person's own computer reached end to end (README in pion.toml): the real core and native driver, a scripted Comma
-// API on 127.0.0.1, and the driver's mesh thread through the clients' iroh to a loopback station. The script signs in,
+// API on 127.0.0.1, and the driver's mesh thread to a loopback station. The script signs in,
 // reads the computer's profiles over the mesh (`stations/me`, the endpoint, a credential the station takes as expired,
 // then a fresh one the connection is renewed with: the station refuses the expired one again), makes a Task there (its chat, then its first message), opens the Task's chat (the station's
 // messages and its agent's answer), sends to it and sees the answer come, and finds a station that cannot be reached
@@ -216,7 +216,7 @@ fn stream_events_by(world : World, events : Channel[comma_net::NetEvent], id : I
 /// The mesh's thread on its own (`run_mesh`), as the net worker runs it: with a request held by the station and nothing
 /// else coming, its waits end for the mesh's answers and the request's deadline only (none on a tick), and a job handed
 /// to it meanwhile (`send_mesh_job`) is taken at once rather than at the next answer or deadline.
-fn mesh_thread_sleeps(world : World, lib : String, station : String, at : String, failures : Array[String]) -> Unit {
+fn mesh_thread_sleeps(world : World, station : String, at : String, failures : Array[String]) -> Unit {
   let jobs : Channel[comma_net::MeshJob] = Channel::new(16)
   let events : Channel[comma_net::NetEvent] = Channel::new(64)
   let wakes = AtomicInt::new(0)
@@ -237,7 +237,7 @@ fn mesh_thread_sleeps(world : World, lib : String, station : String, at : String
     (-1, "closed")
   }
   scope(world, fn(s : Scope) -> Unit {
-    spawn(s, fn() -> Unit { comma_net::run_mesh(lib, jobs, events, wakes~, answers~) })
+    spawn(s, fn() -> Unit { comma_net::run_mesh(world, s, true, jobs, events, wakes~, answers~) })
     comma_net::send_mesh_job(jobs, comma_net::MeshJob::Open(1, "", none.to_imm(), ""))
     let mut opened = false
     while !opened {
@@ -303,7 +303,7 @@ fn mesh_thread_sleeps(world : World, lib : String, station : String, at : String
 ///|
 /// The mesh's thread carried through the test's Comma client relay: registered, a ticket used again refused, and
 /// nothing it says to the core holds the socket's URL or ticket.
-fn mesh_thread_carries(world : World, lib : String, salix : String, failures : Array[String]) -> Unit {
+fn mesh_thread_carries(world : World, salix : String, failures : Array[String]) -> Unit {
   let jobs : Channel[comma_net::MeshJob] = Channel::new(16)
   let events : Channel[comma_net::NetEvent] = Channel::new(64)
   let none : Array[String] = []
@@ -328,7 +328,7 @@ fn mesh_thread_carries(world : World, lib : String, salix : String, failures : A
     None
   }
   scope(world, fn(s : Scope) -> Unit {
-    spawn(s, fn() -> Unit { comma_net::run_mesh(lib, jobs, events) })
+    spawn(s, fn() -> Unit { comma_net::run_mesh(world, s, true, jobs, events) })
     comma_net::send_mesh_job(jobs, comma_net::MeshJob::Open(1, "", none.to_imm(), ""))
     let _ = next()
     comma_net::send_mesh_job(jobs, comma_net::MeshJob::Carry(2, salix, "carry1.secret-carry-one"))
@@ -354,7 +354,6 @@ fn mesh_thread_carries(world : World, lib : String, salix : String, failures : A
 }
 
 pub fn main(world : World) -> Int {
-  let lib = env(world, "COMMA_MESH_LIB")
   let station = env(world, "COMMA_MESH_STATION_ID")
   let at = env(world, "COMMA_MESH_STATION_ADDR")
   let lfd = tcp_listen(world, "127.0.0.1", 0)
@@ -375,7 +374,7 @@ pub fn main(world : World) -> Int {
   let store = comma_store::MemoryStore::new()
   let _ = store.put("comma.client-settings", "{\"devApi\":\"" + api + "\"}")
   let driver = comma_net::NetDriver::new(comma_core::Core::new(info), comma_net::MemorySecretStore::new(), store)
-  driver.set_mesh(lib, [(station, [at])])
+  driver.set_mesh([(station, [at])])
   let tx = driver.sender()
   let failures : Array[String] = []
   let started = clock_now_ms(world)
@@ -515,8 +514,8 @@ pub fn main(world : World) -> Int {
     }
   })
   check(world, stage == 10, "every step ran (stage " + stage.to_string() + ")", failures)
-  mesh_thread_sleeps(world, lib, station, at, failures)
-  mesh_thread_carries(world, lib, salix, failures)
+  mesh_thread_sleeps(world, station, at, failures)
+  mesh_thread_carries(world, salix, failures)
   let mut asked = ""
   srv.log.with_lock(fn(l : Array[String]) -> Unit {
     for x in l {

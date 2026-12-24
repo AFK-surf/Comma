@@ -26,7 +26,11 @@ import {
   type SessionLifecycleSnapshot,
   type SessionProductLease,
 } from "@comma/session-contract";
-import type { HostCommand, QuickCuaCommand } from "../quick-chat-host/messages";
+import type {
+  HostCommand,
+  QuickCuaAction,
+  QuickCuaCommand,
+} from "../quick-chat-host/messages";
 import { joinSpoken } from "../quick-chat-host/spoken";
 import { realMainClock, type MainClock } from "./clock";
 import { readMainLocale, type MainLocaleSource } from "./main-locale";
@@ -51,6 +55,7 @@ export interface QuickChatCua {
   readonly skydive?: boolean;
   /** The person's answer (`proceed`: Continue) to the card of the action `commandId` waits on. */
   control?(action: string, value: string): void;
+  action?(id: QuickCuaAction["id"]): void;
   confirmReply?(commandId: string, proceed: boolean): void;
   /** The helper's `cuaAudio…` event, of the listening in `workspace`. */
   audio?(event: Record<string, unknown>, workspace: string | undefined): void;
@@ -873,6 +878,15 @@ export class QuickChatService {
     if (this.#cua && event.type === "cuaOpenTask" && typeof event.taskId === "string") {
       if (event.taskId && event.taskId.length <= 256)
         void this.#cua.openTask(event.taskId);
+      return;
+    }
+    if (
+      event.type === "cuaAction" &&
+      this.#cuaListening &&
+      event.epoch === this.#cuaListening.epoch &&
+      (event.action === "open_debug_settings" || event.action === "switch_live_control")
+    ) {
+      this.#cua?.action?.(event.action);
       return;
     }
     if (

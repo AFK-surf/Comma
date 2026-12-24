@@ -2,6 +2,7 @@ import { insertDictationText, type DictationCaretRange } from "@comma/core/chat"
 import { useCommaMessages } from "@comma/i18n/react";
 import {
   getNativeBridge,
+  pointToAskCloseMs,
   type PointToAskView,
   type PointToAskAction,
 } from "@comma/native-bridge";
@@ -11,6 +12,7 @@ import {
   PointToAskPanel,
 } from "@comma/ui/components/PointToAskSurface";
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -32,15 +34,22 @@ export function canStartPointToAskDictation(view: PointToAskView | null): boolea
 export function PointToAskWindow() {
   const m = useCommaMessages();
   const [view, setView] = useState<PointToAskView | null>(null);
+  const [leaving, setLeaving] = useState(false);
+  const labelRef = useRef<HTMLSpanElement>(null);
   const [draftInput, setDraftInput] = useState("");
   const [voiceError, setVoiceError] = useState<string | undefined>();
   const draftInputRef = useRef(draftInput);
   const pendingCaretRef = useRef<number | null>(null);
-  const root = useRef<HTMLDivElement>(null);
   const caretHandleRef = useRef<AiInputCaretHandle | null>(null);
+  const viewRef = useRef(view);
   const bridge = getNativeBridge().pointToAsk;
   const selection = view?.selection ?? 0;
   const mode = view?.mode;
+  // A session opened meanwhile is not this one's to take away.
+  const left = useCallback(() => {
+    setView((now) => (now?.selection === selection ? null : now));
+    setLeaving(false);
+  }, [selection]);
   const act = (command: PointToAskAction) => bridge.act({ selection, command });
   const errText = (k: DictationErrorKind) =>
     ({
@@ -90,6 +99,7 @@ export function PointToAskWindow() {
   const voicePhaseRef = useRef(voice.phase);
   useLayoutEffect(() => {
     draftInputRef.current = draftInput;
+    viewRef.current = view;
     cancelRef.current = cancel;
     voicePhaseRef.current = voice.phase;
     if (pendingCaretRef.current !== null) {
@@ -115,6 +125,10 @@ export function PointToAskWindow() {
   }, [dictation]);
   useEffect(() => {
     return bridge.onChanged((next) => {
+      // A closed panel goes back to its label first. Main keeps the window up for that.
+      const leaves = !next && viewRef.current?.mode === "panel";
+      setLeaving(leaves);
+      if (leaves) return dictation.cancel();
       setView((prev) =>
         next?.bundleId &&
         prev?.selection === next.selection &&
@@ -124,52 +138,68 @@ export function PointToAskWindow() {
           : next
       );
     });
-  }, [bridge]);
+  }, [bridge, dictation]);
+  useEffect(() => {
+    if (!leaving) return;
+    // A window hidden early plays no more frames, so the panel would still be there at the next pick.
+    const onHidden = () => void (document.hidden && left());
+    onHidden();
+    document.addEventListener("visibilitychange", onHidden);
+    return () => document.removeEventListener("visibilitychange", onHidden);
+  }, [leaving, left]);
   useEffect(() => {
     if (!selection) void bridge.act({ selection: 0, command: { action: "ready" } });
   }, [bridge, selection]);
   useLayoutEffect(() => {
-    if (!root.current || !mode) return;
-    const el = root.current;
-    const observer = new ResizeObserver(
-      () =>
-        void bridge.act({
-          selection,
-          command: {
-            action: "paint",
-            mode,
-            height: mode === "panel" ? el.offsetHeight : window.innerHeight,
-          },
-        })
-    );
-    observer.observe(el);
-    return () => observer.disconnect();
+    if (mode) void bridge.act({ selection, command: { action: "paint" } });
   }, [mode, bridge, selection]);
   if (!view) return null;
   const { anchor } = view;
   return (
     <div
       key={selection}
-      ref={root}
-      style={anchor && { left: anchor.x, top: anchor.y }}
+      style={
+        anchor && {
+          left: anchor.x,
+          top: anchor.top,
+          height: anchor.bottom - anchor.top,
+        }
+      }
       className={
-        mode === "panel"
-          ? `max-w-[612px] px-24 pt-16 pb-32 ${anchor ? "pointer-events-none fixed w-full" : ""}`
-          : undefined
+        anchor &&
+        [
+          "pointer-events-none fixed flex w-full max-w-[420px]",
+          anchor.up ? "flex-col-reverse" : "flex-col",
+        ].join(" ")
       }
     >
       {(view.mode === "picking" || anchor) && (
         <PointToAskOverlay
           {...view}
+          labelRef={labelRef}
+          leaving={leaving}
+          asked={view.messages.length > 0}
           onHover={(x, y) => void act({ action: "hover", x, y })}
           onSelect={(x, y) => void act({ action: "select", x, y })}
           onSelectRegion={(r) => act({ action: "selectRegion", ...r })}
           onCancel={cancel}
         />
       )}
+      {/* The room between the limit and the panel. A panel that needs more pushes into it. */}
+      {anchor && (
+        <div
+          style={{
+            flex: `0 1 ${anchor.up ? anchor.bottom - anchor.y : anchor.y - anchor.top}px`,
+          }}
+        />
+      )}
       {view.mode === "panel" && (
         <PointToAskPanel
           {...view}
+          labelRef={labelRef}
+          leaving={leaving}
+          closeMs={pointToAskCloseMs}
+          onLeft={left}
           input={draftInput}
           onInputChange={(next) => {
             setDraftInput(next);

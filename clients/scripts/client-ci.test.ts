@@ -70,7 +70,7 @@ describe("client CI CLI", () => {
       `${root}scripts/test_packaged_computer_use.py`,
       "systems/station/vendor/serve-sim/Sources/SimNative/FrameCapture.swift",
       ".github/actions/host-snapshot/computer-use.sh",
-      "clients/apps/electron/e2e/computer-use-permissions.spec.ts",
+      "clients/apps/electron/e2e/computer-use-permissions.test.ts",
     ];
     for (const input of inputs) {
       expect(clientCiChanged([input])).toBe(false);

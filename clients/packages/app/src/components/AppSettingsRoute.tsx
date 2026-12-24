@@ -742,9 +742,17 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
         };
       default: {
         const failed = state.status === "error";
+        const guide =
+          clientSettings.settings.quickControlComputerEnabled &&
+          quickControlEngine === "skydive";
         return {
           ...base,
-          description: m.settings_debug_skydive_account_signed_out(),
+          wholeDescription: guide,
+          description: guide
+            ? getNativeBridge().os === "macos"
+              ? m.settings_debug_skydive_account_signed_out_qcc_macos()
+              : m.settings_debug_skydive_account_signed_out_qcc()
+            : m.settings_debug_skydive_account_signed_out(),
           ...(failed
             ? {
                 errorMessage: m.settings_debug_skydive_account_error({

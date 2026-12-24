@@ -48,6 +48,8 @@ final class SystemSettingsWindowTracker {
     var onFrameChange: ((CGRect) -> Void)?
     var onTrackingEnded: (() -> Void)?
     private(set) var currentFrame: CGRect?
+    /// System Settings keeps its page while one of its dialogs is open, whatever page it is asked for.
+    private(set) var hasDialog = false
 
     private var pollTimer: Timer?
     private var hasActiveTrackingTarget = false
@@ -71,6 +73,7 @@ final class SystemSettingsWindowTracker {
         pollTimer?.invalidate()
         pollTimer = nil
         currentFrame = nil
+        hasDialog = false
         hasActiveTrackingTarget = false
         missingAppPollCount = 0
     }
@@ -102,7 +105,7 @@ final class SystemSettingsWindowTracker {
                 as? [[String: Any]]
         else { return nil }
 
-        return windows
+        let frames = windows
             .filter { window in
                 guard let ownerPID = window[kCGWindowOwnerPID as String] as? pid_t else { return false }
                 guard ownerPID == pid else { return false }
@@ -113,10 +116,11 @@ final class SystemSettingsWindowTracker {
             .compactMap { window -> CGRect? in
                 guard let bounds = window[kCGWindowBounds as String] as? NSDictionary else { return nil }
                 guard let cgBounds = CGRect(dictionaryRepresentation: bounds) else { return nil }
-                let frame = Self.appKitFrame(fromGlobalTopLeftFrame: cgBounds)
-                guard frame.width > 320, frame.height > 240 else { return nil }
-                return frame
+                return Self.appKitFrame(fromGlobalTopLeftFrame: cgBounds)
             }
+        hasDialog = frames.filter { $0.width > 100 && $0.height > 100 }.count > 1
+        return frames
+            .filter { $0.width > 320 && $0.height > 240 }
             .max(by: { $0.width * $0.height < $1.width * $1.height })
     }
 

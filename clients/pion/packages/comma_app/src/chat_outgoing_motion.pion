@@ -13,15 +13,73 @@
 import "comma_app_state"
 import "comma_tokens"
 import "comma_ui"
+import "paint"
 import "signals"
 import "ui"
 import "view"
 
 ///|
-/// Where a flight starts: the line in the window the bubble's foot rises from (the composer's top: the conversation's
-/// foot), as it is now.
+/// Shared anchor linking a conversation's `followed_thread_node` and its sibling `composer_zone`'s pill `shell` view so
+/// outgoing bubbles launch from the real composer pill even when task dock, reply bar, credit warning, or review bars
+/// sit above it.
+pub let outgoing_composer_anchor : ui::Context[Option[signals::Ref[Option[view::View]]]] = ui::Context::new(fn() { None })
+
+///|
+/// Provide a shared `outgoing_composer_anchor` slot on `parent`, the common ancestor of a thread and its composer zone.
+pub fn provide_outgoing_composer(parent : view::View) -> Unit {
+  let slot : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  outgoing_composer_anchor.provide_is(parent, Some(slot))
+}
+
+///|
+/// A currently flying bubble registered in a thread's `FlightStack`, exposing its live `(screen_top, raw_oy)` so an
+/// earlier still-flying bubble above it flies in smooth convoy (in pure-spring coordinates) and clamps its final
+/// position in screen coordinates (including `shift_now()`) without overlapping (`words_over` = 0), double-subtracting
+/// layout shifts, or rubber-banding (`gaps_steady` = 0) while keeping `laid` = 0. `state_now` never captures the
+/// `ActiveFlight` itself (avoiding ARC cycles in runtimes without a cycle collector) and is cleared to `None` on both
+/// settle and unmount.
+pub struct ActiveFlight {
+  order : Int
+  mut state_now : Option[(Int) -> Option[(Double, Option[Double])]]
+  below_sig : signals::Signal[Int]
+  mut below : Option[ActiveFlight]
+  mut active : Bool
+}
+
+fn opt_flight_same(a : Option[ActiveFlight], b : Option[ActiveFlight]) -> Bool {
+  match (a, b) {
+    (None, None) => true
+    (Some(x), Some(y)) => physical_equal(x, y)
+    _ => false
+  }
+}
+
+///|
+/// Per-thread list of simultaneously flying outgoing bubbles in send order (oldest -> newest).
+pub struct FlightStack {
+  items : Array[ActiveFlight]
+}
+
+///|
+/// An empty `FlightStack` for one `thread_scroller`.
+pub fn FlightStack::new() -> FlightStack {
+  FlightStack::{ items: [] }
+}
+
+///|
+/// Where a flight starts: the fallback foot line in the window (bottom of the transcript viewport) when no composer
+/// pill is mounted or laid out, the real composer pill rect `(x, y, w, h)` when available, the thread scroller (for
+/// subtracting remaining upward glide without double displacement), the scroll viewport top limit (preventing tall
+/// messages from projecting above the top inset), the thread's `FlightStack` (keeping rapid sends separated), and
+/// optional `(flown, order)` so a row evicted by `scrolls_window` before advancing past `t == 0` can still fly when
+/// it enters view moments later.
 pub struct OutgoingLaunch {
   foot : () -> Double
+  composer_rect : () -> Option[(Double, Double, Double, Double)]
+  scroll : Option[view::Scroll]
+  top_limit : Option[() -> Double]
+  stack : Option[FlightStack]
+  requeue : Option[(FlownOrders, Int)]
 }
 
 ///|
@@ -32,7 +90,9 @@ pub struct OutgoingLaunch {
 /// its way) holds it; past FLOWN_SEEN_MOST above it, the lowest is let go to it.
 pub struct FlownOrders {
   mut floor : Int
+  mut settled_floor : Int
   seen : Array[Int]
+  requeue : Array[Int]
 }
 
 ///|
@@ -42,12 +102,53 @@ pub let FLOWN_SEEN_MOST : Int = 256
 ///|
 /// A thread's table, every order up to `before` (this device's sends as the thread was made) taken as never flying.
 pub fn FlownOrders::new(before : Int) -> FlownOrders {
-  FlownOrders::{ floor: before, seen: [] }
+  FlownOrders::{ floor: before, settled_floor: before, seen: [], requeue: [] }
 }
 
 ///|
-/// Takes order `n` as flown: false where it flew already (or is at or under the floor), true where it flies now.
+/// Marks order `n` as having reached its resting place, advancing `settled_floor` and pruning any stale `requeue`
+/// entries at or below `settled_floor` so an older row mounted later stands still instead of flying past a settled
+/// newer message or occupying requeue slots indefinitely.
+pub fn FlownOrders::mark_settled(self : FlownOrders, n : Int) -> Unit {
+  if n > self.settled_floor {
+    self.settled_floor = n
+    let kept : Array[Int] = []
+    for x in self.requeue {
+      if x > self.settled_floor {
+        kept.push(x)
+      }
+    }
+    self.requeue.clear()
+    self.requeue.extend(kept)
+  }
+}
+
+///|
+/// Re-arms order `n` when a row mounted off-screen (e.g. during `scrolls_window` prefetch while gliding) was dropped
+/// before advancing past `t == 0`, so it flies once when it scrolls into view (never once `n <= settled_floor`).
+pub fn FlownOrders::put_back(self : FlownOrders, n : Int) -> Unit {
+  if n > self.settled_floor && !self.requeue.contains(n) && self.requeue.length() < FLOWN_SEEN_MOST {
+    self.requeue.push(n)
+  }
+}
+
+///|
+/// Takes order `n` as flown: false where it flew already (or is at or under the floor / settled_floor), true where it flies now.
 pub fn FlownOrders::take(self : FlownOrders, n : Int) -> Bool {
+  if n <= self.settled_floor {
+    return false
+  }
+  if self.requeue.contains(n) {
+    let rest : Array[Int] = []
+    for x in self.requeue {
+      if x != n {
+        rest.push(x)
+      }
+    }
+    self.requeue.clear()
+    self.requeue.extend(rest)
+    return true
+  }
   if n <= self.floor || self.seen.contains(n) {
     return false
   }
@@ -98,19 +199,28 @@ pub let chat_send_p_end_ms : Double = send_channel_end_ms(0.44, 0.99, 0.0, 20.0)
 pub let chat_send_duration_ms : Double = if chat_send_w_end_ms > chat_send_p_end_ms { chat_send_w_end_ms } else { chat_send_p_end_ms }
 
 ///|
-/// Whether the person's row `message` of `thread` is a send this device made that has not flown yet in this thread's
-/// table `flown` (AppModel::sent_rows_of): its `client_request_id`, now taken as flown, or None.
-pub fn outgoing_takes_off(m : comma_app_state::AppModel, thread : String, message : String, flown : FlownOrders) -> Option[String] {
+/// Like `outgoing_takes_off`, also returning the send's monotonic order `n` for unstarted off-screen requeue.
+pub fn outgoing_takes_off_order(m : comma_app_state::AppModel, thread : String, message : String, flown : FlownOrders) -> Option[(String, Int)] {
   if message == "" {
     return None
   }
   for r in signals::untracked(fn() { m.sent_rows_of(thread) }) {
     let (id, crid, n) = r
     if id == message && crid != "" {
-      return if flown.take(n) { Some(crid) } else { None }
+      return if flown.take(n) { Some((crid, n)) } else { None }
     }
   }
   None
+}
+
+///|
+/// Whether the person's row `message` of `thread` is a send this device made that has not flown yet in this thread's
+/// table `flown` (AppModel::sent_rows_of): its `client_request_id`, now taken as flown, or None.
+pub fn outgoing_takes_off(m : comma_app_state::AppModel, thread : String, message : String, flown : FlownOrders) -> Option[String] {
+  match outgoing_takes_off_order(m, thread, message, flown) {
+    Some((crid, _)) => Some(crid)
+    None => None
+  }
 }
 
 ///|
@@ -152,21 +262,80 @@ pub fn outgoing_rise(dy : Double, elapsed_ms : Double) -> Double {
 }
 
 ///|
-/// Flies bubble `b` (rounded `radius`, in its row `row`, `most` wide at most) from `launch`: its rise set on it, its
-/// material a box of its own under its words, as wide as the column at first, ending where the bubble does. Returns
-/// the bubble's own ground (none while the material flies, `ground` at rest) and the material's for its tail.
+/// Flies bubble `b` (rounded `radius`, in its row `row`, `most` wide at most) from `launch`: its rise runs on the
+/// `.Place` channel (`View::moved_by`) so the very first laid-out frame starts at the composer with zero flash and
+/// zero flex relayout (`laid == 0`); its morphing material is drawn directly on `b` via the `.Paint` channel
+/// (`View::rects`), aligned with the bubble's right edge and never wider than the column, clearing to `[]` at rest.
+/// Returns the bubble's own ground (transparent while flying, `ground` at rest) and the material's color for its tail.
 pub fn outgoing_flight(b : view::View, row : view::View, radius : Double, most : Double, launch : OutgoingLaunch, ground : () -> Int64) -> (() -> Int64, () -> Int64) {
   if signals::untracked(fn() { ui::reduced_motion() }) {
+    match launch.requeue {
+      Some((fl, order)) => fl.mark_settled(order)
+      None => ()
+    }
     return (ground, ground)
   }
   let clock = comma_ui::Eased::new(0.0)
-  b.reacts(fn() { true }, fn(_ : Bool) { clock.go(b, 1.0, chat_send_duration_ms, send_linear_ease) })
+  let shift_dur_ms : Double = 180.0
+  let shift_from : signals::Ref[Double] = signals::ref_new(0.0)
+  let shift_active : signals::Ref[Bool] = signals::ref_new(false)
+  let shift_start : signals::Ref[Double] = signals::ref_new(-1.0)
+  let frame_t : signals::Ref[Double] = signals::ref_new(-1.0)
+  let shift_now = fn() -> Double {
+    if !shift_active.v {
+      return 0.0
+    }
+    let t = b.drawn_while(fn(at) { at < shift_start.v + shift_dur_ms })
+    if t == Double::from_bits(0x7ff0000000000000L) {
+      shift_active.v = false
+      shift_from.v = 0.0
+      return 0.0
+    }
+    let raw = (t - shift_start.v) / shift_dur_ms
+    let p = if raw <= 0.0 { 0.0 } else if raw >= 1.0 { 1.0 } else { raw }
+    if p >= 1.0 {
+      shift_active.v = false
+      shift_from.v = 0.0
+      0.0
+    } else {
+      let q = 1.0 - p
+      let eased = 1.0 - q * q * q
+      shift_from.v * (1.0 - eased)
+    }
+  }
+  let shift_done = fn() -> Bool {
+    if !shift_active.v {
+      true
+    } else {
+      let t = b.drawn_while(fn(at) { at < shift_start.v + shift_dur_ms })
+      t == Double::from_bits(0x7ff0000000000000L)
+    }
+  }
+  let started_clock : signals::Ref[Bool] = signals::ref_new(false)
+  let saw_positive_t : signals::Ref[Bool] = signals::ref_new(false)
+  let active_flag : signals::Ref[Bool] = signals::ref_new(true)
+  let my_below_sig : signals::Signal[Int] = signals::signal(0)
+  let my_order = match launch.requeue {
+    Some((_, ord)) => ord
+    None => 0
+  }
   let elapsed = fn() { clock.shown(b) * chat_send_duration_ms }
-  let resting = fn() { ui::reduced_motion() || outgoing_at_rest(elapsed()) }
+  let resting = fn() { ui::reduced_motion() || (outgoing_at_rest(elapsed()) && shift_done()) }
+  let ready : signals::Ref[Bool] = signals::ref_new(false)
+  let settled : signals::Ref[Bool] = signals::ref_new(false)
+  let start_w : signals::Ref[Double] = signals::ref_new(-1.0)
+  let dy : signals::Ref[Double] = signals::ref_new(-1.0)
+  let oy0 : signals::Ref[Double] = signals::ref_new(0.0)
+  let scroll0 : signals::Ref[Double] = signals::ref_new(0.0)
+  let rem0 : signals::Ref[Double] = signals::ref_new(0.0)
+  let prev_content_y : signals::Ref[Double] = signals::ref_new(0.0)
   let material = fn() {
     let base = ground()
     if resting() {
       return base
+    }
+    if !ready.v {
+      return with_alpha(base, 0.0)
     }
     let share = outgoing_material(elapsed())
     if share >= 1.0 {
@@ -175,43 +344,430 @@ pub fn outgoing_flight(b : view::View, row : view::View, radius : Double, most :
       with_alpha(base, (base & 0xFFL).to_double() / 255.0 * share)
     }
   }
-  // (the column's width as it set off, and how far under its place it set off, each read once as they are, never
-  // followed)
-  let start_w : signals::Ref[Double] = signals::ref_new(-1.0)
-  let dy : signals::Ref[Double] = signals::ref_new(-1.0)
-  let _ = b.box(fn(mat : view::View) -> Unit {
-    let _ = mat
-    .points(view::Live::Is(false))
-    .radius(view::Live::Is(radius))
-    .ground(view::Live::By(fn() { if resting() { 0L } else { material() } }))
-    .over_at(view::Live::By(fn() {
-      if resting() {
-        return (Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+  // Pure `.Paint` material rect: right-aligned to `b`, expanding left up to the composer's width (clamped to the
+  // column width so it never overflows the row), returning `[]` before first layout and after settling (`laid == 0`).
+  let _ = b.rects(view::Live::By(fn() {
+    if resting() || !ready.v {
+      return []
+    }
+    let (own_w, own_h) = match b.laid_size_told() {
+      Some((w, h)) if w > 0.0 && h > 0.0 => (w, h)
+      _ => return []
+    }
+    let mat_color = material()
+    if mat_color == 0L || (mat_color & 0xFFL) == 0L {
+      return []
+    }
+    let col_w = match row.laid_size_told() {
+      Some((rw, _)) if rw > 0.0 => rw
+      _ => most
+    }
+    if start_w.v < 0.0 {
+      let target_start = match signals::untracked(launch.composer_rect) {
+        Some((_, _, cw, _)) if cw > 0.0 => if cw > col_w { col_w } else { cw }
+        _ => if col_w > most { most } else { col_w }
       }
-      let own = match signals::untracked(fn() { b.laid_size_told() }) { Some((w, _)) => w; None => 0.0 }
-      if start_w.v < 0.0 {
-        match signals::untracked(fn() { row.laid_size_told() }) {
-          Some((w, _)) if w > 0.0 && own > 0.0 => start_w.v = if w > most { most } else { w }
-          _ => ()
+      if target_start > 0.0 {
+        start_w.v = target_start
+      }
+    }
+    let sw = if start_w.v > col_w { col_w } else { start_w.v }
+    let extra = if sw > own_w { outgoing_width(sw, own_w, elapsed()) - own_w } else { 0.0 }
+    let clamped = if extra > 0.0 { extra } else { 0.0 }
+    [paint::rect(-clamped, 0.0, own_w + clamped, own_h, color=mat_color, corners=(radius, radius, radius, radius))]
+  }))
+  // Register in the thread's `FlightStack` so rapid sends fly in convoy with at least `space_sm` (8px) clearance while
+  // keeping `laid == 0`. Neither `compute_oy` nor `state_now_at` captures `ActiveFlight` (only `active_flag` and
+  // `my_below_sig`), eliminating ARC strong-reference cycles; `detach()` clears `state_now`/`below`, breaks convoy
+  // links, and removes the entry from `FlightStack.items` on both settle and unmount.
+  let find_below = fn() -> Option[ActiveFlight] {
+    match launch.stack {
+      Some(st) => {
+        let mut seen_me = false
+        for it in st.items {
+          if seen_me {
+            if it.active {
+              return Some(it)
+            }
+          } else if physical_equal(it.below_sig, my_below_sig) {
+            seen_me = true
+          }
+        }
+        None
+      }
+      None => None
+    }
+  }
+  let convoy_for : signals::Ref[Option[ActiveFlight]] = signals::ref_new(None)
+  let convoy_ratio : signals::Ref[Double] = signals::ref_new(-1.0)
+  let last_raw_oy : signals::Ref[Double] = signals::ref_new(0.0)
+  let prev_oy_valid : signals::Ref[Bool] = signals::ref_new(false)
+  let compute_oy = fn(eff_h : Double, depth : Int) -> (Double, Double) {
+    if resting() || depth > 16 {
+      return (0.0, 0.0)
+    }
+    let t_ms = elapsed()
+    if t_ms > 0.0 {
+      saw_positive_t.v = true
+    }
+    let mut own_oy = 0.0
+    // Compensate non-scroll in-place layout shifts (e.g., 60s stamp or formal-id attachment/preview appearing above
+    // the bubble on ack). Absorb into `oy0` when enough rise remains (`cur_frac > 0.1 && cur_oy >= delta_c`);
+    // otherwise absorb what fits and ease the remainder smoothly to 0 over 180ms (`shift_from`) so screen y never
+    // jumps downward even on late acks (e.g. 480ms -> 496ms).
+    if dy.v > 0.0 {
+      let (_, ry, _, rh) = signals::untracked(fn() { row.rect() })
+      if rh > 0.0 {
+        let scroll_delta = match launch.scroll {
+          Some(sc) => signals::untracked(fn() { sc.drawn_now() }) - scroll0.v
+          None => 0.0
+        }
+        let content_y = ry + scroll_delta
+        let delta_c = content_y - prev_content_y.v
+        if delta_c.abs() > 0.5 {
+          convoy_ratio.v = -1.0
+          convoy_for.v = None
+          let cur_frac = if t_ms < chat_send_p_end_ms { outgoing_rise(1.0, t_ms) } else { 0.0 }
+          let base_oy = if oy0.v >= 0.0 { oy0.v * cur_frac } else { 0.0 }
+          let cur_oy = if delta_c > 0.0 && prev_oy_valid.v && last_raw_oy.v > base_oy { last_raw_oy.v } else { base_oy }
+          if oy0.v >= 0.0 && cur_frac > 0.1 && cur_oy >= delta_c {
+            oy0.v = (cur_oy - delta_c) / cur_frac
+          } else {
+            let absorbed = if oy0.v >= 0.0 && cur_frac > 0.1 && cur_oy > 0.0 {
+              oy0.v = 0.0
+              cur_oy
+            } else {
+              0.0
+            }
+            let extra_delta = delta_c - absorbed
+            let cur_shift = shift_now()
+            shift_from.v = cur_shift - extra_delta
+            shift_start.v = if frame_t.v >= 0.0 { frame_t.v } else { b.logic_at() }
+            shift_active.v = true
+          }
+          prev_oy_valid.v = false
+          prev_content_y.v = content_y
         }
       }
-      let extra = if start_w.v > own && own > 0.0 { outgoing_width(start_w.v, own, elapsed()) - own } else { 0.0 }
-      (Some(-(if extra > 0.0 { extra } else { 0.0 })), Some(0.0), Some(0.0), Some(0.0))
-    }))
+    }
+    if t_ms < chat_send_p_end_ms && dy.v > 0.0 {
+      if oy0.v >= 0.0 {
+        // Un-offset slot is at or above the composer top: rise monotonically on the position spring.
+        own_oy = outgoing_rise(oy0.v, t_ms)
+      } else if rem0.v > 0.0 {
+        // Un-offset slot is still below the composer top while the list glides up: scale the negative offset with the
+        // remaining glide fraction so screen y rises monotonically from the composer top to settled_top and the gap to
+        // preceding rows only widens monotonically (zero rubber-band, zero gaps_steady fault).
+        let mut rem_left = 0.0
+        match launch.scroll {
+          Some(sc) => {
+            if sc.follows_now() || sc.glides_to_foot() || sc.at_foot_now() {
+              let scrolled = sc.drawn_now() - scroll0.v
+              let r = rem0.v - scrolled
+              rem_left = if r > 0.0 { if r < rem0.v { r } else { rem0.v } } else { 0.0 }
+            }
+          }
+          None => ()
+        }
+        own_oy = oy0.v * (rem_left / rem0.v)
+      }
+    }
+    let mut oy = own_oy
+    let mut below_top : Option[Double] = None
+    // Subscribe reactively to `my_below_sig` so the instant a newer bubble mounts below this one (or is inserted ahead
+    // in order), this flight is marked dirty for placement on the very same frame (zero 1-frame stale `oy` overlap).
+    let _ = my_below_sig.get()
+    // Synchronize pure-spring `oy` with the next newer flying bubble's pure-spring `next_oy` (same coordinate frame) so
+    // consecutive sends glide up together instead of rubber-banding apart and closing (`gaps_steady` = 0).
+    match find_below() {
+      Some(next_f) => {
+        let next_state = match next_f.state_now {
+          Some(f) => f(depth + 1)
+          None => None
+        }
+        match next_state {
+          Some((next_top, next_oy_opt)) => {
+            below_top = Some(next_top)
+            match next_oy_opt {
+              Some(next_oy) if next_oy > 0.0 && own_oy > 0.0 => {
+                let same_target = match convoy_for.v {
+                  Some(cf) => physical_equal(cf, next_f)
+                  None => false
+                }
+                if !same_target || convoy_ratio.v < 0.0 {
+                  convoy_for.v = Some(next_f)
+                  convoy_ratio.v = if own_oy >= next_oy { 1.0 } else { own_oy / next_oy }
+                }
+                let mut c_oy = next_oy * convoy_ratio.v
+                if prev_oy_valid.v && c_oy > last_raw_oy.v + 0.5 {
+                  // Guard against `next_f` jumping upward (e.g. a third send below it): re-anchor the ratio so convoy
+                  // never pushes this bubble downward, while keeping proportional lock during `next_f`'s 20ms start
+                  // delay so the gap between rapid sends closes monotonically (`gaps_steady` = 0).
+                  convoy_ratio.v = if oy >= next_oy { 1.0 } else { oy / next_oy }
+                  c_oy = next_oy * convoy_ratio.v
+                }
+                oy = c_oy
+              }
+              _ => ()
+            }
+          }
+          None => ()
+        }
+      }
+      None => ()
+    }
+    // Ratchet `oy0` downward once convoy pulls `oy` below `own_oy`, so an out-of-order late-mounted row never drops
+    // back down toward its original `oy0` after the bubble below settles and detaches.
+    if oy0.v >= 0.0 && oy < own_oy && t_ms < chat_send_p_end_ms {
+      let cur_frac = outgoing_rise(1.0, t_ms)
+      oy0.v = if cur_frac > 0.01 {
+        let next = oy / cur_frac
+        if next > 0.0 { next } else { 0.0 }
+      } else {
+        0.0
+      }
+    }
+    last_raw_oy.v = oy
+    prev_oy_valid.v = true
+    // Enforce the lower bubble's clearance ceiling in screen coordinates (`oy + shift_now()`) so shared layout shifts
+    // are never subtracted twice (preventing upward pops when both bubbles ease a late +50px shift together).
+    let s = shift_now()
+    let mut total = oy + s
+    match below_top {
+      Some(next_top) => {
+        let (_, ry, _, rh) = signals::untracked(fn() { row.rect() })
+        if rh > 0.0 {
+          let ceiling = next_top - comma_tokens::space_sm - (ry + eff_h)
+          if total > ceiling {
+            total = ceiling
+            let clamped_oy = if ceiling - s > 0.0 { ceiling - s } else { 0.0 }
+            if oy0.v >= 0.0 && t_ms < chat_send_p_end_ms {
+              let cur_frac = outgoing_rise(1.0, t_ms)
+              if clamped_oy == 0.0 {
+                oy0.v = 0.0
+              } else if cur_frac > 0.1 && clamped_oy < oy0.v * cur_frac {
+                oy0.v = clamped_oy / cur_frac
+              }
+            }
+          }
+        }
+      }
+      None => ()
+    }
+    (total, oy)
+  }
+  let state_now_at = fn(depth : Int) -> Option[(Double, Option[Double])] {
+    if !active_flag.v || resting() || depth > 16 {
+      return None
+    }
+    let (_, ry, _, rh) = signals::untracked(fn() { row.rect() })
+    let eff_h = match signals::untracked(fn() { b.laid_size_told() }) {
+      Some((_, h)) if h > 0.0 => h
+      _ => 40.0
+    }
+    if rh <= 0.0 || dy.v < 0.0 {
+      // Before this bubble finishes its first layout pass or latches `dy`, expose its launch top so the bubble above
+      // clears it from frame 0.
+      let launch_bottom = match signals::untracked(launch.composer_rect) {
+        Some((_, cy, _, ch)) if ch > 0.0 => cy
+        _ => signals::untracked(launch.foot)
+      }
+      return Some((launch_bottom - eff_h, None))
+    }
+    let (total, raw_oy) = compute_oy(eff_h, depth)
+    Some((ry + total, Some(raw_oy)))
+  }
+  let entry = ActiveFlight::{ order: my_order, state_now: Some(state_now_at), below_sig: my_below_sig, below: None, active: true }
+  match launch.stack {
+    Some(st) => {
+      // Prune inactive entries, insert sorted ascending by `order` so out-of-order mounts never invert the stack,
+      // re-link every adjacent `below` pointer, and wake predecessors whose `below` changed.
+      let kept : Array[ActiveFlight] = []
+      let old_belows : Array[Option[ActiveFlight]] = []
+      for it in st.items {
+        if it.active {
+          kept.push(it)
+          old_belows.push(it.below)
+        } else {
+          it.state_now = None
+          it.below = None
+        }
+      }
+      let mut insert_at = kept.length()
+      if my_order > 0 {
+        for i, it in kept {
+          if it.order > my_order {
+            insert_at = i
+            break
+          }
+        }
+      }
+      let next_items : Array[ActiveFlight] = []
+      let next_old_belows : Array[Option[ActiveFlight]] = []
+      let mut inserted = false
+      for i, it in kept {
+        if !inserted && i == insert_at {
+          next_items.push(entry)
+          next_old_belows.push(None)
+          inserted = true
+        }
+        next_items.push(it)
+        next_old_belows.push(old_belows[i])
+      }
+      if !inserted {
+        next_items.push(entry)
+        next_old_belows.push(None)
+      }
+      st.items.clear()
+      st.items.extend(next_items)
+      let to_wake : Array[ActiveFlight] = []
+      for i, it in st.items {
+        let new_below : Option[ActiveFlight] = if i + 1 < st.items.length() { Some(st.items[i + 1]) } else { None }
+        it.below = new_below
+        if !physical_equal(it, entry) && !opt_flight_same(next_old_belows[i], new_below) {
+          to_wake.push(it)
+        }
+      }
+      for prev in to_wake {
+        prev.below_sig.set(prev.below_sig.untracked() + 1)
+      }
+    }
+    None => ()
+  }
+  let detached : signals::Ref[Bool] = signals::ref_new(false)
+  let detach = fn(wake_neighbors : Bool) -> Unit {
+    if detached.v {
+      return
+    }
+    detached.v = true
+    active_flag.v = false
+    entry.active = false
+    entry.state_now = None
+    entry.below = None
+    convoy_for.v = None
+    match launch.stack {
+      Some(st) => {
+        let kept : Array[ActiveFlight] = []
+        let old_belows : Array[Option[ActiveFlight]] = []
+        for it in st.items {
+          if physical_equal(it, entry) {
+            ()
+          } else if it.active {
+            kept.push(it)
+            old_belows.push(it.below)
+          } else {
+            it.state_now = None
+            it.below = None
+          }
+        }
+        st.items.clear()
+        st.items.extend(kept)
+        let to_wake : Array[ActiveFlight] = []
+        for i, it in st.items {
+          let new_below : Option[ActiveFlight] = if i + 1 < st.items.length() { Some(st.items[i + 1]) } else { None }
+          it.below = new_below
+          if wake_neighbors && !opt_flight_same(old_belows[i], new_below) {
+            to_wake.push(it)
+          }
+        }
+        for prev in to_wake {
+          prev.below_sig.set(prev.below_sig.untracked() + 1)
+        }
+      }
+      None => ()
+    }
+  }
+  let _ = b.owns(fn() {
+    detach(true)
+    if !saw_positive_t.v && !settled.v && !signals::untracked(fn() { ui::reduced_motion() }) {
+      match launch.requeue {
+        Some((fl, order)) => fl.put_back(order)
+        None => ()
+      }
+    }
   })
-  let _ = b.offset(view::Live::By(fn() {
+  // Start the flight clock after `entry` is registered in `FlightStack` and linked with neighbors.
+  b.reacts(fn() { true }, fn(_ : Bool) {
+    if !started_clock.v {
+      started_clock.v = true
+      clock.go(b, 1.0, chat_send_duration_ms, send_linear_ease)
+    }
+  })
+  // Pure `.Place` rise evaluated immediately after flex layout (`Tree::place`), so frame 1 renders directly at the
+  // composer without flashing at the resting row. While the list finishes its pre-existing glide (`rem0`), subtract
+  // only the remaining portion of that latched glide (never future streaming reply growth) so screen y rises smoothly.
+  let _ = b.moved_by(fn(w : Double, h : Double, t : Double) -> (Double, Double) {
+    frame_t.v = t
     if resting() {
+      settled.v = true
+      shift_active.v = false
+      shift_from.v = 0.0
+      match launch.requeue {
+        Some((fl, order)) => fl.mark_settled(order)
+        None => ()
+      }
+      detach(false)
+      return (0.0, 0.0)
+    }
+    if w <= 0.0 || h <= 0.0 {
+      return (0.0, 0.0)
+    }
+    let _ = elapsed()
+    let (_, ry, _, rh) = signals::untracked(fn() { row.rect() })
+    if rh <= 0.0 {
       return (0.0, 0.0)
     }
     if dy.v < 0.0 {
-      let (_, by, _, bh) = signals::untracked(fn() { b.rect() })
-      if bh <= 0.0 {
-        return (0.0, 0.0)
+      let unoffset_bottom = ry + h
+      let launch_bottom = match signals::untracked(launch.composer_rect) {
+        Some((_, cy, _, ch)) if ch > 0.0 => cy
+        _ => signals::untracked(launch.foot)
       }
-      let d = signals::untracked(launch.foot) - (by + bh)
+      let mut rem = 0.0
+      let mut s0 = 0.0
+      match launch.scroll {
+        Some(sc) => {
+          s0 = signals::untracked(fn() { sc.drawn_now() })
+          let most_s = signals::untracked(fn() { sc.most() })
+          let follows = signals::untracked(fn() { sc.follows_now() })
+          let gliding = signals::untracked(fn() { sc.glides_to_foot() })
+          let at_foot = signals::untracked(fn() { sc.at_foot_now() })
+          if gliding || (follows && !at_foot) {
+            let gap = most_s - s0
+            if gap > 0.0 {
+              let max_rem = match launch.top_limit {
+                Some(top_fn) => {
+                  let lim = signals::untracked(top_fn)
+                  let room = (unoffset_bottom - h) - lim
+                  if room > 0.0 { room } else { 0.0 }
+                }
+                None => gap
+              }
+              rem = if gap < max_rem { gap } else { max_rem }
+            }
+          }
+        }
+        None => ()
+      }
+      scroll0.v = s0
+      rem0.v = rem
+      prev_content_y.v = ry
+      let settled_bottom = unoffset_bottom - rem
+      let d = launch_bottom - settled_bottom
       dy.v = if d > 0.0 { d } else { 0.0 }
+      oy0.v = if dy.v > 0.0 { launch_bottom - unoffset_bottom } else { 0.0 }
+      ready.v = true
     }
-    (0.0, outgoing_rise(dy.v, elapsed()))
-  }))
+    let (total, _) = compute_oy(h, 0)
+    (0.0, total)
+  }, fn(_w : Double, _h : Double) -> Double {
+    let e = clock.end()
+    if shift_active.v {
+      let se = shift_start.v + shift_dur_ms
+      if se > e { se } else { e }
+    } else {
+      e
+    }
+  })
   (fn() { if resting() { ground() } else { 0L } }, material)
 }

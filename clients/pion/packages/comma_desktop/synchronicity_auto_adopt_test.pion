@@ -1,0 +1,175 @@
+import "comma_store"
+
+fn auto_fixture(w : World) -> String {
+  let dir = match create_exclusive_temp_dir(comma_store::temp_dir(), prefix="drive-") { Some(path) => path; None => abort("test directory") }
+  let _ = fs_write(w, dir + "/control.token", "0123456789abcdef0123456789abcdef")
+  let _ = fs_write(w, dir + "/control.sock", "sock")
+  let _ = fs_write(w, dir + "/synch", auto_cli)
+  if proc_exec_capture(w, ["/bin/chmod", "+x", dir + "/synch"]) is Err(_) {
+    let _ = remove_tree(w, dir, [])
+    abort("CLI")
+  }
+  dir
+}
+
+// A local CLI with a deliberately unchanged listing, even after a successful adoption.
+let auto_cli : String = "#!/bin/sh\nset -eu\ncd \"$2\"\nshift 2\necho \"$*\" >> calls\n" +
+  "case \"$1\" in\n" +
+  "daemon) echo 'daemon running (pid 999)' ;;\n" +
+  "id) echo 'origin: key:own' ;;\n" +
+  "mcp) while IFS= read -r line; do\n" +
+  "  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n" +
+  "  [ -n \"$id\" ] || continue\n" +
+  "  case \"$line\" in *initialize*) result='{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{}}' ;;\n" +
+  "  *) echo \"$line\" >> lists; result='{\"content\":[],\"isError\":false,\"structuredContent\":{\"entries\":[{\"path\":\"new.md\",\"kind\":\"file\",\"origin\":\"key:peer\",\"versions\":1}]}}' ;; esac\n" +
+  "  printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":%s}\\n' \"$id\" \"$result\"\n" +
+  "done ;;\n" +
+  "status) printf 'notes/new.md\\n    aaaa1111 file 12 seq 1 key:peer\\n' ;;\n" +
+  "adopt) echo ok ;;\n" +
+  "esac\n"
+
+test "synch auto: refresh publishes first and adopts a new remote file once" (w : World) {
+  if desktop_os() == DesktopOs::Windows { return }
+  let dir = auto_fixture(w)
+  let link = SynchLink::new()
+  let stop = AtomicInt::new(0)
+  let snapshots : Channel[String] = Channel::new(0)
+  let ready : Array[String] = []
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      let st = SynchWorkerState::new(abort=stop)
+      st.data_dir = dir
+      st.synch_bin = dir + "/synch"
+      st.spaces.push(("notes", "Notes", dir, true))
+      synch_commands(w, st, link, fn(ev) {
+        match ev {
+          SynchEv::Snapshot(raw) => { let _ = snapshots.send(raw) }
+          _ => ()
+        }
+      })
+    })
+    link.send(SynchCmd::Refresh)
+    for _ in 0..<2 {
+      match snapshots.recv_timeout(10_000L) {
+        Ok(Some(raw)) => ready.push(raw)
+        _ => break
+      }
+    }
+    link.close(stop)
+  })
+  let calls = fs_read(w, dir + "/calls").unwrap_or("")
+  let _ = remove_tree(w, dir, [])
+  debug_assert(!ready.is_empty() && ready[0].contains("\"status\":\"ready\"") && ready[0].contains("new.md"), "initial listing: " + calls)
+  debug_assert(calls.split("adopt path --select origin=key:peer notes/new.md").length() == 2, "expected one adoption, CLI calls:\n" + calls)
+  debug_assert(ready.length() == 2 && ready[1].contains("\"status\":\"ready\""), "one follow-up snapshot")
+}
+
+test "synch auto: best effort skips failures, local deletion, conflicts and own files" {
+  let calls : Array[String] = []
+  let entries : Array[SynchListEntry] = []
+  for name in ["no-status", "deleted", "denied", "ok"] {
+    entries.push(ss_entry(name, "key:peer"))
+  }
+  entries.push(ss_entry("own", "key:own"))
+  entries.push(ss_entry("conflict", "key:peer", versions=2))
+  entries.push(ss_entry("dir", "key:peer", kind="dir"))
+  entries.push(ss_entry("unknown", ""))
+  let result = adopt_from_cluster("notes", entries, "key:own", fn(args) {
+    let ref = args[args.length() - 1]
+    calls.push(args[0] + " " + ref)
+    if ref == "notes/no-status" || (ref == "notes/denied" && args[0] == "adopt") { return Err("denied") }
+    if ref == "notes/deleted" { return Ok("notes/deleted\n    (deleted) deleted 0 seq 2 key:own\n") }
+    Ok("ok")
+  }, background=Some(AtomicInt::new(0)))
+  debug_assert(result == Ok(1), "one success")
+  debug_assert(calls == ["status notes/no-status", "status notes/deleted", "status notes/denied", "adopt notes/denied", "status notes/ok", "adopt notes/ok"], calls.join(","))
+}
+
+test "synch auto: cancellation between status and adopt and stale completion" (w : World) {
+  for cmd in [SynchCmd::Hold("held"), SynchCmd::Close, SynchCmd::Seen(false), SynchCmd::SetSpacesSynced([("notes", false)].to_imm()), SynchCmd::RemoveSpace("notes")] {
+    let st = SynchWorkerState::new()
+    st.adopting = true
+    let calls : Array[String] = []
+    let _ = adopt_from_cluster("notes", [ss_entry("one", "peer"), ss_entry("two", "peer")], "own", fn(args) {
+      calls.push(args[0])
+      synch_worker_step(w, st, cmd, fn(_) { () })
+      Ok("ok")
+    }, background=Some(st.adopt_cancel))
+    debug_assert(calls == ["status"], "cancel stops the current and subsequent files")
+    let emitted : Array[SynchEv] = []
+    synch_worker_step(w, st, SynchCmd::AdoptionDone(1), fn(ev) { emitted.push(ev) })
+    debug_assert(emitted.is_empty(), "stale completion cannot wake the list")
+  }
+}
+
+test "synch auto: filtered views, single flight and attachment reads while adoption waits" (w : World) {
+  if desktop_os() == DesktopOs::Windows { return }
+  for view in [("key:other", "newest"), ("key:own", "strict")] {
+    let dir = auto_fixture(w)
+    let st = SynchWorkerState::new()
+    st.synch_bin = dir + "/synch"
+    st.data_dir = dir
+    st.spaces.push(("notes", "Notes", dir, true))
+    st.spaces.push(("off", "Paused", dir, false))
+    st.spaces.push(("replica", "Replica", "", true))
+    let jobs : Channel[SynchAdoption] = Channel::new(0)
+    let events : Array[String] = []
+    let dispatch = fn(commands : Array[SynchCmd]) {
+      let link = SynchLink::new()
+      for cmd in commands { link.send(cmd) }
+      link.cmds.close()
+      synch_dispatch(w, st, link, fn(ev) {
+        match ev {
+          SynchEv::Snapshot(raw) => if raw.contains("\"status\":\"ready\"") { events.push("ready") }
+          SynchEv::FileReadForAttach(_, _) => events.push("read")
+          _ => ()
+        }
+      }, jobs)
+    }
+    // Hold the consumer back. Refresh and view changes must leave its job intact.
+    dispatch([SynchCmd::SetView(view.0, view.1), SynchCmd::Refresh, SynchCmd::SetView(view.0, view.1),
+      SynchCmd::ReadFileForAttach(1, "synch:notes:new.md", "", "")])
+    let job = match jobs.recv_timeout(0L) {
+      Ok(Some(item)) => item
+      _ => {
+        let _ = remove_tree(w, dir, [])
+        abort("missing background job")
+      }
+    }
+    let plans = job.plans.to_array()
+    let before = events.join(",")
+    let cancelled = job.cancel.load()
+    let _ = fs_write(w, dir + "/lists", "")
+    let count = job.run(w)
+    let lists = fs_read(w, dir + "/lists").unwrap_or("")
+    dispatch([SynchCmd::AdoptionDone(count)])
+    let _ = remove_tree(w, dir, [])
+    debug_assert(before == "ready,ready,ready,read", before)
+    debug_assert(cancelled == 0, "refresh and view changes must not cancel the active adoption")
+    debug_assert(plans.length() == 1 && plans[0].0 == "notes" && plans[0].1 is None, "only the enabled source relisted")
+    debug_assert(count == 1 && lists.contains("\"policy\":\"newest\"") && lists.contains("\"space\":\"notes\""), lists)
+    debug_assert(events.length() == 5 && jobs.recv_timeout(0L) is Err(_), "one refresh without requeue")
+  }
+}
+
+test "synch auto: ordinary refreshes during status let the same transfer finish" (w : World) {
+  if desktop_os() == DesktopOs::Windows { return }
+  let dir = auto_fixture(w)
+  let st = SynchWorkerState::new()
+  st.synch_bin = dir + "/synch"
+  st.data_dir = dir
+  st.spaces.push(("notes", "Notes", dir, true))
+  st.adopting = true
+  let cancel = st.adopt_cancel
+  let calls : Array[String] = []
+  let result = adopt_from_cluster("notes", [ss_entry("new.md", "key:peer")], "key:own", fn(args) {
+    calls.push(args[0])
+    if args[0] == "status" {
+      synch_worker_step(w, st, SynchCmd::Refresh, fn(_) { () })
+      synch_worker_step(w, st, SynchCmd::SetView("key:own", "strict"), fn(_) { () })
+    }
+    Ok("ok")
+  }, background=Some(cancel))
+  let _ = remove_tree(w, dir, [])
+  debug_assert(cancel.load() == 0 && result == Ok(1) && calls == ["status", "adopt"], calls.join(","))
+}

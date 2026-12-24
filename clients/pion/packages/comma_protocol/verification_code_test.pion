@@ -36,6 +36,16 @@ test "a code stays whatever the server says of its time; one it already took out
 
 test "a service is one whatever its width, blanks and case; receipts are a proactive message's alone" {
   debug_assert(code_service_key("  Ａcme　 CLOUD ") == code_service_key("acme cloud"), "one service")
+  debug_assert(code_service_key("Café") == code_service_key("cafe\u{0301}"), "decomposed accent dedup")
+  debug_assert(code_service_key("CAFÉ") == code_service_key("Ｃａｆé"), "fullwidth + accented case dedup")
+  debug_assert(code_service_key("ﬁnancial\tApp") == code_service_key("FINANCIAL\u{3000}app"), "ligature + ES whitespace dedup")
+  debug_assert(code_service_key("İCloud") == code_service_key("i\u{0307}cloud"), "Turkish dotted I dedup")
+  debug_assert(code_service_key("Straße") == code_service_key("STRAẞE"), "sharp s dedup")
+  debug_assert(code_service_key(" \u{3000}\t ") == "", "pure ES whitespace becomes empty")
+  let bad_sb = StringBuilder::new()
+  for b in [0x41, 0xFF, 0x42] { bad_sb.write_byte(b.to_byte()) }
+  let bad_svc = bad_sb.to_string()
+  debug_assert(code_service_key(bad_svc) == "a\u{FFFD}b" && code_service_key(bad_svc) != "a b" && code_service_key(bad_svc) != "ab", "malformed UTF-8 byte becomes U+FFFD")
   debug_assert(!coded("Code 482910", "482910").proactive_receipt(), "no one's")
   debug_assert(marked("Code 482910", "\"code\":\"482910\"", metadata="{\"proactive_owner\":\"u\",\"mail_source\":\"gmail\"}").proactive_receipt(), "a mail's")
   debug_assert(marked("Hi", "", metadata="{\"proactive_owner\":\"u\",\"proactive_morning_brief\":true}").proactive_receipt(), "the morning brief")

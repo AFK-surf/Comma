@@ -23,15 +23,12 @@ pub let code_length : Int = 6
 /// Login.tsx DEFAULT_LOGIN_COPY's resend countdown start (resendSeconds = 60).
 pub let resend_seconds : Int = 60
 
-// (channels whose bundled app icon PNG has already been decoded and registered via ui::add_image)
-let app_icon_loaded : Array[String] = []
-
-fn ensure_app_icon(channel : String) -> String {
+fn ensure_app_icon(loaded : Array[String], channel : String) -> String {
   let ch = if channel == "dev" || channel == "staging" { channel } else { "prod" }
   let key = "mem:comma-app-icon/" + ch
-  if !app_icon_loaded.contains(ch) {
+  if !loaded.contains(ch) {
     ui::add_image(key, comma_icons::comma_app_icon_png(channel=ch))
-    app_icon_loaded.push(ch)
+    loaded.push(ch)
   }
   key
 }
@@ -451,7 +448,8 @@ fn web_sign_in_stage(shell : view::View, m : comma_app_state::AppModel) -> Unit 
   let _ = shell.box(fn(c : view::View) -> Unit {
     let _ = c.width(view::Live::Is(Some(320.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(20.0)).says(view::Live::Is(Some(view::said(view::Role::Region, label=msg("auth_sign_in_region")))))
     // (.app-login-logo: `width: 64px; height: 64px; border-radius: 16px`, `src={commaLogoUrl}` per release channel)
-    let logo_key = fn() { ensure_app_icon(m.app_channel()) }
+    let app_icon_loaded : Array[String] = []
+    let logo_key = fn() { ensure_app_icon(app_icon_loaded, m.app_channel()) }
     let _ = c.box(fn(logo : view::View) -> Unit {
       let _ = logo
       .width(view::Live::Is(Some(64.0)))

@@ -40,7 +40,7 @@ test "New task places: the machines are read once per opening; with nothing kept
   debug_assert(r.app.host.respond("GET", "/v1/comma/stations/me", 200, "{\"user\":{\"id\":\"u_1\"},\"workspaces\":[],\"relay_urls\":[\"https://relay.example.com\"]}"), "stations/me")
   debug_assert(r.app.host.mesh_opens.length() == 1, "the endpoint asked for")
   // (this build has no mesh: the station cannot be reached, and the window says so)
-  r.app.host.mesh_opened(r.app.host.mesh_opens[0].0, Err("unavailable: the mesh's library is not in this build"))
+  r.app.host.mesh_opened(r.app.host.mesh_opens[0].0, Err("unavailable: this build has no mesh"))
   r.b.sync()
   t.run_shown(300.0)
   debug_assert(nt_drawn(t, comma_app::msg("compute_workload_problem_host_unreachable")), "it says it cannot be reached from here: \{nt_drawn_list(t)}")

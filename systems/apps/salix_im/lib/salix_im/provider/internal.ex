@@ -2670,7 +2670,7 @@ defmodule SalixIM.Provider.Internal do
   defp task_create_place(_params),
     do:
       {:error,
-       ~s(runs_on.kind is required: {"kind":"sandbox"} with repo for code changes to a GitHub repository, {"kind":"default"} for the configured defaults, or salix, cloud_vm or station)}
+       ~s(runs_on.kind is required: {"kind":"sandbox"} with repo for cloud code changes to a GitHub repository, {"kind":"default"} without repo for a bound workspace or configured defaults, or salix, cloud_vm or station)}
 
   # Where the Task runs and its Session's model (`SalixIM.TaskPlacement`).
   defp task_create_placement(scope, target_agent_id, params, loop?) do

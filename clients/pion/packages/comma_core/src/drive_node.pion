@@ -15,15 +15,16 @@ let DRIVE_NODE_STATUS_PATH : String = "/v1/comma/me/synchronicity/status"
 let DRIVE_NODE_DEVICE_PATH : String = "/v1/comma/me/synchronicity/devices/current"
 
 ///|
-/// The device's label in the zone (`enrollmentLabel`): a DNS label of at most 63 characters, the device name's ASCII
-/// letters and digits in lower case, each other run a `-`, and the node key's first 12 letters and digits after it.
-/// Unlike the Electron app's, letters with marks are not decomposed first (`José` is `jos-…`, not `jose-…`).
+/// The device's label in the zone (`enrollmentLabel` in `clients/packages/core/src/drive.ts`): a DNS label of at most
+/// 63 characters, with the device name NFKD-folded across all Unicode scalar values (`0x0000..0x10FFFF`) to match JS
+/// `normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase()`, each other run replaced by `-`; the suffix uses
+/// `nk` with JS `toLowerCase()` + `[a-z0-9]` filtering (only `U+0130` and `U+212A` fold into ASCII outside ASCII).
 pub fn drive_node_label(device_name : String, nk : String) -> String {
   let suffix = {
-    let s = ascii_words(nk, false)
+    let s = ascii_words(nk)
     if s.length() > 12 { s.slice(0, 12).to_string() } else if s == "" { "node" } else { s }
   }
-  let stem = ascii_words(if device_name == "" { "comma-desktop" } else { device_name }, true)
+  let stem = nfkd_words(if device_name == "" { "comma-desktop" } else { device_name })
   let max_stem = 63 - suffix.length() - 1
   let mut bounded = if stem == "" { "comma-desktop" } else { stem }
   if bounded.length() > max_stem {
@@ -35,24 +36,251 @@ pub fn drive_node_label(device_name : String, nk : String) -> String {
   (if bounded == "" { "comma" } else { bounded }) + "-" + suffix
 }
 
-// (`s` in lower case, its ASCII letters and digits kept; `dashes`: each run of anything else one `-`, none at either
-// end; else dropped)
-fn ascii_words(s : String, dashes : Bool) -> String {
-  let lower = comma_protocol::ascii_lower(s)
+// (`nk` suffix: matches JS `nk.toLowerCase().replace(/[^a-z0-9]/g, "")`; only U+0130 and U+212A fold to ASCII)
+fn ascii_words(s : String) -> String {
+  let n = s.length()
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < n {
+    let packed = nfkd_decode_utf8(s, i, n)
+    let cp = packed >> 3
+    i = i + (packed & 7)
+    if (cp >= 97 && cp <= 122) || (cp >= 48 && cp <= 57) {
+      sb.write_byte(cp.to_byte())
+    } else if cp >= 65 && cp <= 90 {
+      sb.write_byte((cp + 32).to_byte())
+    } else if cp == 0x0130 {
+      sb.write_byte(105.to_byte())
+    } else if cp == 0x212A {
+      sb.write_byte(107.to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+// Generated from Node v24.22.1 `ch.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase()`:
+// `.` (or empty CSV slot) denotes a non-`[a-z0-9]` separator; verified across all 0x0000..0x10FFFF scalars.
+let NFKD_00AA : String = "a.......23.....1o.....aaaaaa.ceeeeiiii.nooooo..uuuuy..aaaaaa.ceeeeiiii.nooooo..uuuuy.y"
+let NFKD_0100 : String = "aaaaaaccccccccdd..eeeeeeeeeegggggggghh..iiiiiiiii...jjkk.llllll....nnnnnn...oooooo..rrrrrrsssssssstttt..uuuuuuuuuuuuwwyyyzzzzzzs"
+let NFKD_0180 : String = "................................oo.............uu............................aaiioouuuuuuuuuu.aaaa....ggkkoooo..j...gg..nnaa....aaaaeeeeiiiioooorrrruuuusstt..hh......aaeeooooooooyy............................"
+let NFKD_1D2C : String = "a.b.de.ghijklmn.o.prtuwa...bde...g.km.o...ptu..v......iruv"
+let NFKD_1E00 : String = "aabbbbbbccddddddddddeeeeeeeeeeffgghhhhhhhhhhiiiikkkkkkllllllllmmmmmmnnnnnnnnoooooooopppprrrrrrrrssssssssssttttttttuuuuuuuuuuvvvvwwwwwwwwwwxxxxyyzzzzzzhtwy.s....aaaaaaaaaaaaaaaaaaaaaaaaeeeeeeeeeeeeeeeeiiiioooooooooooooooooooooooouuuuuuuuuuuuuuyyyyyyyy......"
+let NFKD_2070 : String = "0i..456789.....n0123456789......aeox.hklmnpst..."
+let NFKD_ROMAN : String = "i,ii,iii,iv,v,vi,vii,viii,ix,x,xi,xii,l,c,d,m"
+let NFKD_2100 : String = "a-c,a-s,c,-c,,c-o,c-u,,,-f,g,h,h,h,h,,i,i,l,l,,n,no,,,p,q,r,r,r,,,sm,tel,tm,,z,,,,z,,k,a,b,c,,e,e,f,,m,o,,,,,i,,fax,,,,,,,,,,d,d,e,i,j,,,,,,,1-7,1-9,1-10,1-3,2-3,1-5,2-5,3-5,4-5,1-6,5-6,1-8,3-8,5-8,7-8,1-"
+let NFKD_3371 : String = "hpa,da,au,bar,ov,pc,dm,dm2,dm3,iu,,,,,,pa,na,-a,ma,ka,kb,mb,gb,cal,kcal,pf,nf,-f,-g,mg,kg,hz,khz,mhz,ghz,thz,-l,ml,dl,kl,fm,nm,-m,mm,cm,km,mm2,cm2,m2,km2,mm3,cm3,m3,km3,m-s,m-s2,pa,kpa,mpa,gpa,rad,rad-s,rad-s2,ps,ns,-s,ms,pv,nv,-v,mv,kv,mv,pw,nw,-w,mw,kw,mw,k-,m-,a-m-,bq,cc,cd,c-kg,co-,db,gy,ha,hp,in,kk,km,kt,lm,ln,log,lx,mb,mil,mol,ph,p-m-,ppm,pr,sr,sv,wb,v-m,a-m"
+
+fn nfkd_decode_utf8(s : String, i : Int, n : Int) -> Int {
+  let b0 = s.code_unit_at(i)
+  if b0 < 0x80 { return b0 * 8 + 1 }
+  if b0 < 0xC2 || b0 > 0xF4 || i + 1 >= n { return 0xFFFD * 8 + 1 }
+  let b1 = s.code_unit_at(i + 1)
+  if b0 < 0xE0 {
+    if b1 < 0x80 || b1 > 0xBF { return 0xFFFD * 8 + 1 }
+    return (((b0 & 0x1F) << 6) | (b1 & 0x3F)) * 8 + 2
+  }
+  let lo = if b0 == 0xE0 { 0xA0 } else if b0 == 0xF0 { 0x90 } else { 0x80 }
+  let hi = if b0 == 0xED { 0x9F } else if b0 == 0xF4 { 0x8F } else { 0xBF }
+  if b1 < lo || b1 > hi || i + 2 >= n { return 0xFFFD * 8 + 1 }
+  let b2 = s.code_unit_at(i + 2)
+  if b2 < 0x80 || b2 > 0xBF { return 0xFFFD * 8 + 1 }
+  if b0 < 0xF0 {
+    return (((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)) * 8 + 3
+  }
+  if i + 3 >= n { return 0xFFFD * 8 + 1 }
+  let b3 = s.code_unit_at(i + 3)
+  if b3 < 0x80 || b3 > 0xBF { return 0xFFFD * 8 + 1 }
+  (((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)) * 8 + 4
+}
+
+fn nfkd_csv(table : String, idx : Int) -> String {
+  let n = table.length()
+  let mut cur = 0
+  let mut start = 0
+  let mut i = 0
+  while i <= n {
+    if i == n || table.code_unit_at(i) == 44 {
+      if cur == idx {
+        return table.slice(start, i).to_string()
+      }
+      cur = cur + 1
+      start = i + 1
+    }
+    i = i + 1
+  }
+  ""
+}
+
+fn is_math_alpha_hole(cp : Int) -> Bool {
+  match cp {
+    0x1D455 | 0x1D49D | 0x1D4A0 | 0x1D4A1 | 0x1D4A3 | 0x1D4A4 | 0x1D4A7 | 0x1D4A8
+    | 0x1D4AD | 0x1D4BA | 0x1D4BC | 0x1D4C4 | 0x1D506 | 0x1D50B | 0x1D50C | 0x1D515
+    | 0x1D51D | 0x1D53A | 0x1D53F | 0x1D545 | 0x1D547 | 0x1D548 | 0x1D549 | 0x1D551 => true
+    _ => false
+  }
+}
+
+fn nfkd_ascii_byte(cp : Int) -> Int {
+  if (cp >= 97 && cp <= 122) || (cp >= 48 && cp <= 57) { return cp }
+  if cp >= 65 && cp <= 90 { return cp + 32 }
+  if cp >= 0xFF10 && cp <= 0xFF19 { return cp - 0xFEE0 }
+  if cp >= 0xFF21 && cp <= 0xFF3A { return cp - 0xFEE0 + 32 }
+  if cp >= 0xFF41 && cp <= 0xFF5A { return cp - 0xFEE0 }
+  if cp >= 0x1D400 && cp <= 0x1D6A3 {
+    return if is_math_alpha_hole(cp) { 0 } else { 97 + ((cp - 0x1D400) % 26) }
+  }
+  if cp >= 0x1D7CE && cp <= 0x1D7FF { return 48 + ((cp - 0x1D7CE) % 10) }
+  if cp >= 0x1FBF0 && cp <= 0x1FBF9 { return 48 + (cp - 0x1FBF0) }
+  if cp >= 0x1CCD6 && cp <= 0x1CCEF { return 97 + (cp - 0x1CCD6) }
+  if cp >= 0x1CCF0 && cp <= 0x1CCF9 { return 48 + (cp - 0x1CCF0) }
+  if cp >= 0x24B6 && cp <= 0x24CF { return 97 + (cp - 0x24B6) }
+  if cp >= 0x24D0 && cp <= 0x24E9 { return 97 + (cp - 0x24D0) }
+  if cp == 0x24EA { return 48 }
+  if cp >= 0x1F130 && cp <= 0x1F149 { return 97 + (cp - 0x1F130) }
+  0
+}
+
+fn nfkd_multi(cp : Int) -> String {
+  if cp >= 0x2100 && cp <= 0x215F { return nfkd_csv(NFKD_2100, cp - 0x2100) }
+  if cp >= 0x2160 && cp <= 0x217F { return nfkd_csv(NFKD_ROMAN, (cp - 0x2160) & 15) }
+  if cp >= 0x2460 && cp <= 0x2473 { return (cp - 0x245F).to_string() }
+  if cp >= 0x2474 && cp <= 0x2487 { return "-" + (cp - 0x2473).to_string() + "-" }
+  if cp >= 0x2488 && cp <= 0x249B { return (cp - 0x2487).to_string() + "-" }
+  if cp >= 0x249C && cp <= 0x24B5 {
+    let sb = StringBuilder::new()
+    sb.write_byte(45.to_byte())
+    sb.write_byte((97 + (cp - 0x249C)).to_byte())
+    sb.write_byte(45.to_byte())
+    return sb.to_string()
+  }
+  if cp >= 0x3251 && cp <= 0x325F { return (cp - 0x3251 + 21).to_string() }
+  if cp >= 0x32B1 && cp <= 0x32BF { return (cp - 0x32B1 + 36).to_string() }
+  if cp >= 0x32C0 && cp <= 0x32CB { return (cp - 0x32C0 + 1).to_string() + "-" }
+  if cp >= 0x3358 && cp <= 0x3370 { return (cp - 0x3358).to_string() + "-" }
+  if cp >= 0x3371 && cp <= 0x33DF { return nfkd_csv(NFKD_3371, cp - 0x3371) }
+  if cp >= 0x33E0 && cp <= 0x33FE { return (cp - 0x33E0 + 1).to_string() + "-" }
+  if cp >= 0x1F101 && cp <= 0x1F10A { return (cp - 0x1F101).to_string() + "-" }
+  if cp >= 0x1F110 && cp <= 0x1F129 {
+    let sb = StringBuilder::new()
+    sb.write_byte(45.to_byte())
+    sb.write_byte((97 + (cp - 0x1F110)).to_byte())
+    sb.write_byte(45.to_byte())
+    return sb.to_string()
+  }
+  match cp {
+    0x00BC => "1-4"
+    0x00BD => "1-2"
+    0x00BE => "3-4"
+    0x0132 | 0x0133 => "ij"
+    0x013F | 0x0140 => "l-"
+    0x0149 => "-n"
+    0x01C4 | 0x01C5 | 0x01C6 | 0x01F1 | 0x01F2 | 0x01F3 => "dz"
+    0x01C7 | 0x01C8 | 0x01C9 => "lj"
+    0x01CA | 0x01CB | 0x01CC => "nj"
+    0x1E9A => "a-"
+    0x20A8 => "rs"
+    0x2189 => "0-3"
+    0x3250 => "pte"
+    0x32CC => "hg"
+    0x32CD => "erg"
+    0x32CE => "ev"
+    0x32CF => "ltd"
+    0x33FF => "gal"
+    0xFB00 => "ff"
+    0xFB01 => "fi"
+    0xFB02 => "fl"
+    0xFB03 => "ffi"
+    0xFB04 => "ffl"
+    0xFB05 | 0xFB06 => "st"
+    0x1F100 => "0-"
+    0x1F12A => "-s-"
+    0x1F12B => "c"
+    0x1F12C => "r"
+    0x1F12D => "cd"
+    0x1F12E => "wz"
+    0x1F14A => "hv"
+    0x1F14B => "mv"
+    0x1F14C => "sd"
+    0x1F14D => "ss"
+    0x1F14E => "ppv"
+    0x1F14F => "wc"
+    0x1F16A => "mc"
+    0x1F16B => "md"
+    0x1F16C => "mr"
+    0x1F190 => "dj"
+    _ => ""
+  }
+}
+
+fn nfkd_single(cp : Int) -> Int {
+  if cp >= 0x00AA && cp <= 0x00FF { return NFKD_00AA.code_unit_at(cp - 0x00AA) }
+  if cp >= 0x0100 && cp <= 0x017F { return NFKD_0100.code_unit_at(cp - 0x0100) }
+  if cp >= 0x0180 && cp <= 0x024F { return NFKD_0180.code_unit_at(cp - 0x0180) }
+  if cp >= 0x1D2C && cp <= 0x1D65 { return NFKD_1D2C.code_unit_at(cp - 0x1D2C) }
+  if cp >= 0x1E00 && cp <= 0x1EFF { return NFKD_1E00.code_unit_at(cp - 0x1E00) }
+  if cp >= 0x2070 && cp <= 0x209F { return NFKD_2070.code_unit_at(cp - 0x2070) }
+  match cp {
+    0x02B0 | 0x1D34 => 104
+    0x02B2 | 0x1D36 | 0x2C7C => 106
+    0x02B3 | 0x1D3F => 114
+    0x02B7 => 119
+    0x02B8 => 121
+    0x02E1 => 108
+    0x02E2 | 0xA7F1 => 115
+    0x02E3 => 120
+    0x1D9C | 0xA7F2 => 99
+    0x1DA0 | 0xA7F3 => 102
+    0x1DBB => 122
+    0x2C7D => 118
+    0xA7F4 | 0x107A5 => 113
+    _ => 46
+  }
+}
+
+fn nfkd_words(s : String) -> String {
+  let n = s.length()
   let sb = StringBuilder::new()
   let mut gap = false
   let mut any = false
-  for i in 0..<lower.length() {
-    let c = lower.code_unit_at(i)
-    if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) {
-      if gap && any {
-        sb.write_string("-")
+  let mut i = 0
+  while i < n {
+    let packed = nfkd_decode_utf8(s, i, n)
+    let cp = packed >> 3
+    i = i + (packed & 7)
+    if cp >= 0x0300 && cp <= 0x036F {
+      continue
+    }
+    let direct = nfkd_ascii_byte(cp)
+    if direct != 0 {
+      if gap && any { sb.write_string("-") }
+      sb.write_byte(direct.to_byte())
+      gap = false
+      any = true
+      continue
+    }
+    let multi = nfkd_multi(cp)
+    if multi != "" {
+      for j in 0..<multi.length() {
+        let c = multi.code_unit_at(j)
+        if c == 45 {
+          gap = true
+        } else {
+          if gap && any { sb.write_string("-") }
+          sb.write_byte(c.to_byte())
+          gap = false
+          any = true
+        }
       }
+      continue
+    }
+    let c = nfkd_single(cp)
+    if c == 46 {
+      gap = true
+    } else {
+      if gap && any { sb.write_string("-") }
       sb.write_byte(c.to_byte())
       gap = false
       any = true
-    } else if dashes {
-      gap = true
     }
   }
   sb.to_string()

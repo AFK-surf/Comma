@@ -254,6 +254,7 @@ defmodule SalixAgent.RoundConfig do
       skill_projection_revision: snapshot.session_config.skill_projection_revision,
       group_search_fingerprint: snapshot[:group_search_fingerprint],
       sandbox: cached_sandbox_runtimes(snapshot),
+      cmft_workspace: cached_cmft_workspace(snapshot),
       capability_degraded?: snapshot_capability_degraded?(snapshot)
     }
 
@@ -297,6 +298,7 @@ defmodule SalixAgent.RoundConfig do
            skills == inputs.skill_projection_revision and
            group_search == inputs.group_search_fingerprint and
            sandbox == inputs.sandbox and
+           cmft_workspace_cached?(runtime[:group_id]) == inputs.cmft_workspace and
            not inputs.capability_degraded? do
         {:ok, {:current, llm_opts, record}}
       else
@@ -379,6 +381,15 @@ defmodule SalixAgent.RoundConfig do
       cloud_vm_retired: flags[:cloud_vm_retired] == true,
       runtimes: flags[:sandbox_runtimes]
     }
+  end
+
+  defp cached_cmft_workspace(snapshot) do
+    inputs = snapshot[:config_inputs] || %{}
+
+    case Map.fetch(inputs, :raw_cmft_workspace) do
+      {:ok, value} -> value == true
+      :error -> get_in(inputs, [:group_flags, :cmft_workspace]) == true
+    end
   end
 
   # Unread now: keep the cached runtimes rather than rebuild for a failed read.
@@ -741,6 +752,8 @@ defmodule SalixAgent.RoundConfig do
           |> Map.put("inspector_policy", runtime_config[:inspector_policy])
           |> Map.put("workspace_kind", group_flags[:workspace_kind])
           |> Map.put("org_id", group_flags[:org_id])
+          |> Map.put("workspace_status", group_flags[:workspace_status])
+          |> Map.put("cmft_workspace", group_flags[:cmft_workspace] == true)
           |> Map.put(
             "personal_meeting_bot_enabled",
             group_flags[:personal_meeting_bot_enabled] == true
@@ -751,6 +764,15 @@ defmodule SalixAgent.RoundConfig do
           SalixAgent.CapabilityBaselineContext.mcp_allowed_in_disclosure?(disclosure)
 
         effective_mcp_provider_state = if mcp_allowed?, do: mcp_provider_state, else: %{}
+
+        static_router? =
+          include_prompt_artifacts? and role == "router" and runtime_kind == :internal and
+            guest_policy == :ordinary and disclosure["workspace_kind"] != "guest" and
+            is_nil(runtime_config[:inspector_policy]) and
+            is_nil(SalixAgent.ToolPolicy.system_prompt(role, runtime_config.prompts)) and
+            Enum.all?(skill_projection.skills, &(&1[:builtin_package?] == true)) and
+            SalixAgent.GroupTriagePolicy.skills_visible?(disclosure_context) and
+            platform_tools_only?(disclosure["tools"], mcp_entries)
 
         {visible_im_providers, visible_unknown_im_providers, system_prompt, miniskill_projection,
          capability_baseline, tool_specs} =
@@ -767,15 +789,35 @@ defmodule SalixAgent.RoundConfig do
                 &SalixAgent.PluginPolicy.visible_im_provider?(disclosure_context, &1)
               )
 
+            prompts = role_prompts(role, runtime_config.prompts, group_flags)
+
             prompt =
-              SalixAgent.ToolPolicy.session_prompt(
-                role,
-                role_prompts(role, runtime_config.prompts, group_flags),
-                agent_id,
-                runtime_kind,
-                disclosure,
-                disclosure_context
-              )
+              if static_router? do
+                # Render the projection we checked. A second lookup can see a later skill edit.
+                section =
+                  SalixAgent.SkillProjection.render_prompt_section(skill_projection.skills,
+                    role: role,
+                    workspace_grants: SalixAgent.WorkspacePolicy.tool_grants(disclosure_context)
+                  )
+
+                SalixAgent.ToolPolicy.compose_session_prompt(
+                  role,
+                  prompts,
+                  agent_id,
+                  runtime_kind,
+                  disclosure,
+                  section
+                )
+              else
+                SalixAgent.ToolPolicy.session_prompt(
+                  role,
+                  prompts,
+                  agent_id,
+                  runtime_kind,
+                  disclosure,
+                  disclosure_context
+                )
+              end
 
             miniskills =
               if SalixAgent.GroupTriagePolicy.skills_visible?(disclosure_context) do
@@ -811,6 +853,7 @@ defmodule SalixAgent.RoundConfig do
           condensed_workspace_enabled:
             group_flags.condensed_workspace_enabled and runtime_kind == :internal,
           system_prompt: system_prompt,
+          static_router_prompt: if(static_router?, do: system_prompt),
           tool_disclosure: disclosure,
           tool_disclosure_revision: disclosure["revision"],
           plugin_projection: plugin_projection,
@@ -826,6 +869,7 @@ defmodule SalixAgent.RoundConfig do
           if attrs[:retain_round_inputs] do
             inputs = %{
               group_flags: group_flags,
+              raw_cmft_workspace: raw_group_flags[:cmft_workspace] == true,
               im_status: im_status,
               im_providers: visible_im_providers,
               im_unknown_providers: visible_unknown_im_providers,
@@ -843,6 +887,17 @@ defmodule SalixAgent.RoundConfig do
         {:ok, config}
       end
     end
+  end
+
+  # Group search includes editable target names. Task creation can include Group label text.
+  defp platform_tools_only?(tools, mcp_entries) do
+    custom = MapSet.new(mcp_entries, & &1["name"])
+
+    Enum.all?(tools, fn tool ->
+      tool["prompt_visibility"] == "hidden" or
+        (tool["name"] not in ["group.search_conversations", "im_api.internal.task.create"] and
+           not MapSet.member?(custom, tool["name"]))
+    end)
   end
 
   defp build_disclosure_context(agent_id, role, runtime_config, round_group, session_context) do
@@ -908,6 +963,7 @@ defmodule SalixAgent.RoundConfig do
       workspace_kind: workspace_kind,
       org_id: org_id,
       workspace_status: workspace_status,
+      cmft_workspace: cmft_workspace_cached?(ctx[:group_id]),
       personal_meeting_bot_enabled:
         role == "router" and workspace_kind not in ["guest", "team"] and
           SalixAgent.Meetings.personal_bot_enabled?(ctx[:agent_id]),
@@ -928,6 +984,20 @@ defmodule SalixAgent.RoundConfig do
     do: Map.put(disclosure, "strict_governance", true)
 
   defp put_strict_governance(disclosure, false), do: disclosure
+
+  defp cmft_workspace_cached?(group_id) when is_binary(group_id) and group_id != "" do
+    mod = SystemsRuntime.get_env(:salix_agent, :cmft_inbound_dispatcher)
+
+    is_atom(mod) and not is_nil(mod) and Code.ensure_loaded?(mod) and
+      function_exported?(mod, :cmft_workspace_cached?, 1) and
+      mod.cmft_workspace_cached?(group_id) == true
+  rescue
+    _ -> false
+  catch
+    :exit, _ -> false
+  end
+
+  defp cmft_workspace_cached?(_group_id), do: false
 
   defp resolve_workspace_domain(group_id, group) do
     workspaces_mod = :"Elixir.Comma.Workspaces"
@@ -988,6 +1058,7 @@ defmodule SalixAgent.RoundConfig do
              personal_meeting_bot_enabled: false
          }
          |> Map.put(:cross_swarm_ask, false)
+         |> Map.put(:cmft_workspace, false)
 
   defp isolate_group_flags(flags, _policy), do: flags
 

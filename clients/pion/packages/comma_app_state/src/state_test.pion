@@ -301,7 +301,7 @@ test "palette: groups by the words typed, arrows go round, a choice runs" {
     }
   }
   let none = palette_groups("", fixture_tasks(), fixture_files(), en)
-  debug_assert(none.length() == 2 && none[0].heading == "search_palette_tasks" && none[0].entries[0] == PaletteEntry::PaletteTask("t-smoke"), "tasks lead with nothing typed")
+  debug_assert(none.length() == 2 && none[0].heading == "search_palette_tasks" && none[0].entries[0] == PaletteEntry::PaletteTask("t-smoke", ""), "tasks lead with nothing typed")
   let typed = palette_groups("go in", fixture_tasks(), fixture_files(), en)
   debug_assert(typed.length() == 1 && typed[0].entries == [PaletteEntry::PaletteAction(Shortcut::GoInbox)], "the words name Go to Inbox")
   let files = palette_groups("GREET", fixture_tasks(), fixture_files(), en)

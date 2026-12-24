@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { findElectronWindowByNativeRole } from "../src/test-support/electron-native-window";
 import { closeElectronTestApp } from "./close-electron-test-app";
+import { waitForElectronPointerRouting } from "./electron-operations";
 
 // The memory-only draft preview (lane R): the window Main opens for a draft is that draft
 // alone, drawn by the renderer's own page for it, never the app. Main holds the e2e's draft
@@ -461,16 +462,7 @@ test("renders an interactive HTML demo inside comma-preview://runtime/ with loca
         .frames()
         .some((candidate) => candidate.url() === "comma-preview://runtime/")
     ).toBe(true);
-    // The document frame is an out-of-process frame inside another one. Until
-    // the browser routes pointer input into it, a click at the button lands in
-    // the frame around it and is lost without an error. Move the pointer over
-    // the button until its own document has it under the pointer. A move
-    // changes no state of the demo.
-    let hoverProbes = 0;
-    do {
-      hoverProbes += 1;
-      await incButton.hover({ position: { x: 4 + (hoverProbes % 2), y: 4 } });
-    } while (!(await incButton.evaluate((element) => element.matches(":hover"))));
+    const hoverProbes = await waitForElectronPointerRouting(incButton);
     record({ type: "hover-ready", probes: hoverProbes });
     await expect(incButton).toHaveText("Count: 0");
     record({ type: "click-start" });

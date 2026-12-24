@@ -15,6 +15,7 @@
 // landed in) clear of the preview. The window back in front reads Drive again, the list where it was.
 
 import "comma_app_state"
+import "comma_protocol"
 import "comma_tokens"
 import "comma_ui"
 import "headless"
@@ -3864,6 +3865,18 @@ fn space_menu_popover(f : Frame, row : view::View, cm : comma_ui::ContextMenu, b
   })
 }
 
+///|
+/// Whether `candidate` collides with another space's name under Unicode lowercase (1:1 with DriveFolderNameDialog.tsx, no NFKC).
+pub fn drive_space_name_taken(spaces : Array[comma_app_state::DriveSpace], current : String, candidate : String) -> Bool {
+  let t = comma_protocol::unicode_lower(candidate)
+  for x in spaces {
+    if comma_protocol::unicode_lower(x.name) == t && x.name != current {
+      return true
+    }
+  }
+  false
+}
+
 // (DriveFolderNameDialog in rename mode for a space: its name prefilled; Rename while the name is new, not empty and
 // no other space's (case-insensitive: `drive_new_folder_exists` under the field); the line under it says the folder on
 // this device follows the name where it is synced, else where it lives (`drive_new_folder_location`). The host renames it.)
@@ -3872,18 +3885,8 @@ fn space_rename_dialog(f : Frame, menu : SpaceMenu) -> Unit {
   let name = ui::Field::new()
   let current = fn() { match menu.space.get() { Some(sp) => sp.name; None => "" } }
   let _ = f.layer.node().reacts(fn() { menu.renaming.get() }, fn(o : Bool) { if o { name.set(signals::untracked(current)) } }, at_start=false)
-  let trimmed = fn() { name.text().trim(" ").to_string() }
-  let taken = fn() {
-    let t = comma_ui::picker_lower(trimmed())
-    let cur = current()
-    let mut hit = false
-    for x in m.drive_spaces.get() {
-      if comma_ui::picker_lower(x.name) == t && x.name != cur {
-        hit = true
-      }
-    }
-    hit
-  }
+  let trimmed = fn() { comma_protocol::trim_es_whitespace(name.text()) }
+  let taken = fn() { drive_space_name_taken(m.drive_spaces.get(), current(), trimmed()) }
   let can = fn() { trimmed() != "" && !taken() && trimmed() != current() }
   let submit = fn() {
     if signals::untracked(can) {

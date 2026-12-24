@@ -1,0 +1,441 @@
+// A dictation's life on the desktop, the core, the bridge, the shell and the recording thread's own step together
+// (a scripted 440 Hz tone, no device): confirmed, its recording is kept and transcribed; given up, or the session,
+// account or workspace gone from under it, the capture stops, leaves no file and is transcribed by no one. A meeting's
+// recording is touched by neither.
+// Old behavior: giving up stopped the capture as Confirm does (`ctl` 2: a WAV written and kept), and a sign-out or a
+// switch left the microphone on.
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_host"
+import "comma_net"
+import "comma_protocol"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+let dl_route : String = "/v1/comma/me/recordings/transcribe"
+
+struct DlRig {
+  host : comma_core::FakeHost
+  signals : comma_core::CoreSignals
+  b : comma_bridge::Bridge
+  shell : Shell
+  audio : AudioHost
+  // The recordings asked of the recording thread, run by the test (`dl_capture`).
+  asked : Array[AudioCmd]
+  dir : String
+}
+
+fn dl_settle(r : DlRig) -> Unit {
+  let _ = r.signals.apply(r.host.core)
+  r.b.sync()
+}
+
+fn dl_sign_in(host : comma_core::FakeHost, user : String, email : String) -> Unit {
+  host.cmd(comma_core::CoreCmd::RequestEmailCode(email))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login")
+  host.cmd(comma_core::CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_" + user + "\",\"token\":\"tok_" + user + "\",\"user\":{\"id\":\"" + user + "\",\"email\":\"" + email + "\",\"name\":\"Lin\"}}"), "verify")
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"" + user + "\",\"email\":\"" + email + "\",\"name\":\"Lin\"}")
+  let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Alpha\",\"status\":\"ready\"},{\"id\":\"ws_2\",\"group_id\":\"g_2\",\"name\":\"Beta\",\"status\":\"ready\"}]}")
+  let _ = host.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Alpha\"}}")
+}
+
+// (`kept`: an account of before kept on the device, to switch to; `synced`: the bridge looks at the core within each
+// command, as the desktop's does)
+fn dl_rig(kept~ : Bool = false, synced~ : Bool = false) -> DlRig {
+  let channel = comma_protocol::CommaChannel::Staging
+  let host = comma_core::FakeHost::new(host_info(channel, 7L))
+  let signals = comma_core::CoreSignals::new(host.core)
+  let after : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  let b = comma_bridge::Bridge::new(comma_bridge::BridgePorts::{
+    core: host.core,
+    signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = signals.apply(host.core)
+      (after.v)()
+    },
+    open_url: fn(_u : String) { () },
+    platform: platform_now(),
+    traffic_lights: false,
+  })
+  if synced {
+    after.v = fn() { b.sync() }
+  }
+  host.start()
+  if kept {
+    dl_sign_in(host, "u_2", "kai@example.com")
+    host.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::AddAccount))
+  }
+  dl_sign_in(host, "u_1", "lin@example.com")
+  let (updates, _update_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let mini = comma_host::install_mini_app_host(b, windows=false)
+  let shell = install_shell(b, channel, "", updates, mini)
+  let asked : Array[AudioCmd] = []
+  let worker : ui::Worker[AudioCmd, AudioEv] = ui::Worker::inline(fn(cmd : AudioCmd, _emit : (AudioEv) -> Unit) {
+    match cmd {
+      AudioCmd::RecordLive(_, _, _, _, _) | AudioCmd::RecordMeetingLive(_, _, _, _, _) => asked.push(cmd)
+      _ => ()
+    }
+  })
+  let dir = test_tmp_dir() + "/comma-dictation-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(dir)
+  let audio = AudioHost::new(b, worker, dir, scripted=48000)
+  shell.audio = Some(audio)
+  let r = DlRig::{ host, signals, b, shell, audio, asked, dir }
+  dl_settle(r)
+  debug_assert(r.b.model.ui.workspace_id.get() == "ws_1" && r.b.model.user_id.get() == "u_1", "signed in on ws_1")
+  r
+}
+
+fn dl_dictate(r : DlRig, e : comma_app_state::DictationEvent) -> Unit {
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(e)))
+}
+
+fn dl_dictation(r : DlRig) -> comma_app_state::Dictation {
+  signals::untracked(fn() { r.b.model.more.dictation.get() })
+}
+
+// The recording asked last, run as its thread runs it: `at_level` once sound has been heard. What it said; one nothing
+// stopped is reported and ended, so a failure never hangs.
+fn dl_capture(w : World, r : DlRig, at_level : () -> Unit) -> Array[AudioEv] {
+  let said : Array[AudioEv] = []
+  let acted = signals::ref_new(false)
+  let cmd = r.asked[r.asked.length() - 1]
+  audio_step(w, cmd, fn(ev : AudioEv) {
+    said.push(ev)
+    r.audio.heard(ev)
+    match ev {
+      AudioEv::Level(_) =>
+        if !acted.v {
+          acted.v = true
+          at_level()
+          let going = r.audio.ctl.load() < 2
+          if going {
+            r.audio.ctl.store(3)
+          }
+          debug_assert(!going, "the capture was told to stop")
+        }
+      _ => ()
+    }
+  })
+  debug_assert(acted.v, "sound heard")
+  said
+}
+
+fn dl_transcriptions(r : DlRig) -> Int {
+  let mut n = 0
+  for q in r.host.sent {
+    if q.req.path.starts_with(dl_route) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn dl_nothing_kept(r : DlRig, said : Array[AudioEv], how : String) -> Unit {
+  debug_assert(said[said.length() - 1] is AudioEv::Cancelled, how + ": cancelled, not saved")
+  debug_assert(ls_fs_list_dir(r.dir).length() == 0, how + ": no file left: " + ls_fs_list_dir(r.dir).join(","))
+  debug_assert(dl_transcriptions(r) == 0, how + ": nothing transcribed")
+  debug_assert(signals::untracked(fn() { r.audio.phase.get() }) == RecPhase::RecIdle && dl_dictation(r) == comma_app_state::Dictation::DictationIdle, how + ": idle")
+  debug_assert(signals::untracked(fn() { r.b.model.ui.voice.get() }) == comma_app_state::VoiceState::VoiceIdle, how + ": the voice idle")
+}
+
+test "dictation life: given up while it listens, the capture leaves no file and nothing is transcribed" (w : World) {
+  let t = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+  let r = dl_rig()
+  dl_dictate(r, comma_app_state::DictationEvent::Start)
+  debug_assert(dl_dictation(r) is comma_app_state::Dictation::Listening(_, _), "listening")
+  let said = dl_capture(w, r, fn() { dl_dictate(r, comma_app_state::DictationEvent::Cancel) })
+  dl_nothing_kept(r, said, "Cancel")
+  t.dispose()
+}
+
+test "dictation life: confirmed, the recording is kept, transcribed, and its words given to the composer" (w : World) {
+  let t = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+  let r = dl_rig()
+  dl_dictate(r, comma_app_state::DictationEvent::Start)
+  let said = dl_capture(w, r, fn() {
+    dl_dictate(r, comma_app_state::DictationEvent::Stop)
+    debug_assert(r.audio.ctl.load() == 2, "stopped, to be kept")
+  })
+  debug_assert(said[said.length() - 1] is AudioEv::Saved(_, _, _), "saved")
+  debug_assert(ls_fs_list_dir(r.dir).length() == 1 && dl_transcriptions(r) == 1, "one file, one transcription")
+  debug_assert(r.host.respond("POST", dl_route, 200, "event: transcription\ndata: {\"status\":\"ready\",\"result\":{\"transcript\":\"hello\",\"duration_seconds\":1,\"chunks\":[]}}\n\n"), "answered")
+  dl_settle(r)
+  debug_assert(signals::untracked(fn() { r.b.model.more.dictated.get() }).1 == "hello" && dl_dictation(r) == comma_app_state::Dictation::DictationIdle, "its words")
+  comma_wav_discard(0, r.audio.last_path.as_cstr())
+  t.dispose()
+}
+
+test "dictation life: a session refused by the server stops the microphone, nothing kept or sent" (w : World) {
+  let t = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+  let r = dl_rig()
+  dl_dictate(r, comma_app_state::DictationEvent::Start)
+  let said = dl_capture(w, r, fn() {
+    r.host.cmd(comma_core::CoreCmd::OpenHomeChat)
+    let mut refused = false
+    for q in r.host.waiting() {
+      if !refused && q.req.lease.is_some() {
+        refused = true
+        r.host.answer_id(q.id, 401, [], "{\"error\":\"unauthorized\"}".to_bytes())
+      }
+    }
+    debug_assert(refused, "a request of the session refused")
+    dl_settle(r)
+    debug_assert(signals::untracked(fn() { r.b.model.user_id.get() }) == "", "signed out")
+  })
+  dl_nothing_kept(r, said, "signed out")
+  t.dispose()
+}
+
+test "dictation life: another account taken up directly stops the microphone of the one before" (w : World) {
+  let t = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+  let r = dl_rig(kept=true)
+  dl_dictate(r, comma_app_state::DictationEvent::Start)
+  let said = dl_capture(w, r, fn() {
+    // (the core has the other account before the bridge looks: signed in to signed in, no sign-out between)
+    r.host.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::SwitchAccount("u_2")))
+    dl_settle(r)
+    debug_assert(signals::untracked(fn() { r.b.model.user_id.get() }) == "u_2", "the other account")
+  })
+  dl_nothing_kept(r, said, "account switched")
+  t.dispose()
+}
+
+test "dictation life: another workspace stops the microphone of the one before" (w : World) {
+  let t = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+  let r = dl_rig()
+  dl_dictate(r, comma_app_state::DictationEvent::Start)
+  let said = dl_capture(w, r, fn() {
+    r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_2")))
+    dl_settle(r)
+    debug_assert(signals::untracked(fn() { r.b.model.ui.workspace_id.get() }) == "ws_2", "the other workspace")
+  })
+  dl_nothing_kept(r, said, "workspace switched")
+  t.dispose()
+}
+
+test "dictation life: given up once confirmed, whatever its capture still says is dropped, its file with it" (w : World) {
+  let t = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+  let r = dl_rig()
+  let bytes : Array[Byte] = [0.to_byte()]
+  for i in 0..<7 {
+    dl_dictate(r, comma_app_state::DictationEvent::Start)
+    r.audio.heard(AudioEv::Started(48000, 2))
+    dl_dictate(r, comma_app_state::DictationEvent::Stop)
+    dl_dictate(r, comma_app_state::DictationEvent::Cancel)
+    // (the file its capture had finished as it was given up)
+    let path = r.audio.active_path
+    debug_assert(fs_write_bytes(w, path, "RIFF".to_bytes()) is Ok(_), "a file there")
+    r.audio.heard(match i {
+      0 => AudioEv::Saved(path, 100L, [].to_imm())
+      1 => AudioEv::Saved(path, 100L, bytes.to_imm())
+      2 => AudioEv::SavedInterrupted(path, 100L, bytes.to_imm(), "the microphone stopped")
+      3 => AudioEv::NoAudio
+      4 => AudioEv::Unavailable
+      5 => AudioEv::Denied
+      _ => AudioEv::Failed("the microphone did not start")
+    })
+    debug_assert(signals::untracked(fn() { r.audio.phase.get() }) == RecPhase::RecIdle && dl_dictation(r) == comma_app_state::Dictation::DictationIdle, "over (\{i})")
+    debug_assert(signals::untracked(fn() { r.b.model.ui.notice.get() }) is None, "nothing said of it (\{i})")
+    debug_assert(!ls_fs_exists(path), "its file gone (\{i})")
+  }
+  debug_assert(dl_transcriptions(r) == 0, "nothing transcribed")
+  t.dispose()
+}
+
+test "dictation life: started before the last one's capture is put away, it fails and may be tried again" {
+  let t = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+  let r = dl_rig()
+  dl_dictate(r, comma_app_state::DictationEvent::Start)
+  r.audio.heard(AudioEv::Started(48000, 2))
+  dl_dictate(r, comma_app_state::DictationEvent::Stop)
+  dl_dictate(r, comma_app_state::DictationEvent::Cancel)
+  dl_dictate(r, comma_app_state::DictationEvent::Start)
+  // (old behavior: asked for ever, the microphone never coming)
+  debug_assert(dl_dictation(r) is comma_app_state::Dictation::DictationFailed(_), "said, not waited on")
+  r.audio.heard(AudioEv::Cancelled)
+  dl_dictate(r, comma_app_state::DictationEvent::Start)
+  debug_assert(dl_dictation(r) is comma_app_state::Dictation::Listening(_, _) && r.asked.length() == 2, "then it listens")
+  t.dispose()
+}
+
+test "dictation life: a meeting's recording goes on through a dictation's stop and a workspace switch" {
+  let t = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+  let r = dl_rig()
+  let going = fn(how : String) {
+    debug_assert(r.audio.ctl.load() == 0 && signals::untracked(fn() { r.audio.phase.get() }) == RecPhase::RecRecording, "the meeting still recorded: " + how)
+  }
+  debug_assert(r.audio.start(dictation=false), "a meeting recorded")
+  r.audio.heard(AudioEv::Started(48000, 2))
+  dl_dictate(r, comma_app_state::DictationEvent::Start)
+  going("a dictation refused")
+  r.shell.effect(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::StopVoice))
+  going("a dictation stopped")
+  r.b.model.more.dictation.set(comma_app_state::Dictation::Listening("", ""))
+  r.b.model.ui.voice.set(comma_app_state::VoiceState::VoiceListening)
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_2")))
+  dl_settle(r)
+  debug_assert(dl_dictation(r) == comma_app_state::Dictation::DictationIdle, "the dictation given up")
+  going("another workspace")
+  t.dispose()
+}
+
+// A dictation confirmed, its recording kept and its transcription on its way: the file.
+fn dl_confirmed(w : World, r : DlRig) -> String {
+  dl_dictate(r, comma_app_state::DictationEvent::Start)
+  let _ = dl_capture(w, r, fn() { dl_dictate(r, comma_app_state::DictationEvent::Stop) })
+  dl_settle(r)
+  let path = r.audio.last_path
+  debug_assert(dl_dictation(r) == comma_app_state::Dictation::Transcribing && r.host.has_request("POST", dl_route), "its words waited on")
+  debug_assert(ls_fs_exists(path) && r.audio.last_bytes.length() > 44, "its recording kept meanwhile")
+  path
+}
+
+fn dl_let_go(r : DlRig, path : String, how : String) -> Unit {
+  debug_assert(!ls_fs_exists(path), how + ": its file gone")
+  debug_assert(r.audio.last_path == "" && r.audio.last_bytes.length() == 0, how + ": nothing of it kept")
+  debug_assert(!r.host.has_request("POST", dl_route) && dl_dictation(r) == comma_app_state::Dictation::DictationIdle, how + ": its transcription stopped")
+}
+
+// (a request of the session answered 409, the session read again as `sid` of the same account)
+fn dl_session_changed(r : DlRig, sid : String) -> Unit {
+  r.host.cmd(comma_core::CoreCmd::RefreshTasks)
+  let mut refused = false
+  for q in r.host.waiting() {
+    if !refused && q.req.method == "GET" && q.req.path.contains("/conversations?") && q.req.lease.is_some() {
+      refused = true
+      r.host.answer_id(q.id, 409, [], "{\"error\":\"session_changed\"}".to_bytes())
+    }
+  }
+  debug_assert(refused, "a request of the session refused")
+  dl_settle(r)
+  debug_assert(r.host.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"" + sid + "\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "the session read again")
+  dl_settle(r)
+  debug_assert((match r.host.core.lease() { Some(l) => l.session_id; None => "" }) == sid, "in " + sid)
+  debug_assert(r.b.model.user_id.get() == "u_1" && r.b.model.ui.workspace_id.get() == "ws_1", "the same account and workspace")
+}
+
+test "dictation life: given up while its words are waited on, its recording goes; a meeting's never does" (w : World) {
+  let t = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+  let r = dl_rig()
+  let a = dl_confirmed(w, r)
+  dl_dictate(r, comma_app_state::DictationEvent::Cancel)
+  dl_let_go(r, a, "Cancel")
+  // (a meeting recorded by then: the old dictation's file goes, the meeting's stays and goes on)
+  let b = dl_confirmed(w, r)
+  debug_assert(r.audio.start(dictation=false), "a meeting recorded")
+  r.audio.heard(AudioEv::Started(48000, 2))
+  let meeting = r.audio.active_path
+  debug_assert(fs_write_bytes(w, meeting, "RIFF".to_bytes()) is Ok(_), "the meeting's file")
+  dl_dictate(r, comma_app_state::DictationEvent::Cancel)
+  dl_let_go(r, b, "under a meeting")
+  debug_assert(r.audio.ctl.load() == 0 && r.audio.phase.get() == RecPhase::RecRecording && ls_fs_exists(meeting), "the meeting goes on")
+  r.audio.heard(AudioEv::Saved(meeting, 100L, [].to_imm()))
+  r.shell.effect(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::CancelVoice))
+  debug_assert(ls_fs_exists(meeting) && r.audio.last_path == meeting, "the meeting's recording kept")
+  comma_wav_discard(0, meeting.as_cstr())
+  let c = dl_confirmed(w, r)
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_2")))
+  dl_settle(r)
+  dl_let_go(r, c, "another workspace")
+  t.dispose()
+}
+
+test "dictation life: once its words came, its recording is no longer the dictation's to remove" (w : World) {
+  let t = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+  let r = dl_rig()
+  let path = dl_confirmed(w, r)
+  debug_assert(r.host.respond("POST", dl_route, 200, "event: transcription\ndata: {\"status\":\"ready\",\"result\":{\"transcript\":\"hello\",\"duration_seconds\":1,\"chunks\":[]}}\n\n"), "answered")
+  dl_settle(r)
+  r.shell.effect(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::CancelVoice))
+  debug_assert(ls_fs_exists(path) && r.audio.last_path == path, "kept")
+  comma_wav_discard(0, path.as_cstr())
+  t.dispose()
+}
+
+test "dictation life: the devices listed while a dictation is given up are still heard" {
+  let t = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+  let r = dl_rig()
+  dl_dictate(r, comma_app_state::DictationEvent::Start)
+  r.audio.heard(AudioEv::Started(48000, 2))
+  dl_dictate(r, comma_app_state::DictationEvent::Cancel)
+  r.audio.heard(AudioEv::Devices(["Desk Mic"].to_imm()))
+  debug_assert(r.audio.devices.get() == ["Desk Mic"] && r.audio.phase.get() == RecPhase::RecStopping, "the devices taken in, the capture still ending")
+  t.dispose()
+}
+
+// Old behavior: the account and workspace the same, nothing was given up: the microphone stayed on, and a transcription of
+// the old session was waited on for ever.
+test "dictation life: the same account in another session (409) stops the microphone, nothing kept or sent" (w : World) {
+  let t = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+  let r = dl_rig()
+  dl_dictate(r, comma_app_state::DictationEvent::Start)
+  dl_session_changed(r, "s_u_1")
+  debug_assert(dl_dictation(r) is comma_app_state::Dictation::Listening(_, _) && r.audio.ctl.load() == 0, "the same session read again: it goes on")
+  let said = dl_capture(w, r, fn() { dl_session_changed(r, "s_2") })
+  dl_nothing_kept(r, said, "session changed")
+  t.dispose()
+}
+
+test "dictation life: another session (409) while its words are waited on lets the old request go; the next one goes" (w : World) {
+  let t = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+  let r = dl_rig()
+  let path = dl_confirmed(w, r)
+  dl_session_changed(r, "s_2")
+  dl_let_go(r, path, "session changed")
+  let next = dl_confirmed(w, r)
+  dl_dictate(r, comma_app_state::DictationEvent::Cancel)
+  dl_let_go(r, next, "the next one")
+  t.dispose()
+}
+
+test "dictation life: quitting while its words are waited on removes its recording; a meeting under way is finished and kept" (w : World) {
+  let t = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+  let r = dl_rig()
+  let slept = signals::ref_new(0)
+  let a = dl_confirmed(w, r)
+  debug_assert(r.audio.shutdown_and_wait_with(fn(ms : Int) { slept.v = slept.v + ms }) && slept.v == 0, "nothing to wait for")
+  debug_assert(!ls_fs_exists(a) && r.audio.last_path == "" && r.audio.last_bytes.length() == 0, "its recording gone")
+  dl_dictate(r, comma_app_state::DictationEvent::Cancel)
+  let b = dl_confirmed(w, r)
+  debug_assert(r.audio.start(dictation=false), "a meeting recorded")
+  r.audio.heard(AudioEv::Started(48000, 2))
+  let meeting = r.audio.active_path
+  debug_assert(fs_write_bytes(w, meeting, "RIFF".to_bytes()) is Ok(_), "the meeting's file")
+  let over = r.audio.shutdown_and_wait_with(fn(_ms : Int) {
+    debug_assert(r.audio.ctl.load() == 2, "the meeting stopped, to be kept")
+    r.audio.ctl.store(4)
+  })
+  debug_assert(over && !ls_fs_exists(b), "the dictation's recording gone")
+  debug_assert(ls_fs_exists(meeting) && r.audio.active_path == meeting, "the meeting's kept")
+  comma_wav_discard(0, meeting.as_cstr())
+  t.dispose()
+}
+
+// Old behavior: refused within the call that asked, the recording was taken for one still waited on, and a later cancel
+// removed it.
+test "dictation life: a transcription refused at once (busy) leaves its recording to no later cancel" (w : World) {
+  let t = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+  let r = dl_rig(synced=true)
+  let _ = dl_confirmed(w, r)
+  let wav = r.audio.last_bytes
+  dl_dictate(r, comma_app_state::DictationEvent::Cancel)
+  for i in 0..<comma_core::DICTATIONS_IN_FLIGHT {
+    r.host.cmd(comma_core::CoreCmd::TranscribeDictation("held-\{i}", wav))
+  }
+  dl_dictate(r, comma_app_state::DictationEvent::Start)
+  let _ = dl_capture(w, r, fn() { dl_dictate(r, comma_app_state::DictationEvent::Stop) })
+  debug_assert(dl_dictation(r) == comma_app_state::Dictation::DictationFailed("transcribe:busy"), "refused at once")
+  let path = r.audio.last_path
+  debug_assert(ls_fs_exists(path), "its recording kept")
+  r.shell.effect(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::CancelVoice))
+  debug_assert(ls_fs_exists(path) && r.audio.last_path == path, "still kept")
+  comma_wav_discard(0, path.as_cstr())
+  t.dispose()
+}

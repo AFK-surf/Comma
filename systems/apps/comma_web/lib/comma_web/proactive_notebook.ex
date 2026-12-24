@@ -551,8 +551,9 @@ defmodule CommaWeb.ProactiveNotebook do
   @doc "The owner's Home matters the notebook lists."
   def matters(conversation, owner) do
     MailInteraction.entries(conversation)
-    |> Map.values()
-    |> Enum.filter(&(&1["owner_id"] == owner))
+    |> Enum.filter(fn {_key, entry} -> entry["owner_id"] == owner end)
+    |> Enum.sort_by(&elem(&1, 0))
+    |> Enum.map(&elem(&1, 1))
   end
 
   defp profile(workspace, owner) do

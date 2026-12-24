@@ -82,6 +82,32 @@ test "point bridge: Swift pairing, authentication, framing, FIFO, expiry and dis
   debug_assert(point_socket(long,"/tmp").starts_with("/tmp/comma-pta/") && point_socket(long,long).starts_with("/tmp/comma-pta-"),"both short paths")
 }
 
+test "point bridge: a caller that only finished sending is answered; one that has gone never runs" {
+  if desktop_os() == DesktopOs::Windows { return }
+  let (root,s,path) = pta_server("gone")
+  let seen : Array[PointJob] = []
+  let step = fn() { debug_assert(s.step(fn() { 10L },fn(j) { seen.push(j) }),"listener") }
+  let ask = fn(op : String) { pta_connect(path,"{\"token\":\"" + s.token + "\",\"op\":\"" + op + "\"}") }
+  let half = ask("state")
+  debug_assert(comma_tls::test_local_ipc_finish_write(half),"half-close")
+  step(); step()
+  debug_assert(seen.length() == 1 && seen[0].live(10L),"a half-closed caller still waits")
+  seen[0].finish("{\"ok\":true}"); step()
+  debug_assert(pta_read(half).get_bool("ok") == Some(true),"a half-closed caller is answered")
+  let active = ask("open"); step()
+  let queued = ask("cancel"); step()
+  queued.close()
+  seen[1].finish("{\"ok\":true}"); step(); step()
+  debug_assert(pta_read(active).get_bool("ok") == Some(true) && seen.length() == 2,"gone while queued never runs")
+  let running = ask("open"); step()
+  let next = ask("state"); step()
+  running.close(); step()
+  debug_assert(seen.length() == 4 && !seen[2].live(10L) && seen[3].command.op == "state","gone while running makes way at once")
+  seen[3].finish("{\"ok\":true}"); step()
+  debug_assert(pta_read(next).get_bool("ok") == Some(true),"the next caller is answered")
+  pta_close(root,s,path)
+}
+
 test "point bridge: drive the installed PointAskHost through the socket" {
   if desktop_os() == DesktopOs::Windows { return }
   let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_) { () })

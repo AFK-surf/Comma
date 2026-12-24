@@ -1,0 +1,113 @@
+// End-to-end consumer regression test for Station-hosted task persistence cache and ETag/304 (P-465, P-466):
+// proves Bridge -> AppModel.tasks surfaces cached station tasks on cold start before /station-tasks responds,
+// filters legacy stillfail rows, wipes on authoritative 200 [], keeps on 304/500, and isolates workspace switches.
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+
+fn stb_probe(session : String, user : String, email : String) -> String {
+  "{\"expires_at\":2000000000,\"session_id\":\"" + session + "\",\"user\":{\"id\":\"" + user + "\",\"email\":\"" + email + "\"}}"
+}
+
+fn stb_ws_page(rows : Array[String]) -> String {
+  "{\"data\":[" + rows.join(",") + "]}"
+}
+
+fn stb_ws(id : String, group : String, name : String) -> String {
+  "{\"id\":\"" + id + "\",\"group_id\":\"" + group + "\",\"name\":\"" + name + "\",\"kind\":\"standard\",\"status\":\"ready\"}"
+}
+
+fn stb_row(station : String, thread : String, title : String, status~ : String = "needs_review") -> String {
+  "{\"station_id\":\"" + station + "\",\"device_id\":\"dev_1\",\"thread\":\"" + thread + "\",\"task\":null,\"title\":\"" + title + "\",\"status\":\"" + status + "\",\"created_by\":\"u_1\",\"created_at\":1700000000000,\"last_activity_at\":1700000001000,\"runtime\":\"codex\",\"model\":\"gpt-6.3-astra\",\"labels\":[],\"url\":null,\"rev\":3,\"asking\":false}"
+}
+
+fn stb_rig() -> (comma_core::FakeHost, comma_core::CoreSignals, Bridge) {
+  let h = comma_core::FakeHost::new(comma_core::HostInfo::{
+    channel: comma_protocol::CommaChannel::Staging,
+    client: comma_protocol::ClientIdentity::{ kind: "electron", platform: "macos", version: Some("0.0.0-test") },
+    client_kind: comma_protocol::ClientKind::Electron,
+    seed: 19L,
+    google: false,
+    timezone: None,
+  })
+  let sigs = comma_core::CoreSignals::new(h.core)
+  let b = Bridge::new(BridgePorts::{
+    core: h.core,
+    signals: sigs,
+    dispatch: fn(c : comma_core::CoreCmd) { h.cmd(c) },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::MacOS,
+    traffic_lights: true,
+  })
+  (h, sigs, b)
+}
+
+fn stb_sync(h : comma_core::FakeHost, sigs : comma_core::CoreSignals, b : Bridge) -> Unit {
+  let _ = sigs.apply(h.core)
+  b.sync()
+}
+
+fn stb_model_rows(b : Bridge) -> Array[(String, String, comma_app_state::TaskState)] {
+  let out : Array[(String, String, comma_app_state::TaskState)] = []
+  for t in b.model.tasks.get() {
+    out.push((t.id, t.title, t.state))
+  }
+  out
+}
+
+fn stb_answer(h : comma_core::FakeHost, path : String, status : Int, headers : Array[(String, String)], body : String) -> Bool {
+  for r in h.waiting() {
+    if r.req.method == "GET" && r.req.path == path {
+      h.answer_id(r.id, status, headers, body.to_bytes())
+      return true
+    }
+  }
+  false
+}
+
+test "P-465/P-466 bridge: cold-start AppModel.tasks shows cached station tasks before GET answers, preserves on 304/500, wipes on 200 [], isolates switch" {
+  let (h, sigs, b) = stb_rig()
+  h.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h.store.set("acct:u_1:workspaces", stb_ws_page([stb_ws("ws_1", "g_1", "One"), stb_ws("ws_2", "g_2", "Two")]))
+  h.store.set("acct:u_1:current_ws", "ws_1")
+  h.store.set("acct:u_1:station_tasks:ws_1", "{\"tasks\":[" + stb_row("mac-1", "10", "Cached 10") + "," + stb_row("stillfail-99", "11", "Filtered") + "]}")
+  h.store.set("acct:u_1:station_tasks:ws_2", "{\"tasks\":[" + stb_row("mac-2", "20", "WS2 cached") + "]}")
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, stb_probe("s_1", "u_1", "lin@example.com")), "session ok")
+
+  // Neither /workspaces nor /station-tasks has returned yet; Bridge -> AppModel must already surface the cached task.
+  stb_sync(h, sigs, b)
+  debug_assert(stb_model_rows(b) == [("station:mac-1:10", "Cached 10", comma_app_state::TaskState::NeedsReview)], "AppModel.tasks exposes cold-start cached station task and filters stillfail")
+
+  // 500 preserves visible task in AppModel.
+  let p1 = comma_protocol::station_tasks_path("g_1")
+  debug_assert(stb_answer(h, p1, 500, [], "{}"), "500 answer")
+  stb_sync(h, sigs, b)
+  debug_assert(stb_model_rows(b) == [("station:mac-1:10", "Cached 10", comma_app_state::TaskState::NeedsReview)], "500 keeps station task visible in AppModel")
+
+  // Backoff retry returns 200 with ETag, updated title, and status done; then 304 keeps Live 10 / Done visible.
+  h.advance(1000L)
+  debug_assert(stb_answer(h, p1, 200, [("ETag", "\"b1\"")], "{\"tasks\":[" + stb_row("mac-1", "10", "Live 10", status="done") + "]}"), "200 ok")
+  stb_sync(h, sigs, b)
+  debug_assert(stb_model_rows(b) == [("station:mac-1:10", "Live 10", comma_app_state::TaskState::Done)], "live task replaced cached title and state")
+
+  let stream = comma_protocol::conversation_list_events_path("g_1")
+  let _ = h.stream_accept(stream, 200, "")
+  debug_assert(h.stream_push(stream, "data: {\"type\":\"station_tasks_invalidated\",\"group_id\":\"g_1\"}\n\n"), "sse invalidated")
+  debug_assert(stb_answer(h, p1, 304, [], ""), "304 answer")
+  stb_sync(h, sigs, b)
+  debug_assert(stb_model_rows(b) == [("station:mac-1:10", "Live 10", comma_app_state::TaskState::Done)], "304 keeps Live 10 and Done visible in AppModel")
+
+  // Authoritative 200 [] clears AppModel.tasks and disk cache.
+  debug_assert(h.stream_push(stream, "data: {\"type\":\"station_tasks_invalidated\",\"group_id\":\"g_1\"}\n\n"), "sse invalidated 2")
+  debug_assert(stb_answer(h, p1, 200, [], "{\"tasks\":[]}"), "empty 200")
+  stb_sync(h, sigs, b)
+  debug_assert(stb_model_rows(b).length() == 0, "200 [] removes station task from AppModel")
+  debug_assert(h.store.get("acct:u_1:station_tasks:ws_1") == Some("{\"tasks\":[]}"), "disk cache wiped")
+
+  // Workspace switch immediately surfaces ws_2's cached station task in AppModel without leaking ws_1.
+  h.cmd(comma_core::CoreCmd::SelectWorkspace("ws_2"))
+  stb_sync(h, sigs, b)
+  debug_assert(stb_model_rows(b) == [("station:mac-2:20", "WS2 cached", comma_app_state::TaskState::NeedsReview)], "AppModel immediately shows ws_2 cached station task")
+}

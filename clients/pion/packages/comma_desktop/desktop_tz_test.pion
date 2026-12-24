@@ -1,0 +1,26 @@
+// Native OS timezone offset lookup tests for macOS CoreFoundation (os_tz_offset_sec).
+
+test "os_tz_offset_sec resolves UTC, fixed zones, US DST transitions, and rejects invalid names" {
+  // UTC & aliases
+  debug_assert(os_tz_offset_sec("UTC", 1781481600000L) == Some(0), "UTC")
+  debug_assert(os_tz_offset_sec("Etc/UTC", 1781481600000L) == Some(0), "Etc/UTC")
+  debug_assert(os_tz_offset_sec("Etc/GMT", 1781481600000L) == Some(0), "Etc/GMT")
+
+  // Fixed offset (Asia/Shanghai = UTC+8 = +28800s)
+  debug_assert(os_tz_offset_sec("Asia/Shanghai", 1768496400000L) == Some(28800), "Shanghai winter")
+  debug_assert(os_tz_offset_sec("Asia/Shanghai", 1784131200000L) == Some(28800), "Shanghai summer")
+
+  // America/New_York winter/summer and 2026 DST boundaries
+  debug_assert(os_tz_offset_sec("America/New_York", 1768496400000L) == Some(-18000), "NY Jan 2026 EST")
+  debug_assert(os_tz_offset_sec("America/New_York", 1784131200000L) == Some(-14400), "NY Jul 2026 EDT")
+  debug_assert(os_tz_offset_sec("America/New_York", 1772953140000L) == Some(-18000), "NY spring before 07:00 UTC")
+  debug_assert(os_tz_offset_sec("America/New_York", 1772953200000L) == Some(-14400), "NY spring at 07:00 UTC")
+  debug_assert(os_tz_offset_sec("America/New_York", 1793511000000L) == Some(-14400), "NY fall first 01:30 EDT")
+  debug_assert(os_tz_offset_sec("America/New_York", 1793514600000L) == Some(-18000), "NY fall second 01:30 EST")
+
+  // Invalid / path-traversal names must return None
+  debug_assert(os_tz_offset_sec("", 1781481600000L) is None, "empty")
+  debug_assert(os_tz_offset_sec("Invalid/Zone", 1781481600000L) is None, "unknown zone")
+  debug_assert(os_tz_offset_sec("../etc/passwd", 1781481600000L) is None, "path traversal")
+  debug_assert(os_tz_offset_sec("UTC\u{0}bad", 1781481600000L) is None, "embedded NUL")
+}

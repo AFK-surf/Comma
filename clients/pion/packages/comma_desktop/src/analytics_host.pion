@@ -149,17 +149,19 @@ pub struct AnalyticsHost {
   anon_ids : Map[Int, String]
   random_hex : () -> String
   now_ms : () -> Int64
-  send : (Int, String, String) -> Unit
+  send : (Int, Int, String, String) -> Unit
   stop : (Int) -> Unit
   device : Array[(String, json::Json)]
+  // (the tag of the crash report being made, taken by its event: 0 none)
+  mut crash_tag : Int
 }
 
 ///|
-/// A sender for `build`: `random_hex` 10 random bytes as hex, `now_ms` the wall clock (Unix ms); `send(generation, host,
-/// body)` and `stop(generation)` reach the net worker (`HostCall::AnalyticsCapture`, `HostCall::AnalyticsStop`);
+/// A sender for `build`: `random_hex` 10 random bytes as hex, `now_ms` the wall clock (Unix ms); `send(generation, tag,
+/// host, body)` and `stop(generation)` reach the net worker (`HostCall::AnalyticsCapture`, `HostCall::AnalyticsStop`);
 /// `device` the system every event tells (`analytics_device_props`).
-pub fn AnalyticsHost::new(build : AnalyticsBuild, random_hex : () -> String, now_ms : () -> Int64, send : (Int, String, String) -> Unit, stop : (Int) -> Unit, device~ : Array[(String, json::Json)] = []) -> AnalyticsHost {
-  AnalyticsHost::{ build, anon_ids: Map::new(), random_hex, now_ms, send, stop, device }
+pub fn AnalyticsHost::new(build : AnalyticsBuild, random_hex : () -> String, now_ms : () -> Int64, send : (Int, Int, String, String) -> Unit, stop : (Int) -> Unit, device~ : Array[(String, json::Json)] = []) -> AnalyticsHost {
+  AnalyticsHost::{ build, anon_ids: Map::new(), random_hex, now_ms, send, stop, device, crash_tag: 0 }
 }
 
 fn AnalyticsHost::anon(self : AnalyticsHost, n : Int) -> String {
@@ -179,9 +181,26 @@ pub fn AnalyticsHost::sink(self : AnalyticsHost, r : comma_app_state::AnalyticsR
   let now = (self.now_ms)()
   let id = analytics_uuid(now, (self.random_hex)())
   match analytics_envelope(r, self.build.key, fn(n : Int) { self.anon(n) }, id, comma_protocol::format_utc_iso_ms(now), device=self.device) {
-    Some(body) => (self.send)(r.generation, self.build.host, body)
+    Some(body) => {
+      let tag = if r.event.name == "comma_crash_summary" { self.crash_tag } else { 0 }
+      if tag > 0 {
+        self.crash_tag = 0
+      }
+      (self.send)(r.generation, tag, self.build.host, body)
+    }
     None => ()
   }
+}
+
+///|
+/// A crash report's `text` made into its event through `bridge` and handed on under `tag` (above 0), its end said as
+/// `NetEvent::AnalyticsDone` with that tag; false when nothing was handed on, so no end will be said.
+pub fn AnalyticsHost::send_crash(self : AnalyticsHost, bridge : comma_bridge::Bridge, text : String, tag : Int) -> Bool {
+  self.crash_tag = tag
+  let _ = report_crash(bridge, text)
+  let sent = self.crash_tag == 0
+  self.crash_tag = 0
+  sent
 }
 
 ///|
@@ -214,19 +233,19 @@ pub let analytics_t0 : signals::Ref[Int64] = signals::ref_new(0L)
 /// inheriting build with the Electron app's data folder of this channel there), and, where this build was packed with a
 /// PostHog project (`build_json`, `analytics_build_of`), its sender through the net worker (`calls`), the properties
 /// every event carries and this launch as counted (`launch`, `observe_desktop_launch`). Without a project nothing is
-/// made or sent; the consent is decided all the same.
-pub fn install_analytics(w : World, bridge : comma_bridge::Bridge, calls : Channel[comma_net::NetEvent], build_json : String, channel : String, app_version : String, launch : Option[String], legacy : Bool) -> Unit {
+/// made or sent; the consent is decided all the same. Answers the sender, for the crash reports (`DeskHost::crashes_to`).
+pub fn install_analytics(w : World, bridge : comma_bridge::Bridge, calls : Channel[comma_net::NetEvent], build_json : String, channel : String, app_version : String, launch : Option[String], legacy : Bool) -> Option[AnalyticsHost] {
   bridge.on_analytics_log(fn(line : String) { hostapi::log(line) })
   bridge.act(comma_app_state::AppAction::AnalyticsLegacyProfile(legacy))
   let build = match analytics_build_of(build_json) {
     Some(b) => b
-    None => return
+    None => return None
   }
   let host = AnalyticsHost::new(
     build,
     fn() { os_random_hex(10) },
     fn() { clock_now_ms(w) },
-    fn(g : Int, base : String, body : String) { calls.send(comma_net::NetEvent::Call(comma_net::HostCall::AnalyticsCapture(g, base, body))) },
+    fn(g : Int, tag : Int, base : String, body : String) { calls.send(comma_net::NetEvent::Call(comma_net::HostCall::AnalyticsCapture(g, tag, base, body))) },
     fn(g : Int) { calls.send(comma_net::NetEvent::Call(comma_net::HostCall::AnalyticsStop(g))) },
     device=analytics_device_props(hostapi::platform()),
   )
@@ -240,4 +259,5 @@ pub fn install_analytics(w : World, bridge : comma_bridge::Bridge, calls : Chann
     Some(k) => bridge.analytics_launch(k)
     None => ()
   }
+  Some(host)
 }

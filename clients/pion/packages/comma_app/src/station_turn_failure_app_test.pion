@@ -1,0 +1,61 @@
+// Station-hosted Task UI rules (P-456 R2):
+// - never expose the silent no-op "Switch model" button on `station:` Tasks
+// - derive vendor from `run_vendor(r)` when explicit `vendor` is empty (e.g. Claude -> anthropic)
+// - show "Update Claude Code" when `run` is known, and fall back to "Copy claude update" when `run` is None
+
+import "comma_app_state"
+import "comma_i18n"
+import "ui"
+import "view"
+
+test "station turn failure app: hides Switch model on station Tasks, uses Copy fallback when run is None, and derives claude vendor" {
+  set_locale(comma_i18n::Locale::En)
+  let conv = "station:mac-1:7"
+  let outdated = comma_app_state::TurnFailure::{
+    reason: "failed",
+    error: "Your version of Claude Code does not support this model. Please run claude update.",
+    code: "claude_code_version_too_old",
+  }
+
+  // `run_vendor` maps station claude run with empty vendor to anthropic instead of falling back to Comma mark.
+  let st_run = comma_app_state::TaskRunView::{
+    place: "station",
+    device_id: "mac-2",
+    place_name: "Studio B",
+    sandbox_state: "",
+    repo: "",
+    model_kind: "runtime",
+    model_name: "claude-sonnet-4",
+    model_provider: "claude",
+    vendor: "",
+  }
+  debug_assert(run_vendor(st_run) == "anthropic", "station claude run derives anthropic vendor")
+
+  // Station task with known run: Update Claude Code shown, Switch model hidden.
+  let m1 = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(conv)),
+    threads=[(conv, [comma_app_state::Message::{ id: "station:mac-1:7:1", from: "Station", at_ms: 1L, parts: [comma_app_state::Part::TurnFailed(outdated)] }])],
+  )
+  tfd_fed(m1, comma_app_state::TaskDetail::{ ..ttf_detail(conv, Some(("station:mac-1:7:1", outdated))), run: Some(st_run) })
+  debug_assert(!task_run_switchable(Some(m1), conv), "station task is not switchable")
+  debug_assert(task_run_switchable(Some(m1), "t-q4"), "salix task remains switchable")
+  let t1 = page(m1)
+  t1.run_for(400.0)
+  debug_assert(t1.query(view::Role::Alert, label=msg("task_turn_failed_claude_outdated_title")) is Some(_), "standing alert shown")
+  debug_assert(t1.query(view::Role::Button, label=msg("task_turn_failed_update_claude")) is Some(_), "Update Claude Code shown when run is known")
+  debug_assert(t1.query(view::Role::Button, label=msg("task_run_switch")) is None, "Switch model hidden on station task")
+  t1.dispose()
+
+  // Station task with unknown run (`None`): Copy claude update fallback shown, neither Update nor Switch shown.
+  let m2 = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(conv)),
+    threads=[(conv, [comma_app_state::Message::{ id: "station:mac-1:7:1", from: "Station", at_ms: 1L, parts: [comma_app_state::Part::TurnFailed(outdated)] }])],
+  )
+  tfd_fed(m2, comma_app_state::TaskDetail::{ ..ttf_detail(conv, Some(("station:mac-1:7:1", outdated))), run: None })
+  let t2 = page(m2)
+  t2.run_for(400.0)
+  debug_assert(t2.query(view::Role::Button, label=msg("task_turn_failed_update_claude")) is None, "Update hidden when run is unknown")
+  debug_assert(t2.query(view::Role::Button, label=msg("task_turn_failed_copy_update")) is Some(_), "Copy fallback shown when run is unknown")
+  debug_assert(t2.query(view::Role::Button, label=msg("task_run_switch")) is None, "Switch model hidden when run is unknown")
+  t2.dispose()
+}

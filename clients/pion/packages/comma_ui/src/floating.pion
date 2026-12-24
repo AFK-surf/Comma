@@ -958,6 +958,35 @@ pub fn popup_node(layer : Layer, anchor : view::View, open : signals::Signal[Boo
 }
 
 ///|
+/// Like `latched`, plus a `clear` handle that drops the cached value (e.g. after exit fade completes or when the active
+/// account/workspace changes) so sensitive dialog payloads are not retained while closed.
+pub fn latched_clearable[T](open : () -> Bool, read : () -> T) -> (() -> T, () -> Unit) {
+  let kept : signals::Ref[Option[T]] = signals::ref_new(None)
+  let get = fn() -> T {
+    if open() {
+      let v = read()
+      kept.v = Some(v)
+      v
+    } else {
+      match kept.v {
+        Some(v) => v
+        None => read()
+      }
+    }
+  }
+  let clear = fn() -> Unit { kept.v = None }
+  (get, clear)
+}
+
+///|
+/// Caches the last value `read()` returned while `open()` held, so a dialog or overlay fading out after its backing
+/// state is cleared keeps showing what it had instead of blanking or flipping to defaults. Calling it while closed
+/// before it has ever opened returns `read()` without panicking; reopening with new data updates immediately.
+pub fn latched[T](open : () -> Bool, read : () -> T) -> () -> T {
+  latched_clearable(open, read).0
+}
+
+///|
 /// Comma's dialog in `layer`, open while `open` says: over the scrim (`comma-dialog-scrim`: alpha-black-10, dark
 /// alpha-black-30), in the window's middle with `p-xl` around it, a panel `dialog-width-default` wide (dialogShell:
 /// `rounded-xl border-[0.5px] border-primary bg-popup-primary p-xl shadow-md gap-2xl`): its header (`gap-xxs`; title
@@ -972,9 +1001,11 @@ pub fn popup_node(layer : Layer, anchor : view::View, open : signals::Signal[Boo
 /// in the dialog (an action in a `show` or `switch_by` of the footer's own counts while it is there, not as it leaves);
 /// `enter_by`: what Enter runs now instead; `escape_by`: what Escape does now instead of closing it (a confirming step's
 /// Cancel, back a step). The actions row wraps where it has not the room.
-/// A shared dialog can choose its width for each opening with `width_on_open`.
-pub fn dialog_node(layer : Layer, open : signals::Signal[Bool], title : () -> String, description~ : () -> String = fn() { "" }, body~ : (view::View) -> Unit = fn(_v : view::View) { () }, actions~ : (view::View) -> Unit = fn(_v : view::View) { () }, width~ : Double = comma_tokens::dialog_width_default, width_on_open? : () -> Double, dismissable~ : Bool = true, dismiss_while~ : () -> Bool = fn() { true }, owner? : view::View, close_button~ : Bool = false, close_label~ : () -> String = fn() { "Close dialog" }, enter_by? : () -> Option[(() -> Unit, () -> Bool)], escape_by? : () -> Option[() -> Unit]) -> Unit {
+/// A shared dialog can choose its width for each opening with `width_on_open`; `on_closed` runs after its exit fade
+/// finishes unmounting (skipped if reopened before that exit completed).
+pub fn dialog_node(layer : Layer, open : signals::Signal[Bool], title : () -> String, description~ : () -> String = fn() { "" }, body~ : (view::View) -> Unit = fn(_v : view::View) { () }, actions~ : (view::View) -> Unit = fn(_v : view::View) { () }, width~ : Double = comma_tokens::dialog_width_default, width_on_open? : () -> Double, dismissable~ : Bool = true, dismiss_while~ : () -> Bool = fn() { true }, owner? : view::View, close_button~ : Bool = false, close_label~ : () -> String = fn() { "Close dialog" }, enter_by? : () -> Option[(() -> Unit, () -> Bool)], escape_by? : () -> Option[() -> Unit], on_closed~ : () -> Unit = fn() { () }) -> Unit {
   let close = fn() { if dismissable && signals::untracked(dismiss_while) { cause(fn() { open.set(false) }) } }
+  let open_gen = signals::ref_new(0)
   // (with an owner, in a box of the layer's own that lives with it (not a page's scoped holder: what the dialog opens
   // floats over it in the layer, as it always has); else in the layer itself, as long as the window)
   let host = match owner {
@@ -984,6 +1015,13 @@ pub fn dialog_node(layer : Layer, open : signals::Signal[Bool], title : () -> St
   let _ = host.box(fn(h : view::View) -> Unit {
     let _ = h.over(view::Live::Is(true))
     h.show(fn() { open.get() }, leave=comma_tokens::ms_dialog_exit, fn(s : view::View) -> Unit {
+      open_gen.v = open_gen.v + 1
+      let my_gen = open_gen.v
+      let _ = s.owns(fn() {
+        if open_gen.v == my_gen && !signals::untracked(fn() { open.get() }) {
+          on_closed()
+        }
+      })
       // (Escape closes it; Enter runs the action wearing the return keycap (Dialog.tsx useDialogEnterShortcut), unless
       // what has the focus took the key first, or that action is disabled)
       // (the dialog's Enter actions, found by every action and input made in it, however late: in the tree under it)
@@ -1050,6 +1088,16 @@ pub fn dialog_node(layer : Layer, open : signals::Signal[Bool], title : () -> St
       let _ = p
       .width(view::Live::Is(Some(width)))
       .max_width(view::Live::Is(Some(width)), within=true)
+      // (styles.ts dialogModal: max-h-[calc(100vh-48px)])
+      .max_height(view::Live::By(fn() {
+        let wh = ui::window_size_now().1
+        if wh > 0.0 {
+          let cap = wh - 48.0
+          Some(if cap > 0.0 { cap } else { 0.0 })
+        } else {
+          None
+        }
+      }))
       .gap(view::Live::Is(comma_tokens::space_2xl))
       .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
       .says(view::Live::By(fn() { Some(view::said(view::Role::Dialog, label=title())) }))
@@ -1062,22 +1110,24 @@ pub fn dialog_node(layer : Layer, open : signals::Signal[Bool], title : () -> St
       // (its ground whole before its words come, going after them: never its words over the page's)
       let _ = p.alpha(view::Live::By(fn() { ground_share(e.shown(p)) }))
       let words = fn(v : view::View) { let _ = v.alpha(view::Live::By(fn() { words_share(e.shown(p)) })) }
-      let _ = p.box(fn(group : view::View) -> Unit {
-        words(group)
-        let _ = group.gap(view::Live::Is(comma_tokens::space_lg))
-        let _ = group.box(fn(head : view::View) -> Unit {
-          let _ = head.gap(view::Live::Is(comma_tokens::space_xxs))
-          if close_button {
-            let _ = head.padding(view::Live::Is((0.0, 0.0, comma_tokens::space_4xl, 0.0)))
-          }
-          let _ = head.box(fn(w : view::View) -> Unit {
-            let _ = w.words(view::Live::By(title), look=words_in(comma_tokens::type_regular, weight=comma_tokens::weight_semibold, wrap=true)).ink(view::Live::By(fn() { colors().text_primary }))
+      menu_scroll(p, fn(scroll_body : view::View) -> Unit {
+        let _ = scroll_body.box(fn(group : view::View) -> Unit {
+          words(group)
+          let _ = group.gap(view::Live::Is(comma_tokens::space_lg))
+          let _ = group.box(fn(head : view::View) -> Unit {
+            let _ = head.gap(view::Live::Is(comma_tokens::space_xxs))
+            if close_button {
+              let _ = head.padding(view::Live::Is((0.0, 0.0, comma_tokens::space_4xl, 0.0)))
+            }
+            let _ = head.box(fn(w : view::View) -> Unit {
+              let _ = w.words(view::Live::By(title), look=words_in(comma_tokens::type_regular, weight=comma_tokens::weight_semibold, wrap=true)).ink(view::Live::By(fn() { colors().text_primary }))
+            })
+            head.show(fn() { description() != "" }, fn(d : view::View) -> Unit {
+              let _ = d.words(view::Live::By(description), look=words_in(comma_tokens::type_mini, wrap=true)).ink(view::Live::By(fn() { colors().text_quaternary }))
+            })
           })
-          head.show(fn() { description() != "" }, fn(d : view::View) -> Unit {
-            let _ = d.words(view::Live::By(description), look=words_in(comma_tokens::type_mini, wrap=true)).ink(view::Live::By(fn() { colors().text_quaternary }))
-          })
+          body(group)
         })
-        body(group)
       })
       let _ = p.box(fn(f : view::View) -> Unit {
         words(f)
@@ -1201,24 +1251,145 @@ pub fn dialog_shortcut_node(parent : view::View, shortcut : DialogShortcut, on_p
 /// `dialog_node`, the first wearing the return keycap that is shown now is what Enter runs in the dialog, made with
 /// the dialog or later in a `show` or `switch_by` of its own; `disabled` it is pressed neither by the pointer nor by
 /// Enter. `keycap` false: the keycap not drawn, what it does the same (DialogAction `keycap={false}`).
-pub fn dialog_action_node(parent : view::View, label : () -> String, press : () -> Unit, hierarchy~ : Hierarchy = Hierarchy::SecondaryGray, shortcut? : Option[DialogShortcut], disabled~ : () -> Bool = fn() { false }, keycap~ : Bool = true) -> view::View {
+/// `pending`: shows a 14px spinning LoadingCircleIcon before the label and disables pointer and Enter presses
+/// (DialogActions.tsx `pending`). Keeps a single Button node mounted across `pending` transitions so focus, returned
+/// node identity, and Enter registration order never change.
+pub fn dialog_action_node(parent : view::View, label : () -> String, press : () -> Unit, hierarchy~ : Hierarchy = Hierarchy::SecondaryGray, shortcut? : Option[DialogShortcut], disabled~ : () -> Bool = fn() { false }, keycap~ : Bool = true, pending~ : () -> Bool = fn() { false }) -> view::View {
   let key = match shortcut {
     Some(s) => s
     None => dialog_shortcut_of(hierarchy)
   }
   let on_primary = hierarchy == Hierarchy::Primary || hierarchy == Hierarchy::Destructive
-  let b = button_node(parent, label, press, hierarchy=hierarchy, size=Size::Normal, disabled=disabled, adornment=fn(v : view::View) {
-    match key {
-      Some(k) => if keycap { let _ = dialog_shortcut_node(v, k, on_primary, muted=fn() { hierarchy == Hierarchy::Primary && disabled() }) }
-      None => ()
-    }
-  })
-  if key == Some(DialogShortcut::Enter) {
-    match dialog_enters.try_untracked(parent) {
-      Some(Some(d)) => d.add(b, press, disabled)
-      _ => ()
-    }
+  let off = fn() { disabled() || pending() }
+  let live = fn() { !off() }
+  let link = is_link(hierarchy)
+  let corner = Size::Normal.radius()
+  let has_edge = match hierarchy {
+    Hierarchy::TertiaryColor | Hierarchy::TertiaryGray => false
+    _ => true
   }
-  let _ = b.padding(view::Live::Is((tw(3.0), 0.0, tw(3.0), 0.0))).height(view::Live::Is(Some(tw(8.0))))
-  b
+  let out : Array[view::View] = []
+  let _ = parent.box(fn(wrap : view::View) -> Unit {
+    let _ = wrap.shrink(view::Live::Is(0.0))
+    let b = headless::button(wrap, label, fn(_v : view::View) { press() }, disabled=off, fn(v : view::View, _b : headless::Button) -> Unit {
+      let hand_ref : signals::Ref[Option[Eased]] = signals::ref_new(None)
+      let hand_last = signals::ref_new(false)
+      let hand_shown = fn() -> Double {
+        let on = lit(v, live)
+        match hand_ref.v {
+          Some(e) => {
+            if hand_last.v != on {
+              hand_last.v = on
+              e.go(v, if on { 1.0 } else { 0.0 }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
+            }
+            e.shown(v)
+          }
+          None =>
+            if on {
+              hand_last.v = true
+              let e = Eased::new(0.0)
+              e.go(v, 1.0, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
+              hand_ref.v = Some(e)
+              e.shown(v)
+            } else {
+              0.0
+            }
+        }
+      }
+      let off_ref : signals::Ref[Option[Eased]] = signals::ref_new(None)
+      let off_last = signals::ref_new(false)
+      let off_shown = fn() -> Double {
+        let on = off()
+        match off_ref.v {
+          Some(e) => {
+            if off_last.v != on {
+              off_last.v = on
+              e.go(v, if on { 1.0 } else { 0.0 }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
+            }
+            e.shown(v)
+          }
+          None =>
+            if on {
+              off_last.v = true
+              let e = Eased::new(1.0)
+              off_ref.v = Some(e)
+              1.0
+            } else {
+              0.0
+            }
+        }
+      }
+      let now = fn() -> (Int64, Int64, Int64) {
+        let c = colors()
+        let (rest, on) = looks(hierarchy, c)
+        let h = hand_shown()
+        let o = off_shown()
+        if o <= 0.001 {
+          if h <= 0.001 { rest } else { (mix(on.0, h, rest.0), mix(on.1, h, rest.1), mix(on.2, h, rest.2)) }
+        } else {
+          let (dg, de, dw) = disabled_looks(hierarchy, c)
+          let one = fn(a : Int64, b : Int64, d : Int64) -> Int64 { mix(d, o, mix(b, h, a)) }
+          (one(rest.0, on.0, dg), one(rest.1, on.1, de), one(rest.2, on.2, dw))
+        }
+      }
+      let held = fn() { live() && v.pressed() }
+      let _ = v
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .lies_along(view::Live::Is(view::Lies::Middle))
+      .gap(view::Live::Is(tw(1.0)))
+      .shrink(view::Live::Is(0.0))
+      .height(view::Live::Is(Some(tw(8.0))))
+      .padding(view::Live::Is((tw(3.0), 0.0, tw(3.0), 0.0)))
+      .cursor(view::Live::By(fn() { if link { link_cursor(disabled=off) } else { interactive_cursor(disabled=off) } }))
+      if !link {
+        let surf = hierarchy.surface()
+        face(
+          v,
+          fn() { corner },
+          fn() { now().0 },
+          edge?=if has_edge { Some(fn() { (comma_tokens::border_width_default, now().1) }) } else { None },
+          shadow?=if hierarchy.raised() {
+            Some(fn() {
+              if !off() && !held() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) } else { [] }
+            })
+          } else {
+            None
+          },
+          gradient?=if surf == Surface::Lit { Some(fn() { if !off() && !held() { Some(surface_sheen()) } else { None } }) } else { None },
+          insets?=if surf != Surface::Bare { Some(fn() { if off() { [] } else { surface_insets(surf, held(), is_dark()) } }) } else { None },
+          radius=corner,
+        )
+        press_scale(v, Size::Normal.press(false), on=live)
+      }
+      let words_ink = fn() { now().2 }
+      v.show(pending, fn(sp : view::View) -> Unit {
+        let _ = sp.shrink(view::Live::Is(0.0))
+        let n = icon_node(sp, comma_icons::outlined_loading_circle, tw(3.5), words_ink)
+        ui::cycle_spin(n, 1000.0)
+      })
+      let _ = v.box(fn(w : view::View) -> Unit {
+        let _ = w
+        .padding(view::Live::Is((tw(0.5), 0.0, tw(0.5), 0.0)))
+        .shrink(view::Live::Is(1.0))
+        .min_width(view::Live::Is(Some(0.0)))
+        .words(view::Live::By(label), look=words_in(Size::Normal.type_role(), weight=comma_tokens::weight_medium))
+        .ink(view::Live::By(words_ink))
+      })
+      match key {
+        Some(k) => if keycap { let _ = dialog_shortcut_node(v, k, on_primary, muted=fn() { hierarchy == Hierarchy::Primary && off() }) }
+        None => ()
+      }
+      ring_node(v, ink=hierarchy.ring())
+    })
+    if key == Some(DialogShortcut::Enter) {
+      match dialog_enters.try_untracked(parent) {
+        Some(Some(d)) => d.add(b, press, off)
+        _ => ()
+      }
+    }
+    out.push(b)
+    disabled_cursor_overlay(wrap, off)
+  })
+  out[0]
 }

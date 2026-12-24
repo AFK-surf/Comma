@@ -75,6 +75,50 @@ defmodule SalixAgent.EventArchiveEmitTest do
       :ok
     end
 
+    test "LLM requests omit only the internal attention marker on the first system message" do
+      system = %{role: "system", content: "Fixed", static_attention: true}
+      user = %{"role" => "user", "content" => "Candidate", "static_attention" => "user data"}
+
+      for kind <- [:complete, :complete_stream] do
+        Emit.llm_request(kind, [system, user], [], [])
+        assert_received {:archived, fact}
+
+        assert fact.payload["messages"] == [%{"role" => "system", "content" => "Fixed"}, user]
+
+        Emit.llm_request(kind, [Map.put(system, "static_attention", "keep"), user], [], [])
+        assert_received {:archived, with_string_key}
+        assert hd(with_string_key.payload["messages"])["static_attention"] == "keep"
+      end
+    end
+
+    test "only the archive copy loses the internal Router marker" do
+      head = %{
+        role: "summary",
+        content: "Fixed",
+        system_part: "static_prompt",
+        static_router_instructions: true
+      }
+
+      user = %{"role" => "user", "static_router_instructions" => "data"}
+      expected = %{"role" => "summary", "content" => "Fixed", "system_part" => "static_prompt"}
+
+      for kind <- [:complete, :complete_stream] do
+        Emit.llm_request(kind, [head, user], [], [])
+        assert_received {:archived, fact}
+        assert fact.payload["messages"] == [expected, user]
+
+        Emit.llm_request(
+          kind,
+          [Map.put(head, "static_router_instructions", "keep"), user],
+          [],
+          []
+        )
+
+        assert_received {:archived, kept}
+        assert hd(kept.payload["messages"])["static_router_instructions"] == "keep"
+      end
+    end
+
     test "a real billing context is read under the names it actually uses" do
       # The unprefixed keys above are not what any producer in this system
       # writes. `SalixIm.AgentDeliveryPayload`, `Comma.Conversations`,

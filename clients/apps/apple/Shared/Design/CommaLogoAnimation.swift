@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 /// Endless recursive zoom into the Comma mark while Comma is thinking or loading.
 ///
@@ -11,27 +14,50 @@ struct CommaLogoAnimation: View {
     /// Aligns the animated mark's outer bounds to `CommaMark.svg`'s optical inset
     /// so cross-fading between static `CommaMark` and `CommaLogoAnimation` has no size jump.
     var opticalInset = false
+    /// Timing cadence for each zoom cycle. Thinking indicators use `.pulsed` (eased zoom + hold);
+    /// cold-start launch loading uses `.continuous()` for constant-velocity endless zoom with no dead zone.
+    var cadence: CommaLogoAnimationCadence = .pulsed
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var cycleStart: Date?
     @State private var accumulatedElapsed: TimeInterval = 0
 
+    init(
+        ink: Color = CommaTheme.textPrimary,
+        paused: Bool = false,
+        opticalInset: Bool = false,
+        cadence: CommaLogoAnimationCadence = .pulsed
+    ) {
+        self.ink = ink
+        self.paused = paused
+        self.opticalInset = opticalInset
+        self.cadence = cadence
+        _cycleStart = State(initialValue: paused ? nil : Date())
+    }
+
     var body: some View {
+        // Read state outside `TimelineView`'s escaping closure so SwiftUI tracks updates
+        // when `.onAppear` or `paused` changes `cycleStart` / `accumulatedElapsed`.
+        let start = cycleStart
+        let accumulated = accumulatedElapsed
         Group {
             if reduceMotion {
                 CommaLogoFrame(values: .init(), ink: ink, opticalInset: opticalInset)
             } else {
-                TimelineView(.animation(paused: paused)) { timeline in
-                    let elapsed: TimeInterval = {
-                        guard !paused, let start = cycleStart else { return accumulatedElapsed }
-                        return accumulatedElapsed + max(0, timeline.date.timeIntervalSince(start))
-                    }()
-                    CommaLogoFrame(
-                        values: .animationFrame(elapsed: elapsed),
+                #if os(iOS)
+                if case .continuous(let cycleDuration) = cadence {
+                    RenderServerCommaLogoView(
                         ink: ink,
-                        opticalInset: opticalInset
+                        paused: paused,
+                        opticalInset: opticalInset,
+                        cycleDuration: cycleDuration
                     )
+                } else {
+                    timelineAnimatedView(start: start, accumulated: accumulated)
                 }
+                #else
+                timelineAnimatedView(start: start, accumulated: accumulated)
+                #endif
             }
         }
         .aspectRatio(1, contentMode: .fit)
@@ -52,7 +78,164 @@ struct CommaLogoAnimation: View {
         }
         .accessibilityHidden(true)
     }
+
+    private func timelineAnimatedView(start: Date?, accumulated: TimeInterval) -> some View {
+        TimelineView(.animation(paused: paused)) { timeline in
+            let elapsed: TimeInterval = {
+                guard !paused, let start else { return accumulated }
+                return accumulated + max(0, timeline.date.timeIntervalSince(start))
+            }()
+            CommaLogoFrame(
+                values: .animationFrame(elapsed: elapsed, cadence: cadence),
+                ink: ink,
+                opticalInset: opticalInset
+            )
+        }
+    }
 }
+
+#if os(iOS)
+/// Drives the continuous launch logo via a Core Animation `CAKeyframeAnimation` on `CALayer.contents`
+/// so the out-of-process Render Server advances every frame at 60 fps even while the main thread is
+/// busy mounting `AppShellView` and `PhoneConversationView` during cold start.
+private struct RenderServerCommaLogoView: UIViewRepresentable {
+    let ink: Color
+    let paused: Bool
+    let opticalInset: Bool
+    let cycleDuration: TimeInterval
+
+    func makeUIView(context: Context) -> RenderServerCommaLogoHostView {
+        let view = RenderServerCommaLogoHostView()
+        view.configure(ink: UIColor(ink), paused: paused, opticalInset: opticalInset, cycleDuration: cycleDuration)
+        return view
+    }
+
+    func updateUIView(_ uiView: RenderServerCommaLogoHostView, context: Context) {
+        uiView.configure(ink: UIColor(ink), paused: paused, opticalInset: opticalInset, cycleDuration: cycleDuration)
+    }
+
+    static func dismantleUIView(_ uiView: RenderServerCommaLogoHostView, coordinator: ()) {
+        uiView.teardown()
+    }
+}
+
+private final class RenderServerCommaLogoHostView: UIView {
+    private static let animationKey = "comma.logo.continuous.contents"
+    private static let framesPerSecond: Double = 60
+
+    private struct RenderKey: Equatable {
+        let pixelSide: Int
+        let inkRGBA: [CGFloat]
+        let opticalInset: Bool
+        let cycleDuration: TimeInterval
+    }
+
+    private var ink: UIColor = UIColor(CommaTheme.textPlaceholder)
+    private var paused = false
+    private var opticalInset = false
+    private var cycleDuration: TimeInterval = CommaLogoAnimationMetrics.continuousCycleDuration
+    private var lastRenderKey: RenderKey?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        backgroundColor = .clear
+        layer.contentsGravity = .resizeAspect
+        registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitDisplayScale.self]) { (self: Self, _) in
+            self.rebuildAnimationIfNeeded()
+        }
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    func configure(ink: UIColor, paused: Bool, opticalInset: Bool, cycleDuration: TimeInterval) {
+        self.ink = ink
+        self.opticalInset = opticalInset
+        self.cycleDuration = max(0.2, cycleDuration)
+        rebuildAnimationIfNeeded()
+        applyPaused(paused)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        rebuildAnimationIfNeeded()
+    }
+
+    func teardown() {
+        layer.removeAnimation(forKey: Self.animationKey)
+        layer.contents = nil
+        lastRenderKey = nil
+    }
+
+    private func rebuildAnimationIfNeeded() {
+        let side = min(bounds.width, bounds.height)
+        guard side > 0 else { return }
+        let scale = max(traitCollection.displayScale, 2)
+        let pixelSide = max(1, Int(ceil(side * scale)))
+        let resolved = ink.resolvedColor(with: traitCollection)
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        resolved.getRed(&r, green: &g, blue: &b, alpha: &a)
+        let key = RenderKey(
+            pixelSide: pixelSide,
+            inkRGBA: [r, g, b, a],
+            opticalInset: opticalInset,
+            cycleDuration: cycleDuration
+        )
+        guard key != lastRenderKey else { return }
+        lastRenderKey = key
+
+        let frameCount = max(12, Int(round(cycleDuration * Self.framesPerSecond)))
+        let cgColor = resolved.cgColor
+        var frames: [CGImage] = []
+        frames.reserveCapacity(frameCount)
+        let step = cycleDuration / Double(frameCount)
+        for index in 0..<frameCount {
+            let values = CommaLogoAnimationValues.animationFrame(
+                elapsed: Double(index) * step,
+                cadence: .continuous(cycleDuration: cycleDuration)
+            )
+            if let image = CommaLogoFrame.renderCGImage(
+                values: values,
+                pixelSide: pixelSide,
+                ink: cgColor,
+                opticalInset: opticalInset
+            ) {
+                frames.append(image)
+            }
+        }
+        guard !frames.isEmpty else { return }
+
+        layer.contentsScale = scale
+        layer.contents = frames[0]
+        layer.removeAnimation(forKey: Self.animationKey)
+
+        let animation = CAKeyframeAnimation(keyPath: "contents")
+        animation.values = frames
+        animation.duration = cycleDuration
+        animation.calculationMode = .discrete
+        animation.repeatCount = .infinity
+        animation.isRemovedOnCompletion = false
+        layer.add(animation, forKey: Self.animationKey)
+    }
+
+    private func applyPaused(_ shouldPause: Bool) {
+        guard paused != shouldPause else { return }
+        paused = shouldPause
+        if shouldPause {
+            let pausedTime = layer.convertTime(CACurrentMediaTime(), from: nil)
+            layer.speed = 0
+            layer.timeOffset = pausedTime
+        } else {
+            let pausedTime = layer.timeOffset
+            layer.speed = 1
+            layer.timeOffset = 0
+            layer.beginTime = 0
+            let sincePause = layer.convertTime(CACurrentMediaTime(), from: nil) - pausedTime
+            layer.beginTime = sincePause
+        }
+    }
+}
+#endif
 
 struct CommaLogoFrame: View {
     let values: CommaLogoAnimationValues
@@ -173,6 +356,159 @@ struct CommaLogoFrame: View {
             }
         }
     }
+
+    #if os(iOS)
+    /// Renders one frame of the mark into a premultiplied RGBA `CGImage` using the exact same
+    /// geometry and `.destinationOut` cutout as `Canvas`, for Render-Server `CAKeyframeAnimation`.
+    static func renderCGImage(
+        values: CommaLogoAnimationValues,
+        pixelSide: Int,
+        ink: CGColor,
+        opticalInset: Bool
+    ) -> CGImage? {
+        guard pixelSide > 0 else { return nil }
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        guard let ctx = CGContext(
+            data: nil,
+            width: pixelSide,
+            height: pixelSide,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else { return nil }
+
+        let side = CGFloat(pixelSide)
+        // Flip to top-left origin to match SwiftUI Canvas coordinates.
+        ctx.translateBy(x: 0, y: side)
+        ctx.scaleBy(x: 1, y: -1)
+
+        let targetRect: CGRect
+        if opticalInset {
+            let inset = CommaLogoAnimationMetrics.markOpticalRect
+            targetRect = CGRect(
+                x: inset.minX * side,
+                y: inset.minY * side,
+                width: inset.width * side,
+                height: inset.height * side
+            )
+        } else {
+            targetRect = CGRect(x: 0, y: 0, width: side, height: side)
+        }
+
+        let canvasScale = min(targetRect.width, targetRect.height) / CommaLogoAnimationMetrics.canvasSize
+        let canvasOffset = CGPoint(
+            x: targetRect.minX + (targetRect.width - CommaLogoAnimationMetrics.canvasSize * canvasScale) / 2,
+            y: targetRect.minY + (targetRect.height - CommaLogoAnimationMetrics.canvasSize * canvasScale) / 2
+        )
+
+        ctx.translateBy(x: canvasOffset.x, y: canvasOffset.y)
+        ctx.scaleBy(x: canvasScale, y: canvasScale)
+        ctx.addPath(Self.maskPath.cgPath)
+        ctx.clip()
+
+        let sceneTransform = CGAffineTransform(
+            a: values.zoom,
+            b: 0,
+            c: 0,
+            d: values.zoom,
+            tx: values.translationX,
+            ty: values.translationY
+        )
+
+        if values.ringOpacity > 0 {
+            ctx.saveGState()
+            ctx.setFillColor(ink.copy(alpha: ink.alpha * values.ringOpacity) ?? ink)
+            var t = sceneTransform
+            if let path = Self.logoPath.cgPath.copy(using: &t) {
+                ctx.addPath(path)
+                ctx.fillPath()
+            }
+            ctx.restoreGState()
+        }
+
+        if let filletedCrescent = Self.filletedCrescentPath(nestedScale: values.nestedScale) {
+            ctx.saveGState()
+            ctx.setFillColor(ink)
+            var t = sceneTransform
+            if let path = filletedCrescent.cgPath.copy(using: &t) {
+                ctx.addPath(path)
+                ctx.fillPath()
+            }
+            ctx.restoreGState()
+        } else {
+            let basePath: Path
+            if values.tailProgress >= 1 {
+                basePath = Self.commaPath
+            } else if values.tailProgress <= 0 {
+                basePath = Self.commaBodyPath
+            } else {
+                basePath = Self.morphedCommaPath(tailProgress: values.tailProgress)
+            }
+            ctx.saveGState()
+            ctx.setFillColor(ink)
+            var t = sceneTransform
+            if let path = basePath.cgPath.copy(using: &t) {
+                ctx.addPath(path)
+                ctx.fillPath()
+            }
+            ctx.restoreGState()
+
+            if values.nestedOpacity > 0, values.nestedScale > 0 {
+                let aperture = Self.apertureCirclePath(nestedScale: values.nestedScale)
+                ctx.saveGState()
+                ctx.setBlendMode(.destinationOut)
+                ctx.setFillColor(CGColor(gray: 0, alpha: values.nestedOpacity))
+                var t = sceneTransform
+                if let path = aperture.cgPath.copy(using: &t) {
+                    ctx.addPath(path)
+                    ctx.fillPath()
+                }
+                ctx.restoreGState()
+            }
+        }
+
+        if values.nestedOpacity > 0, values.nestedScale > 0 {
+            let nestedTransform = CGAffineTransform(
+                translationX: CommaLogoAnimationMetrics.nestedAnchor.x,
+                y: CommaLogoAnimationMetrics.nestedAnchor.y
+            )
+            .scaledBy(x: values.nestedScale, y: values.nestedScale)
+            .translatedBy(
+                x: -CommaLogoAnimationMetrics.nestedAnchor.x,
+                y: -CommaLogoAnimationMetrics.nestedAnchor.y
+            )
+
+            let recursiveTransform = CGAffineTransform(
+                translationX: CommaLogoAnimationMetrics.nestedAnchor.x,
+                y: CommaLogoAnimationMetrics.nestedAnchor.y
+            )
+            .scaledBy(
+                x: CommaLogoAnimationMetrics.recursiveScale,
+                y: CommaLogoAnimationMetrics.recursiveScale
+            )
+            .translatedBy(
+                x: -CommaLogoAnimationMetrics.recursiveSourceCenter.x,
+                y: -CommaLogoAnimationMetrics.recursiveSourceCenter.y
+            )
+
+            var combinedTransform = recursiveTransform
+                .concatenating(nestedTransform)
+                .concatenating(sceneTransform)
+
+            ctx.saveGState()
+            ctx.setFillColor(ink.copy(alpha: ink.alpha * values.nestedOpacity) ?? ink)
+            if let path = Self.commaPath.cgPath.copy(using: &combinedTransform) {
+                ctx.addPath(path)
+                ctx.fillPath()
+            }
+            ctx.restoreGState()
+        }
+
+        return ctx.makeImage()
+    }
+    #endif
 
     private static func apertureCircle(nestedScale s: CGFloat) -> (center: CGPoint, radius: CGFloat) {
         let anchor = CommaLogoAnimationMetrics.nestedAnchor

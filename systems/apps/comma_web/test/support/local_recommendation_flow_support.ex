@@ -1030,24 +1030,6 @@ defmodule CommaWeb.LocalRecommendationFlowSupport do
 
           true ->
             %{
-              "gate" => %{
-                "type" => "choice",
-                "choice" => "quiet",
-                "confidence" => 0.96,
-                "probabilities" => %{"quiet" => 0.96, "escalate" => 0.04}
-              },
-              "role" => %{
-                "type" => "choice",
-                "choice" => "reference",
-                "confidence" => 0.96,
-                "probabilities" => %{
-                  "act" => 0.01,
-                  "waiting" => 0.01,
-                  "calendar" => 0.01,
-                  "someday" => 0.01,
-                  "reference" => 0.96
-                }
-              },
               "decision" => %{
                 "type" => "choice",
                 "choice" => "briefing",
@@ -1060,8 +1042,7 @@ defmodule CommaWeb.LocalRecommendationFlowSupport do
                   "resolved" => 0.04,
                   "unclear" => 0.01
                 }
-              },
-              "already_handled" => %{"type" => "noul", "noul" => 0.05}
+              }
             }
         end
 

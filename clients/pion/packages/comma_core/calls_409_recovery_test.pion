@@ -1,0 +1,1138 @@
+// Wave P-W32-CALLS-409-RECOVERY (P-475): in-flight send settlement across 409 session_changed
+// lease switches (`u_1/s_1 -> u_1/s_2`), Web Cookie `u_1/s_1 -> None -> u_1/s_2`, cross-account
+// switch (`u_1 -> u_2`), explicit SignOut, multi-message FIFO ordering, crid dedup, and sibling
+// Sending paths (Quick Chat, Router Threads, Task Feed, local_file, card answers).
+
+fn c409_outgoing(h : FakeHost, conv : String) -> Array[PendingSend] {
+  let out : Array[PendingSend] = []
+  match h.core.chat_view(conv) {
+    Some(v) => {
+      for r in v.rows {
+        match r {
+          ChatRow::Outgoing(p) => out.push(p)
+          _ => ()
+        }
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+fn c409_send_status(h : FakeHost, conv : String, crid : String) -> Option[SendStatus] {
+  for p in c409_outgoing(h, conv) {
+    if p.client_request_id == crid {
+      return Some(p.status)
+    }
+  }
+  None
+}
+
+fn c409_messages_with_crid(h : FakeHost, conv : String, crid : String) -> Int {
+  let mut n = 0
+  match h.core.chat_view(conv) {
+    Some(v) => {
+      for r in v.rows {
+        match r {
+          ChatRow::Message(m) if m.client_request_id == Some(crid) => n = n + 1
+          _ => ()
+        }
+      }
+    }
+    None => ()
+  }
+  n
+}
+
+fn c409_post_ids(h : FakeHost, path : String) -> Array[Int] {
+  let out : Array[Int] = []
+  for r in h.waiting() {
+    if r.req.method == "POST" && r.req.path.starts_with(path) {
+      out.push(r.id)
+    }
+  }
+  out
+}
+
+fn c409_sent_posts(h : FakeHost, path : String) -> Array[SentRequest] {
+  let out : Array[SentRequest] = []
+  for r in h.sent {
+    if r.req.method == "POST" && r.req.path.starts_with(path) {
+      out.push(r)
+    }
+  }
+  out
+}
+
+fn c409_sent_posts_for_crid(h : FakeHost, path : String, crid : String) -> Array[SentRequest] {
+  let needle = "\"client_request_id\":\"" + crid + "\""
+  let out : Array[SentRequest] = []
+  for r in c409_sent_posts(h, path) {
+    if r.req.body.unwrap_or("").contains(needle) {
+      out.push(r)
+    }
+  }
+  out
+}
+
+fn c409_sent_session(r : SentRequest) -> String {
+  match r.req.lease {
+    Some(l) => l.session_id
+    None => "none"
+  }
+}
+
+fn c409_post_crid(h : FakeHost, path : String) -> String {
+  rw_crid(h, path)
+}
+
+fn c409_post_body(h : FakeHost, path : String) -> String {
+  match h.find("POST", path) {
+    Some(r) => r.req.body.unwrap_or("")
+    None => ""
+  }
+}
+
+fn c409_answered_msg(conv : String, group : String, msg_id : String, seq : Int, text : String, crid : String) -> String {
+  let m = nt_msg(msg_id, seq, "user", text, more=",\"client_request_id\":\"" + crid + "\"")
+  "{\"group_id\":\"" + group + "\",\"id\":\"" + conv + "\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"" + msg_id + "\",\"messages\":[" + m + "]}"
+}
+
+fn c409_send_composer(h : FakeHost, conv : String, text : String) -> Unit {
+  h.cmd(CoreCmd::SetComposer(conv, text))
+  h.cmd(CoreCmd::Send(conv))
+}
+
+fn c409_is_failed(st : Option[SendStatus], want : String) -> Bool {
+  match st {
+    Some(SendStatus::Failed(code)) => code == want
+    _ => false
+  }
+}
+
+/// Trigger a real 409 session_changed through public command RefreshTasks and re-read session as `who`/`sid`.
+fn c409_change(h : FakeHost, who : String, sid : String) -> Unit {
+  let tasks_path = "/v1/comma/groups/g_1/conversations?archive=include"
+  let cur_sid = aa_session(h)
+  h.cmd(CoreCmd::RefreshTasks)
+  let mut req_id = -1
+  for r in h.waiting() {
+    if r.req.method == "GET" && r.req.path.starts_with(tasks_path) && c409_sent_session(r) == cur_sid {
+      req_id = r.id
+    }
+  }
+  debug_assert(req_id >= 0, "task refresh sent on current session")
+  h.inputs.push(Input::HttpDone(req_id, HttpResult::Answered(409, [], "{\"error\":\"session_changed\"}".to_bytes())))
+  h.pump()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, aa_probe(sid, who)), "the session read again")
+  debug_assert(h.core.account_key == who && aa_session(h) == sid, who + " in " + sid)
+}
+
+test "calls 409 recovery: unlanded A fails retryable, old POST+timer cancelled (fail/500/30s), B auto-dequeues, manual retry A keeps crid" {
+  // 2a: old POST fails after 409 -> u_1/s_2
+  let h = nt_home([nt_msg("m_hist", 1, "agent", "History")])
+  let path = NT_HOME_PAGE
+  c409_send_composer(h, "r_1", "Message A")
+  let req_a = c409_post_ids(h, path)[0]
+  let crid_a = c409_post_crid(h, path)
+  c409_send_composer(h, "r_1", "Message B")
+  let outs_ab = c409_outgoing(h, "r_1")
+  let crid_b = if outs_ab.length() >= 2 { outs_ab[1].client_request_id } else { "" }
+  debug_assert(crid_a != "" && crid_b != "" && c409_sent_posts(h, path).length() == 1, "A in-flight, B queued")
+
+  c409_change(h, "u_1", "s_2")
+
+  debug_assert(h.core.pending.get(req_a) is None && h.core.timeouts.get(req_a) is None, "old req_a and timeout cancelled")
+  debug_assert(c409_is_failed(c409_send_status(h, "r_1", crid_a), "session_changed"), "A failed retryable session_changed")
+  let b_sent = c409_sent_posts_for_crid(h, path, crid_b)
+  debug_assert(b_sent.length() == 1 && b_sent[0].id != req_a && c409_sent_session(b_sent[0]) == "s_2", "B auto-dequeued once on s_2")
+
+  // Late failure on old req_a is ignored without disturbing B
+  h.inputs.push(Input::HttpDone(req_a, HttpResult::Failed("connection reset")))
+  h.pump()
+  debug_assert(c409_is_failed(c409_send_status(h, "r_1", crid_a), "session_changed"), "late network fail ignored")
+  debug_assert(c409_post_ids(h, path).length() == 1 && c409_post_crid(h, path) == crid_b, "B still waiting")
+
+  // B succeeds; manual retry A reuses crid_a and succeeds
+  debug_assert(h.respond("POST", path, 200, c409_answered_msg("r_1", "g_1", "m_b", 2, "Message B", crid_b)), "B accepted")
+  debug_assert(c409_messages_with_crid(h, "r_1", crid_b) == 1, "B landed once")
+  h.cmd(CoreCmd::RetrySend("r_1", crid_a))
+  let a_sent = c409_sent_posts_for_crid(h, path, crid_a)
+  debug_assert(a_sent.length() == 2 && c409_sent_session(a_sent[1]) == "s_2", "manual retry A reuses crid_a on s_2")
+  debug_assert(h.respond("POST", path, 200, c409_answered_msg("r_1", "g_1", "m_a", 3, "Message A", crid_a)), "retry A accepted")
+  debug_assert(c409_messages_with_crid(h, "r_1", crid_a) == 1 && c409_outgoing(h, "r_1").length() == 0, "A and B settled cleanly")
+
+  // 2b: late HTTP 500 on old req_a
+  let h2 = nt_home([nt_msg("m_hist", 1, "agent", "History")])
+  c409_send_composer(h2, "r_1", "A2")
+  let req_a2 = c409_post_ids(h2, path)[0]
+  let crid_a2 = c409_post_crid(h2, path)
+  c409_send_composer(h2, "r_1", "B2")
+  c409_change(h2, "u_1", "s_2")
+  h2.inputs.push(Input::HttpDone(req_a2, HttpResult::Answered(500, [], "{\"error\":\"internal\"}".to_bytes())))
+  h2.pump()
+  debug_assert(c409_is_failed(c409_send_status(h2, "r_1", crid_a2), "session_changed"), "late 500 ignored, A2 stays retryable")
+  debug_assert(c409_post_ids(h2, path).length() == 1 && c409_post_body(h2, path).contains("B2"), "B2 auto-dequeued")
+
+  // 2c: advance 30s timeout after 409 -> s_2 with B settled (zero phantom timeout for A3)
+  let h3 = nt_home([nt_msg("m_hist", 1, "agent", "History")])
+  c409_send_composer(h3, "r_1", "A3")
+  let req_a3 = c409_post_ids(h3, path)[0]
+  let crid_a3 = c409_post_crid(h3, path)
+  c409_send_composer(h3, "r_1", "B3")
+  let outs_ab3 = c409_outgoing(h3, "r_1")
+  let crid_b3 = if outs_ab3.length() >= 2 { outs_ab3[1].client_request_id } else { "" }
+  c409_change(h3, "u_1", "s_2")
+  debug_assert(h3.core.timeouts.get(req_a3) is None, "A3 timeout timer removed")
+  debug_assert(h3.respond("POST", path, 200, c409_answered_msg("r_1", "g_1", "m_b3", 2, "B3", crid_b3)), "B3 accepted")
+  h3.advance(30000L)
+  debug_assert(c409_is_failed(c409_send_status(h3, "r_1", crid_a3), "session_changed"), "A3 stays failed after 30s")
+  h3.cmd(CoreCmd::RetrySend("r_1", crid_a3))
+  debug_assert(h3.respond("POST", path, 200, c409_answered_msg("r_1", "g_1", "m_a3", 3, "A3", crid_a3)), "retry A3 after 30s accepted")
+  debug_assert(c409_messages_with_crid(h3, "r_1", crid_a3) == 1, "A3 landed once")
+}
+
+test "calls 409 recovery: already-landed A deduplicates to strictly 1 message whether snapshot arrives before or after late error" {
+  let path = NT_HOME_PAGE
+  // 3a: snapshot arrives BEFORE late failure on old req_a
+  let h1 = nt_home([nt_msg("m_hist", 1, "agent", "History")])
+  c409_send_composer(h1, "r_1", "Landed A")
+  let req_a1 = c409_post_ids(h1, path)[0]
+  let crid_a1 = c409_post_crid(h1, path)
+  c409_change(h1, "u_1", "s_2")
+  debug_assert(h1.stream_accept(NT_HOME_EVENTS, 200, ""), "s_2 stream open")
+  nt_snapshot(h1, [nt_msg("m_hist", 1, "agent", "History"), nt_msg("m_a1", 2, "user", "Landed A", more=",\"client_request_id\":\"" + crid_a1 + "\"")])
+  h1.inputs.push(Input::HttpDone(req_a1, HttpResult::Answered(500, [], "{\"error\":\"boom\"}".to_bytes())))
+  h1.inputs.push(Input::HttpDone(req_a1, HttpResult::Answered(200, [], c409_answered_msg("r_1", "g_1", "m_a1", 2, "Landed A", crid_a1).to_bytes())))
+  h1.pump()
+  debug_assert(c409_messages_with_crid(h1, "r_1", crid_a1) == 1 && c409_outgoing(h1, "r_1").length() == 0, "snapshot-first dedups to 1")
+  debug_assert(c409_sent_posts_for_crid(h1, path, crid_a1).length() == 1, "A1 only POSTed once")
+
+  // 3b: late failure arrives BEFORE snapshot with crid_a2
+  let h2 = nt_home([nt_msg("m_hist", 1, "agent", "History")])
+  c409_send_composer(h2, "r_1", "Landed A2")
+  let req_a2 = c409_post_ids(h2, path)[0]
+  let crid_a2 = c409_post_crid(h2, path)
+  c409_change(h2, "u_1", "s_2")
+  h2.inputs.push(Input::HttpDone(req_a2, HttpResult::Failed("timeout")))
+  h2.pump()
+  debug_assert(c409_is_failed(c409_send_status(h2, "r_1", crid_a2), "session_changed"), "failed before snapshot")
+  debug_assert(h2.stream_accept(NT_HOME_EVENTS, 200, ""), "s_2 stream open")
+  nt_snapshot(h2, [nt_msg("m_hist", 1, "agent", "History"), nt_msg("m_a2", 2, "user", "Landed A2", more=",\"client_request_id\":\"" + crid_a2 + "\"")])
+  debug_assert(c409_messages_with_crid(h2, "r_1", crid_a2) == 1 && c409_outgoing(h2, "r_1").length() == 0, "error-first dedups to 1")
+}
+
+test "calls 409 recovery: cross-account switch and explicit SignOut isolate late 200/500/timeout and cancel old sends" {
+  let path = NT_HOME_PAGE
+  // Cross-account u_1/s_1 -> u_2/s_2
+  let h = nt_home([nt_msg("m_hist", 1, "agent", "History")])
+  c409_send_composer(h, "r_1", "Secret u1 message")
+  let req_u1 = c409_post_ids(h, path)[0]
+  let crid_u1 = c409_post_crid(h, path)
+  c409_change(h, "u_2", "s_2")
+  debug_assert(h.core.pending.get(req_u1) is None && h.core.timeouts.get(req_u1) is None, "u_1 req aborted on account switch")
+  debug_assert(h.core.chat_view("r_1") is None, "u_1 chat cleared on account switch")
+  h.inputs.push(Input::HttpDone(req_u1, HttpResult::Answered(200, [], c409_answered_msg("r_1", "g_1", "m_u1", 2, "Secret u1 message", crid_u1).to_bytes())))
+  h.inputs.push(Input::HttpDone(req_u1, HttpResult::Answered(500, [], "{\"error\":\"boom\"}".to_bytes())))
+  h.inputs.push(Input::HttpDone(req_u1, HttpResult::Failed("timeout")))
+  h.pump()
+  debug_assert(h.core.account_key == "u_2" && h.core.chat_view("r_1") is None, "u_2 untouched by late u_1 answers")
+  debug_assert(c409_sent_posts(h, path).length() == 1, "zero extra POSTs under u_2")
+
+  // Explicit SignOut -> sign back in as u_1/s_3
+  let h2 = nt_home([nt_msg("m_hist", 1, "agent", "History")])
+  c409_send_composer(h2, "r_1", "Old session msg")
+  let req_old = c409_post_ids(h2, path)[0]
+  let crid_old = c409_post_crid(h2, path)
+  h2.cmd(CoreCmd::SignOut)
+  debug_assert(h2.core.pending.get(req_old) is None && h2.core.timeouts.get(req_old) is None, "old req aborted on sign-out")
+  let _ = h2.respond("POST", "/v1/comma/auth/logout", 204, "")
+  h2.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h2.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"c2\",\"expires_in\":600}"), "login")
+  h2.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h2.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_3\",\"token\":\"bearer-3\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify s_3")
+  h2.inputs.push(Input::HttpDone(req_old, HttpResult::Answered(200, [], c409_answered_msg("r_1", "g_1", "m_old", 2, "Old session msg", crid_old).to_bytes())))
+  h2.inputs.push(Input::HttpDone(req_old, HttpResult::Answered(500, [], "{\"error\":\"boom\"}".to_bytes())))
+  h2.inputs.push(Input::HttpDone(req_old, HttpResult::Failed("timeout")))
+  h2.pump()
+  debug_assert(h2.core.chat_view("r_1") is None && aa_session(h2) == "s_3", "late pre-logout responses ignored")
+}
+
+test "calls 409 recovery: multi-message FIFO (A in-flight, B & C queued) preserves draft, order, and avoids duplicates" {
+  let path = NT_HOME_PAGE
+  let h = nt_home([nt_msg("m_hist", 1, "agent", "History")])
+  c409_send_composer(h, "r_1", "Msg A")
+  let crid_a = c409_post_crid(h, path)
+  c409_send_composer(h, "r_1", "Msg B")
+  c409_send_composer(h, "r_1", "Msg C")
+  h.cmd(CoreCmd::SetComposer("r_1", "unsent draft D"))
+  let out0 = c409_outgoing(h, "r_1")
+  debug_assert(out0.length() == 3 && c409_sent_posts(h, path).length() == 1, "only A in-flight, B and C queued")
+  let crid_b = out0[1].client_request_id
+  let crid_c = out0[2].client_request_id
+
+  // Also verify DirectSend settles cleanly instead of staying stuck at going (0)
+  h.cmd(CoreCmd::SendDirect("r_1", "Direct E", "dir-e", ""))
+  let out_d = c409_outgoing(h, "r_1")
+  let crid_e = out_d[3].client_request_id
+
+  c409_change(h, "u_1", "s_2")
+
+  debug_assert(match h.core.chat_view("r_1") { Some(v) => v.composer == "unsent draft D"; None => false }, "draft preserved")
+  debug_assert(c409_is_failed(c409_send_status(h, "r_1", crid_a), "session_changed"), "A failed")
+  debug_assert(c409_sent_posts(h, path).length() == 2 && c409_post_crid(h, path) == crid_b, "only B sent first on s_2")
+  debug_assert(h.respond("POST", path, 200, c409_answered_msg("r_1", "g_1", "m_b", 2, "Msg B", crid_b)), "B done")
+  debug_assert(c409_sent_posts(h, path).length() == 3 && c409_post_crid(h, path) == crid_c, "C sent strictly after B")
+  debug_assert(h.respond("POST", path, 200, c409_answered_msg("r_1", "g_1", "m_c", 3, "Msg C", crid_c)), "C done")
+  debug_assert(c409_sent_posts(h, path).length() == 4 && c409_post_crid(h, path) == crid_e, "E sent strictly after C")
+  debug_assert(h.respond("POST", path, 200, c409_answered_msg("r_1", "g_1", "m_e", 4, "Direct E", crid_e)), "E done")
+  debug_assert(h.core.direct_send_status("dir-e").0 == 1, "DirectSend accepted")
+  debug_assert(c409_messages_with_crid(h, "r_1", crid_b) == 1 && c409_messages_with_crid(h, "r_1", crid_c) == 1, "no duplicates")
+
+  // DirectSend in-flight when 409 hits fails cleanly with session_changed
+  h.cmd(CoreCmd::SendDirect("r_1", "Direct F", "dir-f", ""))
+  debug_assert(h.core.direct_send_status("dir-f") == (0, ""), "dir-f going")
+  c409_change(h, "u_1", "s_3")
+  debug_assert(h.core.direct_send_status("dir-f") == (2, "session_changed"), "dir-f settled session_changed")
+}
+
+test "calls 409 recovery: Quick Chat, local_file, Router Threads, and Task Feed settle cleanly and unblock followups" {
+  // 6a: Quick Chat in-flight in resolved Home + plain followup B queued behind it
+  let hq = qc_host()
+  hq.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(hq.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"id\":\"c_home_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[]}"), "Home ready")
+  let home_path = "/v1/comma/groups/g_1/conversations/c_home_1/messages"
+  hq.cmd(CoreCmd::QuickChatSend("ws_1", "qc_inflight_1", "quick msg"))
+  let qc_req = c409_post_ids(hq, home_path)[0]
+  c409_send_composer(hq, "c_home_1", "plain after qc")
+  let outs_qc = c409_outgoing(hq, "c_home_1")
+  let crid_after_qc = if outs_qc.length() >= 2 { outs_qc[1].client_request_id } else { "" }
+  c409_change(hq, "u_1", "s_2")
+  debug_assert(hq.core.pending.get(qc_req) is None, "qc req cancelled")
+  debug_assert(match hq.core.quick_chat_send_status("qc_inflight_1") { Some(QuickChatSendStatus::QuickChatFailed("ws_1", "session_changed", _)) => true; _ => false }, "qc status failed session_changed")
+  debug_assert(c409_is_failed(c409_send_status(hq, "c_home_1", "qc_inflight_1"), "session_changed"), "qc row in Home failed session_changed")
+  debug_assert(c409_send_status(hq, "c_home_1", crid_after_qc) is Some(SendStatus::Sending) && c409_post_crid(hq, home_path) == crid_after_qc, "followup after qc unblocked and POSTed")
+  // If Quick Chat had already landed on the server, s_2 snapshot dedups it to 1 row
+  debug_assert(hq.stream_accept("/v1/comma/groups/g_1/conversations/c_home_1/events", 200, ""), "home s_2 stream open")
+  debug_assert(hq.stream_push("/v1/comma/groups/g_1/conversations/c_home_1/events", "data: {\"type\":\"snapshot\",\"messages\":[" + nt_msg("m_qc_land", 2, "user", "quick msg", more=",\"client_request_id\":\"qc_inflight_1\"") + "]}\n\n"), "home s_2 snapshot")
+  debug_assert(c409_messages_with_crid(hq, "c_home_1", "qc_inflight_1") == 1 && c409_send_status(hq, "c_home_1", "qc_inflight_1") is None, "qc landed deduped to 1")
+
+  // 6a-prep: local QuickChatPrepare (no HTTP) stays intact across same-account 409 renewal
+  let hqp = qc_host()
+  hqp.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(hqp.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"id\":\"c_home_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[]}"), "Home ready")
+  hqp.cmd(CoreCmd::QuickChatPrepare("ws_1", "qc_prep_keep", "still dictating"))
+  c409_change(hqp, "u_1", "s_2")
+  debug_assert(match hqp.core.quick_chat_send_status("qc_prep_keep") { Some(QuickChatSendStatus::QuickChatPreparing("ws_1", _)) => true; _ => false }, "local QuickChatPrepare preserved")
+
+  // 6b: Quick Chat EnsureHome in-flight when 409 hits
+  let hqe = qc_host()
+  hqe.cmd(CoreCmd::QuickChatSend("ws_2", "qc_ensure_1", "team quick"))
+  let ensure_req = match hqe.find("POST", "/v1/comma/groups/g_2/assistant-chat") { Some(r) => r.id; None => -1 }
+  debug_assert(ensure_req >= 0, "ensure home sent")
+  c409_change(hqe, "u_1", "s_2")
+  debug_assert(hqe.core.pending.get(ensure_req) is None, "ensure home req cancelled")
+  debug_assert(match hqe.core.quick_chat_send_status("qc_ensure_1") { Some(QuickChatSendStatus::QuickChatFailed("ws_2", "session_changed", _)) => true; _ => false }, "ensure home failed session_changed")
+
+  // 6c: local_file send in-flight + followup B queued; retry preserves local_file block
+  let hl = nt_home([nt_msg("m_hist", 1, "agent", "History")])
+  let path = NT_HOME_PAGE
+  hl.cmd(CoreCmd::SendLocalFiles("r_1", "see file", [("ref-1", "a.txt", "text/plain", 12L)].to_imm()))
+  let crid_lf = c409_post_crid(hl, path)
+  c409_send_composer(hl, "r_1", "after local file")
+  let outs_lf = c409_outgoing(hl, "r_1")
+  let crid_after_lf = if outs_lf.length() >= 2 { outs_lf[1].client_request_id } else { "" }
+  c409_change(hl, "u_1", "s_2")
+  debug_assert(c409_is_failed(c409_send_status(hl, "r_1", crid_lf), "session_changed"), "local_file A failed")
+  debug_assert(c409_post_crid(hl, path) == crid_after_lf, "followup B after local_file dequeued")
+  debug_assert(hl.respond("POST", path, 200, c409_answered_msg("r_1", "g_1", "m_b_lf", 2, "after local file", crid_after_lf)), "B accepted")
+  hl.cmd(CoreCmd::RetrySend("r_1", crid_lf))
+  debug_assert(c409_post_crid(hl, path) == crid_lf && c409_post_body(hl, path).contains("\"local_file\""), "retry preserves local_file block")
+
+  // 6d: Router Threads send in-flight when 409 hits
+  let hr = signed_in_host()
+  let base = rt_conv_prefix(GROUP, CONV)
+  let _ = rt_open_user_chat(hr, GROUP, CONV, "{\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[" + rt_msg_json("m_root", 1, "user", "Origin") + "]}")
+  let f = rt_filter("ws_1", GROUP, CONV)
+  let t = rt_target("ws_1", GROUP, CONV, "m_root")
+  hr.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenList(f)))
+  let _ = hr.respond("GET", base + "/threads", 200, "{\"data\":[" + rt_sum_json("m_root", 1, 1, 2, 1000, false) + "],\"has_more\":false,\"unread_thread_count\":0,\"threads_read_all_seq\":0}")
+  hr.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenThread(t)))
+  let _ = hr.respond("GET", base + "/threads/m_root/messages", 200, "{\"root\":" + rt_msg_json("m_root", 1, "user", "Origin") + ",\"thread_summary\":" + rt_sum_json("m_root", 1, 1, 2, 1000, false) + ",\"data\":[" + rt_msg_json("m_r1", 2, "agent", "Old") + "],\"has_older\":false,\"has_newer\":false}")
+  hr.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::Send(t, Some("Thread A"), Some("rt-409-1"))))
+  let rt_req = c409_post_ids(hr, base + "/messages")[0]
+  c409_change(hr, "u_1", "s_2")
+  debug_assert(hr.core.pending.get(rt_req) is None, "rt send req cancelled")
+  debug_assert(hr.core.router_thread_messages(t).pending.length() == 0, "rt pending cleared")
+  debug_assert(match hr.core.router_thread_messages(t).summary { Some(s) => s.reply_count == 1; None => false }, "rt reply_count rolled back")
+  debug_assert(hr.core.take_router_thread_send_failures().contains((t, "rt-409-1")), "rt failure reported")
+
+  // 6e: Task Feed reply in-flight when 409 hits
+  let hf = tf_host()
+  hf.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(hf.respond("GET", "/v1/comma/groups/g_1/task-feed", 200, "{\"entries\":[" + tf_entry("e1", "t1", "needs_review", 1720000000) + "],\"has_more\":false}"), "feed read")
+  hf.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Reply("g_1", "t1", "Ship it")))
+  let tf_path = "/v1/comma/groups/g_1/conversations/t1/messages"
+  let tf_req = c409_post_ids(hf, tf_path)[0]
+  c409_change(hf, "u_1", "s_2")
+  debug_assert(hf.core.pending.get(tf_req) is None, "feed reply req cancelled")
+  debug_assert(comma_app_status(tf_feed(hf).replies, "t1") == "session_changed", "feed reply unblocked as session_changed")
+  hf.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Reply("g_1", "t1", "Ship it again")))
+  debug_assert(c409_post_ids(hf, tf_path).length() == 1, "feed reply retryable on s_2")
+}
+
+test "calls 409 recovery: Web Cookie 409 -> None settles A (and any queued sends) signed_out; after s_2 restores, landed A dedups and new send works" {
+  let info = HostInfo::{
+    ..test_host_info(),
+    client: comma_protocol::ClientIdentity::{ kind: "web", platform: "linux", version: Some("0.1.0") },
+    client_kind: comma_protocol::ClientKind::Web,
+  }
+  let h = FakeHost::new(info)
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, aa_probe("s_1", "u_1")), "web signed in")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"u_1@example.com\",\"name\":\"U\",\"locale\":\"en\"}"), "profile")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"status\":\"ready\"}]}"), "ws")
+  debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\"}}"), "boot")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[]}"), "initial task list")
+  h.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, LV_ROUTER), "home resolved")
+  debug_assert(h.stream_accept(NT_HOME_EVENTS, 200, ""), "stream open")
+  nt_snapshot(h, [nt_msg("m_hist", 1, "agent", "History")])
+
+  c409_send_composer(h, "r_1", "Web A")
+  let req_a = c409_post_ids(h, NT_HOME_PAGE)[0]
+  let crid_a = c409_post_crid(h, NT_HOME_PAGE)
+  h.cmd(CoreCmd::RefreshTasks)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 409, "{\"error\":\"session_changed\"}"), "web 409")
+  debug_assert(h.core.lease().is_none(), "web lease dropped while reconciling")
+  debug_assert(h.core.pending.get(req_a) is None && h.core.timeouts.get(req_a) is None, "web req_a and timeout cancelled")
+  debug_assert(c409_is_failed(c409_send_status(h, "r_1", crid_a), "signed_out"), "web A settled signed_out")
+  // Web Cookie 409 drops the lease to None (settling A and any queued sends as signed_out, never auto-resuming queued sends);
+  // after re-sign-in/restoration to u_1/s_2, an already-landed A dedups and subsequent sends proceed on s_2.
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, aa_probe("s_2", "u_1")), "web restored u_1/s_2")
+  debug_assert(h.stream_accept(NT_HOME_EVENTS, 200, ""), "web s_2 stream open")
+  nt_snapshot(h, [nt_msg("m_hist", 1, "agent", "History"), nt_msg("m_wa", 2, "user", "Web A", more=",\"client_request_id\":\"" + crid_a + "\"")])
+  debug_assert(c409_messages_with_crid(h, "r_1", crid_a) == 1 && c409_outgoing(h, "r_1").length() == 0, "web landed A deduped to 1")
+  c409_send_composer(h, "r_1", "Web B")
+  let b_sent = c409_sent_posts(h, NT_HOME_PAGE)
+  debug_assert(b_sent.length() == 2 && c409_sent_session(b_sent[1]) == "s_2" && b_sent[1].req.body.unwrap_or("").contains("Web B"), "new web send works on s_2")
+}
+
+test "calls 409 recovery R2 (P0): aborting group upload on cross-account switch never sends u_1 held B under u_2" {
+  let h = qc_host()
+  h.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"id\":\"c_home_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[]}"), "Home ready")
+  let home_path = "/v1/comma/groups/g_1/conversations/c_home_1/messages"
+  h.cmd(CoreCmd::UploadGroupFile("k_up_1", "notes.txt", imm_str("hello")))
+  debug_assert(h.find("POST", "/v1/comma/groups/g_1/files") is Some(_), "u_1 upload in flight")
+  // Hold plain B behind an active 409 probe (no earlier c.sends blocker) so release=true inside abort_all_group_uploads would leak B onto u_2.
+  h.cmd(CoreCmd::RefreshTasks)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 409, "{\"error\":\"session_changed\"}"), "409 starts probe")
+  c409_send_composer(h, "c_home_1", "u1 queued B")
+  debug_assert(c409_sent_posts(h, home_path).length() == 0, "B held during probe before u_2 switch")
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, aa_probe("s_2", "u_2")), "probe switches to u_2/s_2")
+
+  debug_assert(c409_sent_posts(h, home_path).length() == 0, "u_1 held B never POSTed during u_1->u_2 switch")
+  for r in h.sent {
+    debug_assert(!r.req.body.unwrap_or("").contains("u1 queued B"), "no sent request leaks u_1 message B")
+  }
+}
+
+test "calls 409 recovery R2 (P1): held manual retry already reconciled by snapshot is dropped without re-POST" {
+  let path = NT_HOME_PAGE
+  let h = nt_home([nt_msg("m_hist", 1, "agent", "History")])
+  c409_send_composer(h, "r_1", "Already landed A")
+  let crid_a = c409_post_crid(h, path)
+  c409_send_composer(h, "r_1", "Queued B")
+  let outs = c409_outgoing(h, "r_1")
+  let crid_b = outs[1].client_request_id
+
+  c409_change(h, "u_1", "s_2")
+  debug_assert(c409_is_failed(c409_send_status(h, "r_1", crid_a), "session_changed"), "A failed on s_2")
+  debug_assert(c409_post_crid(h, path) == crid_b, "B in flight on s_2")
+
+  // User manually retries A while B is in flight -> A enters `held`.
+  h.cmd(CoreCmd::RetrySend("r_1", crid_a))
+  // Snapshot on s_2 arrives confirming A already landed on server -> removes A from c.sends.
+  debug_assert(h.stream_accept(NT_HOME_EVENTS, 200, ""), "s_2 stream open")
+  nt_snapshot(h, [
+    nt_msg("m_hist", 1, "agent", "History"),
+    nt_msg("m_a", 2, "user", "Already landed A", more=",\"client_request_id\":\"" + crid_a + "\""),
+  ])
+  debug_assert(h.respond("POST", path, 200, c409_answered_msg("r_1", "g_1", "m_b", 3, "Queued B", crid_b)), "B accepted")
+
+  let a_posts = c409_sent_posts_for_crid(h, path, crid_a)
+  debug_assert(a_posts.length() == 1 && c409_sent_session(a_posts[0]) == "s_1", "A strictly POSTed once (never re-POSTed on s_2)")
+  debug_assert(c409_messages_with_crid(h, "r_1", crid_a) == 1 && c409_outgoing(h, "r_1").length() == 0, "A reconciled once, zero leftover sends")
+}
+
+test "calls 409 recovery R2 (P1): 409 on send A itself pauses B during session probe (success on s_2 and probe 500)" {
+  let path = NT_HOME_PAGE
+  // 3a: probe succeeds with u_1/s_2 -> B (and C queued during probe) only POST under s_2
+  let h = nt_home([nt_msg("m_hist", 1, "agent", "History")])
+  c409_send_composer(h, "r_1", "Send A")
+  let crid_a = c409_post_crid(h, path)
+  c409_send_composer(h, "r_1", "Send B")
+  let crid_b = c409_outgoing(h, "r_1")[1].client_request_id
+
+  debug_assert(h.respond("POST", path, 409, "{\"error\":\"session_changed\"}"), "A itself returns 409")
+  debug_assert(c409_is_failed(c409_send_status(h, "r_1", crid_a), "session_changed"), "A failed session_changed")
+  debug_assert(c409_sent_posts_for_crid(h, path, crid_b).length() == 0, "B paused while probe is in flight")
+
+  // C sent while probe is active must also wait strictly behind B without hitting s_1
+  c409_send_composer(h, "r_1", "Send C")
+  let crid_c = c409_outgoing(h, "r_1")[2].client_request_id
+  debug_assert(c409_sent_posts_for_crid(h, path, crid_c).length() == 0, "C paused while probe is in flight")
+
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, aa_probe("s_2", "u_1")), "probe adopts s_2")
+  let b_posts = c409_sent_posts_for_crid(h, path, crid_b)
+  debug_assert(b_posts.length() == 1 && c409_sent_session(b_posts[0]) == "s_2", "B sent strictly once under s_2")
+  debug_assert(c409_sent_posts_for_crid(h, path, crid_c).length() == 0, "C waits strictly behind B")
+  debug_assert(h.respond("POST", path, 200, c409_answered_msg("r_1", "g_1", "m_b", 2, "Send B", crid_b)), "B accepted")
+  let c_posts = c409_sent_posts_for_crid(h, path, crid_c)
+  debug_assert(c_posts.length() == 1 && c409_sent_session(c_posts[0]) == "s_2", "C sent strictly once under s_2")
+
+  // 3b: probe fails with 500 -> B unblocks once probe ends (no permanent wedge)
+  let h2 = nt_home([nt_msg("m_hist", 1, "agent", "History")])
+  c409_send_composer(h2, "r_1", "Send A2")
+  c409_send_composer(h2, "r_1", "Send B2")
+  let crid_b2 = c409_outgoing(h2, "r_1")[1].client_request_id
+  debug_assert(h2.respond("POST", path, 409, "{\"error\":\"session_changed\"}"), "A2 returns 409")
+  debug_assert(c409_sent_posts_for_crid(h2, path, crid_b2).length() == 0, "B2 paused during probe")
+  debug_assert(h2.respond("GET", "/v1/comma/auth/session", 500, "{\"error\":\"unavailable\"}"), "probe 500")
+  debug_assert(c409_sent_posts_for_crid(h2, path, crid_b2).length() == 1, "B2 released after probe failure")
+}
+
+test "calls 409 recovery R2 (P1): SSE-confirmed Router Thread and Quick Chat are not falsely marked failed on 409" {
+  // 4a: Router Threads SSE confirms reply before 409 hits
+  let hr = signed_in_host()
+  let base = rt_conv_prefix(GROUP, CONV)
+  let ev_path = rt_open_user_chat(hr, GROUP, CONV, "{\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[" + rt_msg_json("m_root", 1, "user", "Origin") + "]}")
+  let f = rt_filter("ws_1", GROUP, CONV)
+  let t = rt_target("ws_1", GROUP, CONV, "m_root")
+  hr.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenList(f)))
+  let _ = hr.respond("GET", base + "/threads", 200, "{\"data\":[" + rt_sum_json("m_root", 1, 1, 2, 1000, false) + "],\"has_more\":false,\"unread_thread_count\":0,\"threads_read_all_seq\":0}")
+  hr.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenThread(t)))
+  let _ = hr.respond("GET", base + "/threads/m_root/messages", 200, "{\"root\":" + rt_msg_json("m_root", 1, "user", "Origin") + ",\"thread_summary\":" + rt_sum_json("m_root", 1, 1, 2, 1000, false) + ",\"data\":[" + rt_msg_json("m_r1", 2, "agent", "Old") + "],\"has_older\":false,\"has_newer\":false}")
+  hr.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::Send(t, Some("Thread SSE"), Some("rt-sse-409"))))
+  let rt_req = c409_post_ids(hr, base + "/messages")[0]
+  debug_assert(hr.stream_push(ev_path, "event: message\ndata: {\"type\":\"message\",\"message\":" + rt_msg_json("m_r2", 3, "user", "Thread SSE", root="m_root", crid="rt-sse-409") + ",\"thread_summary\":" + rt_sum_json("m_root", 1, 2, 3, 4000, false) + "}\n\n"), "rt SSE message pushed")
+  let rt_ver_before = hr.core.version_router_threads()
+  c409_change(hr, "u_1", "s_2")
+  debug_assert(hr.core.pending.get(rt_req) is None, "old rt POST cancelled")
+  debug_assert(!hr.core.take_router_thread_send_failures().contains((t, "rt-sse-409")), "SSE-confirmed rt send not marked failed")
+  let rt_done = hr.core.take_router_thread_sends_done()
+  debug_assert(rt_done.length() == 1 && rt_done[0] == (t, "rt-sse-409"), "SSE-confirmed rt send reports send_done exactly once")
+  debug_assert(hr.core.take_router_thread_sends_done().length() == 0, "send_done drained once")
+  debug_assert(hr.core.version_router_threads() > rt_ver_before, "rt version bumped for send_done")
+  debug_assert(hr.core.router_thread_messages(t).pending.length() == 0, "rt pending stays empty")
+  debug_assert(match hr.core.router_thread_messages(t).summary { Some(s) => s.reply_count == 2; None => false }, "rt reply_count preserved at 2")
+  // Follow-up send in the same thread works cleanly on s_2
+  hr.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::Send(t, Some("Next after SSE"), Some("rt-sse-next"))))
+  let rt_next = c409_sent_posts_for_crid(hr, base + "/messages", "rt-sse-next")
+  debug_assert(rt_next.length() == 1 && c409_sent_session(rt_next[0]) == "s_2", "next rt send proceeds on s_2")
+
+  // 4b: Quick Chat SSE confirms message before 409 hits
+  let hq = qc_host()
+  hq.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(hq.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"id\":\"c_home_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[]}"), "Home ready")
+  let home_ev = "/v1/comma/groups/g_1/conversations/c_home_1/events"
+  let home_path = "/v1/comma/groups/g_1/conversations/c_home_1/messages"
+  debug_assert(hq.stream_accept(home_ev, 200, ""), "home stream open")
+  hq.cmd(CoreCmd::QuickChatSend("ws_1", "qc_sse_409", "quick sse"))
+  let qc_req = c409_post_ids(hq, home_path)[0]
+  debug_assert(hq.stream_push(home_ev, "data: {\"type\":\"snapshot\",\"messages\":[" + nt_msg("m_qc_sse", 2, "user", "quick sse", more=",\"client_request_id\":\"qc_sse_409\"") + "]}\n\n"), "qc SSE snapshot pushed")
+  debug_assert(hq.core.quick_chat_send_status("qc_sse_409") == Some(QuickChatSendStatus::QuickChatSent("ws_1", "g_1", "c_home_1", "m_qc_sse")), "qc settled sent by SSE")
+  c409_change(hq, "u_1", "s_2")
+  debug_assert(hq.core.pending.get(qc_req) is None, "old qc POST cancelled")
+  debug_assert(hq.core.quick_chat_send_status("qc_sse_409") == Some(QuickChatSendStatus::QuickChatSent("ws_1", "g_1", "c_home_1", "m_qc_sse")), "qc stays Sent after 409")
+  debug_assert(hq.core.quick_chat_message_id("qc_sse_409") == Some("m_qc_sse"), "qc message id kept")
+  debug_assert(c409_messages_with_crid(hq, "c_home_1", "qc_sse_409") == 1 && c409_outgoing(hq, "c_home_1").length() == 0, "qc single canonical row")
+}
+
+test "calls 409 recovery R2 (P1): hidden Task Feed clears entries and replies on account switch and SignOut" {
+  // 5a: switch u_1 -> u_2 while hidden
+  let h = tf_host()
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/task-feed", 200, "{\"entries\":[" + tf_entry("e1", "t1", "needs_review", 1720000000) + "],\"has_more\":false}"), "feed read")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Reply("g_1", "t1", "LGTM")))
+  let tf_path = "/v1/comma/groups/g_1/conversations/t1/messages"
+  debug_assert(h.respond("POST", tf_path, 200, c409_answered_msg("t1", "g_1", "m_tf", 2, "LGTM", "tf-1")), "feed reply ok")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Hide))
+  debug_assert(tf_feed(h).entries.length() == 1 && tf_feed(h).replies.length() == 1, "populated while hidden before switch")
+  c409_change(h, "u_2", "s_2")
+  debug_assert(tf_feed(h).entries.length() == 0 && tf_feed(h).replies.length() == 0, "hidden feed cleared on account switch before next Show")
+
+  // 5b: SignOut while hidden
+  let h2 = tf_host()
+  h2.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(h2.respond("GET", "/v1/comma/groups/g_1/task-feed", 200, "{\"entries\":[" + tf_entry("e2", "t1", "needs_review", 1720000001) + "],\"has_more\":false}"), "feed read 2")
+  h2.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Reply("g_1", "t1", "Ship")))
+  h2.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Hide))
+  h2.cmd(CoreCmd::SignOut)
+  debug_assert(tf_feed(h2).entries.length() == 0 && tf_feed(h2).replies.length() == 0, "hidden feed cleared on SignOut before next Show")
+}
+
+test "calls 409 recovery R2 (P2): Web Cookie Quick Chat 401 does not write old crid back into cleared qc_sends" {
+  let info = HostInfo::{
+    ..test_host_info(),
+    client: comma_protocol::ClientIdentity::{ kind: "web", platform: "linux", version: Some("0.1.0") },
+    client_kind: comma_protocol::ClientKind::Web,
+  }
+  let h = FakeHost::new(info)
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, aa_probe("s_1", "u_1")), "web signed in")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"u_1@example.com\",\"name\":\"U\",\"locale\":\"en\"}"), "profile")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"status\":\"ready\"}]}"), "ws")
+  debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\"}}"), "boot")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[]}"), "task list")
+  h.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"id\":\"c_home_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[]}"), "Home ready")
+  let home_path = "/v1/comma/groups/g_1/conversations/c_home_1/messages"
+  h.cmd(CoreCmd::QuickChatSend("ws_1", "qc_web_401", "web quick"))
+  debug_assert(h.respond("POST", home_path, 401, "{\"error\":\"unauthorized\"}"), "web qc 401")
+  debug_assert(h.core.lease().is_none(), "signed out on web 401")
+  debug_assert(h.core.quick_chat_send_status("qc_web_401") is None, "old crid not written back")
+  debug_assert(h.core.quick_chat_send_count() == 0, "qc_sends remains empty")
+}
+
+test "calls 409 recovery R2 (P2): pure-attachment local_file retry omits placeholder text and card answer recovers cleanly" {
+  // Pure attachment local_file (empty text): direct retry and queued retry via `held` both omit ATTACHED_ONLY_TEXT
+  let hl = nt_home([nt_msg("m_hist", 1, "agent", "History")])
+  let path = NT_HOME_PAGE
+  hl.cmd(CoreCmd::SendLocalFiles("r_1", "", [("ref-pure", "p.bin", "application/octet-stream", 8L)].to_imm()))
+  let crid_lf = c409_post_crid(hl, path)
+  c409_send_composer(hl, "r_1", "after pure")
+  let crid_b = c409_outgoing(hl, "r_1")[1].client_request_id
+  c409_change(hl, "u_1", "s_2")
+  debug_assert(c409_is_failed(c409_send_status(hl, "r_1", crid_lf), "session_changed"), "pure local_file failed")
+  debug_assert(c409_post_crid(hl, path) == crid_b, "followup B dequeued")
+
+  // Retry pure attachment while B is in flight so it traverses `held` + `release_held`.
+  hl.cmd(CoreCmd::RetrySend("r_1", crid_lf))
+  debug_assert(c409_sent_posts_for_crid(hl, path, crid_lf).length() == 1, "pure retry waited behind B")
+  debug_assert(hl.respond("POST", path, 200, c409_answered_msg("r_1", "g_1", "m_b", 2, "after pure", crid_b)), "B done")
+  let held_retry_posts = c409_sent_posts_for_crid(hl, path, crid_lf)
+  debug_assert(held_retry_posts.length() == 2 && c409_sent_session(held_retry_posts[1]) == "s_2", "held retry POSTed on s_2")
+  let held_body = held_retry_posts[1].req.body.unwrap_or("")
+  debug_assert(held_body.contains("\"local_file\"") && !held_body.contains(comma_protocol::ATTACHED_ONLY_TEXT) && !held_body.contains("\"type\":\"text\""), "held retry omits placeholder text: " + held_body)
+  let outs_lf = c409_outgoing(hl, "r_1")
+  debug_assert(outs_lf.length() == 1 && outs_lf[0].text == comma_protocol::ATTACHED_ONLY_TEXT, "display placeholder kept in UI row")
+
+  // Direct retry path (no in-flight send) also omits placeholder text
+  debug_assert(hl.respond("POST", path, 503, "{\"error\":\"unavailable\"}"), "retry 503")
+  hl.cmd(CoreCmd::RetrySend("r_1", crid_lf))
+  let direct_retry_posts = c409_sent_posts_for_crid(hl, path, crid_lf)
+  debug_assert(direct_retry_posts.length() == 3, "direct retry POSTed")
+  let direct_body = direct_retry_posts[2].req.body.unwrap_or("")
+  debug_assert(direct_body.contains("\"local_file\"") && !direct_body.contains(comma_protocol::ATTACHED_ONLY_TEXT) && !direct_body.contains("\"type\":\"text\""), "direct retry omits placeholder text: " + direct_body)
+
+  // Card answer in-flight + followup B queued -> 409 u_1/s_2 -> B unblocks, RetrySend keeps crid
+  let hc = lv_chat_with_card()
+  let card_path = "/v1/comma/groups/g_1/conversations/t_run/messages"
+  hc.cmd(CoreCmd::AnswerCard("t_run", "m_q", ["now"].to_imm(), None, false))
+  let crid_card = c409_post_crid(hc, card_path)
+  c409_send_composer(hc, "t_run", "after card")
+  let crid_cb = c409_outgoing(hc, "t_run")[1].client_request_id
+  c409_change(hc, "u_1", "s_2")
+  debug_assert(c409_is_failed(c409_send_status(hc, "t_run", crid_card), "session_changed"), "card answer failed session_changed")
+  debug_assert(c409_post_crid(hc, card_path) == crid_cb, "followup after card dequeued")
+  debug_assert(hc.respond("POST", card_path, 200, c409_answered_msg("t_run", "g_1", "m_cb", 3, "after card", crid_cb)), "cb accepted")
+  hc.cmd(CoreCmd::RetrySend("t_run", crid_card))
+  let card_posts = c409_sent_posts_for_crid(hc, card_path, crid_card)
+  debug_assert(card_posts.length() == 2 && c409_sent_session(card_posts[1]) == "s_2", "card retry keeps crid on s_2")
+  debug_assert(hc.respond("POST", card_path, 200, c409_answered_msg("t_run", "g_1", "m_ca", 4, "Ship it now.", crid_card)), "card retry accepted")
+  debug_assert(c409_messages_with_crid(hc, "t_run", crid_card) == 1 && c409_outgoing(hc, "t_run").length() == 0, "card answer settled once")
+}
+
+test "calls 409 recovery R3 (P1-2a): QuickChat 503 retry confirmed by snapshot before 409 probe does not resend or overwrite Sent" {
+  let h = qc_host()
+  h.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"id\":\"c_home_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[]}"), "Home ready")
+  let home_ev = "/v1/comma/groups/g_1/conversations/c_home_1/events"
+  let home_path = "/v1/comma/groups/g_1/conversations/c_home_1/messages"
+  debug_assert(h.stream_accept(home_ev, 200, ""), "home stream open")
+  h.cmd(CoreCmd::QuickChatSend("ws_1", "qc_retry_snap", "hello qc"))
+  debug_assert(h.respond("POST", home_path, 503, "{\"error\":\"unavailable\"}"), "qc 503 schedules 1s retry")
+  // Snapshot confirms message before retry timer fires.
+  debug_assert(h.stream_push(home_ev, "data: {\"type\":\"snapshot\",\"messages\":[" + nt_msg("m_qc_r3", 2, "user", "hello qc", more=",\"client_request_id\":\"qc_retry_snap\"") + "]}\n\n"), "snapshot confirms qc")
+  debug_assert(h.core.quick_chat_send_status("qc_retry_snap") == Some(QuickChatSendStatus::QuickChatSent("ws_1", "g_1", "c_home_1", "m_qc_r3")), "qc marked Sent")
+  // RefreshTasks 409 starts probe (on desktop, lease gen is still s_1 during probe).
+  h.cmd(CoreCmd::RefreshTasks)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 409, "{\"error\":\"session_changed\"}"), "409 probe active")
+  h.advance(QUICK_CHAT_RETRY_MS)
+  debug_assert(c409_sent_posts_for_crid(h, home_path, "qc_retry_snap").length() == 1, "zero resend when retry timer fires after snapshot")
+  debug_assert(h.core.quick_chat_send_status("qc_retry_snap") == Some(QuickChatSendStatus::QuickChatSent("ws_1", "g_1", "c_home_1", "m_qc_r3")), "QuickChatSent not overwritten")
+  debug_assert(h.core.quick_chat_message_id("qc_retry_snap") == Some("m_qc_r3"), "message_id preserved")
+}
+
+test "calls 409 recovery R3 (P1-2b): QuickChat Failed(session_changed) upgrades to QuickChatSent when later s_2 snapshot confirms crid" {
+  let h = qc_host()
+  h.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"id\":\"c_home_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[]}"), "Home ready")
+  let home_ev = "/v1/comma/groups/g_1/conversations/c_home_1/events"
+  h.cmd(CoreCmd::QuickChatSend("ws_1", "qc_late_snap", "hello late"))
+  c409_change(h, "u_1", "s_2")
+  debug_assert(match h.core.quick_chat_send_status("qc_late_snap") { Some(QuickChatSendStatus::QuickChatFailed("ws_1", "session_changed", _)) => true; _ => false }, "failed session_changed first")
+  debug_assert(h.core.quick_chat_message_id("qc_late_snap") is None, "message_id not recorded yet")
+  let qc_ver_before = h.core.version_quick_chat()
+  debug_assert(h.stream_accept(home_ev, 200, ""), "home s_2 stream open")
+  debug_assert(h.stream_push(home_ev, "data: {\"type\":\"snapshot\",\"messages\":[" + nt_msg("m_qc_late", 2, "user", "hello late", more=",\"client_request_id\":\"qc_late_snap\"") + "]}\n\n"), "s_2 snapshot arrives with crid")
+  debug_assert(h.core.quick_chat_send_status("qc_late_snap") == Some(QuickChatSendStatus::QuickChatSent("ws_1", "g_1", "c_home_1", "m_qc_late")), "upgraded to QuickChatSent")
+  debug_assert(h.core.quick_chat_message_id("qc_late_snap") == Some("m_qc_late"), "message_id registered")
+  debug_assert(h.core.version_quick_chat() > qc_ver_before, "qc version bumped")
+}
+
+test "calls 409 recovery R3 (P1-2c): active session probe holds QuickChatSend, QuickChatRetry, RouterThreads Send, and TaskFeed Reply off s_1" {
+  // QuickChatSend and unconfirmed QuickChatRetry during probe
+  let hq = qc_host()
+  hq.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(hq.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"id\":\"c_home_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[]}"), "Home ready")
+  let home_path = "/v1/comma/groups/g_1/conversations/c_home_1/messages"
+  hq.cmd(CoreCmd::QuickChatSend("ws_1", "qc_probe_retry", "retry me"))
+  debug_assert(hq.respond("POST", home_path, 503, "{\"error\":\"unavailable\"}"), "503 schedules retry")
+  hq.cmd(CoreCmd::RefreshTasks)
+  debug_assert(hq.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 409, "{\"error\":\"session_changed\"}"), "probe active")
+  hq.advance(QUICK_CHAT_RETRY_MS)
+  hq.cmd(CoreCmd::QuickChatSend("ws_1", "qc_probe_new", "new during probe"))
+  debug_assert(c409_sent_posts_for_crid(hq, home_path, "qc_probe_retry").length() == 1, "QuickChatRetry did not fire on s_1 during probe")
+  debug_assert(c409_sent_posts_for_crid(hq, home_path, "qc_probe_new").length() == 0, "new QuickChatSend did not fire on s_1 during probe")
+  debug_assert(hq.respond("GET", "/v1/comma/auth/session", 200, aa_probe("s_2", "u_1")), "probe adopts s_2")
+  let r_posts = c409_sent_posts_for_crid(hq, home_path, "qc_probe_retry")
+  let n_posts = c409_sent_posts_for_crid(hq, home_path, "qc_probe_new")
+  debug_assert(r_posts.length() == 2 && c409_sent_session(r_posts[1]) == "s_2", "QuickChatRetry released onto s_2")
+  debug_assert(n_posts.length() == 1 && c409_sent_session(n_posts[0]) == "s_2", "new QuickChatSend released onto s_2")
+  // R5 (P2-2): unified self.live.held preserves exact FIFO order on s_2: A retry strictly before new QC B.
+  let s2_qc_posts : Array[SentRequest] = []
+  for r in c409_sent_posts(hq, home_path) {
+    if c409_sent_session(r) == "s_2" {
+      s2_qc_posts.push(r)
+    }
+  }
+  debug_assert(s2_qc_posts.length() == 2 && s2_qc_posts[0].req.body.unwrap_or("").contains("qc_probe_retry") && s2_qc_posts[1].req.body.unwrap_or("").contains("qc_probe_new"), "FIFO order on s_2: A retry before new QC B")
+  // P2-6: s_2 retry returns 503 again -> attempt=1 was preserved, so advancing 1s must NOT fire a 3rd POST.
+  hq.inputs.push(Input::HttpDone(r_posts[1].id, HttpResult::Answered(503, [], "{\"error\":\"unavailable\"}".to_bytes())))
+  hq.pump()
+  hq.advance(QUICK_CHAT_RETRY_MS)
+  debug_assert(c409_sent_posts_for_crid(hq, home_path, "qc_probe_retry").length() == 2, "QuickChatRetry preserved attempt=1 (no 3rd POST)")
+  debug_assert(match hq.core.quick_chat_send_status("qc_probe_retry") { Some(QuickChatSendStatus::QuickChatFailed("ws_1", _, _)) => true; _ => false }, "QuickChatRetry failed terminally after 1 retry")
+
+  // RouterThreads::Send during probe
+  let hr = signed_in_host()
+  let base = rt_conv_prefix(GROUP, CONV)
+  let _ = rt_open_user_chat(hr, GROUP, CONV, "{\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[" + rt_msg_json("m_root", 1, "user", "Origin") + "]}")
+  let f = rt_filter("ws_1", GROUP, CONV)
+  let t = rt_target("ws_1", GROUP, CONV, "m_root")
+  hr.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenList(f)))
+  let _ = hr.respond("GET", base + "/threads", 200, "{\"data\":[" + rt_sum_json("m_root", 1, 1, 2, 1000, false) + "],\"has_more\":false,\"unread_thread_count\":0,\"threads_read_all_seq\":0}")
+  hr.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenThread(t)))
+  let _ = hr.respond("GET", base + "/threads/m_root/messages", 200, "{\"root\":" + rt_msg_json("m_root", 1, "user", "Origin") + ",\"thread_summary\":" + rt_sum_json("m_root", 1, 1, 2, 1000, false) + ",\"data\":[" + rt_msg_json("m_r1", 2, "agent", "Old") + "],\"has_older\":false,\"has_newer\":false}")
+  hr.cmd(CoreCmd::RefreshTasks)
+  debug_assert(hr.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 409, "{\"error\":\"session_changed\"}"), "rt probe active")
+  hr.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::Send(t, Some("During probe"), Some("rt-probe-1"))))
+  debug_assert(c409_sent_posts_for_crid(hr, base + "/messages", "rt-probe-1").length() == 0, "RouterThreads Send held during probe")
+  debug_assert(hr.respond("GET", "/v1/comma/auth/session", 200, aa_probe("s_2", "u_1")), "rt probe adopts s_2")
+  let rt_posts = c409_sent_posts_for_crid(hr, base + "/messages", "rt-probe-1")
+  debug_assert(rt_posts.length() == 1 && c409_sent_session(rt_posts[0]) == "s_2", "RouterThreads Send released onto s_2")
+
+  // TaskFeed::Reply during probe
+  let hf = tf_host()
+  hf.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(hf.respond("GET", "/v1/comma/groups/g_1/task-feed", 200, "{\"entries\":[" + tf_entry("e1", "t1", "needs_review", 1720000000) + "],\"has_more\":false}"), "feed read")
+  let tf_path = "/v1/comma/groups/g_1/conversations/t1/messages"
+  hf.cmd(CoreCmd::RefreshTasks)
+  debug_assert(hf.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 409, "{\"error\":\"session_changed\"}"), "tf probe active")
+  hf.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Reply("g_1", "t1", "Hold me")))
+  debug_assert(c409_sent_posts(hf, tf_path).length() == 0 && comma_app_status(tf_feed(hf).replies, "t1") == "sending", "TaskFeed Reply held during probe")
+  debug_assert(hf.respond("GET", "/v1/comma/auth/session", 200, aa_probe("s_2", "u_1")), "tf probe adopts s_2")
+  let tf_posts = c409_sent_posts(hf, tf_path)
+  debug_assert(tf_posts.length() == 1 && c409_sent_session(tf_posts[0]) == "s_2", "TaskFeed Reply released onto s_2")
+}
+
+test "calls 409 recovery R3 (P1-3): QuickChatFailPreparation after same-account 409 wakes B and advances C in FIFO order" {
+  let h = qc_host()
+  h.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"id\":\"c_home_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[]}"), "Home ready")
+  let home_ev = "/v1/comma/groups/g_1/conversations/c_home_1/events"
+  let home_path = "/v1/comma/groups/g_1/conversations/c_home_1/messages"
+  h.cmd(CoreCmd::QuickChatPrepare("ws_1", "qc_prep_a", "prep A"))
+  c409_send_composer(h, "c_home_1", "plain B")
+  c409_send_composer(h, "c_home_1", "plain C")
+  let outs = c409_outgoing(h, "c_home_1")
+  let crid_b = outs[1].client_request_id
+  let crid_c = outs[2].client_request_id
+  debug_assert(c409_sent_posts(h, home_path).length() == 0, "B and C waiting behind prep A")
+
+  c409_change(h, "u_1", "s_2")
+  debug_assert(h.stream_accept(home_ev, 200, ""), "home s_2 stream open")
+  debug_assert(h.stream_push(home_ev, "data: {\"type\":\"snapshot\",\"messages\":[]}\n\n"), "s_2 snapshot without prep A")
+  debug_assert(c409_sent_posts(h, home_path).length() == 0, "B and C still waiting while prep A active")
+
+  h.cmd(CoreCmd::QuickChatFailPreparation("ws_1", "qc_prep_a"))
+  let b_posts = c409_sent_posts_for_crid(h, home_path, crid_b)
+  debug_assert(b_posts.length() == 1 && c409_sent_session(b_posts[0]) == "s_2", "B immediately POSTed on s_2 after FailPreparation")
+  debug_assert(c409_sent_posts_for_crid(h, home_path, crid_c).length() == 0, "C waits strictly behind B")
+  debug_assert(h.respond("POST", home_path, 200, c409_answered_msg("c_home_1", "g_1", "m_b", 2, "plain B", crid_b)), "B accepted")
+  let c_posts = c409_sent_posts_for_crid(h, home_path, crid_c)
+  debug_assert(c_posts.length() == 1 && c409_sent_session(c_posts[0]) == "s_2", "C immediately POSTed on s_2 after B")
+}
+
+test "calls 409 recovery R3 (P1-4): BeginGuestSignUp holds B across unrelated event:message; 403/429 release B, 200 settles B" {
+  let info = HostInfo::{
+    ..test_host_info(),
+    client: comma_protocol::ClientIdentity::{ kind: "web", platform: "linux", version: Some("0.1.0") },
+    client_kind: comma_protocol::ClientKind::Web,
+  }
+  let cases = [403, 429, 200]
+  for status in cases {
+    let h = FakeHost::new(info)
+    h.now = 1700000000000L
+    h.start()
+    debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_guest\",\"user\":{\"id\":\"g_1\",\"email\":\"guest@example.com\",\"kind\":\"guest\"}}"), "guest signed in")
+    debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"g_1\",\"email\":\"guest@example.com\",\"name\":\"G\",\"locale\":\"en\"}"), "profile")
+    debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"status\":\"ready\"}]}"), "ws")
+    debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\"}}"), "boot")
+    debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[]}"), "tasks")
+    h.cmd(CoreCmd::OpenHomeChat)
+    debug_assert(h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, LV_ROUTER), "home")
+    debug_assert(h.stream_accept(NT_HOME_EVENTS, 200, ""), "r_1 stream open")
+    nt_snapshot(h, [nt_msg("m_hist", 1, "agent", "History")])
+    let path = NT_HOME_PAGE
+    // Start passive WebReconcile, then send B (held during probe).
+    h.cmd(CoreCmd::ReconcileSession)
+    let reconcile_id = match h.find("GET", "/v1/comma/auth/session") { Some(r) => r.id; None => -1 }
+    debug_assert(reconcile_id >= 0, "reconcile started")
+    c409_send_composer(h, "r_1", "Held guest B")
+    debug_assert(c409_sent_posts(h, path).length() == 0, "B held during WebReconcile")
+    // BeginGuestSignUp advances epoch while guest_handoff_in_flight stays true.
+    h.cmd(CoreCmd::BeginGuestSignUp)
+    // Unrelated event:message before handoff answers must NOT release B.
+    debug_assert(h.stream_push(NT_HOME_EVENTS, "event: message\ndata: {\"type\":\"message\",\"message\":" + nt_msg("m_other", 2, "agent", "Ping") + "}\n\n"), "unrelated event:message pushed")
+    debug_assert(c409_sent_posts(h, path).length() == 0, "B still held before handoff answers")
+    if status == 200 {
+      debug_assert(h.respond("POST", "/v1/comma/auth/guest/handoff", 200, "{\"expires_at\":2000000600}"), "handoff succeeded")
+      debug_assert(c409_sent_posts(h, path).length() == 0, "B never posted after handoff 200")
+      debug_assert(h.core.lease().is_none() && c409_outgoing(h, "r_1").length() == 0, "B settled with guest sign-out")
+    } else {
+      debug_assert(h.respond("POST", "/v1/comma/auth/guest/handoff", status, "{\"error\":\"refused\"}"), "handoff refused " + status.to_string())
+      let b_posts = c409_sent_posts(h, path)
+      debug_assert(b_posts.length() == 1 && b_posts[0].req.body.unwrap_or("").contains("Held guest B"), "B released after handoff " + status.to_string())
+      // Late stale-epoch reconcile response does not duplicate B.
+      h.inputs.push(Input::HttpDone(reconcile_id, HttpResult::Answered(200, [], "{\"expires_at\":2000000000,\"session_id\":\"s_guest\",\"user\":{\"id\":\"g_1\",\"email\":\"guest@example.com\",\"kind\":\"guest\"}}".to_bytes())))
+      h.pump()
+      debug_assert(c409_sent_posts(h, path).length() == 1, "stale reconcile causes zero duplicate")
+    }
+  }
+}
+
+test "calls 409 recovery R3 (P2-1): Web hidden TaskFeed Reply 401 does not write stale entry back into cleared feed" {
+  let info = HostInfo::{
+    ..test_host_info(),
+    client: comma_protocol::ClientIdentity::{ kind: "web", platform: "linux", version: Some("0.1.0") },
+    client_kind: comma_protocol::ClientKind::Web,
+  }
+  let h = FakeHost::new(info)
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, aa_probe("s_1", "u_1")), "web signed in")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"u_1@example.com\",\"name\":\"U\",\"locale\":\"en\"}"), "profile")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"status\":\"ready\"}]}"), "ws")
+  debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\"}}"), "boot")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/task-feed", 200, "{\"entries\":[" + tf_entry("e1", "t1", "needs_review", 1720000000) + "],\"has_more\":false}"), "feed read")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Reply("g_1", "t1", "Hidden reply")))
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Hide))
+  let tf_path = "/v1/comma/groups/g_1/conversations/t1/messages"
+  debug_assert(h.respond("POST", tf_path, 401, "{\"error\":\"unauthorized\"}"), "web feed reply 401")
+  debug_assert(h.core.lease().is_none(), "signed out on web 401")
+  debug_assert(tf_feed(h).replies.length() == 0, "no stale reply written back after 401")
+}
+
+test "calls 409 recovery R3 (P2-2): local_file retry preserves literal ATTACHED_ONLY_TEXT while empty input omits it" {
+  let path = NT_HOME_PAGE
+  // Control 1: truly empty text + local_file -> omits placeholder text on both held and direct retry
+  let he = nt_home([nt_msg("m_hist", 1, "agent", "History")])
+  he.cmd(CoreCmd::SendLocalFiles("r_1", "", [("ref-e", "e.bin", "application/octet-stream", 4L)].to_imm()))
+  let crid_e = c409_post_crid(he, path)
+  debug_assert(he.respond("POST", path, 503, "{\"error\":\"unavailable\"}"), "empty 503")
+  he.cmd(CoreCmd::RetrySend("r_1", crid_e))
+  let body_e = c409_sent_posts_for_crid(he, path, crid_e)[1].req.body.unwrap_or("")
+  debug_assert(body_e.contains("\"local_file\"") && !body_e.contains(comma_protocol::ATTACHED_ONLY_TEXT) && !body_e.contains("\"type\":\"text\""), "empty retry omits placeholder")
+
+  // Control 2: literal user input == ATTACHED_ONLY_TEXT + local_file -> preserves literal text on both held and direct retry
+  let hl = nt_home([nt_msg("m_hist", 1, "agent", "History")])
+  let literal = comma_protocol::ATTACHED_ONLY_TEXT
+  hl.cmd(CoreCmd::SendLocalFiles("r_1", literal, [("ref-l", "l.bin", "application/octet-stream", 4L)].to_imm()))
+  let crid_l = c409_post_crid(hl, path)
+  c409_send_composer(hl, "r_1", "after literal")
+  let crid_b = c409_outgoing(hl, "r_1")[1].client_request_id
+  c409_change(hl, "u_1", "s_2")
+  debug_assert(c409_is_failed(c409_send_status(hl, "r_1", crid_l), "session_changed"), "literal failed")
+  hl.cmd(CoreCmd::RetrySend("r_1", crid_l))
+  debug_assert(hl.respond("POST", path, 200, c409_answered_msg("r_1", "g_1", "m_b", 2, "after literal", crid_b)), "B done")
+  let held_body = c409_sent_posts_for_crid(hl, path, crid_l)[1].req.body.unwrap_or("")
+  debug_assert(held_body.contains("\"local_file\"") && held_body.contains("\"type\":\"text\"") && held_body.contains(literal), "held retry preserves literal text: " + held_body)
+  debug_assert(hl.respond("POST", path, 503, "{\"error\":\"unavailable\"}"), "literal retry 503")
+  hl.cmd(CoreCmd::RetrySend("r_1", crid_l))
+  let direct_body = c409_sent_posts_for_crid(hl, path, crid_l)[2].req.body.unwrap_or("")
+  debug_assert(direct_body.contains("\"local_file\"") && direct_body.contains("\"type\":\"text\"") && direct_body.contains(literal), "direct retry preserves literal text: " + direct_body)
+}
+
+test "calls 409 recovery R4 (Inv1 P1-1): Web hidden TaskFeed Reply 409 session_changed records failure and allows retry on s_2" {
+  let info = HostInfo::{
+    ..test_host_info(),
+    client: comma_protocol::ClientIdentity::{ kind: "web", platform: "linux", version: Some("0.1.0") },
+    client_kind: comma_protocol::ClientKind::Web,
+  }
+  let h = FakeHost::new(info)
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, aa_probe("s_1", "u_1")), "web signed in")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"u_1@example.com\",\"name\":\"U\",\"locale\":\"en\"}"), "profile")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"status\":\"ready\"}]}"), "ws")
+  debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\"}}"), "boot")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/task-feed", 200, "{\"entries\":[" + tf_entry("e1", "t1", "needs_review", 1720000000) + "],\"has_more\":false}"), "feed read")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Reply("g_1", "t1", "Hidden reply")))
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Hide))
+  let tf_path = "/v1/comma/groups/g_1/conversations/t1/messages"
+  debug_assert(h.respond("POST", tf_path, 409, "{\"error\":\"session_changed\"}"), "web feed reply 409")
+  debug_assert(comma_app_status(tf_feed(h).replies, "t1") == "session_changed", "409 session_changed recorded while account_open unchanged")
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, aa_probe("s_2", "u_1")), "web restored u_1/s_2")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Reply("g_1", "t1", "Retry reply")))
+  let posts = c409_sent_posts(h, tf_path)
+  debug_assert(posts.length() == 2 && c409_sent_session(posts[1]) == "s_2", "retry Reply(t1) POSTed on s_2")
+}
+
+test "calls 409 recovery R4 (Inv2 P1-2/P1-3/P2-5): event:message confirms retry, 400 wakes Home B/C, forgotten failed draft recovers Sent" {
+  // (a) Incremental event: message confirms A after 503 -> 1s retry timer does NOT re-POST
+  let h1 = qc_host()
+  h1.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(h1.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"id\":\"c_home_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[]}"), "Home ready")
+  let home_ev = "/v1/comma/groups/g_1/conversations/c_home_1/events"
+  let home_path = "/v1/comma/groups/g_1/conversations/c_home_1/messages"
+  debug_assert(h1.stream_accept(home_ev, 200, ""), "stream open")
+  debug_assert(h1.stream_push(home_ev, "data: {\"type\":\"snapshot\",\"messages\":[]}\n\n"), "canonical snapshot")
+  h1.cmd(CoreCmd::QuickChatSend("ws_1", "qc_ev_msg", "incremental confirm"))
+  debug_assert(h1.respond("POST", home_path, 503, "{\"error\":\"unavailable\"}"), "503 schedules 1s retry")
+  debug_assert(h1.stream_push(home_ev, "event: message\ndata: {\"type\":\"message\",\"message\":" + nt_msg("m_qc_ev", 2, "user", "incremental confirm", more=",\"client_request_id\":\"qc_ev_msg\"") + "}\n\n"), "event: message arrives")
+  debug_assert(h1.core.quick_chat_send_status("qc_ev_msg") == Some(QuickChatSendStatus::QuickChatSent("ws_1", "g_1", "c_home_1", "m_qc_ev")), "confirmed by event: message")
+  h1.advance(QUICK_CHAT_RETRY_MS)
+  debug_assert(c409_sent_posts_for_crid(h1, home_path, "qc_ev_msg").length() == 1, "zero resend after event: message")
+
+  // (b) Desktop 409 probe: QuickChatSend(A) -> plain B & C -> s_2 -> empty snapshot -> A returns non-retriable 400 -> B & C wake in FIFO order
+  let h2 = qc_host()
+  h2.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(h2.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"id\":\"c_home_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[]}"), "Home ready")
+  h2.cmd(CoreCmd::RefreshTasks)
+  debug_assert(h2.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 409, "{\"error\":\"session_changed\"}"), "probe active")
+  h2.cmd(CoreCmd::QuickChatSend("ws_1", "qc_400_a", "qc A"))
+  c409_send_composer(h2, "c_home_1", "plain B")
+  c409_send_composer(h2, "c_home_1", "plain C")
+  let crid_b = c409_outgoing(h2, "c_home_1")[1].client_request_id
+  let crid_c = c409_outgoing(h2, "c_home_1")[2].client_request_id
+  debug_assert(c409_sent_posts(h2, home_path).length() == 0, "all held during probe")
+  debug_assert(h2.respond("GET", "/v1/comma/auth/session", 200, aa_probe("s_2", "u_1")), "probe adopts s_2")
+  debug_assert(h2.stream_accept(home_ev, 200, ""), "s_2 stream open")
+  debug_assert(h2.stream_push(home_ev, "data: {\"type\":\"snapshot\",\"messages\":[]}\n\n"), "s_2 empty snapshot")
+  let a_posts = c409_sent_posts_for_crid(h2, home_path, "qc_400_a")
+  debug_assert(a_posts.length() == 1 && c409_sent_session(a_posts[0]) == "s_2", "A released on s_2")
+  debug_assert(c409_sent_posts_for_crid(h2, home_path, crid_b).length() == 0, "B waits behind A")
+  h2.inputs.push(Input::HttpDone(a_posts[0].id, HttpResult::Answered(400, [], "{\"error\":\"bad_request\"}".to_bytes())))
+  h2.pump()
+  let b_posts = c409_sent_posts_for_crid(h2, home_path, crid_b)
+  debug_assert(b_posts.length() == 1 && c409_sent_session(b_posts[0]) == "s_2", "B immediately POSTed on s_2 after A 400")
+  debug_assert(c409_sent_posts_for_crid(h2, home_path, crid_c).length() == 0, "C waits behind B")
+  h2.inputs.push(Input::HttpDone(b_posts[0].id, HttpResult::Answered(200, [], c409_answered_msg("c_home_1", "g_1", "m_b", 2, "plain B", crid_b).to_bytes())))
+  h2.pump()
+  let c_posts = c409_sent_posts_for_crid(h2, home_path, crid_c)
+  debug_assert(c_posts.length() == 1 && c409_sent_session(c_posts[0]) == "s_2", "C immediately POSTed on s_2 after B 200")
+
+  // (c) P2-5: 409 marks Failed -> Bridge calls forget_quick_chat_send -> s_2 snapshot confirms crid -> qc_sends & message_id recovered
+  let h3 = qc_host()
+  h3.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(h3.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"id\":\"c_home_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[]}"), "Home ready")
+  h3.cmd(CoreCmd::QuickChatSend("ws_1", "qc_forgot_snap", "forgot draft"))
+  c409_change(h3, "u_1", "s_2")
+  debug_assert(match h3.core.quick_chat_send_status("qc_forgot_snap") { Some(QuickChatSendStatus::QuickChatFailed("ws_1", "session_changed", _)) => true; _ => false }, "failed first")
+  h3.core.forget_quick_chat_send("qc_forgot_snap")
+  debug_assert(h3.core.quick_chat_send_status("qc_forgot_snap") is None && h3.core.quick_chat_message_id("qc_forgot_snap") is None, "forgotten from qc_sends")
+  let ver_before = h3.core.version_quick_chat()
+  debug_assert(h3.stream_accept(home_ev, 200, ""), "s_2 stream open")
+  debug_assert(h3.stream_push(home_ev, "data: {\"type\":\"snapshot\",\"messages\":[" + nt_msg("m_qc_forgot", 2, "user", "forgot draft", more=",\"client_request_id\":\"qc_forgot_snap\"") + "]}\n\n"), "late s_2 snapshot")
+  debug_assert(h3.core.quick_chat_send_status("qc_forgot_snap") == Some(QuickChatSendStatus::QuickChatSent("ws_1", "g_1", "c_home_1", "m_qc_forgot")), "recovered QuickChatSent")
+  debug_assert(h3.core.quick_chat_message_id("qc_forgot_snap") == Some("m_qc_forgot") && h3.core.version_quick_chat() > ver_before, "message_id registered and qc version bumped")
+}
+
+test "calls 409 recovery R4 (Inv3 P1-4): held TaskFeed Reply survives SelectWorkspace during 409 probe and posts to original g_1/t1" {
+  let h = tf_host()
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/task-feed", 200, "{\"entries\":[" + tf_entry("e1", "t1", "needs_review", 1720000000) + "],\"has_more\":false}"), "ws_1 feed read")
+  let tf_path = "/v1/comma/groups/g_1/conversations/t1/messages"
+  h.cmd(CoreCmd::RefreshTasks)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 409, "{\"error\":\"session_changed\"}"), "probe active")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Reply("g_1", "t1", "Cross ws reply")))
+  debug_assert(c409_sent_posts(h, tf_path).length() == 0, "reply held during probe")
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(c409_sent_posts(h, tf_path).length() == 0, "still held after workspace switch")
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, aa_probe("s_2", "u_1")), "probe adopts s_2")
+  let posts = c409_sent_posts(h, tf_path)
+  debug_assert(posts.length() == 1 && c409_sent_session(posts[0]) == "s_2" && posts[0].req.body.unwrap_or("").contains("Cross ws reply"), "reply POSTed to original g_1/t1 on s_2")
+}
+
+test "calls 409 recovery R5 (P1-1): QuickChat HTTP 200 and incremental event:message both wake queued Home B then C" {
+  let home_ev = "/v1/comma/groups/g_1/conversations/c_home_1/events"
+  let home_path = "/v1/comma/groups/g_1/conversations/c_home_1/messages"
+
+  // Case 1: s_2 empty snapshot + A returns HTTP 200(accepted_message_id) -> B immediately POSTs once, then C after B 200.
+  let h1 = qc_host()
+  h1.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(h1.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"id\":\"c_home_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[]}"), "Home ready")
+  h1.cmd(CoreCmd::RefreshTasks)
+  debug_assert(h1.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 409, "{\"error\":\"session_changed\"}"), "probe active")
+  h1.cmd(CoreCmd::QuickChatSend("ws_1", "qc_ok_a", "qc A ok"))
+  c409_send_composer(h1, "c_home_1", "plain B ok")
+  c409_send_composer(h1, "c_home_1", "plain C ok")
+  let crid_b1 = c409_outgoing(h1, "c_home_1")[1].client_request_id
+  let crid_c1 = c409_outgoing(h1, "c_home_1")[2].client_request_id
+  debug_assert(h1.respond("GET", "/v1/comma/auth/session", 200, aa_probe("s_2", "u_1")), "s_2 adopted")
+  debug_assert(h1.stream_accept(home_ev, 200, ""), "s_2 stream open")
+  debug_assert(h1.stream_push(home_ev, "data: {\"type\":\"snapshot\",\"messages\":[]}\n\n"), "s_2 empty snapshot")
+  let a1_posts = c409_sent_posts_for_crid(h1, home_path, "qc_ok_a")
+  debug_assert(a1_posts.length() == 1 && c409_sent_posts_for_crid(h1, home_path, crid_b1).length() == 0, "A1 released, B1 waiting")
+  h1.inputs.push(Input::HttpDone(a1_posts[0].id, HttpResult::Answered(200, [], c409_answered_msg("c_home_1", "g_1", "m_a1", 2, "qc A ok", "qc_ok_a").to_bytes())))
+  h1.pump()
+  let b1_posts = c409_sent_posts_for_crid(h1, home_path, crid_b1)
+  debug_assert(b1_posts.length() == 1 && c409_sent_session(b1_posts[0]) == "s_2", "B1 immediately POSTed once after A1 200")
+  debug_assert(c409_sent_posts_for_crid(h1, home_path, crid_c1).length() == 0, "C1 waits behind B1")
+  h1.inputs.push(Input::HttpDone(b1_posts[0].id, HttpResult::Answered(200, [], c409_answered_msg("c_home_1", "g_1", "m_b1", 3, "plain B ok", crid_b1).to_bytes())))
+  h1.pump()
+  let c1_posts = c409_sent_posts_for_crid(h1, home_path, crid_c1)
+  debug_assert(c1_posts.length() == 1 && c409_sent_session(c1_posts[0]) == "s_2", "C1 immediately POSTed once after B1 200")
+
+  // Case 2: s_2 receives A's incremental event:message first, then A HTTP 200 -> B immediately POSTs once, then C after B 200.
+  let h2 = qc_host()
+  h2.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(h2.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"id\":\"c_home_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[]}"), "Home ready")
+  h2.cmd(CoreCmd::RefreshTasks)
+  debug_assert(h2.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 409, "{\"error\":\"session_changed\"}"), "probe active")
+  h2.cmd(CoreCmd::QuickChatSend("ws_1", "qc_ev_a", "qc A ev"))
+  c409_send_composer(h2, "c_home_1", "plain B ev")
+  c409_send_composer(h2, "c_home_1", "plain C ev")
+  let crid_b2 = c409_outgoing(h2, "c_home_1")[1].client_request_id
+  let crid_c2 = c409_outgoing(h2, "c_home_1")[2].client_request_id
+  debug_assert(h2.respond("GET", "/v1/comma/auth/session", 200, aa_probe("s_2", "u_1")), "s_2 adopted")
+  debug_assert(h2.stream_accept(home_ev, 200, ""), "s_2 stream open")
+  debug_assert(h2.stream_push(home_ev, "data: {\"type\":\"snapshot\",\"messages\":[]}\n\n"), "s_2 empty snapshot")
+  let a2_posts = c409_sent_posts_for_crid(h2, home_path, "qc_ev_a")
+  debug_assert(a2_posts.length() == 1 && c409_sent_posts_for_crid(h2, home_path, crid_b2).length() == 0, "A2 released, B2 waiting")
+  debug_assert(h2.stream_push(home_ev, "event: message\ndata: {\"type\":\"message\",\"message\":" + nt_msg("m_a2", 2, "user", "qc A ev", more=",\"client_request_id\":\"qc_ev_a\"") + "}\n\n"), "A2 event: message arrives")
+  let b2_posts = c409_sent_posts_for_crid(h2, home_path, crid_b2)
+  debug_assert(b2_posts.length() == 1 && c409_sent_session(b2_posts[0]) == "s_2", "B2 immediately POSTed once after A2 event:message")
+  debug_assert(c409_sent_posts_for_crid(h2, home_path, crid_c2).length() == 0, "C2 waits behind B2")
+  h2.inputs.push(Input::HttpDone(a2_posts[0].id, HttpResult::Answered(200, [], c409_answered_msg("c_home_1", "g_1", "m_a2", 2, "qc A ev", "qc_ev_a").to_bytes())))
+  h2.pump()
+  debug_assert(c409_sent_posts_for_crid(h2, home_path, crid_b2).length() == 1, "late A2 200 causes zero duplicate B2")
+  h2.inputs.push(Input::HttpDone(b2_posts[0].id, HttpResult::Answered(200, [], c409_answered_msg("c_home_1", "g_1", "m_b2", 3, "plain B ev", crid_b2).to_bytes())))
+  h2.pump()
+  let c2_posts = c409_sent_posts_for_crid(h2, home_path, crid_c2)
+  debug_assert(c2_posts.length() == 1 && c409_sent_session(c2_posts[0]) == "s_2", "C2 immediately POSTed once after B2 200")
+}
+
+test "calls 409 recovery R5 (P1-2): TaskFeed Reply blocks duplicate across ws_1 -> ws_2 -> ws_1 and isolates callback by group" {
+  let h = qc_host()
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/task-feed", 200, "{\"entries\":[" + tf_entry("e1", "t1", "needs_review", 1720000000) + "],\"has_more\":false}"), "ws_1 feed read")
+  let tf_path = "/v1/comma/groups/g_1/conversations/t1/messages"
+  h.cmd(CoreCmd::RefreshTasks)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 409, "{\"error\":\"session_changed\"}"), "probe active")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Reply("g_1", "t1", "Reply A")))
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  debug_assert(comma_app_status(tf_feed(h).replies, "t1") == "sending", "sending restored on returning to ws_1")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Reply("g_1", "t1", "Reply B duplicate")))
+  debug_assert(c409_sent_posts(h, tf_path).length() == 0, "still held during probe")
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, aa_probe("s_2", "u_1")), "s_2 adopted")
+  let posts = c409_sent_posts(h, tf_path)
+  debug_assert(posts.length() == 1 && posts[0].req.body.unwrap_or("").contains("Reply A") && !posts[0].req.body.unwrap_or("").contains("Reply B duplicate"), "only Reply A POSTed once on s_2")
+  // Switching to ws_2 before Reply A completes must NOT write ws_1's status into ws_2's feed.
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.inputs.push(Input::HttpDone(posts[0].id, HttpResult::Answered(200, [], c409_answered_msg("t1", "g_1", "m_tfa", 2, "Reply A", "tf-a").to_bytes())))
+  h.pump()
+  debug_assert(tf_feed(h).replies.length() == 0, "ws_1 reply callback does not pollute ws_2 feed")
+}
+
+test "calls 409 recovery R5 (P2-1): reconcile_qc_canonical does not recreate forgotten QuickChatSent for Accepted row" {
+  let h = qc_host()
+  h.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"id\":\"c_home_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[]}"), "Home ready")
+  let home_ev = "/v1/comma/groups/g_1/conversations/c_home_1/events"
+  let home_path = "/v1/comma/groups/g_1/conversations/c_home_1/messages"
+  h.cmd(CoreCmd::QuickChatSend("ws_1", "qc_acc_forget", "already accepted"))
+  debug_assert(h.respond("POST", home_path, 200, "{\"group_id\":\"g_1\",\"id\":\"c_home_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m_acc_1\",\"messages\":[]}"), "200 accepted without messages")
+  debug_assert(h.core.quick_chat_send_status("qc_acc_forget") == Some(QuickChatSendStatus::QuickChatSent("ws_1", "g_1", "c_home_1", "m_acc_1")), "initially Sent")
+  h.core.forget_quick_chat_send("qc_acc_forget")
+  debug_assert(h.core.quick_chat_send_status("qc_acc_forget") is None && h.core.quick_chat_message_id("qc_acc_forget") == Some("m_acc_1"), "consumed status forgotten, message_id kept")
+  debug_assert(h.stream_accept(home_ev, 200, ""), "stream open")
+  debug_assert(h.stream_push(home_ev, "data: {\"type\":\"snapshot\",\"messages\":[" + nt_msg("m_acc_1", 2, "user", "already accepted", more=",\"client_request_id\":\"qc_acc_forget\"") + "]}\n\n"), "late snapshot arrives")
+  debug_assert(h.core.quick_chat_send_status("qc_acc_forget") is None, "Accepted row does not recreate orphan QuickChatSent")
+  debug_assert(h.core.quick_chat_message_id("qc_acc_forget") == Some("m_acc_1"), "message_id preserved")
+}
+
+test "calls 409 recovery R6 (P2-1): forgotten QC draft manually retried recovers QuickChatSent when snapshot arrives before retry 200" {
+  let h = qc_host()
+  h.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"id\":\"c_home_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[]}"), "Home ready")
+  let home_ev = "/v1/comma/groups/g_1/conversations/c_home_1/events"
+  let home_path = "/v1/comma/groups/g_1/conversations/c_home_1/messages"
+  h.cmd(CoreCmd::QuickChatSend("ws_1", "qc_forgot_retry", "retry forgotten"))
+  c409_change(h, "u_1", "s_2")
+  debug_assert(match h.core.quick_chat_send_status("qc_forgot_retry") { Some(QuickChatSendStatus::QuickChatFailed("ws_1", "session_changed", _)) => true; _ => false }, "failed session_changed")
+  h.core.forget_quick_chat_send("qc_forgot_retry")
+  debug_assert(h.core.quick_chat_send_status("qc_forgot_retry") is None, "forgotten from qc_sends")
+  h.cmd(CoreCmd::RetrySend("c_home_1", "qc_forgot_retry"))
+  let retry_posts = c409_sent_posts_for_crid(h, home_path, "qc_forgot_retry")
+  debug_assert(retry_posts.length() == 2 && c409_sent_session(retry_posts[1]) == "s_2", "manual retry in flight on s_2")
+  // Same-crid snapshot arrives while manual retry is Sending, before HTTP 200.
+  debug_assert(h.stream_accept(home_ev, 200, ""), "s_2 stream open")
+  debug_assert(h.stream_push(home_ev, "data: {\"type\":\"snapshot\",\"messages\":[" + nt_msg("m_qc_fr", 2, "user", "retry forgotten", more=",\"client_request_id\":\"qc_forgot_retry\"") + "]}\n\n"), "snapshot arrives before retry 200")
+  debug_assert(h.core.quick_chat_send_status("qc_forgot_retry") == Some(QuickChatSendStatus::QuickChatSent("ws_1", "g_1", "c_home_1", "m_qc_fr")), "recovered QuickChatSent for Sending retry row")
+  debug_assert(h.core.quick_chat_message_id("qc_forgot_retry") == Some("m_qc_fr"), "message_id registered")
+  h.inputs.push(Input::HttpDone(retry_posts[1].id, HttpResult::Answered(200, [], c409_answered_msg("c_home_1", "g_1", "m_qc_fr", 2, "retry forgotten", "qc_forgot_retry").to_bytes())))
+  h.pump()
+  debug_assert(h.core.quick_chat_send_status("qc_forgot_retry") == Some(QuickChatSendStatus::QuickChatSent("ws_1", "g_1", "c_home_1", "m_qc_fr")), "QuickChatSent intact after retry 200")
+  debug_assert(h.core.quick_chat_message_id("qc_forgot_retry") == Some("m_qc_fr"), "message_id intact after retry 200")
+}
+
+test "calls 409 recovery R6 (P2-2): confirmed QC retry removed from held so SelectWorkspace during probe never marks it failed" {
+  let home_ev = "/v1/comma/groups/g_1/conversations/c_home_1/events"
+  let home_path = "/v1/comma/groups/g_1/conversations/c_home_1/messages"
+  let consumed_cases = [false, true]
+  for consumed in consumed_cases {
+    let h = qc_host()
+    let crid = if consumed { "qc_ws_cons" } else { "qc_ws_uncons" }
+    let msg_id = if consumed { "m_qc_cons" } else { "m_qc_uncons" }
+    h.cmd(CoreCmd::OpenHomeChat)
+    debug_assert(h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"id\":\"c_home_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[]}"), "Home ready")
+    debug_assert(h.stream_accept(home_ev, 200, ""), "stream open")
+    debug_assert(h.stream_push(home_ev, "data: {\"type\":\"snapshot\",\"messages\":[]}\n\n"), "canonical snapshot")
+    h.cmd(CoreCmd::QuickChatSend("ws_1", crid, "switch safe"))
+    debug_assert(h.respond("POST", home_path, 503, "{\"error\":\"unavailable\"}"), "503 schedules retry")
+    h.cmd(CoreCmd::RefreshTasks)
+    debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 409, "{\"error\":\"session_changed\"}"), "probe active")
+    h.advance(QUICK_CHAT_RETRY_MS)
+    debug_assert(h.stream_push(home_ev, "event: message\ndata: {\"type\":\"message\",\"message\":" + nt_msg(msg_id, 2, "user", "switch safe", more=",\"client_request_id\":\"" + crid + "\"") + "}\n\n"), "incremental confirm while probe active")
+    if consumed {
+      h.core.forget_quick_chat_send(crid)
+      debug_assert(h.core.quick_chat_send_status(crid) is None, "Bridge consumed Sent status")
+    }
+    h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+    debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, aa_probe("s_2", "u_1")), "probe adopts s_2")
+    debug_assert(h.core.quick_chat_message_id(crid) == Some(msg_id), "message_id retained")
+    if consumed {
+      debug_assert(h.core.quick_chat_send_status(crid) is None, "no orphan QuickChatFailed(workspace_switched)")
+    } else {
+      debug_assert(h.core.quick_chat_send_status(crid) == Some(QuickChatSendStatus::QuickChatSent("ws_1", "g_1", "c_home_1", msg_id)), "stays QuickChatSent")
+    }
+    debug_assert(c409_sent_posts_for_crid(h, home_path, crid).length() == 1, "zero extra POSTs after s_2")
+  }
+}

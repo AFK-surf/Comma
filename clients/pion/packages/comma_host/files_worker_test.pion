@@ -62,6 +62,7 @@ test "files worker: a picture to fit holds its drop back off the render thread; 
   let ended : Array[(Bool, Int)] = []
   let files = [("first.txt", bytes_of(3)), ("wide.png", wide_png()), ("dir/", Bytes::new(0)), ("last.txt", bytes_of(4))]
   take_files(b, files, fn(any : Bool, refused : Array[Refusal]) { ended.push((any, refused.length())) })
+  debug_assert(!b.model.has_failed_attachment("home"), "folder entries never block a message")
   debug_assert(w.held.length() == 1, "the picture alone is the worker's")
   frames(t, 6)
   debug_assert(on_message(b, "home") == ["first.txt"] && ended.length() == 0, "what is before it goes on, what is after waits")
@@ -434,4 +435,41 @@ test "P1-301 R6: held source ending early on known non-zero size rejects partial
   t.dispose()
   debug_assert(count == 0, "early EOF must not attach incomplete file")
   debug_assert(count2 == 1, "unknown-size stream within 16 MiB attached")
+}
+
+test "P-491 late rejection stays with its accepted sibling across navigation and clearing text" {
+  for mode in ["live", "navigate", "clear", "logout"] {
+    let b = signed_in()
+    let t = blank()
+    let w = held_worker()
+    let h = install_files(b, w.worker)
+    let draft = fn(text : String) {
+      b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("home", text))))
+    }
+    draft("pending")
+    t.picks_held([("short.bin", bytes_of(4), "")])
+    take_picked_attachments(b, "home", [
+      hostapi::Picked::{ name: "ok.txt", size: 4.0, held: 0, bytes: bytes_of(4), src: "" },
+      hostapi::Picked::{ name: "short.bin", size: 12.0, held: 1, bytes: Bytes::new(0), src: "" },
+    ])
+    if mode == "navigate" { b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Chat("t-other"))) }
+    if mode == "clear" { draft("") }
+    if mode == "logout" { b.sign_out() }
+    w.answer()
+    frames(t, 6)
+    let rows = b.attachments().of("home").items
+    if mode != "logout" {
+      debug_assert(b.model.attachments_for("home").length() == 1, "accepted sibling stays")
+      debug_assert(b.model.dispatch(comma_app_state::AppAction::SendTo("home", "send")).length() == 0 && b.model.attachments_for("home").length() == 1, "direct send blocked: " + mode)
+      debug_assert(rows.length() == 1 && rows[0].name == "short.bin" && rows[0].status is comma_app_state::AttachmentStatus::AttachFailed(_), "late rejection kept once")
+      b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Chat("t-other")))
+      debug_assert(b.model.pasted_for("t-other").items.length() == 0, "other chat unblocked")
+      b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+      debug_assert(b.model.pasted_for("home").items == rows, "failure still in original draft")
+    } else {
+      debug_assert(rows.length() == 0 && b.attachments().of("t-other").items.length() == 0, "discard stale failure: " + mode)
+    }
+    h.close()
+    t.dispose()
+  }
 }

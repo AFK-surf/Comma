@@ -41,12 +41,13 @@ struct SugSlot {
   mut conv : String
   mut turn : String
   mut thread : String
+  mut seen_locale : String
   mut seen : Array[comma_app_state::ChatSuggestion]
   mut told : Bool
 }
 
 fn SugSlot::new() -> SugSlot {
-  SugSlot::{ group: "", conv: "", turn: "", thread: "", seen: [], told: false }
+  SugSlot::{ group: "", conv: "", turn: "", thread: "", seen_locale: "", seen: [], told: false }
 }
 
 fn SugSlot::forget(self : SugSlot) -> Unit {
@@ -54,6 +55,7 @@ fn SugSlot::forget(self : SugSlot) -> Unit {
   self.conv = ""
   self.turn = ""
   self.thread = ""
+  self.seen_locale = ""
   self.seen = []
   self.told = false
 }
@@ -356,18 +358,21 @@ fn Bridge::follow_suggestions(self : Bridge, slot : SugSlot, thread : String, co
   // (the thread shown changed: the one before is told it has none)
   if slot.thread != thread && slot.told {
     self.model_do(comma_app_state::AppAction::SuggestionsLoaded(slot.thread, "", []))
+    slot.seen_locale = ""
     slot.told = false
   }
   if thread == "" {
     slot.thread = ""
+    slot.seen_locale = ""
     slot.seen = []
     return
   }
-  if items != slot.seen || slot.thread != thread || !slot.told {
+  if items != slot.seen || locale != slot.seen_locale || slot.thread != thread || !slot.told {
     slot.seen = items
+    slot.seen_locale = locale
     slot.thread = thread
     slot.told = true
-    self.model_do(comma_app_state::AppAction::SuggestionsLoaded(thread, if key == "" { "" } else { conv + " " + turn }, items))
+    self.model_do(comma_app_state::AppAction::SuggestionsLoaded(thread, key, items))
   }
 }
 
@@ -389,6 +394,9 @@ fn Bridge::followups_from_core(self : Bridge) -> Unit {
     None => ""
   }
   self.follow_suggestions(f.sug_home, "home", home_conv, if home_conv == "" { None } else { home })
+  if self.wire.mention_for.0 == "" && core.mention_tasks_shown() != "" {
+    core.set_mention_tasks_shown("")
+  }
   // The open thread loading (not empty) until its history is known.
   // (a failed read is the error shown, not loading)
   let loading = match view {
@@ -1121,6 +1129,10 @@ fn Bridge::followups_effect(self : Bridge, e : comma_app_state::Effect) -> Unit 
   let send = self.ports.dispatch
   match e {
     comma_app_state::Effect::SendReply(thread, words, reply_to) => {
+      let target = self.resolve_thread_conv(thread)
+      if target != "" && self.ports.core.is_conv_unavailable(target) {
+        return
+      }
       // (a reply is a submission too: counted as `SendMessage` is, bridge.pion)
       let asked = self.analytics_send_asked(thread)
       if self.try_send_staged_local_files(thread, words, reply_to=Some(reply_to)) {

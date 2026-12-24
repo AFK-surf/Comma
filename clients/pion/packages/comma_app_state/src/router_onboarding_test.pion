@@ -148,3 +148,17 @@ test "router onboarding: another workspace's tasks are not shown; a switch start
   debug_assert(m.dispatch(AppAction::RouterOnboarding(RouterOnboardingAct::RouterSync)) == [Effect::StartRecommendations], "started over for ws_2")
   debug_assert(m.router_onboarding.get().workspace == "ws_2" && m.router_onboarding.get().started_for == "ws_2", "its own state")
 }
+
+test "P-491 onboarding and sidebar never consume a blocked draft" {
+  let m = ro_model([ro_plugin("gmail", "Gmail", false)])
+  let _ = m.dispatch(AppAction::OnboardingTasksLoaded(Some(ro_tasks("ws_1", "computer"))))
+  let _ = m.dispatch(AppAction::RouterOnboarding(RouterOnboardingAct::RouterSync))
+  let _ = m.dispatch(AppAction::RouterOnboarding(RouterOnboardingAct::RouterChoose("inbox")))
+  let (draft, _) = Attachments::new().add([("bad", "bad.txt", 4L)], false)
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Attachments(ThreadAttachments::new().with("home", draft.uploaded("bad", Err("failed")))))))
+  let _ = m.dispatch(AppAction::PluginsFed([ro_plugin("gmail", "Gmail", true)], PluginsFeed::{ load: PluginsLoad::PluginsReady, acting: [] }))
+  let fx = m.dispatch(AppAction::RouterOnboarding(RouterOnboardingAct::RouterSync))
+  debug_assert(!fx.contains(Effect::SendMessage("home", "Summarize my unread Gmail")) && m.router_onboarding.get().sent_task == "", "blocked auto-send never marked sent")
+  debug_assert(m.dispatch(AppAction::RouterOnboarding(RouterOnboardingAct::RouterChoose("plan"))).length() == 0, "direct onboarding prompt blocked")
+  debug_assert(m.dispatch(AppAction::Sidebar(SidebarAct::SendTask("home", "review"))).length() == 0, "sidebar blocked")
+}

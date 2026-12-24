@@ -97,3 +97,48 @@ test "ASC app review decodes submissions, review detail, nullable fields and rej
   debug_assert(d.id == "d1" && d.contact_first_name == "Lin" && d.contact_last_name == "" && d.demo_account_required && !d.has_demo_password && d.notes == "Test notes", "detail fields")
   debug_assert(decode_asc_detail(v, "app-review", "b") is Err(_), "wrong app")
 }
+
+test "ASC aso country path and strict full payload decoding reject malformed shapes" {
+  let base = "/v1/comma/workspaces/w%2F1/plugins/app-store-connect/"
+  debug_assert(asc_markets.length() == 9 && asc_markets.contains("us") && asc_markets.contains("jp"), "markets")
+  debug_assert(asc_path_country("w/1", "aso", "a+b", "en", false, "jp") == base + "aso?app_id=a%2Bb&country=jp", "jp path")
+  debug_assert(asc_path_country("w/1", "aso", "a", "en", false, "xx") == base + "aso?app_id=a&country=us", "invalid country falls back to us")
+  for raw in [
+    "{}",
+    "{\"app_id\":\"a\"}",
+    "{\"app_id\":\"a\",\"country\":\"us\",\"reviews\":{}}",
+    "{\"app_id\":\"a\",\"country\":\"us\",\"reviews\":{\"reviews\":[{\"id\":\"r1\",\"rating\":6}]}}",
+    "{\"app_id\":\"a\",\"country\":\"us\",\"metadata\":[]}",
+    "{\"app_id\":\"a\",\"country\":\"us\",\"metadata\":{\"app_id\":\"b\",\"app_infos\":[],\"versions\":[]}}",
+    "{\"app_id\":\"a\",\"country\":\"us\",\"analytics\":{\"ongoing_enabled\":\"yes\"}}",
+    "{\"app_id\":\"a\",\"country\":\"us\",\"store_listing\":{\"average_user_rating\":5.5}}",
+    "{\"app_id\":\"a\",\"country\":\"us\",\"category_rankings\":{\"country\":\"us\",\"chart\":\"topfree\",\"limit\":200,\"checked_at\":\"2026-12-23T00:00:00Z\",\"iphone\":{\"device\":\"watch\",\"rank\":1,\"in_top_limit\":true,\"chart_size\":200},\"ipad\":{\"device\":\"ipad\",\"rank\":null,\"in_top_limit\":false,\"chart_size\":200}}}",
+    "{\"app_id\":\"a\",\"country\":\"us\",\"keyword_source\":123}",
+    "{\"app_id\":\"a\",\"country\":\"us\",\"keyword_ranks\":{\"country\":\"us\",\"limit\":200,\"checked_at\":\"2026-12-23T00:00:00Z\",\"rankings\":[{\"keyword\":\"\",\"rank\":1,\"in_top_limit\":true,\"total_results\":10}]}}",
+    "{\"app_id\":\"a\",\"country\":\"us\",\"reviews\":{\"app_id\":\"b\",\"reviews\":[]}}",
+    "{\"app_id\":\"a\",\"country\":\"us\",\"analytics\":{\"app_id\":\"b\",\"ongoing_enabled\":false}}",
+    "{\"app_id\":\"a\",\"country\":\"us\",\"store_listing\":{\"app_id\":\"b\",\"name\":\"X\"}}",
+    "{\"app_id\":\"a\",\"country\":\"us\",\"category_rankings\":{\"app_id\":\"b\",\"country\":\"us\",\"chart\":\"topfree\",\"limit\":200,\"checked_at\":\"2026-12-23T00:00:00Z\",\"iphone\":{\"device\":\"iphone\",\"rank\":1,\"in_top_limit\":true,\"chart_size\":200},\"ipad\":{\"device\":\"ipad\",\"rank\":null,\"in_top_limit\":false,\"chart_size\":200}}}",
+    "{\"app_id\":\"a\",\"country\":\"us\",\"keyword_ranks\":{\"app_id\":\"b\",\"country\":\"us\",\"limit\":200,\"checked_at\":\"2026-12-23T00:00:00Z\",\"rankings\":[]}}",
+  ] {
+    debug_assert(parse_body(raw.to_bytes()) is Some(v) && decode_asc_detail(v, "aso", "a") is Err(_), "invalid aso " + raw)
+  }
+  debug_assert(asc_empty("w").aso_pending_country == "", "pending country starts empty")
+  let full = "{\"app_id\":\"a\",\"country\":\"jp\",\"keyword_source\":{\"source\":\"metadata\"},\"metadata\":{\"app_id\":\"a\",\"editable_version\":{\"id\":\"v2\",\"version_string\":\"2.1.0\",\"app_store_state\":\"PREPARE_FOR_SUBMISSION\"},\"live_version\":{\"id\":\"v1\",\"version_string\":\"2.0.0\",\"app_store_state\":\"READY_FOR_SALE\"},\"app_infos\":[{\"id\":\"ai1\",\"localizations\":[{\"locale\":\"ja\",\"name\":\"Orchard JP\",\"subtitle\":\"Track runs\",\"description\":\"Desc\"}]}],\"versions\":[{\"id\":\"v2\",\"version_string\":\"2.1.0\",\"app_store_state\":\"PREPARE_FOR_SUBMISSION\",\"editable\":true,\"localizations\":[{\"locale\":\"ja\",\"keywords\":\"run,track\",\"promotional_text\":\"Promo\",\"whats_new\":\"New\"}]}]},\"reviews\":{\"reviews\":[{\"id\":\"rv1\",\"rating\":5,\"title\":\"Great\",\"body\":\"Love it\",\"reviewer_nickname\":\"Lin\",\"territory\":\"JPN\",\"created_date\":\"2026-12-20T09:00:00Z\",\"response\":{\"id\":\"rp1\",\"response_body\":\"Thanks\",\"state\":\"PUBLISHED\",\"last_modified_date\":\"2026-12-21T00:00:00Z\"}},{\"id\":\"rv2\",\"rating\":4,\"title\":null,\"body\":null,\"reviewer_nickname\":null,\"territory\":null,\"created_date\":null,\"response\":null}]},\"analytics\":{\"ongoing_enabled\":false,\"status\":null},\"store_listing\":{\"name\":\"Orchard\",\"version\":\"2.0.0\",\"average_user_rating\":4.8,\"user_rating_count\":1240,\"primary_genre\":\"Developer Tools\"},\"category_rankings\":{\"country\":\"jp\",\"chart\":\"topfreeapplications\",\"limit\":200,\"primary_genre\":\"Developer Tools\",\"checked_at\":\"2026-12-23T10:00:00Z\",\"iphone\":{\"device\":\"iphone\",\"rank\":12,\"in_top_limit\":true,\"chart_size\":200},\"ipad\":{\"device\":\"ipad\",\"rank\":null,\"in_top_limit\":false,\"chart_size\":200}},\"keyword_ranks\":{\"country\":\"jp\",\"limit\":200,\"checked_at\":\"2026-12-23T10:05:00Z\",\"rankings\":[{\"keyword\":\"run\",\"rank\":8,\"in_top_limit\":true,\"total_results\":150},{\"keyword\":\"track\",\"rank\":null,\"in_top_limit\":false,\"total_results\":200}]}}"
+  guard parse_body(full.to_bytes()) is Some(v) && decode_asc_detail(v, "aso", "a") is Ok(AscDetail::Aso(aso)) else { panic("valid aso") }
+  debug_assert(aso.app_id == "a" && aso.country == "jp" && aso.keyword_source == "metadata", "aso header")
+  guard aso.metadata is Some(md) && md.versions.length() == 1 && md.app_infos.length() == 1 else { panic("metadata") }
+  debug_assert(md.versions[0].editable && md.versions[0].localizations[0].keywords == "run,track" && md.app_infos[0].localizations[0].name == "Orchard JP", "metadata fields")
+  debug_assert(md.versions[0].localizations[0].promotional_text == "Promo" && md.versions[0].localizations[0].whats_new == "New" && md.app_infos[0].localizations[0].description == "Desc", "preserved metadata extras")
+  guard aso.reviews is Some(revs) && revs.length() == 2 && revs[0].response is Some(rep) && rep.state == "PUBLISHED" && revs[1].response is None else { panic("reviews") }
+  guard aso.analytics is Some(an) && !an.ongoing_enabled && an.status == "" else { panic("analytics") }
+  guard aso.store_listing is Some(sl) && sl.average_user_rating == Some(4.8) && sl.user_rating_count == Some(1240) else { panic("store listing") }
+  guard aso.category_rankings is Some(cr) && cr.iphone.rank == Some(12) && cr.ipad.rank is None else { panic("category rankings") }
+  guard aso.keyword_ranks is Some(kr) && kr.rankings.length() == 2 && kr.rankings[0].rank == Some(8) && kr.rankings[1].rank is None else { panic("keyword ranks") }
+  debug_assert(decode_asc_detail(v, "aso", "b") is Err(_), "wrong app")
+  let kw_raw = "{\"action\":\"keyword_ranks\",\"app_id\":\"a\",\"country\":\"jp\",\"limit\":200,\"checked_at\":\"2026-12-23T11:00:00Z\",\"rankings\":[{\"keyword\":\"focus\",\"rank\":4,\"in_top_limit\":true,\"total_results\":120}]}"
+  guard parse_body(kw_raw.to_bytes()) is Some(kv) && decode_asc_keyword_ranks(kv, "a", "jp") is Ok(kw) else { panic("kw decode") }
+  debug_assert(kw.rankings.length() == 1 && kw.rankings[0].keyword == "focus" && kw.rankings[0].rank == Some(4), "kw fields")
+  debug_assert(decode_asc_keyword_ranks(kv, "b", "jp") is Err(_), "kw wrong app")
+  debug_assert(decode_asc_keyword_ranks(kv, "a", "us") is Err(_), "kw wrong country")
+}

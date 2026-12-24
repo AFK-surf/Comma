@@ -20,7 +20,7 @@ fn dmp_node(b : Bridge, n : Int) -> Unit {
     files.push(comma_app_state::DriveFile::{ id: "synch:s-mac:n-\{i}.txt", space: "s-mac", path: if i % 2 == 0 { ["docs", "q4"] } else { [] }, name: "n-\{i}.txt", folder: false, size: 3L, modified_ms: 0L, versions: 1, kind: comma_app_state::FileKind::KindOther, body: "", mime: "" })
   }
   files.push(comma_app_state::DriveFile::{ id: "synch:s-mac:docs", space: "s-mac", path: [], name: "docs", folder: true, size: 0L, modified_ms: 0L, versions: 1, kind: comma_app_state::FileKind::KindOther, body: "", mime: "" })
-  b.model.local_drive_said.v = Some((comma_app_state::drive_local_off(), [comma_app_state::DriveSpace::{ id: "s-mac", name: "Lin's Mac", remote: false, synced: true, writable: true }], files))
+  b.act(comma_app_state::AppAction::DriveLocalSpacesLoaded([comma_app_state::DriveSpace::{ id: "s-mac", name: "Lin's Mac", remote: false, synced: true, writable: true }], files, []))
   b.model.workspace_local_drive.set(true)
 }
 
@@ -64,12 +64,13 @@ test "D-03 `@` Drive: words narrow the node's files (a name that starts with the
   dmp_more(b, comma_app_state::MoreCmd::Mentions("home", "n-11"))
   let found = dmp_files(b)
   debug_assert(found.length() == 11 && !b.model.more.mention_drive_more.get(), "n-11 and n-110…n-119: \{found.length()}")
-  debug_assert(found[0].label == "n-11.txt", "in the node's order among equals: \{found[0].label}")
+  debug_assert(found[0].label == "n-110.txt", "path ascending on mtime ties (`docs/q4/n-110.txt` < `n-11.txt`): \{found[0].label}")
   dmp_more(b, comma_app_state::MoreCmd::Mentions("home", "q4"))
   let by_folder = dmp_files(b)
   debug_assert(by_folder.length() == 50 && b.model.more.mention_drive_more.get(), "a folder's words find its files, a page at a time: \{by_folder.length()}")
   // (no node said: none of its files)
   b.model.local_drive_said.v = None
+  b.model.local_drive_ver.v += 1
   dmp_more(b, comma_app_state::MoreCmd::Mentions("home", ""))
   debug_assert(dmp_files(b).length() == 3, "the hosted Drive's alone: \{dmp_files(b).length()}")
   // (a workspace that may not use this computer's Drive lists none of the node's, its listing kept or not)
@@ -79,4 +80,217 @@ test "D-03 `@` Drive: words narrow the node's files (a name that starts with the
   b.wire.drive_pages = 3
   b.wire.forget()
   debug_assert(b.wire.drive_pages == 1 && !b.wire.drive_more, "forgotten with the account or workspace")
+}
+
+test "P-447 mention_drive_rows: Unicode case, space name, cross-segment paths, mtime desc, tie-break, older local dup wins, 1002 dedup, ES ws" {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      app.host.cmd(c)
+      let _ = app.host.respond("GET", "/v1/comma/groups/g_demo/drive/tree", 200, "{\"entries\":[" +
+        "{\"path\":\"Family/a.png\",\"name\":\"a.png\",\"kind\":\"file\",\"size\":4096,\"modified_at\":1719990000}," +
+        "{\"path\":\"Family/sub/b.png\",\"name\":\"b.png\",\"kind\":\"file\",\"size\":4096,\"modified_at\":1719990000}," +
+        "{\"path\":\"notes.png\",\"name\":\"notes.png\",\"kind\":\"file\",\"size\":4096,\"modified_at\":1719990000}," +
+        "{\"path\":\"mid.png\",\"name\":\"mid.png\",\"kind\":\"file\",\"size\":1024,\"modified_at\":1719989995}" +
+        "]}")
+      app.settle()
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::MacOS,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b.read_files()
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+
+  let st = comma_app_state::DriveLocalState::{ ..comma_app_state::drive_local_off(), default_space: "s-def" }
+  let spaces = [
+    comma_app_state::DriveSpace::{ id: "s-mac", name: "Lin's Mac", remote: false, synced: true, writable: true },
+    comma_app_state::DriveSpace::{ id: "comma-drive", name: "Local Mirror", remote: false, synced: true, writable: true },
+    comma_app_state::DriveSpace::{ id: "s-aaa", name: "Alpha", remote: false, synced: true, writable: true },
+    comma_app_state::DriveSpace::{ id: "s-zzz", name: "Omega Ω", remote: false, synced: true, writable: true },
+    comma_app_state::DriveSpace::{ id: "s-def", name: "", remote: false, synced: true, writable: true },
+  ]
+  let files = [
+    comma_app_state::DriveFile::{ id: "synch:s-mac:docs/q4/Café-Plan.md", space: "s-mac", path: ["docs", "q4"], name: "Café-Plan.md", folder: false, size: 10L, modified_ms: 1719990005000L, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body: "", mime: "" },
+    comma_app_state::DriveFile::{ id: "synch:s-mac:Über.txt", space: "s-mac", path: [], name: "Über.txt", folder: false, size: 4L, modified_ms: 0L, versions: 1, kind: comma_app_state::FileKind::KindOther, body: "", mime: "" },
+    // Same id, space, and path as hosted `notes.png` (1719990000000L), strictly OLDER than hosted `mid.png` (1719989995000L): local must win at its own older slot.
+    comma_app_state::DriveFile::{ id: "synch:comma-drive:notes.png", space: "comma-drive", path: [], name: "notes.png", folder: false, size: 4096L, modified_ms: 1719989990000L, versions: 1, kind: comma_app_state::FileKind::KindImage, body: "", mime: "" },
+    comma_app_state::DriveFile::{ id: "synch:s-zzz:tie.md", space: "s-zzz", path: [], name: "tie.md", folder: false, size: 1L, modified_ms: 1719990001000L, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body: "", mime: "" },
+    comma_app_state::DriveFile::{ id: "synch:s-aaa:tie.md", space: "s-aaa", path: [], name: "tie.md", folder: false, size: 1L, modified_ms: 1719990001000L, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body: "", mime: "" },
+    comma_app_state::DriveFile::{ id: "synch:s-def:fallback.md", space: "s-def", path: [], name: "fallback.md", folder: false, size: 1L, modified_ms: 1719990002000L, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body: "", mime: "" },
+  ]
+  b.act(comma_app_state::AppAction::DriveLocalSpacesLoaded(spaces, files, []))
+  b.model.local_drive_said.v = Some((st, spaces, files))
+  b.model.local_drive_ver.v += 1
+  b.model.workspace_local_drive.set(true)
+
+  let (cafe, cafe_more) = b.mention_drive_rows("\u{3000}CAFÉ\u{3000}", 5)
+  debug_assert(cafe.length() == 1 && !cafe_more && cafe[0].label == "Café-Plan.md", "Unicode CAFÉ matched")
+  let (uber, _) = b.mention_drive_rows("über", 5)
+  debug_assert(uber.length() == 1 && uber[0].label == "Über.txt", "Unicode über matched")
+  let (by_space, _) = b.mention_drive_rows("omega ω", 5)
+  debug_assert(by_space.length() == 1 && by_space[0].id == "synch:s-zzz:tie.md", "Unicode space name matched")
+  let (by_def, _) = b.mention_drive_rows("drive / fallback", 5)
+  debug_assert(by_def.length() == 1 && by_def[0].id == "synch:s-def:fallback.md", "default space falls back to Drive")
+  let (by_slash, _) = b.mention_drive_rows("docs/q4/café", 5)
+  debug_assert(by_slash.length() == 1 && by_slash[0].label == "Café-Plan.md", "cross-segment folder/file matched")
+  let (by_spaced, _) = b.mention_drive_rows("lin's mac / docs / q4 / café", 5)
+  debug_assert(by_spaced.length() == 1 && by_spaced[0].label == "Café-Plan.md", "space / folder / file matched")
+
+  // `MoreCmd::Mentions` publishes `mention_drive_query` matching the prefiltered Drive rows.
+  dmp_more(b, comma_app_state::MoreCmd::Mentions("home", "docs/q4/café"))
+  debug_assert(b.model.more.mention_drive_query.get() == Some("docs/q4/café"), "Bridge records served Drive query")
+
+  let (all, all_more) = b.mention_drive_rows("\u{3000}\t\n", 20)
+  debug_assert(!all_more && all.length() == 9, "6 local + 3 non-dup hosted = 9: \{all.length()}")
+  let ids : Array[String] = []
+  for r in all {
+    ids.push(r.id)
+  }
+  debug_assert(ids == [
+    "synch:s-mac:docs/q4/Café-Plan.md",
+    "synch:s-def:fallback.md",
+    "synch:s-aaa:tie.md",
+    "synch:s-zzz:tie.md",
+    "synch:comma-drive:Family/a.png",
+    "synch:comma-drive:Family/sub/b.png",
+    "synch:comma-drive:mid.png",
+    "synch:comma-drive:notes.png",
+    "synch:s-mac:Über.txt",
+  ], "merged order (mtime desc, older local dup sits after hosted mid.png, space/path asc, 0L last): " + ids.join(","))
+  debug_assert(all[7].detail == "Local Mirror", "local copy replaced hosted copy for duplicate id")
+  let (cut, cut_more) = b.mention_drive_rows("\u{3000}", 3)
+  debug_assert(cut.length() == 3 && cut_more, "limit 3 sets more=true")
+  let (zero, zero_more) = b.mention_drive_rows("", 0)
+  debug_assert(zero.length() == 0 && zero_more, "limit 0 sets more=true when matches exist")
+
+  // 1002 hosted files: first 1001 collide with older same-space same-path local copies (`synch:<space>:<path>`),
+  // #1002 (`modified_at: 500`, strictly older than all 1001 hosted entries 2000..1000 yet newer than local 100ms)
+  // is unique -> would be lost if hosted were truncated before excluding local ids, and must rank first after dedup.
+  let app2 = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let big_json = StringBuilder::new()
+  big_json.write_string("{\"entries\":[")
+  let local_dups : Array[comma_app_state::DriveFile] = []
+  for i in 0..<1001 {
+    if i > 0 { big_json.write_string(",") }
+    let p = "dup/f-\{i}.md"
+    big_json.write_string("{\"path\":\"" + p + "\",\"name\":\"f-\{i}.md\",\"kind\":\"file\",\"size\":1,\"modified_at\":" + (2000 - i).to_string() + "}")
+    local_dups.push(comma_app_state::DriveFile::{ id: "synch:comma-drive:" + p, space: "comma-drive", path: ["dup"], name: "f-\{i}.md", folder: false, size: 1L, modified_ms: 100L, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body: "", mime: "" })
+  }
+  big_json.write_string(",{\"path\":\"dup/unique-1002.md\",\"name\":\"unique-1002.md\",\"kind\":\"file\",\"size\":1,\"modified_at\":500}]}")
+  let big_str = big_json.to_string()
+  let ports2 = BridgePorts::{
+    core: app2.host.core,
+    signals: app2.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      app2.host.cmd(c)
+      let _ = app2.host.respond("GET", "/v1/comma/groups/g_demo/drive/tree", 200, big_str)
+      app2.settle()
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::MacOS,
+    traffic_lights: false,
+  }
+  let b2 = Bridge::new(ports2)
+  app2.on_step(fn() { b2.sync() })
+  app2.start()
+  b2.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b2.act(comma_app_state::AppAction::SubmitEmail)
+  b2.act(comma_app_state::AppAction::TypeCode("424242"))
+  b2.read_files()
+  b2.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  b2.act(comma_app_state::AppAction::DriveLocalSpacesLoaded([comma_app_state::DriveSpace::{ id: "comma-drive", name: "Drive", remote: false, synced: true, writable: true }], local_dups, []))
+  b2.model.workspace_local_drive.set(true)
+  let (dedup_top, dedup_more) = b2.mention_drive_rows("dup", 5)
+  debug_assert(dedup_more && dedup_top.length() == 5 && dedup_top[0].id == "synch:comma-drive:dup/unique-1002.md" && dedup_top[1].detail == "Drive / dup", "rank-1002 unique hosted row survives dedup and ranks first over 100ms local copies with more=true")
+}
+
+test "P-447 `@` Drive late arrival and local snapshot replacement refresh open menu without resending Mentions" {
+  let hold = Hold::{ on: false }
+  let r = held_question(hold)
+  let b = r.b
+  let app = r.app
+  hold.on = true
+
+  let answer_exact = fn(method : String, path : String, status : Int, body : String) -> Bool {
+    for w in app.host.waiting() {
+      if w.req.method == method && w.req.path == path {
+        app.host.answer_id(w.id, status, [], body.to_bytes())
+        return true
+      }
+    }
+    false
+  }
+
+  // Open `@plan`: tasks arrive first while Drive tree/task-files are still in flight.
+  b.model.workspace_local_drive.set(true)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Mentions("home", "plan"))))
+  debug_assert(answer_exact("GET", "/v1/comma/groups/g_demo/conversations", 200, "{\"data\":[{\"group_id\":\"g_demo\",\"id\":\"t-plan\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Plan launch\",\"updated_at\":100}]}"), "tasks arrive first")
+  b.sync()
+  let mut saw_task = false
+  for row in b.model.more.mentions.get() {
+    if row.id == "t-plan" { saw_task = true }
+  }
+  debug_assert(saw_task && dmp_files(b).length() == 0 && b.model.more.mention_drive.get().0, "task visible, Drive still loading")
+
+  // Drive arrives later with NO Mentions command resent and NO query change.
+  debug_assert(answer_exact("GET", "/v1/comma/groups/g_demo/drive/tree", 200, "{\"entries\":[{\"path\":\"plans/plan-late.md\",\"name\":\"plan-late.md\",\"kind\":\"file\",\"size\":10,\"modified_at\":500}]}"), "drive tree arrives late")
+  debug_assert(answer_exact("GET", "/v1/comma/groups/g_demo/task-files?limit=200", 200, "{\"data\":[],\"next_cursor\":null}"), "task-files arrives late")
+  b.sync()
+  let after_drive = dmp_files(b)
+  debug_assert(after_drive.length() == 1 && after_drive[0].label == "plan-late.md" && b.model.more.mention_drive.get() == (false, ""), "late Drive file shown and loading cleared without resending Mentions")
+
+  // Local snapshot replaced under the exact same query (and unchanged `workspace_local_drive`): visible immediately after sync().
+  let local_spaces = [comma_app_state::DriveSpace::{ id: "s-mac", name: "Mac", remote: false, synced: true, writable: true }]
+  let local_files = [comma_app_state::DriveFile::{ id: "synch:s-mac:local-plan.md", space: "s-mac", path: [], name: "local-plan.md", folder: false, size: 5L, modified_ms: 900000L, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body: "", mime: "" }]
+  b.act(comma_app_state::AppAction::DriveLocalSpacesLoaded(local_spaces, local_files, []))
+  b.sync()
+  let after_local = dmp_files(b)
+  debug_assert(after_local.length() == 2 && after_local[0].label == "local-plan.md" && after_local[1].label == "plan-late.md", "new local snapshot appears immediately without resending Mentions")
+
+  // Second non-empty local snapshot of the exact same length (1 file), different name and mtime: refreshes immediately.
+  let local_files2 = [comma_app_state::DriveFile::{ id: "synch:s-mac:local-plan-v2.md", space: "s-mac", path: [], name: "local-plan-v2.md", folder: false, size: 5L, modified_ms: 950000L, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body: "", mime: "" }]
+  b.act(comma_app_state::AppAction::DriveLocalSpacesLoaded(local_spaces, local_files2, []))
+  b.sync()
+  let after_local2 = dmp_files(b)
+  debug_assert(after_local2.length() == 2 && after_local2[0].label == "local-plan-v2.md" && after_local2[1].label == "plan-late.md", "same-size non-empty local snapshot replacement refreshes open menu")
+
+  // Closing `@` (`Mentions("", "")`) sends no MentionTasks/OpenDrive/SlackDirectory and keeps held rows; subsequent
+  // Drive updates while closed do NOT recompute Mentions or MentionDrive until `@` is reopened.
+  let count_exact = fn(method : String, path : String) -> Int {
+    let mut n = 0
+    for s in app.host.sent {
+      if s.req.method == method && s.req.path == path { n = n + 1 }
+    }
+    n
+  }
+  let convs_before = count_exact("GET", "/v1/comma/groups/g_demo/conversations")
+  let cmds_before = r.cmds.length()
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Mentions("", ""))))
+  debug_assert(count_exact("GET", "/v1/comma/groups/g_demo/conversations") == convs_before && r.cmds.length() == cmds_before && b.wire.mention_for == ("", ""), "closing `@` clears active query without dispatching MentionTasks/OpenDrive/SlackDirectory")
+  debug_assert(dmp_files(b).length() == 2 && dmp_files(b)[0].label == "local-plan-v2.md", "held rows kept for closing animation")
+
+  let ver_before = app.host.core.version_drive()
+  app.host.cmd(comma_core::CoreCmd::RefreshDrive)
+  b.sync()
+  debug_assert(app.host.core.version_drive() > ver_before && b.model.more.mention_drive.get() == (false, ""), "Drive refresh loading does not push MentionDrive while `@` is closed")
+  debug_assert(answer_exact("GET", "/v1/comma/groups/g_demo/drive/tree", 200, "{\"entries\":[{\"path\":\"plans/plan-after-close.md\",\"name\":\"plan-after-close.md\",\"kind\":\"file\",\"size\":10,\"modified_at\":1000}]}"), "drive tree updates while closed")
+  debug_assert(answer_exact("GET", "/v1/comma/groups/g_demo/task-files?limit=200", 200, "{\"data\":[],\"next_cursor\":null}"), "task-files updates while closed")
+  b.sync()
+  let while_closed = dmp_files(b)
+  debug_assert(while_closed.length() == 2 && while_closed[0].label == "local-plan-v2.md" && while_closed[1].label == "plan-late.md", "Mentions are not recomputed while `@` is closed")
+
+  // Reopening `@` immediately reflects the updated Drive catalog.
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Mentions("home", "plan"))))
+  b.sync()
+  let after_reopen = dmp_files(b)
+  debug_assert(after_reopen.length() == 2 && after_reopen[0].label == "plan-after-close.md" && after_reopen[1].label == "local-plan-v2.md", "reopening `@` immediately shows updated Drive file")
 }

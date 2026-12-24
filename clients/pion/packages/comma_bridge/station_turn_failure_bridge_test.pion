@@ -1,0 +1,294 @@
+// Station-hosted Task turn failure integration through Bridge (`bridge.pion` + `more_wire.pion`, P-456):
+// confirms station `ember` warnings become `Part::TurnFailed` messages in AppModel, `TaskDetail.run`
+// stays None when target is unknown, follows live-row -> summary -> listed host precedence with
+// immediate reprojection (no chat poll), dispatches `UpdateRuntime` to the active target (resolving
+// `device_id != station_id` via `/devices/:device`), and clears standing failure on agent reply.
+
+import "comma_app_state"
+import "comma_core"
+
+fn stfb_open(
+  entries : String,
+  summary~ : String = "{\"id\":7,\"last\":3}",
+  stations_json~ : String = "{\"stations\":[]}",
+) -> (comma_core::FakeHost, Bridge, () -> Unit) {
+  let (host, b, settle) = signed_in_fake()
+  let conv = "station:mac-1:7"
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(conv))))
+  settle()
+  let _ = host.respond("GET", "/v1/comma/workspaces/ws_personal/stations", 200, stations_json)
+  let _ = host.respond("GET", "/v1/comma/stations/me", 200, "{\"user\":{\"id\":\"u_sd\"},\"workspaces\":[],\"relay_urls\":[\"https://relay.example.com\"],\"route_policy\":\"relay-first\"}")
+  host.mesh_opened(host.mesh_opens[0].0, Ok(("ep", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")))
+  let _ = host.respond("POST", "/v1/comma/workspaces/ws_personal/station-credential", 200, "{\"credential\":\"test\",\"expires_at\":9999999999}")
+  let mut summary_id = -1
+  for a in host.mesh_asks {
+    if a.1.station == "mac-1" && a.1.path == "/threads/7" {
+      summary_id = a.0
+    }
+  }
+  debug_assert(summary_id >= 0, "summary request issued")
+  host.mesh_done(summary_id, comma_core::MeshResult::MeshAnswered(200, [], summary.to_bytes()))
+  let mut entries_id = -1
+  for a in host.mesh_asks {
+    if a.1.station == "mac-1" && a.1.path.starts_with("/threads/7/entries") {
+      entries_id = a.0
+    }
+  }
+  debug_assert(entries_id >= 0, "entries request issued")
+  host.mesh_done(entries_id, comma_core::MeshResult::MeshAnswered(200, [], ("{\"last\":3,\"entries\":[" + entries + "]}").to_bytes()))
+  settle()
+  (host, b, settle)
+}
+
+fn stfb_find(msgs : Array[comma_app_state::Message], id : String) -> Option[comma_app_state::Message] {
+  for m in msgs {
+    if m.id == id {
+      return Some(m)
+    }
+  }
+  None
+}
+
+fn stfb_ask_by_path(host : comma_core::FakeHost, station : String, path : String) -> Option[(Int, String)] {
+  let mut i = host.mesh_asks.length() - 1
+  while i >= 0 {
+    let a = host.mesh_asks[i]
+    if (station == "" || a.1.station == station) && (a.1.path == path || a.1.path.starts_with(path + "?")) {
+      return Some((a.0, a.1.station))
+    }
+    i = i - 1
+  }
+  None
+}
+
+test "station turn failure bridge: maps ember warnings to Part::TurnFailed, keeps unknown run None, clears standing on agent reply" {
+  let conv = "station:mac-1:7"
+  let oom_warn = "⚠️ Agent process was likely terminated by the sandbox Linux OOM killer (2GB); reduce concurrency or memory usage and reply to retry: exit 137"
+  let claude_warn = "⚠️ This turn failed: API Error: 400 {\\\"type\\\":\\\"error\\\",\\\"error\\\":{\\\"message\\\":\\\"Your version of Claude Code does not support this model. Please run claude update.\\\",\\\"details\\\":{\\\"error_code\\\":\\\"claude_code_version_too_old\\\"}}}"
+  let entries = "{\"n\":1,\"kind\":\"message\",\"authorKind\":\"ember\",\"author\":\"ember\",\"text\":\"" + oom_warn + "\"}" +
+    ",{\"n\":2,\"kind\":\"message\",\"authorKind\":\"agent\",\"author\":\"a\",\"authorName\":\"Claude\",\"text\":\"Retried once\"}" +
+    ",{\"n\":3,\"kind\":\"message\",\"authorKind\":\"ember\",\"author\":\"ember\",\"text\":\"" + claude_warn + "\"}"
+  let (host, b, settle) = stfb_open(entries)
+  let expected_oom = comma_app_state::TurnFailure::{ reason: "oom", error: "exit 137", code: "" }
+  let expected_claude = comma_app_state::TurnFailure::{
+    reason: "failed",
+    error: "Your version of Claude Code does not support this model. Please run claude update.",
+    code: "claude_code_version_too_old",
+  }
+
+  let msgs = b.model.thread_messages(conv)
+  debug_assert(
+    match stfb_find(msgs, "station:mac-1:7:1") {
+      Some(m) => m.parts == [comma_app_state::Part::TurnFailed(expected_oom)]
+      None => false
+    },
+    "historical OOM message mapped to Part::TurnFailed",
+  )
+  debug_assert(
+    match stfb_find(msgs, "station:mac-1:7:2") {
+      Some(m) => m.parts == [comma_app_state::Part::Markdown("Retried once")]
+      None => false
+    },
+    "agent reply mapped to Part::Markdown",
+  )
+  debug_assert(
+    match stfb_find(msgs, "station:mac-1:7:3") {
+      Some(m) => m.parts == [comma_app_state::Part::TurnFailed(expected_claude)]
+      None => false
+    },
+    "standing claude_outdated message mapped to Part::TurnFailed",
+  )
+
+  match b.model.more.task_detail.get() {
+    Some(d) => {
+      debug_assert(d.id == conv, "TaskDetail targets station task")
+      debug_assert(d.turn_failed == Some(("station:mac-1:7:3", expected_claude)), "TaskDetail.turn_failed holds standing failure")
+      debug_assert(d.run is None, "unknown station task keeps TaskDetail.run None for Copy command fallback")
+    }
+    None => debug_assert(false, "expected TaskDetail for station task")
+  }
+
+  // Subsequent normal agent reply clears TaskDetail.turn_failed while historical cards remain.
+  host.advance(3000L)
+  let mut poll_id = -1
+  for a in host.mesh_asks {
+    if a.1.station == "mac-1" && a.1.path.starts_with("/threads/7/entries?after=") {
+      poll_id = a.0
+    }
+  }
+  debug_assert(poll_id >= 0, "poll request issued")
+  host.mesh_done(poll_id, comma_core::MeshResult::MeshAnswered(200, [], "{\"last\":4,\"entries\":[{\"n\":4,\"kind\":\"message\",\"authorKind\":\"agent\",\"author\":\"a\",\"authorName\":\"Claude\",\"text\":\"All good now\"}]}".to_bytes()))
+  settle()
+
+  match b.model.more.task_detail.get() {
+    Some(d) => debug_assert(d.turn_failed is None, "agent reply clears standing TaskDetail.turn_failed")
+    None => debug_assert(false, "expected TaskDetail after poll")
+  }
+  let after = b.model.thread_messages(conv)
+  debug_assert(
+    match stfb_find(after, "station:mac-1:7:1") {
+      Some(m) => m.parts == [comma_app_state::Part::TurnFailed(expected_oom)]
+      None => false
+    },
+    "historical OOM card preserved after recovery",
+  )
+  debug_assert(
+    match stfb_find(after, "station:mac-1:7:3") {
+      Some(m) => m.parts == [comma_app_state::Part::TurnFailed(expected_claude)]
+      None => false
+    },
+    "historical claude_outdated card preserved after recovery",
+  )
+}
+
+test "station turn failure bridge: cross-station runsOn reprojects immediately and UpdateRuntime targets the active station/device" {
+  let conv = "station:mac-1:7"
+  let stations_json = "{\"stations\":[{\"id\":\"mac-1\",\"name\":\"Studio A\",\"version\":\"1\",\"online\":true},{\"id\":\"mac-2\",\"name\":\"Studio B\",\"version\":\"1\",\"online\":true}]}"
+  let summary_json = "{\"id\":7,\"last\":1,\"runsOn\":{\"station\":\"mac-2\",\"session\":\"s2\",\"runtime\":\"claude\",\"model\":\"claude-sonnet-4\"}}"
+  let claude_warn = "⚠️ This turn failed: API Error: 400 {\\\"error\\\":{\\\"message\\\":\\\"Your version of Claude Code does not support this model. Please run claude update.\\\",\\\"details\\\":{\\\"error_code\\\":\\\"claude_code_version_too_old\\\"}}}"
+  let entries = "{\"n\":1,\"kind\":\"message\",\"authorKind\":\"ember\",\"author\":\"ember\",\"text\":\"" + claude_warn + "\"}"
+  let (host, b, settle) = stfb_open(entries, summary=summary_json, stations_json=stations_json)
+
+  // Summary runsOn directs TaskDetail.run and UpdateRuntime straight to mac-2 (never mac-1).
+  match b.model.more.task_detail.get() {
+    Some(d) =>
+      match d.run {
+        Some(r) => debug_assert(r.place == "station" && r.device_id == "mac-2" && r.place_name == "Studio B" && r.model_provider == "claude", "TaskDetail.run follows summary runsOn mac-2")
+        None => debug_assert(false, "expected TaskDetail.run from summary runsOn")
+      }
+    None => debug_assert(false, "expected TaskDetail")
+  }
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::UpdateRuntime(conv, "claude"))))
+  settle()
+  match stfb_ask_by_path(host, "", "/updates") {
+    Some((upd_id, target_station)) => {
+      debug_assert(target_station == "mac-2", "UpdateRuntime POSTs to migrated station mac-2, not mac-1")
+      host.mesh_done(upd_id, comma_core::MeshResult::MeshAnswered(200, [], "[{\"id\":\"claude\",\"state\":\"idle\",\"version\":\"2.1.0\"}]".to_bytes()))
+      settle()
+    }
+    None => debug_assert(false, "expected POST /updates to mac-2")
+  }
+
+  // Load listed station task with device_id != station_id; live row without runsOn moves task back immediately without chat polling.
+  debug_assert(host.respond("GET", "/v1/comma/groups/g_p/station-tasks", 200, "{\"tasks\":[{\"station_id\":\"mac-1\",\"device_id\":\"dev-1\",\"thread\":\"7\",\"title\":\"T\",\"status\":\"running\",\"runtime\":\"claude\",\"model\":\"claude-sonnet-4\"}]}"), "listed station task loaded")
+  settle()
+  let mut stream_id = -1
+  for s in host.mesh_streams {
+    if s.1.station == "mac-1" {
+      stream_id = s.0
+    }
+  }
+  debug_assert(stream_id >= 0, "mac-1 event stream issued")
+  host.mesh_head(stream_id, 200, [("content-type", "text/event-stream")])
+  match stfb_ask_by_path(host, "mac-1", "/chats") {
+    Some((chats_id, _)) =>
+      host.mesh_done(chats_id, comma_core::MeshResult::MeshAnswered(200, [], "[{\"id\":\"c7\",\"session\":\"c7\",\"thread\":7,\"title\":\"T\",\"agents\":[],\"last\":null,\"unread\":false,\"lastActiveAt\":0}]".to_bytes()))
+    None => debug_assert(false, "expected /chats read on mac-1")
+  }
+  settle()
+  match b.model.more.task_detail.get() {
+    Some(d) =>
+      match d.run {
+        Some(r) => debug_assert(r.place == "station" && r.device_id == "dev-1" && r.place_name == "Studio A", "live row reprojects TaskDetail.run to listed device_id immediately")
+        None => debug_assert(false, "expected TaskDetail.run for moved-back task")
+      }
+    None => debug_assert(false, "expected TaskDetail after live row")
+  }
+
+  // UpdateRuntime resolves dev-1 -> mac-1 via /devices/dev-1 and POSTs /updates to mac-1.
+  let before_dev_upd = host.mesh_asks.length()
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::UpdateRuntime(conv, "claude"))))
+  settle()
+  debug_assert(host.respond("GET", "/v1/comma/workspaces/ws_personal/devices/dev-1", 200, "{\"station_id\":\"mac-1\"}"), "UpdateRuntime resolves device_id != station_id via devices API")
+  settle()
+  let mut dev_upd_count = 0
+  for i in before_dev_upd..<host.mesh_asks.length() {
+    let req = host.mesh_asks[i].1
+    if req.path.starts_with("/updates") {
+      dev_upd_count = dev_upd_count + 1
+      debug_assert(req.station == "mac-1" && req.method == "POST" && req.body == Some("{\"id\":\"claude\"}"), "resolved UpdateRuntime POSTs claude update to mac-1")
+    }
+  }
+  debug_assert(dev_upd_count == 1, "exactly one POST /updates after device lookup")
+}
+
+test "station turn failure bridge: Home sidebar SideDetail updates on single SSE chat event without clock advance and targets C" {
+  let conv = "station:mac-1:7"
+  let (host, b, settle) = signed_in_fake()
+  let stations_json = "{\"stations\":[{\"id\":\"mac-1\",\"name\":\"Studio A\",\"version\":\"1\",\"online\":true},{\"id\":\"mac-2\",\"name\":\"Studio B\",\"version\":\"1\",\"online\":true},{\"id\":\"mac-3\",\"name\":\"Studio C\",\"version\":\"1\",\"online\":true}]}"
+  b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenTask(conv)))
+  settle()
+  let _ = host.respond("GET", "/v1/comma/workspaces/ws_personal/stations", 200, stations_json)
+  let _ = host.respond("GET", "/v1/comma/stations/me", 200, "{\"user\":{\"id\":\"u_sd\"},\"workspaces\":[],\"relay_urls\":[\"https://relay.example.com\"],\"route_policy\":\"relay-first\"}")
+  host.mesh_opened(host.mesh_opens[0].0, Ok(("ep", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")))
+  let _ = host.respond("POST", "/v1/comma/workspaces/ws_personal/station-credential", 200, "{\"credential\":\"test\",\"expires_at\":9999999999}")
+  match stfb_ask_by_path(host, "mac-1", "/threads/7") {
+    Some((sum_id, _)) =>
+      host.mesh_done(sum_id, comma_core::MeshResult::MeshAnswered(200, [], "{\"id\":7,\"last\":1,\"runsOn\":{\"station\":\"mac-2\",\"session\":\"s2\",\"runtime\":\"claude\",\"model\":\"claude-sonnet-4\"}}".to_bytes()))
+    None => debug_assert(false, "expected summary read on mac-1")
+  }
+  settle()
+  match b.model.more.work.side_detail.get() {
+    Some(d) =>
+      match d.run {
+        Some(r) => debug_assert(r.device_id == "mac-2" && r.place_name == "Studio B", "sidebar starts on mac-2")
+        None => debug_assert(false, "expected SideDetail.run on mac-2")
+      }
+    None => debug_assert(false, "expected SideDetail")
+  }
+
+  let mut stream_id = -1
+  for s in host.mesh_streams {
+    if s.1.station == "mac-1" {
+      stream_id = s.0
+    }
+  }
+  debug_assert(stream_id >= 0, "mac-1 event stream issued")
+  host.mesh_head(stream_id, 200, [("content-type", "text/event-stream")])
+  match stfb_ask_by_path(host, "mac-1", "/chats") {
+    Some((chats_id, _)) =>
+      host.mesh_done(chats_id, comma_core::MeshResult::MeshAnswered(200, [], "[{\"id\":\"c7\",\"session\":\"c7\",\"thread\":7,\"title\":\"T\",\"agents\":[],\"last\":null,\"unread\":false,\"lastActiveAt\":0,\"runsOn\":{\"station\":\"mac-2\",\"session\":\"s2\",\"runtime\":\"claude\",\"model\":\"claude-sonnet-4\"}}]".to_bytes()))
+    None => debug_assert(false, "expected /chats read on mac-1")
+  }
+  settle()
+
+  // Inject a single SSE chat event moving runsOn B -> C without advancing the clock.
+  host.mesh_chunk(stream_id, "event: chat\ndata: {\"id\":\"c7\",\"session\":\"c7\",\"thread\":7,\"title\":\"T\",\"agents\":[],\"last\":null,\"unread\":false,\"lastActiveAt\":0,\"runsOn\":{\"station\":\"mac-3\",\"session\":\"s3\",\"runtime\":\"claude\",\"model\":\"claude-sonnet-4\"}}\n\n")
+  settle()
+  match b.model.more.work.side_detail.get() {
+    Some(d) =>
+      match d.run {
+        Some(r) => debug_assert(r.device_id == "mac-3" && r.place_name == "Studio C", "SideDetail updates immediately on SSE chat event to mac-3")
+        None => debug_assert(false, "expected updated SideDetail.run")
+      }
+    None => debug_assert(false, "expected SideDetail after SSE")
+  }
+
+  let asks_before = host.mesh_asks.length()
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::UpdateRuntime(conv, "claude"))))
+  settle()
+  debug_assert(host.mesh_asks.length() == asks_before + 1, "exactly one new mesh ask after UpdateRuntime")
+  let req = host.mesh_asks[asks_before].1
+  debug_assert(req.station == "mac-3", "UpdateRuntime targets mac-3, never mac-2")
+  debug_assert(req.method == "POST" && req.path.starts_with("/updates") && req.body == Some("{\"id\":\"claude\"}"), "POST /updates body matches claude")
+}
+
+test "station turn failure bridge: listed station task arrival alone reprojects TaskDetail.run via version_tasks" {
+  let conv = "station:mac-1:7"
+  let (host, b, settle) = stfb_open("", stations_json="{\"stations\":[{\"id\":\"mac-1\",\"name\":\"Studio A\",\"version\":\"1\",\"online\":true}]}")
+  match b.model.more.task_detail.get() {
+    Some(d) => debug_assert(d.run is None, "no summary runsOn and no live row yields None run")
+    None => debug_assert(false, "expected TaskDetail")
+  }
+  // Only the station-tasks list arrives (no summary runsOn, no live row, no chat poll).
+  debug_assert(host.respond("GET", "/v1/comma/groups/g_p/station-tasks", 200, "{\"tasks\":[{\"station_id\":\"mac-1\",\"device_id\":\"dev-1\",\"thread\":\"7\",\"title\":\"T\",\"status\":\"running\",\"runtime\":\"claude\",\"model\":\"claude-sonnet-4\"}]}"), "listed station task loaded")
+  settle()
+  match b.model.more.task_detail.get() {
+    Some(d) =>
+      match d.run {
+        Some(r) => debug_assert(r.place == "station" && r.device_id == "dev-1" && r.place_name == "Studio A", "version_tasks alone reprojects TaskDetail.run")
+        None => debug_assert(false, "expected TaskDetail.run after station-tasks list arrived")
+      }
+    None => debug_assert(false, "expected TaskDetail after list")
+  }
+}

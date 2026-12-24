@@ -1,0 +1,700 @@
+// P-517, P-518: a Task its station hosts is ended, accepted, archived, labelled and run on its station, over the mesh
+// (`stations/tasks.ts` `StationTaskActions`, `stations/conversation.ts` `setTaskRun`), never by a Salix route.
+
+import "comma_protocol"
+import "json"
+
+let STC_LIST : String = "/v1/comma/groups/g_1/station-tasks"
+let STC_RUN : String = "station:mac-mini-1:42"
+let STC_REVIEW : String = "station:mac-mini-1:43"
+
+fn stc_row(station : String, thread : String, status : String, labels : String, rev : Int) -> String {
+  "{\"station_id\":\"" + station + "\",\"device_id\":\"dev_1\",\"thread\":\"" + thread + "\",\"title\":\"T\",\"status\":\"" + status + "\",\"created_at\":100,\"last_activity_at\":500,\"runtime\":\"claude\",\"model\":\"sonnet\",\"labels\":" + labels + ",\"rev\":" + rev.to_string() + "}"
+}
+
+fn stc_tasks(rows : Array[String]) -> String {
+  "{\"tasks\":[" + rows.join(",") + "]}"
+}
+
+// Signed in, the station Tasks read: 42 at work (lbl_1), 43 waiting on its person.
+fn stc_host() -> FakeHost {
+  let h = signed_in_host()
+  debug_assert(h.respond("GET", STC_LIST, 200, stc_tasks([stc_row("mac-mini-1", "42", "active", "[\"lbl_1\"]", 3), stc_row("mac-mini-1", "43", "needs_review", "[]", 5)])), "station Tasks read")
+  h
+}
+
+fn stc_task(h : FakeHost, id : String) -> comma_protocol::TaskConversation {
+  for t in h.core.tasks.station_items {
+    if t.id == id { return t }
+  }
+  debug_assert(false, "listed: " + id)
+  h.core.tasks.station_items[0]
+}
+
+fn stc_status(h : FakeHost, id : String) -> String {
+  stc_task(h, id).status
+}
+
+// The requests `method path` with `body` that `station` waits to answer, in the order asked: their ids.
+fn stc_asks(h : FakeHost, method : String, path : String, body : Option[String], station~ : String = "mac-mini-1") -> Array[Int] {
+  let ids : Array[Int] = []
+  for a in h.mesh_asks {
+    if a.1.station == station && a.1.method == method && a.1.path == path && a.1.body == body { ids.push(a.0) }
+  }
+  ids
+}
+
+// The one of them: its id.
+fn stc_ask(h : FakeHost, method : String, path : String, body : Option[String], station~ : String = "mac-mini-1") -> Int {
+  let ids = stc_asks(h, method, path, body, station~)
+  let mut seen = ""
+  for a in h.mesh_asks { seen = seen + a.1.station + " " + a.1.method + " " + a.1.path + " " + a.1.body.unwrap_or("-") + "; " }
+  debug_assert(ids.length() == 1, station + " " + method + " " + path + " " + body.unwrap_or("-") + " asked once, among: " + seen)
+  ids[0]
+}
+
+fn stc_say(h : FakeHost, id : Int, status : Int, body : String) -> Unit {
+  h.mesh_done(id, MeshResult::MeshAnswered(status, [], body.to_bytes()))
+}
+
+fn stc_failed(h : FakeHost) -> String {
+  match h.core.extra().failed { Some((k, why)) => k + "=" + why; None => "" }
+}
+
+fn stc_accepts(h : FakeHost, id : String) -> String {
+  for x in h.core.task_feed().accepts {
+    if x.0 == id { return x.1 }
+  }
+  ""
+}
+
+fn stc_pick(place : String, device : String, kind : String, provider : String, model : String) -> comma_protocol::TaskRunChoice {
+  comma_protocol::TaskRunChoice::{ place, device_id: device, model_kind: kind, model, provider, effort: "" }
+}
+
+test "station task: ended by hand on its station (PUT /status), pending until it answers; a refusal is said and changes nothing" {
+  let h = stc_host()
+  h.cmd(CoreCmd::SetTaskStatus(STC_RUN, "completed"))
+  debug_assert(h.core.task_edit(STC_RUN).status == "pending", "pending")
+  linked(h)
+  h.cmd(CoreCmd::SetTaskStatus(STC_RUN, "cancelled"))
+  stc_say(h, stc_ask(h, "PUT", "/threads/42/status", Some("{\"status\":\"done\"}")), 200, "{\"status\":\"done\"}")
+  debug_assert(stc_status(h, STC_RUN) == "completed", "done: " + stc_status(h, STC_RUN))
+  debug_assert(h.core.task_edit(STC_RUN).status == "" && h.core.task_edit(STC_RUN).status_seq == 1, "settled")
+  h.cmd(CoreCmd::SetTaskStatus(STC_REVIEW, "cancelled"))
+  stc_say(h, stc_ask(h, "PUT", "/threads/43/status", Some("{\"status\":\"cancelled\"}")), 500, "{\"error\":\"boom\"}")
+  debug_assert(stc_status(h, STC_REVIEW) == "escalated" && h.core.task_edit(STC_REVIEW).status == "failed", "refused: as it was, and said")
+  h.cmd(CoreCmd::SetTaskStatus(STC_REVIEW, "cancelled"))
+  stc_say(h, stc_ask(h, "PUT", "/threads/43/status", Some("{\"status\":\"cancelled\"}")), 200, "{}")
+  debug_assert(stc_status(h, STC_REVIEW) == "cancelled" && h.core.task_edit(STC_REVIEW).status == "", "cancelled")
+  debug_assert(no_salix_station_requests(h), "no Salix route")
+}
+
+test "station task: its review accepted from the feed is done on its station, whatever the version; a refusal can be tried again" {
+  let h = stc_host()
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Accept("g_1", STC_REVIEW, 0L)))
+  debug_assert(stc_accepts(h, STC_REVIEW) == "sending", "sending")
+  linked(h)
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Accept("g_1", STC_REVIEW, 0L)))
+  stc_say(h, stc_ask(h, "PUT", "/threads/43/status", Some("{\"status\":\"done\"}")), 500, "{}")
+  debug_assert(stc_accepts(h, STC_REVIEW) == "http_500" && stc_status(h, STC_REVIEW) == "escalated", "refused")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Accept("g_1", STC_REVIEW, 5L)))
+  stc_say(h, stc_ask(h, "PUT", "/threads/43/status", Some("{\"status\":\"done\"}")), 200, "{\"status\":\"done\"}")
+  debug_assert(stc_accepts(h, STC_REVIEW) == "sent" && stc_status(h, STC_REVIEW) == "completed", "accepted")
+  debug_assert(no_salix_station_requests(h), "no Salix route")
+}
+
+test "station task: archived at once on its station and out again (POST, DELETE /archive); one at work is refused here" {
+  let h = stc_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::Archive(STC_RUN)))
+  debug_assert(stc_failed(h) == "archive:" + STC_RUN + "=not_finished" && !h.has_request("GET", "/v1/comma/stations/me"), "at work: refused, nothing asked")
+  h.cmd(CoreCmd::Extra(ExtraCmd::Archive(STC_REVIEW)))
+  debug_assert(stc_status(h, STC_REVIEW) == "archived" && h.core.extra().busy.contains("archive:" + STC_REVIEW), "shown at once")
+  linked(h)
+  // (pressed again meanwhile: the one under way stands, nothing said)
+  h.cmd(CoreCmd::Extra(ExtraCmd::Archive(STC_REVIEW)))
+  h.cmd(CoreCmd::Extra(ExtraCmd::Unarchive(STC_REVIEW)))
+  debug_assert(stc_failed(h) == "", "nothing said: " + stc_failed(h))
+  stc_say(h, stc_ask(h, "POST", "/threads/43/archive", Some("{\"requireFinished\":true}")), 200, "{}")
+  debug_assert(stc_status(h, STC_REVIEW) == "archived" && h.core.extra().busy.length() == 0 && stc_failed(h) == "", "archived")
+  h.cmd(CoreCmd::Extra(ExtraCmd::Unarchive(STC_REVIEW)))
+  debug_assert(stc_status(h, STC_REVIEW) == "active", "at work until its station says")
+  stc_say(h, stc_ask(h, "DELETE", "/threads/43/archive", None), 409, "{}")
+  debug_assert(stc_status(h, STC_REVIEW) == "archived" && stc_failed(h) == "unarchive:" + STC_REVIEW + "=http_409", "refused: archived again")
+  h.cmd(CoreCmd::Extra(ExtraCmd::Unarchive(STC_REVIEW)))
+  stc_say(h, stc_ask(h, "DELETE", "/threads/43/archive", None), 204, "")
+  debug_assert(stc_status(h, STC_REVIEW) == "active" && stc_failed(h) == "", "out of the archive")
+  debug_assert(no_salix_station_requests(h), "no Salix route")
+}
+
+test "station task: an archive refused goes back as it was, 409 to at work; a newer revision read meanwhile stands" {
+  for case in [(409, "active"), (500, "escalated")] {
+    let h = stc_host()
+    h.cmd(CoreCmd::Extra(ExtraCmd::Archive(STC_REVIEW)))
+    linked(h)
+    stc_say(h, stc_ask(h, "POST", "/threads/43/archive", Some("{\"requireFinished\":true}")), case.0, "{}")
+    debug_assert(stc_status(h, STC_REVIEW) == case.1, case.0.to_string() + ": " + stc_status(h, STC_REVIEW))
+    debug_assert(stc_failed(h) == "archive:" + STC_REVIEW + "=http_" + case.0.to_string() && h.core.extra().busy.length() == 0, "said: " + stc_failed(h))
+  }
+  let h = stc_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::Archive(STC_REVIEW)))
+  linked(h)
+  debug_assert(h.stream_push("/v1/comma/groups/g_1/conversations/events?with=station_tasks", "data: {\"type\":\"station_tasks_invalidated\",\"group_id\":\"g_1\"}\n\n"), "changed")
+  debug_assert(h.respond("GET", STC_LIST, 200, stc_tasks([stc_row("mac-mini-1", "43", "archived", "[]", 6)])), "read again")
+  stc_say(h, stc_ask(h, "POST", "/threads/43/archive", Some("{\"requireFinished\":true}")), 500, "{}")
+  debug_assert(stc_status(h, STC_REVIEW) == "archived", "revision 6 stands")
+}
+
+test "station task: an archive under way when the account changes answers no one of the next" {
+  let h = stc_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::Archive(STC_REVIEW)))
+  h.cmd(CoreCmd::SetTaskStatus(STC_RUN, "completed"))
+  linked(h)
+  h.cmd(CoreCmd::SetTaskLabels(STC_RUN, ["lbl_2"]))
+  let archive = stc_ask(h, "POST", "/threads/43/archive", Some("{\"requireFinished\":true}"))
+  let status = stc_ask(h, "PUT", "/threads/42/status", Some("{\"status\":\"done\"}"))
+  let labels = stc_ask(h, "PUT", "/threads/42/labels", Some("{\"labels\":[\"lbl_2\"]}"))
+  c409_change(h, "u_2", "s_2")
+  let _ = h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_2\",\"email\":\"mei@example.com\",\"name\":\"Mei\",\"locale\":\"zh\"}")
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, WORKSPACES)
+  let _ = h.respond("POST", "/v1/comma/me/bootstrap", 200, BOOTSTRAP)
+  // (the next account's own, which reads just as the change under way had it shown)
+  // (the reads the other left under way are answered too: only the next account's own counts)
+  while h.respond("GET", STC_LIST, 200, stc_tasks([stc_row("mac-mini-1", "42", "active", "[\"lbl_2\"]", 3), stc_row("mac-mini-1", "43", "archived", "[]", 5)])) { () }
+  debug_assert(h.core.task_edit(STC_RUN).status == "" && !h.core.task_edit(STC_RUN).labels_busy, "nothing of the other's under way")
+  stc_say(h, archive, 500, "{}")
+  stc_say(h, status, 200, "{\"status\":\"done\"}")
+  stc_say(h, labels, 500, "{}")
+  debug_assert(h.core.account_key == "u_2" && stc_status(h, STC_REVIEW) == "archived" && stc_status(h, STC_RUN) == "active" && stc_task(h, STC_RUN).labels == ["lbl_2"], "the next account's as read")
+  debug_assert(stc_failed(h) == "" && h.core.task_edit(STC_RUN).status_seq == 0 && !h.core.task_edit(STC_RUN).labels_failed, "nothing said")
+}
+
+test "station task: a change answered after the workspace changed settles its Task and says nothing in the next" {
+  let h = signed_in_two_ws_host()
+  debug_assert(h.respond("GET", STC_LIST, 200, stc_tasks([stc_row("mac-mini-1", "42", "active", "[]", 3), stc_row("mac-mini-1", "43", "done", "[]", 5)])), "ws_1's")
+  h.cmd(CoreCmd::Extra(ExtraCmd::Archive(STC_REVIEW)))
+  h.cmd(CoreCmd::SetTaskStatus(STC_RUN, "completed"))
+  linked(h)
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_2/station-tasks", 200, stc_tasks([stc_row("mac-mini-1", "42", "active", "[]", 3), stc_row("mac-mini-1", "43", "archived", "[]", 5)])), "ws_2's")
+  stc_say(h, stc_ask(h, "POST", "/threads/43/archive", Some("{\"requireFinished\":true}")), 409, "{}")
+  stc_say(h, stc_ask(h, "PUT", "/threads/42/status", Some("{\"status\":\"done\"}")), 200, "{\"status\":\"done\"}")
+  debug_assert(stc_status(h, STC_REVIEW) == "archived" && stc_status(h, STC_RUN) == "active", "ws_2's as read")
+  debug_assert(stc_failed(h) == "" && h.core.task_edit(STC_RUN).status == "", "nothing said; no longer pending")
+}
+
+test "station task: labels shown at once, the newest change standing over an older one's late refusal; refused, the last its station said" {
+  let h = stc_host()
+  h.cmd(CoreCmd::SetTaskLabels(STC_RUN, ["lbl_1", "a"]))
+  debug_assert(stc_task(h, STC_RUN).labels == ["lbl_1", "a"] && h.core.task_edit(STC_RUN).labels_busy, "at once")
+  linked(h)
+  h.cmd(CoreCmd::SetTaskLabels(STC_RUN, ["b"]))
+  // (another Task's change is no later change of this one's)
+  h.cmd(CoreCmd::SetTaskLabels(STC_REVIEW, ["c"]))
+  let first = stc_ask(h, "PUT", "/threads/42/labels", Some("{\"labels\":[\"lbl_1\",\"a\"]}"))
+  let second = stc_ask(h, "PUT", "/threads/42/labels", Some("{\"labels\":[\"b\"]}"))
+  stc_say(h, second, 200, "{\"labels\":[\"b\"]}")
+  debug_assert(!h.core.task_edit(STC_RUN).labels_busy, "the newest settled")
+  stc_say(h, first, 500, "{}")
+  debug_assert(stc_task(h, STC_RUN).labels == ["b"] && !h.core.task_edit(STC_RUN).labels_failed, "the older one's refusal changes nothing")
+  stc_say(h, stc_ask(h, "PUT", "/threads/43/labels", Some("{\"labels\":[\"c\"]}")), 200, "{\"labels\":[\"c\",\"d\"]}")
+  debug_assert(stc_task(h, STC_REVIEW).labels == ["c", "d"], "as its station said")
+  // (two under way, both refused: what stood before either)
+  h.cmd(CoreCmd::SetTaskLabels(STC_RUN, ["x"]))
+  h.cmd(CoreCmd::SetTaskLabels(STC_RUN, ["y"]))
+  stc_say(h, stc_ask(h, "PUT", "/threads/42/labels", Some("{\"labels\":[\"x\"]}")), 500, "{}")
+  debug_assert(stc_task(h, STC_RUN).labels == ["y"] && h.core.task_edit(STC_RUN).labels_busy, "the newest still shown")
+  stc_say(h, stc_ask(h, "PUT", "/threads/42/labels", Some("{\"labels\":[\"y\"]}")), 500, "{}")
+  debug_assert(stc_task(h, STC_RUN).labels == ["b"] && h.core.task_edit(STC_RUN).labels_failed, "back to the last its station said")
+  // (the older taken, the newest refused: the older one's)
+  h.cmd(CoreCmd::SetTaskLabels(STC_RUN, ["x"]))
+  h.cmd(CoreCmd::SetTaskLabels(STC_RUN, ["y"]))
+  stc_say(h, stc_ask(h, "PUT", "/threads/42/labels", Some("{\"labels\":[\"x\"]}")), 200, "{}")
+  stc_say(h, stc_ask(h, "PUT", "/threads/42/labels", Some("{\"labels\":[\"y\"]}")), 500, "{}")
+  debug_assert(stc_task(h, STC_RUN).labels == ["x"], "the older one's, taken")
+  debug_assert(no_salix_station_requests(h), "no Salix route")
+}
+
+// The chat st_a:1 open, st_a followed and its rows read (`agents` JSON after its session), its Task listed on dev_1.
+fn stc_followed(row : String) -> FakeHost {
+  let h = sa_host(SA_ONLINE)
+  debug_assert(h.respond("GET", STC_LIST, 200, stc_tasks([stc_row("st_a", "1", "active", "[]", 1)])), "station Tasks read")
+  stc_say(h, stc_ask(h, "GET", "/threads/1", None, station="st_a"), 200, "{\"id\":1,\"last\":0}")
+  stc_say(h, stc_ask(h, "GET", "/threads/1/entries?limit=50", None, station="st_a"), 200, "{\"last\":0,\"entries\":[]}")
+  let (s, _) = sa_stream(h)
+  h.mesh_head(s, 200, [])
+  sa_answer(h, sa_chats(h), [row])
+  h
+}
+
+test "station task: run with another model on its own station (POST /sessions/:id/settings), its runtime named only where it changes" {
+  let h = stc_followed(sa_row("s/1", 1, "One"))
+  h.cmd(CoreCmd::SetTaskRun(SA_CHAT, stc_pick("station", "dev_1", "runtime", "claude", "opus")))
+  debug_assert(h.core.task_edit(SA_CHAT).switching, "under way")
+  stc_say(h, stc_ask(h, "POST", "/sessions/s%2F1/settings", Some("{\"model\":\"opus\"}"), station="st_a"), 200, "{}")
+  let run = match h.core.task_edit(SA_CHAT).run { Some(r) => r.model_provider + "/" + r.model_name; None => "" }
+  debug_assert(run == "claude/opus" && h.core.task_edit(SA_CHAT).switched == 1 && !h.core.task_edit(SA_CHAT).switching, "taken: " + run)
+  h.cmd(CoreCmd::SetTaskRun(SA_CHAT, stc_pick("station", "st_a", "runtime", "codex", "")))
+  stc_say(h, stc_ask(h, "POST", "/sessions/s%2F1/settings", Some("{\"runtime\":\"codex\",\"model\":null}"), station="st_a"), 200, "{}")
+  let next = match h.core.task_edit(SA_CHAT).run { Some(r) => r.model_provider + "/" + r.model_name; None => "" }
+  debug_assert(next == "codex/", "the runtime's default model: " + next)
+  debug_assert(stc_task(ahead_restart(h), SA_CHAT).station_host is Some(host) && host.runtime == Some("codex") && host.model is None, "run restored")
+  h.cmd(CoreCmd::SetTaskRun(SA_CHAT, stc_pick("station", "dev_1", "runtime", "claude", "opus")))
+  stc_say(h, stc_ask(h, "POST", "/sessions/s%2F1/settings", Some("{\"runtime\":\"claude\",\"model\":\"opus\"}"), station="st_a"), 422, "{\"error\":\"no such model\"}")
+  debug_assert(h.core.task_edit(SA_CHAT).refusal == "http_422" && h.core.task_edit(SA_CHAT).switched == 2 && !h.core.task_edit(SA_CHAT).switching, "refused: runs as it did")
+  debug_assert(no_salix_station_requests(h), "no Salix route")
+}
+
+test "station task: never run inside Comma, nor where its station has no session for it: said, nothing asked" {
+  let h = stc_host()
+  let before = h.sent.length()
+  h.cmd(CoreCmd::SetTaskRun(STC_RUN, stc_pick("salix", "", "catalog", "", "claude-sonnet")))
+  debug_assert(h.core.task_edit(STC_RUN).refusal == "unsupported", "not inside Comma")
+  h.cmd(CoreCmd::SetTaskRun(STC_RUN, stc_pick("station", "dev_1", "catalog", "", "claude-sonnet")))
+  debug_assert(h.core.task_edit(STC_RUN).refusal == "unsupported", "nor on Comma's models")
+  h.cmd(CoreCmd::SetTaskRun(STC_RUN, stc_pick("station", "dev_1", "runtime", "claude", "opus")))
+  debug_assert(h.core.task_edit(STC_RUN).refusal == "not_found" && !h.core.task_edit(STC_RUN).switching, "no session: " + h.core.task_edit(STC_RUN).refusal)
+  debug_assert(h.sent.length() == before && h.mesh_asks.length() == 0 && h.mesh_opens.length() == 0, "nothing asked")
+}
+
+test "station task: run on another computer's station (its device read, POST /run), its chat then read again; there, another model goes by /run too" {
+  let h = stc_followed(sa_row("s_1", 1, "One"))
+  h.cmd(CoreCmd::SetTaskRun(SA_CHAT, stc_pick("station", "dev_2", "", "", "")))
+  debug_assert(h.core.task_edit(SA_CHAT).switching, "under way")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev_2", 200, "{\"station_id\":\"st_b\"}"), "the device's station read")
+  stc_say(h, stc_ask(h, "POST", "/threads/1/run", Some("{\"station\":\"st_b\",\"model\":null}"), station="st_a"), 200, "{}")
+  debug_assert(h.core.task_edit(SA_CHAT).switched == 1 && !h.core.task_edit(SA_CHAT).switching, "taken")
+  let _ = stc_ask(h, "GET", "/threads/1", None, station="st_a")
+  // (its row says it runs on st_b: a model there, then its own station again, both by /run)
+  let (s, _) = sa_stream(h)
+  h.mesh_chunk(s, sa_event("chat", "{\"id\":\"s_1\",\"session\":\"s_1\",\"thread\":1,\"title\":\"One\",\"agents\":[],\"last\":null,\"unread\":false,\"lastActiveAt\":0,\"runsOn\":{\"station\":\"st_b\",\"runtime\":\"codex\"}}", ""))
+  debug_assert((match h.core.task_edit(SA_CHAT).run { Some(r) => r.device_id; None => "" }) == "st_b", "runs on st_b")
+  h.cmd(CoreCmd::SetTaskRun(SA_CHAT, stc_pick("station", "st_b", "runtime", "codex", "gpt-5")))
+  stc_say(h, stc_ask(h, "POST", "/threads/1/run", Some("{\"station\":\"st_b\",\"runtime\":\"codex\",\"model\":\"gpt-5\"}"), station="st_a"), 200, "{}")
+  h.cmd(CoreCmd::SetTaskRun(SA_CHAT, stc_pick("station", "dev_1", "runtime", "claude", "opus")))
+  stc_say(h, stc_ask(h, "POST", "/threads/1/run", Some("{\"runtime\":\"claude\",\"model\":\"opus\"}"), station="st_a"), 409, "{}")
+  debug_assert(h.core.task_edit(SA_CHAT).refusal == "http_409" && h.core.task_edit(SA_CHAT).switched == 2, "refused: said")
+  // (a computer with no station takes none)
+  h.cmd(CoreCmd::SetTaskRun(SA_CHAT, stc_pick("station", "dev_3", "", "", "")))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev_3", 200, "{\"station_id\":null}"), "read")
+  debug_assert(h.core.task_edit(SA_CHAT).refusal == "unsupported" && !h.core.task_edit(SA_CHAT).switching, "no station there")
+  debug_assert(no_salix_station_requests(h), "no Salix route")
+}
+
+// Signed in with two workspaces, ws_1 shown, the same two chats listed in each (rev 3 and 5), its asks carried.
+fn stc_two_ws() -> FakeHost {
+  let h = signed_in_two_ws_host()
+  stc_read(h, "g_1", "[\"a\"]")
+  h.cmd(CoreCmd::ReadStationProfiles("", "mac-1"))
+  linked(h)
+  h
+}
+
+fn stc_read(h : FakeHost, group : String, labels : String) -> Unit {
+  let path = "/v1/comma/groups/" + group + "/station-tasks"
+  debug_assert(h.has_request("GET", path), group + "'s station Tasks asked")
+  while h.respond("GET", path, 200, stc_tasks([stc_row("mac-mini-1", "42", "active", labels, 3), stc_row("mac-mini-1", "43", "needs_review", labels, 5)])) { () }
+}
+
+fn stc_switch(h : FakeHost, ws : String, group : String, labels : String) -> Unit {
+  h.cmd(CoreCmd::SelectWorkspace(ws))
+  stc_read(h, group, labels)
+}
+
+test "station task: a review of another workspace's group, or of none known, is not accepted here, nor said in this feed" {
+  let h = stc_two_ws()
+  let asks = h.mesh_asks.length()
+  for group in ["g_2", "ws_2", "ws_1", "g_x", ""] {
+    h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Accept(group, STC_REVIEW, 7L)))
+    debug_assert(stc_accepts(h, STC_REVIEW) == "" && h.core.task_feed().accept_versions.length() == 0, "this feed says nothing of " + group)
+  }
+  debug_assert(h.mesh_asks.length() == asks && !h.has_request("POST", "/v1/comma/workspaces/ws_2/station-credential"), "nothing asked")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Accept("g_1", STC_REVIEW, 7L)))
+  debug_assert(stc_accepts(h, STC_REVIEW) == "sending", "its own is")
+}
+
+test "station task: a review accepted again after its workspace was left and come back to is settled by its own answer alone" {
+  let h = stc_two_ws()
+  let done = Some("{\"status\":\"done\"}")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Accept("g_1", STC_REVIEW, 7L)))
+  let first = stc_ask(h, "PUT", "/threads/43/status", done)
+  stc_switch(h, "ws_2", "g_2", "[]")
+  stc_switch(h, "ws_1", "g_1", "[\"a\"]")
+  debug_assert(stc_accepts(h, STC_REVIEW) == "", "none under way any more")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Accept("g_1", STC_REVIEW, 7L)))
+  let both = stc_asks(h, "PUT", "/threads/43/status", done)
+  debug_assert(both.length() == 2 && both[0] == first, "asked again")
+  stc_say(h, first, 200, "{\"status\":\"done\"}")
+  debug_assert(stc_accepts(h, STC_REVIEW) == "sending" && stc_status(h, STC_REVIEW) == "escalated", "the one before changes nothing")
+  stc_say(h, both[1], 500, "{}")
+  debug_assert(stc_accepts(h, STC_REVIEW) == "http_500" && stc_status(h, STC_REVIEW) == "escalated", "refused, as its own answer says")
+}
+
+test "station task: labels of the same chat in two workspaces are two: a refusal in one puts back its own" {
+  let h = stc_two_ws()
+  h.cmd(CoreCmd::SetTaskLabels(STC_RUN, ["x"]))
+  let first = stc_ask(h, "PUT", "/threads/42/labels", Some("{\"labels\":[\"x\"]}"))
+  stc_switch(h, "ws_2", "g_2", "[\"b\"]")
+  debug_assert(!h.core.task_edit(STC_RUN).labels_busy, "nothing under way in ws_2")
+  h.cmd(CoreCmd::SetTaskLabels(STC_RUN, ["y"]))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_2/station-credential", 200, "{\"credential\":\"cred_2\",\"expires_at\":9999999999}"), "ws_2's credential")
+  stc_say(h, first, 500, "{}")
+  debug_assert(stc_task(h, STC_RUN).labels == ["y"] && h.core.task_edit(STC_RUN).labels_busy, "ws_1's changes nothing here")
+  stc_say(h, stc_ask(h, "PUT", "/threads/42/labels", Some("{\"labels\":[\"y\"]}")), 500, "{}")
+  debug_assert(stc_task(h, STC_RUN).labels == ["b"] && h.core.task_edit(STC_RUN).labels_failed, "back to ws_2's own")
+}
+
+test "station task: of two labels changes, the newest refused first, the older one's answer still counts" {
+  for case in [(200, "x"), (500, "lbl_1")] {
+    let h = stc_host()
+    h.cmd(CoreCmd::SetTaskLabels(STC_RUN, ["x"]))
+    linked(h)
+    h.cmd(CoreCmd::SetTaskLabels(STC_RUN, ["y"]))
+    stc_say(h, stc_ask(h, "PUT", "/threads/42/labels", Some("{\"labels\":[\"y\"]}")), 500, "{}")
+    debug_assert(stc_task(h, STC_RUN).labels == ["x"] && h.core.task_edit(STC_RUN).labels_busy && h.core.task_edit(STC_RUN).labels_failed, "refused, the older one still under way")
+    stc_say(h, stc_ask(h, "PUT", "/threads/42/labels", Some("{\"labels\":[\"x\"]}")), case.0, "{}")
+    debug_assert(stc_task(h, STC_RUN).labels == [case.1] && !h.core.task_edit(STC_RUN).labels_busy, "as its station has it: " + case.1)
+  }
+}
+
+test "station task: a change taken late does not cover a newer revision read meanwhile" {
+  let h = stc_host()
+  h.cmd(CoreCmd::SetTaskLabels(STC_RUN, ["x"]))
+  h.cmd(CoreCmd::SetTaskStatus(STC_RUN, "completed"))
+  linked(h)
+  debug_assert(h.stream_push("/v1/comma/groups/g_1/conversations/events?with=station_tasks", "data: {\"type\":\"station_tasks_invalidated\",\"group_id\":\"g_1\"}\n\n"), "changed")
+  debug_assert(h.respond("GET", STC_LIST, 200, stc_tasks([stc_row("mac-mini-1", "42", "cancelled", "[\"z\"]", 9)])), "read again")
+  stc_say(h, stc_ask(h, "PUT", "/threads/42/labels", Some("{\"labels\":[\"x\"]}")), 200, "{\"labels\":[\"x\"]}")
+  stc_say(h, stc_ask(h, "PUT", "/threads/42/status", Some("{\"status\":\"done\"}")), 200, "{\"status\":\"done\"}")
+  debug_assert(stc_task(h, STC_RUN).labels == ["z"] && stc_status(h, STC_RUN) == "cancelled", "revision 9 stands")
+  debug_assert(!h.core.task_edit(STC_RUN).labels_busy && h.core.task_edit(STC_RUN).status == "", "both settled")
+  // (one asked of revision 9 counts)
+  h.cmd(CoreCmd::SetTaskLabels(STC_RUN, ["w"]))
+  stc_say(h, stc_ask(h, "PUT", "/threads/42/labels", Some("{\"labels\":[\"w\"]}")), 500, "{}")
+  debug_assert(stc_task(h, STC_RUN).labels == ["z"], "refused: revision 9's")
+}
+
+test "station task: archived again after its workspace was left and come back to, the first one's refusal takes nothing back" {
+  let h = stc_two_ws()
+  let body = Some("{\"requireFinished\":true}")
+  h.cmd(CoreCmd::Extra(ExtraCmd::Archive(STC_REVIEW)))
+  let first = stc_ask(h, "POST", "/threads/43/archive", body)
+  stc_switch(h, "ws_2", "g_2", "[]")
+  stc_switch(h, "ws_1", "g_1", "[\"a\"]")
+  h.cmd(CoreCmd::Extra(ExtraCmd::Archive(STC_REVIEW)))
+  let both = stc_asks(h, "POST", "/threads/43/archive", body)
+  debug_assert(both.length() == 2 && both[0] == first, "asked again")
+  stc_say(h, first, 500, "{}")
+  debug_assert(stc_status(h, STC_REVIEW) == "archived" && h.core.extra().busy.contains("archive:" + STC_REVIEW) && stc_failed(h) == "", "the second still shown")
+  stc_say(h, both[1], 200, "{}")
+  debug_assert(stc_status(h, STC_REVIEW) == "archived" && h.core.extra().busy.length() == 0, "archived")
+}
+
+test "station task: ended, accepted and archived at once, its status is the newest one's its station took, in whatever order they answer" {
+  let cancelled = Some("{\"status\":\"cancelled\"}")
+  let done = Some("{\"status\":\"done\"}")
+  // (the older answers last)
+  let h = stc_host()
+  h.cmd(CoreCmd::SetTaskStatus(STC_REVIEW, "cancelled"))
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Accept("g_1", STC_REVIEW, 5L)))
+  linked(h)
+  stc_say(h, stc_ask(h, "PUT", "/threads/43/status", done), 200, "{\"status\":\"done\"}")
+  stc_say(h, stc_ask(h, "PUT", "/threads/43/status", cancelled), 200, "{\"status\":\"cancelled\"}")
+  debug_assert(stc_status(h, STC_REVIEW) == "completed" && stc_accepts(h, STC_REVIEW) == "sent" && h.core.task_edit(STC_REVIEW).status == "", "accepted stands: " + stc_status(h, STC_REVIEW))
+  // (the newer refused first, the older taken after)
+  let h = stc_host()
+  h.cmd(CoreCmd::SetTaskStatus(STC_REVIEW, "cancelled"))
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Accept("g_1", STC_REVIEW, 5L)))
+  linked(h)
+  stc_say(h, stc_ask(h, "PUT", "/threads/43/status", done), 500, "{}")
+  stc_say(h, stc_ask(h, "PUT", "/threads/43/status", cancelled), 200, "{}")
+  debug_assert(stc_status(h, STC_REVIEW) == "cancelled" && stc_accepts(h, STC_REVIEW) == "http_500", "cancelled: " + stc_status(h, STC_REVIEW))
+  // (an archive shown at once stays shown over the end answered before it; refused, what that end made it)
+  let h = stc_host()
+  h.cmd(CoreCmd::SetTaskStatus(STC_REVIEW, "cancelled"))
+  h.cmd(CoreCmd::Extra(ExtraCmd::Archive(STC_REVIEW)))
+  linked(h)
+  stc_say(h, stc_ask(h, "PUT", "/threads/43/status", cancelled), 200, "{}")
+  debug_assert(stc_status(h, STC_REVIEW) == "archived", "still shown archived: " + stc_status(h, STC_REVIEW))
+  stc_say(h, stc_ask(h, "POST", "/threads/43/archive", Some("{\"requireFinished\":true}")), 500, "{}")
+  debug_assert(stc_status(h, STC_REVIEW) == "cancelled", "refused: cancelled, not at review")
+}
+
+fn stc_feed_page(status : String, more : String) -> String {
+  "{\"entries\":[" + tf_entry("e1", STC_REVIEW, status, 1720000000, more~) + "],\"has_more\":false}"
+}
+
+// (its entry in the feed: its status, its version, whether in Done)
+fn stc_entry(h : FakeHost) -> (String, Int64, Bool) {
+  for e in h.core.task_feed().entries {
+    if e.conversation_id == STC_REVIEW { return (e.task_status, e.review_version, e.bucket == comma_protocol::TaskBucket::Done) }
+  }
+  debug_assert(false, "in the feed")
+  ("", 0L, false)
+}
+
+test "station task: a review accepted late, a newer change or revision standing, leaves its feed entry to the next read; one that stands moves it to Done" {
+  let feed = "/v1/comma/groups/g_1/task-feed"
+  let accept = Some("{\"status\":\"done\"}")
+  let cancel = Some("{\"status\":\"cancelled\"}")
+  for case in ["newer change", "newer revision", "newer change refused", "alone"] {
+    let h = stc_host()
+    h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+    debug_assert(h.respond("GET", feed, 200, stc_feed_page("needs_review", ",\"review_version\":5")), "feed read")
+    h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Accept("g_1", STC_REVIEW, 5L)))
+    linked(h)
+    if case.starts_with("newer change") {
+      h.cmd(CoreCmd::SetTaskStatus(STC_REVIEW, "cancelled"))
+      stc_say(h, stc_ask(h, "PUT", "/threads/43/status", cancel), if case == "newer change" { 200 } else { 500 }, "{}")
+    } else if case == "newer revision" {
+      debug_assert(h.stream_push("/v1/comma/groups/g_1/conversations/events?with=station_tasks", "data: {\"type\":\"station_tasks_invalidated\",\"group_id\":\"g_1\"}\n\n"), "changed")
+      debug_assert(h.respond("GET", STC_LIST, 200, stc_tasks([stc_row("mac-mini-1", "43", "cancelled", "[]", 9)])), "read again")
+    }
+    debug_assert(stc_accepts(h, STC_REVIEW) == "sending", case + ": under way")
+    stc_say(h, stc_ask(h, "PUT", "/threads/43/status", accept), 200, "{\"status\":\"done\"}")
+    let (status, version, done) = stc_entry(h)
+    if case == "newer change" || case == "newer revision" {
+      debug_assert(status == "needs_review" && version == 5L && !done, case + ": the entry as read, not " + status)
+      debug_assert(stc_accepts(h, STC_REVIEW) == "" && stc_status(h, STC_REVIEW) == "cancelled", case + ": no longer sending, cancelled stands")
+      while h.respond("GET", feed, 200, stc_feed_page("cancelled", "")) { () }
+      debug_assert(stc_entry(h).0 == "cancelled", case + ": the feed read again says it")
+    } else {
+      debug_assert(status == "completed" && version == 0L && done, case + ": done at once, not " + status)
+      debug_assert(stc_accepts(h, STC_REVIEW) == "sent" && stc_status(h, STC_REVIEW) == "completed", case + ": accepted")
+    }
+  }
+}
+
+test "station review: the open chat uses activity time; accepted twice it is asked once, refused it can be tried again" {
+  let h = sa_host(SA_ONLINE)
+  debug_assert(h.respond("GET", STC_LIST, 200, stc_tasks([stc_row("st_a", "1", "needs_review", "[]", 5)])), "review")
+  debug_assert(h.core.task_review(SA_CHAT) is None, "unknown activity")
+  let (stream, _) = sa_stream(h)
+  h.mesh_head(stream, 200, [])
+  sa_answer(h, sa_chats(h), [sa_row("s1", 1, "Review")])
+  debug_assert(h.core.task_review(SA_CHAT) == Some((SA_CHAT, "g_1", 500L)), "activity time, not rev")
+  let accept = CoreCmd::TaskFeed(TaskFeedCmd::Accept("g_1", SA_CHAT, 500L))
+  h.cmd(accept)
+  h.cmd(accept)
+  debug_assert(stc_accepts(h, SA_CHAT) == "sending", "waiting")
+  let body = Some("{\"status\":\"done\"}")
+  stc_say(h, stc_ask(h, "PUT", "/threads/1/status", body, station="st_a"), 409, "{}")
+  debug_assert(stc_accepts(h, SA_CHAT) == "http_409", "refused")
+  debug_assert(h.core.task_review(SA_CHAT) is Some(_), "can retry")
+  h.cmd(accept)
+  h.mesh_done(stc_ask(h, "PUT", "/threads/1/status", body, station="st_a"), MeshResult::MeshFailed("unreachable", "lost"))
+  debug_assert(stc_accepts(h, SA_CHAT) == "machine_offline", "offline")
+  h.cmd(CoreCmd::OpenChat("g_1", "t_run"))
+  h.cmd(accept)
+  h.cmd(accept)
+  stc_say(h, stc_ask(h, "PUT", "/threads/1/status", body, station="st_a"), 200, "{}")
+  debug_assert(h.core.task_review(SA_CHAT) is None, "done")
+  debug_assert(stc_status(ahead_restart(h), SA_CHAT) == "completed" && no_salix_station_requests(h), "kept")
+}
+
+test "station review: a card, a decision or a need asks, an empty one does not, one unreadable changes nothing (core.ts:393)" {
+  let h = sa_host(SA_ONLINE)
+  debug_assert(h.respond("GET", STC_LIST, 200, stc_tasks([stc_row("st_a", "1", "needs_review", "[]", 5)])), "review")
+  let (stream, _) = sa_stream(h)
+  h.mesh_head(stream, 200, [])
+  sa_answer(h, sa_chats(h), [sa_row("s1", 1, "Review")])
+  let asked = "{\"seq\":1,\"message\":{\"seq\":1,\"authorKind\":\"agent\",\"author\":\"s1\",\"text\":\"Which?\",\"createdAt\":0}"
+  let none = "\"card\":null,\"decision\":null,\"need\":null"
+  let cases = [
+    ("\"card\":" + asked + ",\"card\":{\"type\":\"text\"}}", false),
+    (none, true),
+    ("\"decision\":" + asked + "}", false),
+    (none, true),
+    ("\"card\":null,\"need\":" + asked + "}", false),
+    ("\"card\":false", false),
+    (none, true),
+    ("\"card\":false", true),
+  ]
+  for case in cases {
+    let row = sa_row("s1", 1, "Review")
+    h.mesh_chunk(stream, sa_event("chat", row.slice(0, row.length() - 1).to_string() + "," + case.0 + "}", ""))
+    debug_assert(h.core.task_review(SA_CHAT).is_some() == case.1, "can be accepted, or not: " + case.0)
+  }
+}
+
+let STC_ARCHIVED : String = "/v1/comma/groups/g_1/conversations?archive=only&limit=50"
+
+test "station archive: its Tasks stand among Salix's once a page was read, over pages and a failure, not before one was" {
+  let h = signed_in_host()
+  debug_assert(h.respond("GET", STC_LIST, 200, stc_tasks([stc_row("mac-mini-1", "42", "active", "[]", 3), stc_row("mac-mini-1", "43", "archived", "[]", 5)])), "station Tasks read")
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("archived")))
+  debug_assert(h.core.extra().archived is None && h.core.extra().archived_error is None, "loading")
+  debug_assert(h.respond("GET", STC_ARCHIVED, 500, "{}"), "failed")
+  debug_assert(h.core.extra().archived is None && h.core.extra().archived_error is Some(_), "nothing read: the failure alone")
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("archived")))
+  debug_assert(h.core.extra().archived_error is None, "asked again: loading")
+  debug_assert(h.respond("GET", STC_ARCHIVED, 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"a\",\"title\":\"A\",\"updated_at\":500}],\"has_more\":true,\"next_cursor\":\"c2\"}"), "first")
+  h.cmd(CoreCmd::Extra(ExtraCmd::MoreArchived))
+  debug_assert(h.respond("GET", STC_ARCHIVED + "&cursor=c2", 500, "{}"), "the next page failed")
+  debug_assert(stc_archived(h) == "a,station:mac-mini-1:43" && h.core.extra().archived_error is Some(_), "the rows there are, and the failure: " + stc_archived(h))
+  h.cmd(CoreCmd::Extra(ExtraCmd::MoreArchived))
+  debug_assert(h.core.extra().archived_error is None, "asked again: no longer said")
+  debug_assert(h.respond("GET", STC_ARCHIVED + "&cursor=c2", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"b\",\"title\":\"B\",\"updated_at\":400}],\"has_more\":false}"), "more")
+  debug_assert(stc_archived(h) == "a,station:mac-mini-1:43,b" && !h.core.extra().archived_more, "among: " + stc_archived(h))
+}
+
+fn stc_archived(h : FakeHost) -> String {
+  let ids : Array[String] = []
+  for t in h.core.extra().archived.unwrap_or([]) { ids.push(t.id) }
+  ids.join(",")
+}
+
+test "station archive: shown at once, kept only once its station took it; refused, it leaves the list and the index is as it was" {
+  let h = stc_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("archived")))
+  debug_assert(h.respond("GET", STC_ARCHIVED, 200, "{\"data\":[],\"has_more\":false}") && stc_archived(h) == "", "none")
+  h.cmd(CoreCmd::Extra(ExtraCmd::Archive(STC_REVIEW)))
+  linked(h)
+  let body = Some("{\"requireFinished\":true}")
+  debug_assert(stc_archived(h) == STC_REVIEW && stc_status(ahead_restart(h), STC_REVIEW) == "escalated", "shown, not kept")
+  stc_say(h, stc_ask(h, "POST", "/threads/43/archive", body), 500, "{}")
+  debug_assert(stc_archived(h) == "" && stc_status(ahead_restart(h), STC_REVIEW) == "escalated", "put back")
+  h.cmd(CoreCmd::Extra(ExtraCmd::Archive(STC_REVIEW)))
+  stc_say(h, stc_ask(h, "POST", "/threads/43/archive", body), 200, "{}")
+  debug_assert(stc_archived(h) == STC_REVIEW && stc_status(ahead_restart(h), STC_REVIEW) == "archived", "kept")
+  h.cmd(CoreCmd::Extra(ExtraCmd::Unarchive(STC_REVIEW)))
+  debug_assert(stc_archived(h) == "" && stc_status(ahead_restart(h), STC_REVIEW) == "archived", "out at once, not kept")
+  stc_say(h, stc_ask(h, "DELETE", "/threads/43/archive", None), 200, "{}")
+  debug_assert(stc_status(ahead_restart(h), STC_REVIEW) == "active", "at work, as kept")
+}
+
+let STC_EVENTS : String = "/v1/comma/groups/g_1/conversations/events?with=station_tasks"
+
+// (its station says its Tasks changed; they are read again as `rows`)
+fn stc_reread(h : FakeHost, rows : Array[String]) -> Unit {
+  debug_assert(h.stream_push(STC_EVENTS, "data: {\"type\":\"station_tasks_invalidated\",\"group_id\":\"g_1\"}\n\n"), "changed")
+  debug_assert(h.respond("GET", STC_LIST, 200, stc_tasks(rows)), "read again")
+}
+
+// (a row of a station that says no revision)
+fn stc_row_no_rev(thread : String, status : String, labels : String) -> String {
+  stc_row("mac-mini-1", thread, status, labels, 0).replace(",\"rev\":0", "")
+}
+
+test "station task: labels are kept once their station took them, in that one row, and not while unanswered nor refused" {
+  let h = stc_host()
+  h.cmd(CoreCmd::SetTaskLabels(STC_RUN, ["new"]))
+  linked(h)
+  debug_assert(stc_task(h, STC_RUN).labels == ["new"] && stc_task(ahead_restart(h), STC_RUN).labels == ["lbl_1"], "unanswered: shown, not kept")
+  // (the index read meanwhile in another order: the row is found by its station and thread)
+  stc_reread(h, [stc_row("mac-mini-1", "43", "needs_review", "[]", 5), stc_row("other", "42", "active", "[]", 1), stc_row("mac-mini-1", "42", "active", "[\"lbl_1\"]", 3)])
+  stc_say(h, stc_ask(h, "PUT", "/threads/42/labels", Some("{\"labels\":[\"new\"]}")), 200, "{\"labels\":[\"new\",\"own\"]}")
+  let next = ahead_restart(h)
+  debug_assert(stc_task(next, STC_RUN).labels == ["new", "own"], "as its station answered")
+  debug_assert(stc_task(next, STC_REVIEW).labels == [] && stc_task(next, "station:other:42").labels == [] && stc_status(next, STC_REVIEW) == "escalated", "that row alone")
+  h.cmd(CoreCmd::SetTaskLabels(STC_RUN, ["no"]))
+  stc_say(h, stc_ask(h, "PUT", "/threads/42/labels", Some("{\"labels\":[\"no\"]}")), 500, "{}")
+  debug_assert(stc_task(ahead_restart(h), STC_RUN).labels == ["new", "own"], "refused: nothing kept of it")
+}
+
+test "station task: a change taken here gives way to its station's next list, with a revision or none" {
+  for rev in [false, true] {
+    let row = fn(thread : String, status : String, labels : String, n : Int) -> String {
+      if rev { stc_row("mac-mini-1", thread, status, labels, n) } else { stc_row_no_rev(thread, status, labels) }
+    }
+    for code in [200, 500] {
+      let h = signed_in_host()
+      debug_assert(h.respond("GET", STC_LIST, 200, stc_tasks([row("42", "active", "[\"lbl_1\"]", 3), row("43", "needs_review", "[]", 5)])), "read")
+      h.cmd(CoreCmd::SetTaskLabels(STC_RUN, ["new"]))
+      h.cmd(CoreCmd::SetTaskStatus(STC_REVIEW, "completed"))
+      linked(h)
+      stc_say(h, stc_ask(h, "PUT", "/threads/42/labels", Some("{\"labels\":[\"new\"]}")), code, "{}")
+      stc_say(h, stc_ask(h, "PUT", "/threads/43/status", Some("{\"status\":\"done\"}")), code, "{}")
+      debug_assert(stc_task(h, STC_RUN).labels == [if code == 200 { "new" } else { "lbl_1" }] && stc_status(h, STC_REVIEW) == (if code == 200 { "completed" } else { "escalated" }), "answered")
+      stc_reread(h, [row("42", "active", "[\"new\"]", 4), row("43", "done", "[]", 6)])
+      stc_reread(h, [row("42", "active", "[\"other\"]", 5), row("43", "in_progress", "[]", 7)])
+      for x in [h, ahead_restart(h)] {
+        debug_assert(stc_task(x, STC_RUN).labels == ["other"] && stc_status(x, STC_REVIEW) == "active", "as its station says now: " + stc_task(x, STC_RUN).labels.join(",") + " " + stc_status(x, STC_REVIEW))
+      }
+    }
+  }
+}
+
+test "station task: an older change answered last does not cover a newer one in the index" {
+  let h = stc_host()
+  h.cmd(CoreCmd::SetTaskLabels(STC_RUN, ["x"]))
+  linked(h)
+  h.cmd(CoreCmd::SetTaskLabels(STC_RUN, ["y"]))
+  stc_say(h, stc_ask(h, "PUT", "/threads/42/labels", Some("{\"labels\":[\"y\"]}")), 200, "{}")
+  stc_say(h, stc_ask(h, "PUT", "/threads/42/labels", Some("{\"labels\":[\"x\"]}")), 200, "{}")
+  debug_assert(stc_task(h, STC_RUN).labels == ["y"] && stc_task(ahead_restart(h), STC_RUN).labels == ["y"], "the newer one stands")
+}
+
+test "station review: accepted late, it changes nothing of the next workspace, and is kept in its own" {
+  let h = stc_two_ws()
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Accept("g_1", STC_REVIEW, 7L)))
+  let id = stc_ask(h, "PUT", "/threads/43/status", Some("{\"status\":\"done\"}"))
+  stc_switch(h, "ws_2", "g_2", "[]")
+  stc_say(h, id, 200, "{}")
+  debug_assert(stc_accepts(h, STC_REVIEW) == "" && stc_status(h, STC_REVIEW) == "escalated", "nothing in the next")
+  stc_switch_kept(h)
+}
+
+// (back in ws_1 before its list is read: as the answer left it, `patchStationTask` whatever workspace is shown)
+fn stc_switch_kept(h : FakeHost) -> Unit {
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  debug_assert(stc_status(h, STC_REVIEW) == "completed", "kept in its own: " + stc_status(h, STC_REVIEW))
+}
+
+test "station task: a change answered after the account changed leaves the next account's index as it read it" {
+  let h = stc_host()
+  h.cmd(CoreCmd::SetTaskStatus(STC_RUN, "completed"))
+  linked(h)
+  let status = stc_ask(h, "PUT", "/threads/42/status", Some("{\"status\":\"done\"}"))
+  c409_change(h, "u_2", "s_2")
+  let _ = h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_2\",\"email\":\"mei@example.com\",\"name\":\"Mei\",\"locale\":\"zh\"}")
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, WORKSPACES)
+  let _ = h.respond("POST", "/v1/comma/me/bootstrap", 200, BOOTSTRAP)
+  while h.respond("GET", STC_LIST, 200, stc_tasks([stc_row("mac-mini-1", "42", "active", "[]", 3)])) { () }
+  let before = h.store.get("acct:u_2:station_tasks:ws_1").unwrap_or("")
+  debug_assert(before.contains("\"active\""), "the same row, u_2's: " + before)
+  stc_say(h, status, 200, "{\"status\":\"done\"}")
+  debug_assert(h.store.get("acct:u_2:station_tasks:ws_1") == Some(before) && stc_status(h, STC_RUN) == "active", "as u_2 read it")
+}
+
+test "station task: taken after its workspace was left and come back to, a change is shown as it is kept" {
+  let h = stc_two_ws()
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Accept("g_1", STC_REVIEW, 7L)))
+  h.cmd(CoreCmd::SetTaskLabels(STC_RUN, ["x"]))
+  let review = stc_ask(h, "PUT", "/threads/43/status", Some("{\"status\":\"done\"}"))
+  let labels = stc_ask(h, "PUT", "/threads/42/labels", Some("{\"labels\":[\"x\"]}"))
+  stc_switch(h, "ws_2", "g_2", "[]")
+  stc_switch(h, "ws_1", "g_1", "[\"a\"]")
+  debug_assert(stc_status(h, STC_REVIEW) == "escalated" && stc_task(h, STC_RUN).labels == ["a"], "read before its station took them")
+  stc_say(h, review, 200, "{}")
+  stc_say(h, labels, 200, "{\"labels\":[\"x\",\"own\"]}")
+  for x in [("shown", h), ("kept", ahead_restart(h))] {
+    debug_assert(stc_status(x.1, STC_REVIEW) == "completed", x.0 + ": " + stc_status(x.1, STC_REVIEW))
+    debug_assert(stc_task(x.1, STC_RUN).labels == ["x", "own"], x.0 + ": " + stc_task(x.1, STC_RUN).labels.join(","))
+  }
+}
+
+test "station archive: taken after its workspace was left and come back to, it is in the archived list at once" {
+  let h = stc_two_ws()
+  h.cmd(CoreCmd::Extra(ExtraCmd::Archive(STC_REVIEW)))
+  let id = stc_ask(h, "POST", "/threads/43/archive", Some("{\"requireFinished\":true}"))
+  stc_switch(h, "ws_2", "g_2", "[]")
+  stc_switch(h, "ws_1", "g_1", "[]")
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("archived")))
+  debug_assert(h.respond("GET", STC_ARCHIVED, 200, "{\"data\":[],\"has_more\":false}") && stc_archived(h) == "", "none")
+  stc_say(h, id, 200, "{}")
+  debug_assert(stc_status(h, STC_REVIEW) == "archived" && stc_archived(h) == STC_REVIEW, "listed: " + stc_archived(h))
+}
+
+test "station task: the model it was switched to is shown and kept until its station's next list, whatever was read meanwhile (`keepRun`)" {
+  let h = stc_followed(sa_row("s/1", 1, "One"))
+  h.cmd(CoreCmd::SetTaskRun(SA_CHAT, stc_pick("station", "dev_1", "runtime", "claude", "opus")))
+  let id = stc_ask(h, "POST", "/sessions/s%2F1/settings", Some("{\"model\":\"opus\"}"), station="st_a")
+  stc_reread(h, [stc_row("st_a", "1", "active", "[]", 9)])
+  let model = fn(h : FakeHost) -> String { match stc_task(h, SA_CHAT).station_host { Some(x) => x.model.unwrap_or(""); None => "" } }
+  debug_assert(model(h) == "sonnet", "read before its station took it")
+  stc_say(h, id, 200, "{}")
+  debug_assert(model(h) == "opus" && model(ahead_restart(h)) == "opus", "taken: " + model(h) + " " + model(ahead_restart(h)))
+  stc_reread(h, [stc_row("st_a", "1", "active", "[]", 10)])
+  debug_assert(model(h) == "sonnet" && model(ahead_restart(h)) == "sonnet", "as its station says next")
+}

@@ -64,12 +64,19 @@ pub struct ScreenWay {
   finish : (Int) -> Unit
   ack_read : (Int, Int) -> Unit
   ask : (String, String, String, String, (Result[json::Json, (String, String)]) -> Unit) -> Int
+  // Monotonic counter bumped when connectivity returns (`core.connection_back()`).
+  online : () -> Int
+  // Keeps the online counter polled while a view is mounted (including its 30 s retry wait); returns idempotent release.
+  online_hold : () -> (() -> Unit)
 }
 
 // The station's clipboard frame (`clipboard`, kind 4): a copy made on the screen, to a view that drives it.
 let station_clipboard : Int = 4
 // After a view that showed went, it opens again after each of these (`AGAIN_AFTER_MS`).
 let again_after_ms : Array[Double] = [500.0, 1000.0, 2000.0, 4000.0, 8000.0]
+// Before a view first shows, a screen not reached tries again after each of these (`FIRST_AGAIN_MS`), then `try_again_ms`.
+let first_again_ms : Array[Double] = [500.0, 1000.0, 2000.0, 4000.0, 8000.0]
+let try_again_ms : Double = 30000.0
 // Seconds of hearing nothing from a station that says it is alive before what shows is no longer live.
 let silent_after_s : Int = 5
 // Breaks of the decoder in a row, no frame shown between, before the view opens again (`DECODER_FAILURES`).
@@ -123,6 +130,8 @@ pub struct ScreenView {
   mut shown : Bool
   mut live : Bool
   mut tries : Int
+  mut first_tries : Int
+  mut retry_waiting : Bool
   mut says : Bool
   mut quiet : Int
   mut silent : Bool
@@ -181,6 +190,7 @@ pub struct ScreenView {
   takeover : signals::Signal[Bool]
   // A device's view that last ended as not listed (`unsupported`) or with another instance in its place (`409`).
   mut gone : Bool
+  mut stop_online : () -> Unit
 }
 
 ///|
@@ -202,10 +212,10 @@ pub fn ScreenView::new(way : ScreenWay, device : String, task : String, screen :
     pic: None,
     stream_no: signals::signal(0),
     stream: None, node: None, call: -1, gen: 0, reader: comma_mesh::ScreenFrameReader::new(), picture: (0, 0),
-    shown: false, live: false, tries: 0, says: false, quiet: 0, silent: false, switches: None, opened: false, ended_said: None,
+    shown: false, live: false, tries: 0, first_tries: 0, retry_waiting: false, says: false, quiet: 0, silent: false, switches: None, opened: false, ended_said: None,
     closed: false, cancel_wait: fn() { () }, cancel_tick: fn() { () }, input: None, held: [], clicks_before: -1, press_clicks: Map::new(), pending: 0, stalled: 0, codec: "",
     played: false, failures: 0, let_go: 0, log_instance: signals::signal(""), bound_instance: "", pose: signals::signal(""), shortcuts: Map::new(), agent: signals::signal(None), want_control: false, control_in_flight: None, debugs: Map::new(), apps: [], pin_reported_apps: false, on_pin: fn(_a : Array[String]) { () }, showing: signals::signal(None), takeover: signals::signal(false),
-    gone: false, side: 0, orientation: 0, hinge: None, fold: "", chosen_pose: "", chosen_reached: false,
+    gone: false, stop_online: fn() { () }, side: 0, orientation: 0, hinge: None, fold: "", chosen_pose: "", chosen_reached: false,
   }
 }
 
@@ -282,7 +292,10 @@ pub fn ScreenView::mount(self : ScreenView, slot : view::View) -> Unit {
       }
     })
   }, paste=fn(text : String) { self.pasted(text) })
-  let _ = slot.owns(fn() { self.close() })
+  let _ = slot.owns(fn() {
+    self.close()
+  })
+  slot.reacts(fn() { (self.way.online)() }, fn(_n : Int) { self.online_recovered() }, at_start=false)
   self.tick()
 }
 
@@ -630,6 +643,7 @@ pub fn ScreenView::open(self : ScreenView) -> Unit {
   self.drop_control()
   self.ended_said = None
   self.gone = false
+  self.retry_waiting = false
   self.says = false
   self.silent = false
   self.quiet = 0
@@ -667,6 +681,7 @@ pub fn ScreenView::open(self : ScreenView) -> Unit {
       self.ended(code, why)
     }
   })
+  self.drop_online()
   match self.audio {
     Some(a) if self.audio_asked && a.muted.untracked() => self.write(comma_mesh::screen_sound(false))
     _ => ()
@@ -925,6 +940,8 @@ fn ScreenView::frame_done(self : ScreenView, ts : Double) -> Unit {
     self.live = true
     self.shown = true
     self.tries = 0
+    self.first_tries = first_again_ms.length()
+    self.retry_waiting = false
     self.again.set(false)
     self.now.set(comma_app::ScreenNow::ScreenLive)
   }
@@ -965,11 +982,15 @@ fn ScreenView::h265_instead(self : ScreenView) -> Unit {
 }
 
 /// Its decoder failed again and again: the view opens again after a wait, as one that went (`reopen(…, false)`), at
-/// most as often; then it fails.
+/// most as often; then it fails and retries quietly (`30 s` / `online`), never for `decoder_unsupported`.
 fn ScreenView::decoder_failed(self : ScreenView) -> Unit {
   self.drop_call()
   if !self.again_later() {
+    self.first_tries = first_again_ms.length()
     self.fail("The screen's pictures could not be decoded.")
+    if !self.gone {
+      self.arm_first_again("decoder_failed")
+    }
   }
 }
 
@@ -994,12 +1015,58 @@ fn ScreenView::ended(self : ScreenView, code : String, why : String) -> Unit {
   }
   // (a device not listed, or another instance in its place: not opened again as the one bound, which is refused (`409`))
   self.gone = self.touch && (code == "unsupported" || code == "http_409")
-  if self.shown && !self.gone && comma_app::screen_failure_retries(code) && comma_app::screen_failure_retries(why) && self.again_later() {
-    return
+  if self.shown && !self.gone && comma_app::screen_failure_retries(code) && comma_app::screen_failure_retries(why) {
+    if self.again_later() {
+      return
+    }
+    // Exhausted the post-frame fast retries: go straight to 30 s quiet retries, never a second fast round.
+    self.first_tries = first_again_ms.length()
   }
   // (the words where they say more than the code does: an app that went is said by its words alone)
   let words_say = why != "" && (code == "" || comma_app::screen_failure_kind(code) == comma_app::ScreenFailureKind::FailureOther) && comma_app::screen_failure_kind(why) != comma_app::ScreenFailureKind::FailureOther
   self.fail(if words_say { why } else if code != "" { code } else if why != "" { why } else { "screen_ended" })
+  if !self.gone && comma_app::screen_failure_retries(code) && comma_app::screen_failure_retries(why) {
+    self.arm_first_again(code)
+  }
+}
+
+fn ScreenView::drop_online(self : ScreenView) -> Unit {
+  let stop_online = self.stop_online
+  self.stop_online = fn() { () }
+  stop_online()
+}
+
+// Keep `ScreenFailed` shown while retrying quietly in the background (`FIRST_AGAIN_MS` before first frame, `TRY_AGAIN_MS` after).
+fn ScreenView::arm_first_again(self : ScreenView, code : String) -> Unit {
+  self.retry_waiting = true
+  // Hold the core pump across the wait window so `connection_back()` still wakes this view after `views` empties.
+  let old_online = self.stop_online
+  self.stop_online = (self.way.online_hold)()
+  old_online()
+  let wait = if comma_app::screen_not_reached(code) && self.first_tries < first_again_ms.length() {
+    let w = first_again_ms[self.first_tries]
+    self.first_tries += 1
+    w
+  } else {
+    try_again_ms
+  }
+  match self.node {
+    Some(n) => self.cancel_wait = ui::after(n, wait, fn() { self.open() })
+    None => ()
+  }
+}
+
+fn ScreenView::online_recovered(self : ScreenView) -> Unit {
+  if self.closed || self.gone || !self.retry_waiting {
+    return
+  }
+  (self.cancel_wait)()
+  self.drop_call()
+  self.tries = 0
+  self.first_tries = 0
+  self.shown = false
+  self.retry_waiting = false
+  self.open()
 }
 
 /// Opens it again after its next wait, the picture kept meanwhile; false once its waits are spent.
@@ -1022,6 +1089,8 @@ fn ScreenView::again_later(self : ScreenView) -> Bool {
 // Only a takeover survives an app going away. No input goes out until a retry is granted Control.
 fn ScreenView::fail(self : ScreenView, why : String) -> Unit {
   (self.cancel_wait)()
+  self.retry_waiting = false
+  self.drop_online()
   self.live = false
   self.stop_probe()
   self.showing.set(None)
@@ -1081,7 +1150,10 @@ pub fn ScreenView::retry(self : ScreenView) -> Unit {
   self.let_go(false)
   self.drop_call()
   self.live = false
+  self.shown = false
   self.tries = 0
+  self.first_tries = 0
+  self.retry_waiting = false
   self.refused.set("")
   self.now.set(comma_app::ScreenNow::ScreenConnecting)
   self.open()
@@ -1165,6 +1237,7 @@ pub fn ScreenView::close(self : ScreenView) -> Unit {
   }
   self.let_go(false)
   self.closed = true
+  self.drop_online()
   let under_way : Array[() -> Unit] = []
   for k in self.debugs.keys() {
     match self.debugs.get(k) { Some(d) => under_way.push(d); None => () }
@@ -1389,11 +1462,16 @@ struct CoreView {
 /// streams moved (`each_frame`: ui::on_before_frame in the app), only while a view is open: its pieces, then how it
 /// ended (its station ended it: "", or its failure's code and words), after which it is closed in the core too. A view
 /// closed from what it was handed is told nothing more.
-pub fn core_screen_way(core : comma_core::Core, dispatch : (comma_core::CoreCmd) -> Unit, each_frame~ : (() -> Unit) -> Int = ui::on_before_frame, stop_frames~ : (Int) -> Unit = ui::remove_before_frame) -> ScreenWay {
+fn screen_each_frame(cb : () -> Unit) -> Int {
+  ui::on_before_frame(cb)
+}
+
+pub fn core_screen_way(core : comma_core::Core, dispatch : (comma_core::CoreCmd) -> Unit, each_frame~ : (() -> Unit) -> Int = screen_each_frame, stop_frames~ : (Int) -> Unit = ui::remove_before_frame) -> ScreenWay {
   let views : Array[CoreView] = []
   let next = signals::ref_new(0)
   let seen = signals::ref_new(-1)
   let hook = signals::ref_new(-1)
+  let online_watchers = signals::ref_new(0)
   let key_of = fn(id : Int) -> String {
     for v in views {
       if v.id == id {
@@ -1404,17 +1482,22 @@ pub fn core_screen_way(core : comma_core::Core, dispatch : (comma_core::CoreCmd)
   }
   let drop = fn(id : Int) {
     drop_view(views, id)
-    if views.length() == 0 && hook.v >= 0 {
+    if views.length() == 0 && online_watchers.v == 0 && hook.v >= 0 {
       stop_frames(hook.v)
       hook.v = -1
     }
   }
   let changed = signals::signal(0)
   let seen_quality = signals::ref_new(core.screen_quality())
+  let online_sig = signals::signal(core.connection_back())
   let identity = signals::signal((core.version_settings_devices(), core.current_workspace()))
   let pump = fn() {
     // A local identity can resolve without any incoming screen frames.
     identity.set((core.version_settings_devices(), core.current_workspace()))
+    let back = core.connection_back()
+    if back != online_sig.untracked() {
+      online_sig.set(back)
+    }
     // Account changes and restored preferences need not change a duplex.
     let cur = core.screen_quality()
     if cur != seen_quality.v {
@@ -1517,6 +1600,27 @@ pub fn core_screen_way(core : comma_core::Core, dispatch : (comma_core::CoreCmd)
         dispatch(comma_core::CoreCmd::KeepSandboxScreen(v.key, task))
       }
       v.id
+    },
+    online: fn() { online_sig.get() },
+    online_hold: fn() {
+      online_watchers.v = online_watchers.v + 1
+      if hook.v < 0 {
+        hook.v = each_frame(pump)
+      }
+      let released = signals::ref_new(false)
+      fn() {
+        if released.v {
+          return
+        }
+        released.v = true
+        if online_watchers.v > 0 {
+          online_watchers.v = online_watchers.v - 1
+        }
+        if views.length() == 0 && online_watchers.v == 0 && hook.v >= 0 {
+          stop_frames(hook.v)
+          hook.v = -1
+        }
+      }
     },
     write: fn(id : Int, b : Bytes) {
       let key = key_of(id)

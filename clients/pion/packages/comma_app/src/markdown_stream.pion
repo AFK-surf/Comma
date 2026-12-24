@@ -1225,7 +1225,7 @@ fn static_md_info(items : Array[(Bool, markdown::Block)]) -> StaticMdInfo {
 }
 
 // Renders immutable Markdown directly without MarkdownStream, memo_by, or nested each_batched reconcilers.
-fn markdown_static_node(parent : view::View, items : Array[(Bool, markdown::Block)], model? : comma_app_state::AppModel, anchor_out? : Array[view::View]) -> Unit {
+fn markdown_static_node(parent : view::View, items : Array[(Bool, markdown::Block)], model? : comma_app_state::AppModel, anchor_out? : Array[view::View], bubble_wide? : (Double) -> Unit) -> Unit {
   if items.length() == 0 {
     return
   }
@@ -1279,7 +1279,7 @@ fn markdown_static_node(parent : view::View, items : Array[(Bool, markdown::Bloc
           prev_k = kj
           md_block_one(b, blk, top, code_ground=bubble_code_ground, model?=model)
         }
-      })
+      }, wide?=bubble_wide)
       let _ = bubble.margin(view::Live::Is((0.0, g_top, 0.0, 0.0))).min_width(view::Live::Is(Some(0.0)))
       push_anchor(bubble)
       i = end

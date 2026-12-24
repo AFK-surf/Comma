@@ -78,7 +78,7 @@ test "Link preview: dark as light, the tile on the popup's surface; an email's l
     ui::set_pointing(Some(ui::Pointing::Mouse))
     let href = "https://mail.google.com/mail/u/0/#inbox/abc"
     let fx = cas_effects(m)
-    let read = comma_app_state::Effect::More(comma_app_state::MoreCmd::Work(comma_app_state::WorkCmd::ReadLink(href, "", false)))
+    let read = comma_app_state::Effect::More(comma_app_state::MoreCmd::Work(comma_app_state::WorkCmd::HoverLink(href, "")))
     let (x, y) = clh_at(t, "the invite")
     t.move_to(x, y)
     t.run_for(150.0)
@@ -148,4 +148,46 @@ test "CH2 scheme only web addresses get a preview" {
   }
   debug_assert(link_provider("HtTpS://github.com") == Some(("github", "GitHub")), "mixed case")
   debug_assert(chat_link_destination("HTTP://example.com/x") == "example.com/x", "HTTP")
+}
+
+test "P-462: AccountSwitched unmounts running stillfail sidebar panel and stops its poll timer" {
+  let m = clh_model("Check the run.")
+  m.user_id.set("u_2")
+  let href = "https://still.fail/o/acme/station-1/run-1"
+  let poll = comma_app_state::Effect::More(comma_app_state::MoreCmd::Work(comma_app_state::WorkCmd::ReadLink(href, "", true)))
+  let fx = cas_effects(m)
+  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenLink(href)))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Links([
+    (href, comma_app_state::LinkView::LinkStillfail(comma_app_state::StillfailView::{
+      href,
+      title: "U2RunTitle",
+      station: "station-1",
+      status: "running",
+      note: "",
+      offline: false,
+      messages: [comma_app_state::StillfailRow::{ seq: 1L, person: false, text: "Working", at_ms: 1720000000000L, card: None }],
+    })),
+  ])))))
+  let t = page(m)
+  t.run_for(stillfail_running_poll_ms + 500.0)
+  let mut before = 0
+  for e in fx {
+    if e == poll {
+      before = before + 1
+    }
+  }
+  debug_assert(before >= 2, "running stillfail panel polled before switch: \{before}")
+  m.act(comma_app_state::AppAction::AccountSwitched("u_1"))
+  fx.clear()
+  t.run_for(stillfail_running_poll_ms * 3.0)
+  let mut after = 0
+  for e in fx {
+    if e == poll {
+      after = after + 1
+    }
+  }
+  debug_assert(after == 0, "no stillfail polls after AccountSwitched: \{after}")
+  debug_assert(m.sidebar.tabs.get().length() == 0 && m.link_view(href) is None, "sidebar tab and link view cleared")
+  debug_assert(ctc_words(t, "U2RunTitle") is None, "old stillfail title unmounted")
+  t.dispose()
 }

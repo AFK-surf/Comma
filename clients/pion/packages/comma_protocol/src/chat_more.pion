@@ -569,9 +569,9 @@ pub fn decode_search_hits(v : json::Json, path : String) -> Result[Array[String]
 pub let PALETTE_SEARCH_DEBOUNCE_MS : Int64 = 180L
 pub let PALETTE_SEARCH_LIMIT : Int = 20
 
-// `searchParams` (search.ts:216): the words trimmed, at most 128 code points (`MAX_CODEPOINTS`).
+// `searchParams` (search.ts:216): ES-trimmed, NFKC-normalized (in that order), then truncated to 128 code points (`MAX_CODEPOINTS`).
 pub fn bounded_search_query(q : String) -> String {
-  let t = q.trim(" ").to_string()
+  let t = normalize_nfkc(trim_es_whitespace(q))
   let mut n = 0
   for i in 0..<t.length() {
     let b = t.code_unit_at(i)
@@ -1477,6 +1477,7 @@ pub struct TaskParticipantEntry {
   pub state : String
   // What it does now, as the server words it for its name ("is thinking...", session_activity.ex:48): no enum.
   pub status : String
+  pub waiting : Bool
 }
 
 pub fn decode_task_participant_statuses(v : json::Json, path : String) -> Result[(String, Array[TaskParticipantEntry]), DecodeError] {
@@ -1501,8 +1502,9 @@ pub fn decode_task_participant_statuses(v : json::Json, path : String) -> Result
     let name = req_str(p, "name", pp)?
     let actor_role = opt_enum(p, "actor_role", pp, ["router", "worker"])?.unwrap_or("")
     let state = req_enum(p, "state", pp, ["active", "error", "stopped"])?
+    let waiting = state == "active" && p.get_bool("waiting").unwrap_or(false)
     let status = opt_str(p, "status", pp)?.unwrap_or("")
-    out.push(TaskParticipantEntry::{ conversation_id: conv, participant_id: pid, name, actor_role, state, status })
+    out.push(TaskParticipantEntry::{ conversation_id: conv, participant_id: pid, name, actor_role, state, status, waiting })
   }
   Ok((conv, out))
 }

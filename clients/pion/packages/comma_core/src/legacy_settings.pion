@@ -13,6 +13,7 @@
 // kept settings that do not parse, or an entry that is not one the host makes; then nothing is recorded either, and the
 // next start tries again. What this app holds already stays (the accounts that finished the introduction are joined).
 
+import "comma_protocol"
 import "json"
 
 ///|
@@ -82,7 +83,7 @@ fn legacy_entry(text : String) -> Option[(Bool, Array[(String, String)], Option[
               (json::Json::Str(k), json::Json::Str(x)) =>
                 if legacy_switches.contains(k) && (x == "true" || x == "false") {
                   prefs.push((k, x))
-                } else if (k == "quickControlComputerEngine" && (x == "live_control" || x == "skydive")) ||
+                } else if (k == quick_engine && (x == "live_control" || x == "skydive")) ||
                     (k == "quickControlComputerReasoning" && ["low", "medium", "high"].contains(x)) ||
                     (legacy_words.contains(k) && (k != "computerMesh" || x == "off" || x == "salix")) {
                   prefs.push((k, x))
@@ -112,6 +113,35 @@ fn legacy_entry(text : String) -> Option[(Bool, Array[(String, String)], Option[
   Some((valid, prefs, locale))
 }
 
+let quick_engine : String = "quickControlComputerEngine"
+let quick_engine_revision : String = "quickControlComputerEngineDefaultsRevision"
+
+fn Core::quick_engine_needs_update(self : Core) -> Bool {
+  self.info.client_kind == comma_protocol::ClientKind::Electron &&
+    self.device_pref(quick_engine_revision).unwrap_or("0").to_int().unwrap_or(0) < 3
+}
+
+// Only migrate what Pion already kept. The importer omits pre-v3 Live Control, so a
+// Live Control value it adds after this step is an explicit choice. Keep both keys
+// in the same preferences write, using the import batch when there is one.
+fn Core::migrate_quick_engine(self : Core, in_batch : Bool) -> Unit {
+  if !self.quick_engine_needs_update() || self.device_pref_unreadable(quick_engine) ||
+      self.device_pref_unreadable(quick_engine_revision) {
+    return
+  }
+  if self.device_pref(quick_engine) == Some("live_control") {
+    self.extra.prefs.set(quick_engine, "skydive")
+  }
+  self.extra.prefs.set(quick_engine_revision, "3")
+  if !in_batch {
+    match self.prefs_text() {
+      Some(t) => self.emit(Effect::StorePut(PREFS_KEY, t))
+      None => ()
+    }
+    self.bump_extra()
+  }
+}
+
 fn Core::legacy_settings_start(self : Core, entries : Array[(String, String)]) -> Unit {
   let mut entry : Option[String] = None
   let mut settings_text : Option[String] = None
@@ -124,6 +154,9 @@ fn Core::legacy_settings_start(self : Core, entries : Array[(String, String)]) -
     } else if e.0 == SETTINGS_KEY {
       settings_text = Some(e.1)
     }
+  }
+  if done || entry is None {
+    self.migrate_quick_engine(false)
   }
   if done {
     self.extra.prefs.set(LEGACY_SETTINGS_DONE, "true")
@@ -171,6 +204,7 @@ fn Core::legacy_settings_start(self : Core, entries : Array[(String, String)]) -
     Some(x) => x
     None => return
   }
+  self.migrate_quick_engine(true)
   for kv in prefs {
     let (k, x) = kv
     // (a key surely not kept is added; one kept is kept, the introduction's accounts joined; one that cannot be known

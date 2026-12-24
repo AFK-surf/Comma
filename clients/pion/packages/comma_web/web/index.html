@@ -394,6 +394,43 @@ if (dark === "0" || dark === "1") document.documentElement.className = dark === 
       }
       if (name === "__ua") return navigator.userAgent || "";
       if (name === "__google_available") return "1";
+      if (name.startsWith("__tz_offset_sec:")) {
+        const rest = name.slice("__tz_offset_sec:".length);
+        const sep = rest.lastIndexOf(":");
+        if (sep <= 0) return "";
+        const tz = rest.slice(0, sep);
+        const rawMs = rest.slice(sep + 1);
+        if (!/^-?\d+$/.test(rawMs)) return "";
+        const instantMs = Number(rawMs);
+        if (!tz || !Number.isFinite(instantMs)) return "";
+        try {
+          const floorSecMs = Math.floor(instantMs / 1000) * 1000;
+          const fmt = new Intl.DateTimeFormat("en-US", {
+            timeZone: tz,
+            year: "numeric",
+            month: "2-digit",
+            day: "2-digit",
+            hour: "2-digit",
+            minute: "2-digit",
+            second: "2-digit",
+            hourCycle: "h23",
+          });
+          const parts = fmt.formatToParts(new Date(floorSecMs));
+          const get = (t) => Number(parts.find((p) => p.type === t)?.value);
+          const yr = get("year");
+          const mo = get("month");
+          const dy = get("day");
+          let hr = get("hour");
+          if (hr === 24) hr = 0;
+          const mi = get("minute");
+          const sc = get("second");
+          if (![yr, mo, dy, hr, mi, sc].every(Number.isFinite)) return "";
+          const wallMs = Date.UTC(yr, mo - 1, dy, hr, mi, sc);
+          return String(Math.round((wallMs - floorSecMs) / 1000));
+        } catch {
+          return "";
+        }
+      }
       if (name.startsWith("__set_hash:")) {
         const next = name.slice("__set_hash:".length);
         if ((location.hash || "") !== next) {

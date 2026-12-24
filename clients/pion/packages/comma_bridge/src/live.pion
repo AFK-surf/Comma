@@ -120,6 +120,10 @@ fn home_resolution_said(status : String, error : Option[String]) -> String {
   }
 }
 
+fn Bridge::home_view(self : Bridge) -> comma_core::HomeChatView {
+  self.ports.signals.current_home(self.ports.core)
+}
+
 // Home's Router chat with its cards (question cards, generated UI, an Agent's requests), as a Task's chat has them;
 // what became of its cards; and its Agent's requests followed while Home shows it.
 fn Bridge::home_from_core(self : Bridge) -> Unit {
@@ -132,7 +136,7 @@ fn Bridge::home_from_core(self : Bridge) -> Unit {
     self.home_retries_seen = retries
     (self.ports.dispatch)(comma_core::CoreCmd::OpenHomeChat)
   }
-  let v = self.ports.core.home_chat()
+  let v = self.home_view()
   // (where its resolution is, as RouteScreens.tsx's feedback says it; words sent before it was known given back to the
   // composer as it fails: the core sends none of them)
   if v.status != self.home_status_seen {
@@ -155,21 +159,34 @@ fn Bridge::home_from_core(self : Bridge) -> Unit {
   let _ = self.ports.signals.cards_version.get()
   let conv = v.conversation_id.unwrap_or("")
   self.model.home_conversation_said(conv)
-  let th = if conv == "" || v.chat.is_none() { thread_of(v.chat) } else { self.chat_with_cards(conv, self.home_refs) }
-  let thread_changed = th != self.home_seen
-  if thread_changed {
-    self.home_seen = th
+  // Only the transcript and its cards are cached. Retry, watch, focus and read state run every sync.
+  let core = self.ports.core
+  // (a request's card also says what its plugin's install and its browser are at; the marks take in the questions of the
+  // threads the last Router pass left open or waiting: a pass that changed which they are counts in `projections`)
+  let key = (core.home_chat_version(), core.version_cards() + core.version_plugins() + core.version_agent_browser(),
+    core.version_router_threads() + self.rt.projections, self.model.rt_folded(), comma_app::locale())
+  let mut thread_changed = false
+  if self.home_projection != Some(key) {
+    self.home_projection = Some(key)
+    self.home_deadline = false
+    let th = if conv == "" || v.chat.is_none() { thread_of(v.chat) } else { self.chat_with_cards(conv, self.home_refs) }
+    thread_changed = th != self.home_seen
+    if thread_changed {
+      self.home_seen = th
+      if conv != "" {
+        self.sent_rows_to_model("home", conv)
+      }
+      self.model_do(comma_app_state::AppAction::ChatLoaded("home", th))
+    }
     if conv != "" {
-      self.sent_rows_to_model("home", conv)
+      let marks = self.marks_of(conv, self.home_refs)
+      if marks != self.home_marks_seen {
+        self.home_marks_seen = marks
+        self.model_do(comma_app_state::AppAction::CardsLoaded(marks))
+      }
     }
-    self.model_do(comma_app_state::AppAction::ChatLoaded("home", th))
-  }
-  if conv != "" {
-    let marks = self.marks_of(conv, self.home_refs)
-    if marks != self.home_marks_seen {
-      self.home_marks_seen = marks
-      self.model_do(comma_app_state::AppAction::CardsLoaded(marks))
-    }
+  } else if self.home_deadline {
+    self.ask_clock()
   }
   let group = match v.chat {
     Some(c) => c.group_id
@@ -205,7 +222,7 @@ fn Bridge::home_from_core(self : Bridge) -> Unit {
   // A streaming draft or an outgoing message can follow the committed reply.
   let mut seen_reply = false
   if latest != "" && (thread_changed || count_changed) {
-    for row in th {
+    for row in self.home_seen {
       if row.id == latest { seen_reply = true; break }
     }
   }
@@ -378,17 +395,22 @@ fn attach_all(msgs : Array[comma_app_state::Message], id : String, more : Array[
 // A chat's thread with its cards: each question card and generated UI in its message, each Agent request in the
 // message it came from; what each card answers to kept in `refs` (the open Task's, or Home's). The generated UI is
 // asked for once.
+// Whatever more this reads for Home goes into `home_from_core`'s key too, or Home keeps the old answer.
 fn Bridge::chat_with_cards(self : Bridge, conv : String, refs : Map[String, CardRef]) -> Array[comma_app_state::Message] {
   let core = self.ports.core
-  let view = core.chat_view(conv)
+  // (Home's chat is no Task: no review and no collaboration is looked up for it)
+  let home = physical_equal(refs, self.home_refs)
+  let view = if home { self.home_view().chat } else { core.chat_view(conv) }
   let mut review_version : Int64 = 0L
-  for t in self.tasks_seen {
-    if t.id == conv {
-      review_version = t.review_version.unwrap_or(0L)
-      break
+  if !home {
+    for t in self.tasks_seen {
+      if t.id == conv {
+        review_version = t.review_version.unwrap_or(0L)
+        break
+      }
     }
   }
-  if review_version <= 0L {
+  if !home && review_version <= 0L {
     for e in core.task_feed().entries {
       if e.conversation_id == conv && e.review_version > 0L {
         review_version = e.review_version
@@ -399,7 +421,7 @@ fn Bridge::chat_with_cards(self : Bridge, conv : String, refs : Map[String, Card
   let mut collab_group = ""
   let mut collab_task = ""
   match core.extra().collabs {
-    Some(cs) => {
+    Some(cs) if !home => {
       for c in cs {
         if c.task_id == conv {
           collab_group = c.group_id
@@ -408,7 +430,7 @@ fn Bridge::chat_with_cards(self : Bridge, conv : String, refs : Map[String, Card
         }
       }
     }
-    None => ()
+    _ => ()
   }
   let msgs = thread_of(view, review_version~, collab_group~, collab_task~)
   self.record_task_ref_snapshots(view, messages=msgs)
@@ -649,6 +671,7 @@ fn cli_brand(alias : String) -> String {
 
 // An Agent's request as its card (AgentRequestCard): what it asks and how the server says it stands, with what the core
 // knows of the person's answer to it (on its way, refused) and, for a plugin, what the Plugins page's install is at.
+// Whatever more this reads goes into `home_from_core`'s key too, or Home keeps the old answer.
 fn Bridge::request_card(self : Bridge, r : comma_protocol::AgentRequest, cards : comma_core::ChatCards) -> comma_app_state::AgentAsk {
   let id = "rq:" + r.id
   let base = match r.kind {
@@ -798,6 +821,13 @@ fn Bridge::request_card(self : Bridge, r : comma_protocol::AgentRequest, cards :
   }
 }
 
+fn Bridge::ask_clock(self : Bridge) -> Unit {
+  let now = self.ports.core.now_ms()
+  if now > 0L && signals::untracked(fn() { self.model.asks_now.get() }) != now {
+    self.model_do(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskClock(now)))
+  }
+}
+
 // Each request's card in the reply that owns it, after its text (`groupAgentRequestsByAnchor`): the Agent's first reply
 // after the message its turn served. One still asked whose reply has not come is the newest turn's: a message of the
 // Agent's own at the thread's end. A finished one whose turn is not among the messages shows nowhere.
@@ -819,10 +849,8 @@ fn Bridge::attach_requests(self : Bridge, msgs : Array[comma_app_state::Message]
   // behind: told once per sync, nothing each frame)
   for r in cards.requests {
     if r.pending() && r.expires_at.is_some() {
-      let now = self.ports.core.now_ms()
-      if now > 0L && signals::untracked(fn() { self.model.asks_now.get() }) != now {
-        self.model_do(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskClock(now)))
-      }
+      if !pane && physical_equal(refs, self.home_refs) { self.home_deadline = true }
+      self.ask_clock()
       break
     }
   }
@@ -1174,6 +1202,8 @@ fn Bridge::drop_card_images(self : Bridge, id : String) -> Unit {
   }
 }
 
+// What became of a chat's cards, as the model marks them.
+// Whatever more this reads goes into `home_from_core`'s key too, or Home keeps the old answer.
 fn Bridge::marks_of(self : Bridge, conv : String, refs : Map[String, CardRef]) -> Array[comma_app_state::CardMark] {
   let cards = self.ports.core.chat_cards(conv)
   // (Home's: its folded threads' questions too, what became of each as the chat's are told)

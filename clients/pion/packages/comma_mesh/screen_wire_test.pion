@@ -13,7 +13,7 @@ fn st_be8(v : Int64) -> Bytes {
 test "screen frames: a kind, a big-endian length and the payload, read back whole from pieces split anywhere" {
   let video = screen_frame(SCREEN_VIDEO, Bytes::new(1).concat(st_be8(1234567890123L)).concat("nal".to_bytes()))
   let state = screen_frame(SCREEN_STATE, "{\"alive\":true,\"control\":false,\"switches\":true}".to_bytes())
-  debug_assert(video[0].to_int() == 2 && video[4].to_int() == 12, "kind 2, 9 + 3 bytes")
+  if !(video[0].to_int() == 2 && video[4].to_int() == 12) { panic("kind 2, 9 + 3 bytes") }
   let all = video.concat(state)
   for cut in 0..<all.length() {
     let r = ScreenFrameReader::new()
@@ -23,82 +23,82 @@ test "screen frames: a kind, a big-endian length and the payload, read back whol
     for f in b {
       fs.push(f)
     }
-    debug_assert(fs.length() == 2 && fs[0].0 == SCREEN_VIDEO && fs[1].0 == SCREEN_STATE, "two frames at cut \{cut}")
+    if !(fs.length() == 2 && fs[0].0 == SCREEN_VIDEO && fs[1].0 == SCREEN_STATE) { panic("two frames at cut \{cut}") }
   }
   match screen_event(SCREEN_VIDEO, video.slice(5, video.length())) {
-    Some(ScreenEvent::Video(key, ts, data)) => debug_assert(!key && ts == 1234567890123L && data.to_string() == "nal", "video read")
+    Some(ScreenEvent::Video(key, ts, data)) => if !(!key && ts == 1234567890123L && data.to_string() == "nal") { panic("video read") }
     _ => abort("video")
   }
   match screen_event(SCREEN_STATE, state.slice(5, state.length())) {
-    Some(ScreenEvent::State(st)) => debug_assert(st.alive && st.control == Some(false) && st.switches && st.refused == "" && st.ended == "", "state read")
+    Some(ScreenEvent::State(st)) => if !(st.alive && st.control == Some(false) && st.switches && st.refused == "" && st.ended == "") { panic("state read") }
     _ => abort("state")
   }
 }
 
 test "screen frames: a config, a refusal and an end are read; a frame over the limit, a short video and other kinds are not" {
   let cfg = "{\"codec\":\"h264\",\"width\":1600,\"height\":1000,\"description\":\"AQID\"}".to_bytes()
-  debug_assert(screen_event(SCREEN_CONFIG, cfg) == Some(ScreenEvent::Config(ScreenConfig::{ codec: "h264", width: 1600, height: 1000, description: "AQID" })), "config")
-  debug_assert(screen_event(SCREEN_CONFIG, "{\"codec\":\"h264\"}".to_bytes()) is None, "a config without its size")
+  if !(screen_event(SCREEN_CONFIG, cfg) == Some(ScreenEvent::Config(ScreenConfig::{ codec: "h264", width: 1600, height: 1000, description: "AQID" }))) { panic("config") }
+  if !(screen_event(SCREEN_CONFIG, "{\"codec\":\"h264\"}".to_bytes()) is None) { panic("a config without its size") }
   match screen_event(SCREEN_STATE, "{\"control\":false,\"refused\":\"Only members who may drive this computer\",\"ended\":\"capture denied\",\"endedCode\":\"screen_refused\"}".to_bytes()) {
-    Some(ScreenEvent::State(st)) => debug_assert(st.refused.contains("may drive") && st.ended == "capture denied" && st.ended_code == "screen_refused" && !st.alive, "refusal and end")
+    Some(ScreenEvent::State(st)) => if !(st.refused.contains("may drive") && st.ended == "capture denied" && st.ended_code == "screen_refused" && !st.alive) { panic("refusal and end") }
     _ => abort("refusal")
   }
   match screen_event(SCREEN_STATE, "{\"cursor\":{\"x\":0.25,\"y\":1,\"shape\":\"text\"}}".to_bytes()) {
-    Some(ScreenEvent::State(st)) => debug_assert(st.cursor == Some((0.25, 1.0, "text")), "the pointer where the picture leaves it out")
+    Some(ScreenEvent::State(st)) => if !(st.cursor == Some((0.25, 1.0, "text"))) { panic("the pointer where the picture leaves it out") }
     _ => abort("cursor")
   }
   match screen_event(SCREEN_STATE, "{\"cursor\":{\"x\":1.5,\"y\":0,\"shape\":\"default\"}}".to_bytes()) {
-    Some(ScreenEvent::State(st)) => debug_assert(st.cursor is None, "one off the picture is none")
+    Some(ScreenEvent::State(st)) => if !(st.cursor is None) { panic("one off the picture is none") }
     _ => abort("cursor off")
   }
-  debug_assert(screen_event(SCREEN_VIDEO, Bytes::new(8)) is None, "too short for a video frame")
-  debug_assert(screen_event(4, "x".to_bytes()) is None && screen_event(SCREEN_STATE, "[1]".to_bytes()) is None, "clipboard, a state not an object")
+  if !(screen_event(SCREEN_VIDEO, Bytes::new(8)) is None) { panic("too short for a video frame") }
+  if !(screen_event(4, "x".to_bytes()) is None && screen_event(SCREEN_STATE, "[1]".to_bytes()) is None) { panic("clipboard, a state not an object") }
   let big = Bytes::new(5)
   big[0] = 2.to_byte()
   big[1] = 0x02.to_byte()
   big[2] = 0x00.to_byte()
   big[3] = 0x00.to_byte()
   big[4] = 0x01.to_byte()
-  debug_assert(ScreenFrameReader::new().push(big) is Err(_), "32 MiB + 1 is over")
+  if !(ScreenFrameReader::new().push(big) is Err(_)) { panic("32 MiB + 1 is over") }
 }
 
 test "screen frames: what the client writes: ack, keyframe, control, input, the ask and the view's path" {
   let ack = screen_ack(1000L)
-  debug_assert(ack.length() == 13 && ack[0].to_int() == SCREEN_ACK && ack[4].to_int() == 8 && ack[11].to_int() == 0x03 && ack[12].to_int() == 0xE8, "ack 1000 µs")
+  if !(ack.length() == 13 && ack[0].to_int() == SCREEN_ACK && ack[4].to_int() == 8 && ack[11].to_int() == 0x03 && ack[12].to_int() == 0xE8) { panic("ack 1000 µs") }
   let k = screen_keyframe()
-  debug_assert(k.length() == 5 && k[0].to_int() == SCREEN_KEYFRAME, "empty keyframe")
+  if !(k.length() == 5 && k[0].to_int() == SCREEN_KEYFRAME) { panic("empty keyframe") }
   let c = screen_control(true)
-  debug_assert(c[0].to_int() == SCREEN_CONTROL && c.slice(5, c.length()).to_string() == "{\"control\":true}", "control")
+  if !(c[0].to_int() == SCREEN_CONTROL && c.slice(5, c.length()).to_string() == "{\"control\":true}") { panic("control") }
   let i = screen_input(json::Json::obj([("type", json::Json::Str("keydown")), ("code", json::Json::Str("KeyA"))]))
-  debug_assert(i[0].to_int() == SCREEN_INPUT && i.slice(5, i.length()).to_string() == "{\"type\":\"keydown\",\"code\":\"KeyA\"}", "input")
-  debug_assert(screen_ask(["h265", "h264"], false) == "{\"codecs\":[\"h265\",\"h264\"],\"control\":false}", "ask")
-  debug_assert(screen_ask(["h264"], false, apps=["Safari"]) == "{\"codecs\":[\"h264\"],\"control\":false,\"apps\":[\"Safari\"]}", "an app view's apps")
-  debug_assert(screen_view_path("display") == "/screens/display/view", "display")
-  debug_assert(screen_view_path("simulator:A1 B") == "/screens/simulator%3AA1%20B/view", "a device's id encoded")
+  if !(i[0].to_int() == SCREEN_INPUT && i.slice(5, i.length()).to_string() == "{\"type\":\"keydown\",\"code\":\"KeyA\"}") { panic("input") }
+  if !(screen_ask(["h265", "h264"], false) == "{\"codecs\":[\"h265\",\"h264\"],\"control\":false}") { panic("ask") }
+  if !(screen_ask(["h264"], false, apps=["Safari"]) == "{\"codecs\":[\"h264\"],\"control\":false,\"apps\":[\"Safari\"]}") { panic("an app view's apps") }
+  if !(screen_view_path("display") == "/screens/display/view") { panic("display") }
+  if !(screen_view_path("simulator:A1 B") == "/screens/simulator%3AA1%20B/view") { panic("a device's id encoded") }
 }
 
 test "screen quality desktop bounds, device caps and original" {
-  debug_assert(screen_quality_bounds("auto", 720) == (720, 720), "auto device")
-  debug_assert(screen_quality_bounds("smooth", 0) == (1280, 720), "smooth")
-  debug_assert(screen_quality_bounds("hd", 0) == (1920, 1080), "HD")
-  debug_assert(screen_quality_bounds("smooth", 1920) == (1280, 1280), "device cap")
-  debug_assert(screen_quality_bounds("hd", 720) == (720, 720), "small device")
-  debug_assert(screen_quality_bounds("original", 480) == (7680, 4320), "whole")
+  if !(screen_quality_bounds("auto", 720) == (720, 720)) { panic("auto device") }
+  if !(screen_quality_bounds("smooth", 0) == (1280, 720)) { panic("smooth") }
+  if !(screen_quality_bounds("hd", 0) == (1920, 1080)) { panic("HD") }
+  if !(screen_quality_bounds("smooth", 1920) == (1280, 1280)) { panic("device cap") }
+  if !(screen_quality_bounds("hd", 720) == (720, 720)) { panic("small device") }
+  if !(screen_quality_bounds("original", 480) == (7680, 4320)) { panic("whole") }
 }
 
 test "screen audio: config and exactly one timestamped stereo packet" {
-  debug_assert(screen_event(5, "{\"codec\":\"pcm_s16le\",\"sampleRate\":48000,\"channels\":2}".to_bytes()) == Some(ScreenEvent::ScreenAudioConfig("pcm_s16le", 48000, 2)), "format")
-  debug_assert(screen_event(6, st_be8(42L).concat(Bytes::new(3840))) == Some(ScreenEvent::ScreenAudio(42L, Bytes::new(3840))), "one packet")
+  if !(screen_event(5, "{\"codec\":\"pcm_s16le\",\"sampleRate\":48000,\"channels\":2}".to_bytes()) == Some(ScreenEvent::ScreenAudioConfig("pcm_s16le", 48000, 2))) { panic("format") }
+  if !(screen_event(6, st_be8(42L).concat(Bytes::new(3840))) == Some(ScreenEvent::ScreenAudio(42L, Bytes::new(3840)))) { panic("one packet") }
   for n in [0, 7, 8, 9, 10, 11, 3846, 3847, 3849, 3852] {
-    debug_assert(screen_event(6, Bytes::new(n)) is None, "malformed")
+    if !(screen_event(6, Bytes::new(n)) is None) { panic("malformed") }
   }
 }
 
 test "screen audio: PCM opt in and sound controls" {
   let ask = screen_ask([], false, audio=true)
-  debug_assert(!screen_ask([], false).contains("audio") && ask.contains("\"audio\":\"pcm_s16le\"") && !ask.contains("\"audio\":true"), "PCM only when asked")
+  if !(!screen_ask([], false).contains("audio") && ask.contains("\"audio\":\"pcm_s16le\"") && !ask.contains("\"audio\":true")) { panic("PCM only when asked") }
   for on in [false, true] {
     let b = screen_sound(on)
-    debug_assert(b.length() == 6 && b[0].to_int() == 23 && b[4].to_int() == 1 && b[5].to_int() == (if on { 1 } else { 0 }), "sound")
+    if !(b.length() == 6 && b[0].to_int() == 23 && b[4].to_int() == 1 && b[5].to_int() == (if on { 1 } else { 0 })) { panic("sound") }
   }
 }

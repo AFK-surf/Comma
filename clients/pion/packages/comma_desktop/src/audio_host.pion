@@ -700,6 +700,9 @@ pub enum AudioCmd {
   // Dual-track meeting recording: real system audio loopback + live-switchable microphone mixed via `mix_mono`
   // into a single streaming 16 kHz mono WAV sink with honest single-track degradation.
   RecordMeetingLive(String, String, Int, AtomicInt, ui::EventQueue[String])
+  // Sent right after a recording, so taken once it is over: set to 1. Only the recording thread writes it, where the
+  // control is the window's to write too.
+  Ended(AtomicInt)
   Devices
   // (dir, active recording path to skip, whether user-initiated, requesting host epoch)
   RepairRecordings(String, String, Bool, Int)
@@ -993,6 +996,7 @@ pub fn audio_step(w : World, cmd : AudioCmd, emit : (AudioEv) -> Unit) -> Unit {
       record_meeting(w, device, path, scripted, ctl, mic_queue, emit)
       ctl.store(4)
     }
+    AudioCmd::Ended(done) => done.store(1)
     AudioCmd::RepairRecordings(dir, skip_path, notify, epoch) => emit(AudioEv::Repaired(repair_incomplete_wavs(w, dir, skip_path~), notify, epoch))
     AudioCmd::Inspect(tag, paths) => emit(AudioEv::Inspected(tag, inspect_all(w, paths)))
     AudioCmd::WriteFile(id, path, bytes) => emit(AudioEv::Wrote(id, write_output(w, path, bytes)))
@@ -1034,9 +1038,29 @@ fn record(w : World, device : String, path : String, scripted : Int, ctl : Atomi
 }
 
 fn record_with(w : World, device : String, path : String, scripted : Int, ctl : AtomicInt, mic_queue : ui::EventQueue[String], emit : (AudioEv) -> Unit, io : RecordMicIO) -> Unit {
+  // (told to end before it began, or while the device opened: no device, no file. One stopped still says it heard
+  // nothing, for its words are waited on)
+  let ended = fn() {
+    let c = ctl.load()
+    if c == 3 {
+      emit(AudioEv::Cancelled)
+    } else if c >= 2 {
+      emit(AudioEv::NoAudio)
+    }
+    c >= 2
+  }
+  if ended() {
+    return
+  }
   let mut cur_dev = device
   let mut muted = cur_dev == "off"
   let mut h = if scripted > 0 || muted { -1 } else { (io.open)(cur_dev, 48000, 2) }
+  if ended() {
+    if scripted <= 0 && h >= 0 {
+      (io.close)(h)
+    }
+    return
+  }
   if scripted <= 0 && !muted && h < 0 {
     if h == -2 {
       emit(AudioEv::Denied)
@@ -1713,6 +1737,8 @@ pub struct AudioHost {
   pub level : signals::Signal[Double]
   pub devices : signals::Signal[Array[String]]
   mut ctl : AtomicInt
+  // 1 once the recording thread is done with the recording asked last (`AudioCmd::Ended`).
+  mut done : AtomicInt
   mut mic_queue : ui::EventQueue[String]
   mut seq : Int
   // (what the last recording ended as: the file kept, or why none: what the tests and the smoke test read)
@@ -1722,6 +1748,10 @@ pub struct AudioHost {
   pub mut selected_mic : String
   pub mut active_path : String
   mut dictation : Bool
+  // The dictation recording now was given up: whatever its capture still says is dropped, its file with it.
+  mut dictation_cancelled : Bool
+  // The kept recording whose words are waited on ("" none): given up, it goes too, whatever is recorded by then.
+  mut dictation_pending_path : String
   // Told each time a recording ends (its phase back to idle): what waits on it looks then, not every frame.
   idle : Array[() -> Unit]
   // Told each repair, inspection and write the utility thread ended (the meeting lane's host waits on them).
@@ -1746,6 +1776,7 @@ pub fn AudioHost::new(bridge : comma_bridge::Bridge, worker : ui::Worker[AudioCm
     level: signals::signal(0.0),
     devices: signals::signal([]),
     ctl: AtomicInt::new(2),
+    done: AtomicInt::new(1),
     mic_queue: ui::EventQueue::new(),
     seq: 0,
     last_path: "",
@@ -1754,10 +1785,14 @@ pub fn AudioHost::new(bridge : comma_bridge::Bridge, worker : ui::Worker[AudioCm
     selected_mic: "",
     active_path: "",
     dictation: false,
+    dictation_cancelled: false,
+    dictation_pending_path: "",
     idle: [],
     utility: [],
   }
   worker.bind(fn(ev : AudioEv) { a.heard(ev) })
+  // (its words came, or why there are none: the recording is kept as any other)
+  bridge.on_dictation_ended(fn() { a.dictation_pending_path = "" })
   match util_worker {
     Some(uw) => uw.bind(fn(ev : AudioEv) { a.heard(ev) })
     None => ()
@@ -1779,8 +1814,14 @@ pub fn AudioHost::start(self : AudioHost, device~ : String = "", dictation~ : Bo
   }
   self.seq = self.seq + 1
   self.ctl = AtomicInt::new(0)
+  let done = AtomicInt::new(0)
+  self.done = done
   self.mic_queue = ui::EventQueue::new()
   self.dictation = dictation
+  self.dictation_cancelled = false
+  if dictation {
+    self.dictation_pending_path = ""
+  }
   self.phase.set(RecPhase::RecStarting)
   let ts = signals::untracked(fn() { self.bridge.model.clock.get() })
   let suffix = if ts > 0L { ts.to_string() + "-" + self.seq.to_string() } else { self.seq.to_string() }
@@ -1797,6 +1838,7 @@ pub fn AudioHost::start(self : AudioHost, device~ : String = "", dictation~ : Bo
     self.phase.set(RecPhase::RecIdle)
     return false
   }
+  let _ = self.worker.send(AudioCmd::Ended(done))
   true
 }
 
@@ -1830,14 +1872,81 @@ pub fn AudioHost::stop(self : AudioHost) -> Unit {
 }
 
 ///|
-/// Cancelled: nothing kept.
+/// Cancelled: nothing kept. Where the capture has ended already, a dictation's file goes at once.
 pub fn AudioHost::cancel(self : AudioHost) -> Unit {
   let p = signals::untracked(fn() { self.phase.get() })
   if p != RecPhase::RecIdle {
-    self.ctl.store(3)
-    comma_audio_abort_open()
+    self.dictation_cancelled = self.dictation
+    if !self.ended() {
+      self.ctl.store(3)
+      comma_audio_abort_open()
+    } else if self.dictation {
+      self.discard_active()
+    }
     self.phase.set(RecPhase::RecStopping)
   }
+}
+
+// Whether the recording thread is done with the recording asked last (what it said may not be heard yet).
+fn AudioHost::ended(self : AudioHost) -> Bool {
+  self.done.load() == 1 || self.ctl.load() == 4
+}
+
+// The file of the recording under way removed.
+fn AudioHost::discard_active(self : AudioHost) -> Unit {
+  let p = self.active_path
+  if p != "" {
+    comma_wav_discard(0, p.as_cstr())
+    let _ = p.length()
+  }
+}
+
+// The kept recording whose words are waited on removed, with what is held of it.
+fn AudioHost::discard_pending(self : AudioHost) -> Unit {
+  let p = self.dictation_pending_path
+  if p != "" {
+    self.dictation_pending_path = ""
+    comma_wav_discard(0, p.as_cstr())
+    if self.last_path == p {
+      self.last_path = ""
+      self.last_said = "cancelled"
+      self.last_bytes = [].to_imm()
+    }
+  }
+}
+
+///|
+/// The composer's microphone started. Where a recording is still under way (a meeting's, or the last dictation's not
+/// yet put away) it is said as a failure: the voice idle alone would read as a capture that ended, its words awaited.
+pub fn AudioHost::start_dictation(self : AudioHost) -> Unit {
+  if !self.start(dictation=true) {
+    self.voice_unavailable(comma_app::msg("chat_dictation_mic_failed"), "mic-failed")
+  }
+}
+
+///|
+/// The dictation stopped, what it heard kept to be transcribed; a meeting's recording goes on.
+pub fn AudioHost::stop_dictation(self : AudioHost) -> Unit {
+  if self.dictation {
+    self.stop()
+  }
+}
+
+///|
+/// The dictation given up, nothing kept and nothing more said of it, one already stopped or being transcribed too; a
+/// meeting's recording goes on.
+pub fn AudioHost::cancel_dictation(self : AudioHost) -> Unit {
+  self.discard_pending()
+  if self.dictation {
+    self.cancel()
+  }
+}
+
+// The voice said not to be had: by its code to a dictation waiting on it, else in words.
+fn AudioHost::voice_unavailable(self : AudioHost, detail : String, code : String) -> Unit {
+  // The host can also be started without a composer. Its ordinary voice notice needs localized detail.
+  let why = if self.bridge.model.more.dictation.untracked() == comma_app_state::Dictation::DictationIdle { detail } else { code }
+  self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::VoiceSaid(if why == "" { comma_app_state::VoiceState::VoiceIdle } else { comma_app_state::VoiceState::VoiceUnavailable(why) })))
 }
 
 ///|
@@ -1853,22 +1962,26 @@ pub fn AudioHost::shutdown(self : AudioHost) -> Unit {
 ///|
 /// Graceful quit cleanup (injectable sleep for deterministic unit testing): signals stop/cancel and synchronously
 /// waits (up to `timeout_ms`) for the recording worker to flush trailing PCM samples, patch the WAV header, and close.
+/// A dictation leaves no file, one whose words are still waited on neither: what the worker says last is not heard any
+/// more, so its file goes here.
 pub fn AudioHost::shutdown_and_wait_with(self : AudioHost, sleep : (Int) -> Unit, timeout_ms~ : Int = 2000) -> Bool {
-  let p = signals::untracked(fn() { self.phase.get() })
-  if p == RecPhase::RecIdle {
+  self.discard_pending()
+  let over = fn() { self.ended() || signals::untracked(fn() { self.phase.get() }) == RecPhase::RecIdle }
+  if signals::untracked(fn() { self.phase.get() }) == RecPhase::RecIdle {
     return true
   }
   self.shutdown()
   let mut waited = 0
-  while waited < timeout_ms {
-    if self.ctl.load() == 4 || signals::untracked(fn() { self.phase.get() }) == RecPhase::RecIdle {
-      return true
-    }
+  while waited < timeout_ms && !over() {
     let step = if timeout_ms - waited < 10 { timeout_ms - waited } else { 10 }
     sleep(step)
     waited = waited + step
   }
-  self.ctl.load() == 4 || signals::untracked(fn() { self.phase.get() }) == RecPhase::RecIdle
+  if self.dictation && self.dictation_cancelled {
+    self.discard_active()
+    self.active_path = ""
+  }
+  over()
 }
 
 ///|
@@ -1978,14 +2091,30 @@ pub fn AudioHost::heard(self : AudioHost, ev : AudioEv) -> Unit {
 }
 
 fn AudioHost::heard_one(self : AudioHost, ev : AudioEv) -> Unit {
+  // (a dictation given up after its capture had ended, or as it did: only that it is over)
+  if self.dictation && self.dictation_cancelled {
+    match ev {
+      AudioEv::Saved(path, _, _) | AudioEv::SavedInterrupted(path, _, _, _) => {
+        comma_wav_discard(0, path.as_cstr())
+        self.heard_one(AudioEv::Cancelled)
+        return
+      }
+      AudioEv::NoAudio | AudioEv::Unavailable | AudioEv::Denied | AudioEv::Failed(_) => {
+        // (a file that could not be finished may still be there)
+        self.discard_active()
+        self.heard_one(AudioEv::Cancelled)
+        return
+      }
+      AudioEv::Level(_) | AudioEv::MeetingLevels(_, _) => return
+      _ => ()
+    }
+  }
   let notice = fn(words : String, tone : comma_app_state::NoticeTone) {
     self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(words, "", tone)))
   }
   let voice_idle = fn(detail : String, code : String) {
     if self.dictation {
-      // The host can also be started without a composer. Its ordinary voice notice needs localized detail.
-      let why = if self.bridge.model.more.dictation.untracked() == comma_app_state::Dictation::DictationIdle { detail } else { code }
-      self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::VoiceSaid(if why == "" { comma_app_state::VoiceState::VoiceIdle } else { comma_app_state::VoiceState::VoiceUnavailable(why) })))
+      self.voice_unavailable(detail, code)
     }
   }
   let unwire_meeting = fn() {
@@ -2109,7 +2238,11 @@ fn AudioHost::heard_one(self : AudioHost, ev : AudioEv) -> Unit {
         for i in 0..<small.length() {
           b[i] = small[i]
         }
-        let _ = self.bridge.transcribe_dictation(b)
+        // (before it is asked: a refusal at once ends it within the call)
+        self.dictation_pending_path = path
+        if !self.bridge.transcribe_dictation(b) {
+          self.dictation_pending_path = ""
+        }
       } else if self.dictation {
         self.bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::TranscribeFailed("too_large"))))
       }
@@ -2142,6 +2275,7 @@ fn AudioHost::heard_one(self : AudioHost, ev : AudioEv) -> Unit {
     AudioEv::Cancelled => {
       self.active_path = ""
       self.phase.set(RecPhase::RecIdle)
+      self.level.set(0.0)
       unwire_meeting()
       self.last_said = "cancelled"
       self.last_bytes = [].to_imm()

@@ -11,6 +11,7 @@
 // (`pointerIntent`); Enter or a press opens it; Escape or the shortcut again closes it, the focus given back.
 
 import "comma_app_state"
+import "comma_protocol"
 import "comma_i18n"
 import "comma_tokens"
 import "comma_ui"
@@ -105,10 +106,8 @@ pub fn palette_groups_now(m : comma_app_state::AppModel) -> Array[comma_app_stat
 // (the groups for the words `q`: read apart from the lit row, so moving it never makes them again)
 fn palette_groups_for(m : comma_app_state::AppModel, q : String) -> Array[comma_app_state::PaletteGroup] {
   let menus : Array[(comma_app_state::MenuCommand, String, String)] = []
-  for c in m.palette_menus() {
-    menus.push((c, msg(c.title_key()), english_of(c.title_key())))
-  }
-  comma_app_state::palette_groups(q, m.tasks.get(), m.files.get(), shortcut_title, english=shortcut_english, menus~, found=m.more.palette_found.get())
+  for c in m.palette_menus() { menus.push((c, msg(c.title_key()), english_of(c.title_key()))) }
+  comma_app_state::palette_groups(q, m.salix_tasks(), m.files.get(), shortcut_title, english=shortcut_english, menus~, found=m.more.palette_found.get(), task_groups=m.more.task_groups.get(), current_group=m.more.current_group.get())
 }
 
 ///|
@@ -120,7 +119,7 @@ pub struct PaletteSeen {
   shows : comma_app_state::PaletteShows
   words : String
   active : Int
-  preview : String
+  preview : comma_app_state::PalettePreviewTarget
 }
 
 ///|
@@ -134,9 +133,9 @@ fn palette_seen_of(m : comma_app_state::AppModel, p : comma_app_state::Palette, 
   PaletteSeen::{
     groups,
     shows: comma_app_state::palette_shows(p.query, groups, m.more.palette_found.get()),
-    words: p.query.trim(" ").to_string(),
+    words: comma_protocol::trim_es_whitespace(p.query),
     active: p.active,
-    preview: comma_app_state::palette_preview(flat, m.more.palette_preview.get()),
+    preview: comma_app_state::palette_preview_target(flat, m.more.palette_preview.get()),
   }
 }
 
@@ -243,19 +242,30 @@ fn row_look(m : comma_app_state::AppModel, e : comma_app_state::PaletteEntry, wo
   // (no words, no marks)
   let marks = fn(t : String) -> Array[(Int, Int)] { if words == "" { [] } else { comma_app_state::find_text_highlights(t, words) } }
   let tasks = signals::untracked(fn() { m.tasks.get() })
+  let task_groups = signals::untracked(fn() { m.more.task_groups.get() })
+  let cur_group = signals::untracked(fn() { m.more.current_group.get() })
   let found = signals::untracked(fn() { m.more.palette_found.get() })
+  let same_group_task = fn(id : String, group : String) {
+    if group == "" {
+      comma_app_state::find_task(tasks, id)
+    } else if comma_app_state::task_group_of(task_groups, id, cur_group) == group {
+      comma_app_state::find_task(tasks, id)
+    } else {
+      None
+    }
+  }
   let plain = RowLook::{ icon: "", status: None, title: "", title_marks: [], sub: "", sub_marks: [], meta: "", keys: [] }
   match e {
-    comma_app_state::PaletteEntry::PaletteTask(id) =>
-      match comma_app_state::find_task(tasks, id) {
+    comma_app_state::PaletteEntry::PaletteTask(id, group) =>
+      match same_group_task(id, group) {
         Some(t) => RowLook::{ ..plain, status: Some(t.state), title: t.title, title_marks: marks(t.title), meta: palette_date(t.updated_ms) }
         None => RowLook::{ ..plain, title: id }
       }
-    comma_app_state::PaletteEntry::PaletteHit(id) =>
-      match comma_app_state::found_hit(found, id) {
+    comma_app_state::PaletteEntry::PaletteHit(id, group, message) =>
+      match comma_app_state::found_hit_for(found, group, id, message) {
         Some(h) => {
           // (a Task whose status is not known yet shows the glyph still)
-          let st = match comma_app_state::find_task(tasks, id) { Some(t) => t.state; None => comma_app_state::TaskState::InProgress }
+          let st = match same_group_task(id, group) { Some(t) => t.state; None => comma_app_state::TaskState::InProgress }
           RowLook::{ ..plain, status: Some(st), title: h.title, title_marks: h.title_marks, sub: h.excerpt, sub_marks: h.excerpt_marks, meta: palette_date(h.updated_ms) }
         }
         None => RowLook::{ ..plain, title: id }
@@ -274,8 +284,8 @@ fn row_look(m : comma_app_state::AppModel, e : comma_app_state::PaletteEntry, wo
         Some(f) => RowLook::{ ..plain, icon: if f.kind == comma_app_state::FileKind::KindImage { "ImageIcon" } else { "FileIcon" }, title: f.name, title_marks: marks(f.name), meta: palette_date(f.modified_ms) }
         None => RowLook::{ ..plain, icon: "FileIcon", title: id }
       }
-    comma_app_state::PaletteEntry::PaletteTaskFile(task, message, index) =>
-      match comma_app_state::found_file(found, task, message, index) {
+    comma_app_state::PaletteEntry::PaletteTaskFile(task, group, message, index) =>
+      match comma_app_state::found_file_for(found, group, task, message, index) {
         Some(f) => RowLook::{ ..plain, icon: if f.image { "ImageIcon" } else { "FileIcon" }, title: f.name, title_marks: marks(f.name), sub: f.task_title, meta: palette_date(f.created_ms) }
         None => RowLook::{ ..plain, icon: "FileIcon", title: message }
       }
@@ -425,7 +435,7 @@ pub fn palette_node(parent : view::View, f : Frame) -> Unit {
           let all = signals::untracked(fn() { rows() })
           if i >= 0 && i < all.length() {
             cancel_pointer[0]()
-            m.act(comma_app_state::AppAction::PaletteLight(i, all[i].task()))
+            m.act(comma_app_state::AppAction::PaletteLight(i, all[i].preview_target()))
             reveal(i)
           }
         }
@@ -498,7 +508,7 @@ pub fn palette_node(parent : view::View, f : Frame) -> Unit {
         }
         // (the list beside the preview: symmetric `padding-inline md` when single-column, `md xl` when split `384px 1fr` with `column-gap xl`)
         let _ = content.box(fn(body : view::View) -> Unit {
-          let split = fn() { m.window.get().0 >= palette_preview_min_width && seen().preview != "" }
+          let split = fn() { m.window.get().0 >= palette_preview_min_width && seen().preview.id != "" }
           let shows = fn() { seen().shows }
           let showing_split = fn() { split() && shows() == comma_app_state::PaletteShows::PaletteRows }
           let _ = body.fill().row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xl)).padding(view::Live::By(fn() { (comma_tokens::space_md, 0.0, if showing_split() { comma_tokens::space_xl } else { comma_tokens::space_md }, 0.0) }))
@@ -584,13 +594,13 @@ pub fn palette_node(parent : view::View, f : Frame) -> Unit {
                 }
                 cancel_pending()
                 uncommitted[0] = Some(i)
-                let task = flat[i].task()
+                let target = flat[i].preview_target()
                 let stop = ui::after(rv, comma_tokens::ms_pointer_intent, fn() {
                   pending[0] = None
                   uncommitted[0] = None
                   let now = match signals::untracked(fn() { m.palette.get() }) { Some(p) => p.active; None => -1 }
-                  if now == i && task != "" {
-                    m.act(comma_app_state::AppAction::PalettePreview(task))
+                  if now == i && target.id != "" {
+                    m.act(comma_app_state::AppAction::PalettePreview(target))
                   }
                 })
                 pending[0] = Some((i, stop))
@@ -610,9 +620,9 @@ pub fn palette_node(parent : view::View, f : Frame) -> Unit {
                     if at == i {
                       let shown = signals::untracked(fn() { m.more.palette_preview.get() })
                       let all = signals::untracked(fn() { rows() })
-                      let back = comma_app_state::palette_preview(all, shown)
+                      let back = comma_app_state::palette_preview_target(all, shown)
                       for x, r in all {
-                        if back != "" && r.task() == back {
+                        if back.id != "" && r.preview_target() == back {
                           m.act(comma_app_state::AppAction::PalettePoint(x))
                           break
                         }
@@ -662,13 +672,23 @@ pub fn palette_node(parent : view::View, f : Frame) -> Unit {
           })
           body.show(showing_split, fn(pv : view::View) -> Unit {
             let _ = pv.fill().margin(view::Live::Is((0.0, comma_tokens::space_md, 0.0, comma_tokens::space_lg)))
-            pv.switch_by(fn() { seen().preview }, fn(box : view::View, id : String) -> Unit {
+            pv.switch_by(fn() { let p = seen().preview; (p.group, p.id) }, fn(box : view::View, pair : (String, String)) -> Unit {
+              let (group, id) = pair
               let _ = box.fill()
               if id == "" {
                 return
               }
-              let _ = box.says(view::Live::Is(Some(view::said(view::Role::Region, label=preview_title(m, id)))))
-              task_preview_node(box, m, id, title=preview_title(m, id), reveal=preview_reveal(m, id))
+              let title_of = fn() {
+                let p = seen().preview
+                let target = if p.group == group && p.id == id { p } else { comma_app_state::PalettePreviewTarget::{ group, id, reveal: "" } }
+                preview_title_for(m, target)
+              }
+              let reveal_of = fn() {
+                let p = seen().preview
+                if p.group == group && p.id == id { p.reveal } else { "" }
+              }
+              let _ = box.says(view::Live::By(fn() { Some(view::said(view::Role::Region, label=title_of())) }))
+              task_preview_node(box, m, id, group~, reveal_by=reveal_of, title_by=title_of)
             })
           })
         })
@@ -699,24 +719,33 @@ pub fn palette_node(parent : view::View, f : Frame) -> Unit {
   })
 }
 
-// (a previewed Task's title: a found one's as the server named it, else the task list's)
-fn preview_title(m : comma_app_state::AppModel, id : String) -> String {
-  match comma_app_state::found_hit(signals::untracked(fn() { m.more.palette_found.get() }), id) {
+// (a previewed Task's title: a found one's matching `(group, id, reveal)`, else the same-group task list's)
+fn preview_title_for(m : comma_app_state::AppModel, target : comma_app_state::PalettePreviewTarget) -> String {
+  match comma_app_state::found_hit_for(signals::untracked(fn() { m.more.palette_found.get() }), target.group, target.id, target.reveal) {
     Some(h) => h.title
-    None =>
-      match comma_app_state::find_task(signals::untracked(fn() { m.tasks.get() }), id) {
-        Some(t) => t.title
-        None => ""
-      }
+    None => preview_local_title(m, target.group, target.id)
   }
 }
 
-// (the Message a previewed Task's search hit matched (AppCommandPalette.tsx `revealMessageId={previewTask.messageId}`,
-// a content match's `message_id`); "" for a Task listed, or one whose title matched)
-fn preview_reveal(m : comma_app_state::AppModel, id : String) -> String {
-  match comma_app_state::found_hit(signals::untracked(fn() { m.more.palette_found.get() }), id) {
-    Some(h) => h.message
-    None => ""
+fn preview_local_title(m : comma_app_state::AppModel, group : String, id : String) -> String {
+  let cur_g = signals::untracked(fn() { m.more.current_group.get() })
+  if group != "" && comma_app_state::task_group_of(signals::untracked(fn() { m.more.task_groups.get() }), id, cur_g) != group { return "" }
+  match comma_app_state::find_task(signals::untracked(fn() { m.tasks.get() }), id) { Some(t) => t.title; None => "" }
+}
+
+fn preview_has_msg(msgs : Array[comma_app_state::Message], id : String) -> Bool {
+  for msg in msgs { if msg.id == id { return true } }
+  false
+}
+
+fn preview_opt_has_msg(msgs : Option[Array[comma_app_state::Message]], id : String) -> Bool {
+  match msgs { Some(ms) => preview_has_msg(ms, id); None => false }
+}
+
+fn preview_ver_hint(m : comma_app_state::AppModel, group : String, id : String, reveal : String) -> String {
+  match comma_app_state::found_hit_for(m.more.palette_found.get(), group, id, reveal) {
+    Some(h) if h.updated_ms > 0L => h.updated_ms.to_string()
+    _ => ""
   }
 }
 
@@ -759,14 +788,14 @@ fn preview_skeleton_node(parent : view::View) -> Unit {
 /// A task's conversation preview (TaskConversationPreview: `rounded-2xl border-[0.5px] border-primary
 /// bg-popup-secondary shadow-lg`, its header `h-10 px-lg` with the title `text-xs font-medium text-secondary` and a
 /// 0.5px border-primary foot, the conversation under it). The conversation is the one open if it is this task's, else
-/// what the host read for the preview: asked as it shows (`LoadTaskPreview`) when the host holds none of it, the
+/// what the host read for the preview: asked as it shows (`FocusTaskPreview`) when the host holds none of it, the
 /// skeleton until it is read (`visibleState` "loading": also before the host says it reads), Retry where it failed,
 /// "No messages" where it has none; never anything else in its place. `reveal`, the Message a search hit matched
 /// (`revealMessageId`): brought into sight and lit once the conversation holds it, instead of its foot; Back to bottom
 /// over the thread's foot while it is off it (ConversationThread's), as a Task's.
-pub fn task_preview_node(parent : view::View, m : comma_app_state::AppModel, id : String, title~ : String = "", reveal~ : String = "") -> Unit {
-  let t = comma_app_state::find_task(signals::untracked(fn() { m.tasks.get() }), id)
-  let name = if title != "" { title } else { match t { Some(x) => x.title; None => "" } }
+pub fn task_preview_node(parent : view::View, m : comma_app_state::AppModel, id : String, group~ : String = "", title~ : String = "", reveal~ : String = "", reveal_by? : () -> String, title_by? : () -> String) -> Unit {
+  let cur_reveal = match reveal_by { Some(f) => f; None => fn() { reveal } }
+  let name_of = match title_by { Some(f) => f; None => fn() { if title != "" { title } else { preview_local_title(m, group, id) } } }
   let _ = parent.box(fn(card : view::View) -> Unit {
     let _ = card.fill()
     comma_ui::face(card, fn() { comma_tokens::radius_2xl }, fn() { comma_ui::colors().bg_popup_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) })
@@ -774,48 +803,90 @@ pub fn task_preview_node(parent : view::View, m : comma_app_state::AppModel, id 
       let _ = inner.fill().radius(view::Live::Is(comma_tokens::radius_2xl)).clips(view::Live::Is(true))
       let _ = inner.box(fn(h : view::View) -> Unit {
         let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(comma_ui::tw(10.0)))).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0))).shrink(view::Live::Is(0.0))
-        let _ = words_node(h, fn() { name }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium, max_lines=1)
+        let _ = words_node(h, name_of, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium, max_lines=1)
         let _ = h.box(fn(rule : view::View) -> Unit {
           let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
         })
       })
       let _ = inner.box(fn(b : view::View) -> Unit {
       let _ = b.fill()
-      let open = signals::untracked(fn() { m.thread_messages(id) })
-      // (TaskConversationPreview.tsx renders ConversationThread: it opens following its foot, as a Task does
-      // (useStickToBottom), the newest message in sight; or at the Message a search hit matched)
-      if open.length() > 0 {
-        preview_thread_node(b, m, id, fn() { open }, reveal)
-        return
+      let last_shown : signals::Ref[Option[Array[comma_app_state::Message]]] = signals::ref_new(None)
+      let open_for = fn() {
+        let open = m.thread_messages(id)
+        if open.length() > 0 && (group == "" || m.thread_group_of(id) == group) { Some(open) } else { None }
       }
-      let read = fn() -> Option[Array[comma_app_state::Message]] {
-        for x in m.more.preview_threads.get() {
-          if x.0 == id {
-            return Some(x.1)
-          }
+      let read_pair = fn(r : String) {
+        let open = open_for()
+        let ctx = m.task_preview_slot_entry(group, id, r)
+        let is_ready = fn(s : Option[comma_app_state::TaskPreviewState]) { s is Some(comma_app_state::TaskPreviewState::PreviewReady(_)) }
+        let note = fn(ms : Option[Array[comma_app_state::Message]]) {
+          match ms { Some(xs) if xs.length() > 0 => last_shown.v = Some(xs); _ => () }
         }
-        None
+        if r == "" {
+          if is_ready(ctx.0) && ctx.1 is Some(_) { note(ctx.1); return (ctx.0, ctx.1) }
+          if ctx.0 == Some(comma_app_state::TaskPreviewState::PreviewFailed) { return (ctx.0, None) }
+          if open is Some(ms) { note(Some(ms)); return (Some(comma_app_state::TaskPreviewState::PreviewReady("")), Some(ms)) }
+          return match last_shown.v { Some(ms) => (Some(comma_app_state::TaskPreviewState::PreviewReady("")), Some(ms)); None => (ctx.0, ctx.1) }
+        }
+        let base = m.task_preview_slot_entry(group, id, "")
+        let ctx_has = is_ready(ctx.0) && preview_opt_has_msg(ctx.1, r)
+        let base_has = is_ready(base.0) && preview_opt_has_msg(base.1, r)
+        if ctx_has && base_has {
+          let chosen = if base.2 > ctx.2 { base } else { ctx }
+          note(chosen.1); return (chosen.0, chosen.1)
+        }
+        if ctx_has { note(ctx.1); return (ctx.0, ctx.1) }
+        if base_has { note(base.1); return (base.0, base.1) }
+        if preview_opt_has_msg(open, r) { note(open); return (Some(comma_app_state::TaskPreviewState::PreviewReady("")), open) }
+        if ctx.0 == Some(comma_app_state::TaskPreviewState::PreviewFailed) { return (ctx.0, None) }
+        let ctx_ready = is_ready(ctx.0) && ctx.1 is Some(_)
+        let base_ready = is_ready(base.0) && base.1 is Some(_)
+        if ctx_ready && base_ready {
+          let chosen = if base.2 > ctx.2 { base } else { ctx }
+          note(chosen.1); return (chosen.0, chosen.1)
+        }
+        if ctx_ready { note(ctx.1); return (ctx.0, ctx.1) }
+        if base_ready { note(base.1); return (base.0, base.1) }
+        if open is Some(ms) { note(Some(ms)); return (Some(comma_app_state::TaskPreviewState::PreviewReady("")), Some(ms)) }
+        match last_shown.v { Some(ms) => (Some(comma_app_state::TaskPreviewState::PreviewReady("")), Some(ms)); None => (ctx.0, ctx.1) }
       }
-      // (asked as it shows, once the frame it is made in is done (never inside the build): the core keeps what it read
-      // a while and keeps a Ready one shown while it reads it again; Retry asks again)
-      if signals::untracked(fn() { m.task_preview_of(id) == None || read() == None }) {
-        let _ = b.at_moment(0.0, fn() {
-          m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadTaskPreview(id))))
-        })
+      let last_key : signals::Ref[String] = signals::ref_new("")
+      let pending_cancel : signals::Ref[Option[() -> Unit]] = signals::ref_new(None)
+      let cancel_ask = fn() { match pending_cancel.v { Some(stop) => { stop(); pending_cancel.v = None }; None => () } }
+      let unfocus_mine = fn() {
+        if last_key.v != "" && m.more.palette_preview_focus_key == last_key.v {
+          m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::FocusTaskPreview(None))))
+        }
+        last_key.v = ""
       }
-      b.switch_by(fn() { preview_shows(m.task_preview_of(id), read()) }, fn(pane : view::View, st : PreviewShows) -> Unit {
+      let _ = b.owns(fn() { cancel_ask(); unfocus_mine() })
+      let dispatch_focus = fn(r : String, ver : String) {
+        last_key.v = "\{group}\u{0}\{id}\u{0}\{r}"
+        m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::FocusTaskPreview(Some((group, id, r, ver))))))
+      }
+      b.reacts(fn() { let r = cur_reveal(); (r, preview_ver_hint(m, group, id, r), m.palette.get().is_some()) }, fn(st : (String, String, Bool)) -> Unit {
+        let (r, ver, open) = st
+        if !open { cancel_ask(); return }
+        cancel_ask()
+        pending_cancel.v = Some(b.at_moment(0.0, fn() {
+          pending_cancel.v = None
+          if signals::untracked(fn() { m.palette.get().is_some() && cur_reveal() == r && preview_ver_hint(m, group, id, r) == ver }) {
+            dispatch_focus(r, ver)
+          }
+        }))
+      })
+      b.switch_by(fn() { let r = cur_reveal(); let (st, msgs) = read_pair(r); (preview_shows(st, msgs), r) }, fn(pane : view::View, key : (PreviewShows, String)) -> Unit {
+        let (st, r) = key
         let _ = pane.fill()
         match st {
           PreviewShows::Failed => {
             let _ = pane.box(fn(err : view::View) -> Unit {
               let _ = err.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((0.0, comma_tokens::space_lg, 0.0, comma_tokens::space_lg)))
               .says(view::Live::Is(Some(view::said(view::Role::Alert, label=msg("common_retry")))))
-              let _ = comma_ui::button_node(err, fn() { msg("common_retry") }, fn() {
-                m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadTaskPreview(id))))
-              }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Medium)
+              let _ = comma_ui::button_node(err, fn() { msg("common_retry") }, fn() { dispatch_focus(r, signals::untracked(fn() { preview_ver_hint(m, group, id, r) })) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Medium)
             })
           }
-          PreviewShows::Thread => preview_thread_node(pane, m, id, fn() { read().unwrap_or([]) }, reveal)
+          PreviewShows::Thread => preview_thread_node(pane, m, id, fn() { read_pair(r).1.unwrap_or([]) }, r)
           PreviewShows::Empty => {
             let _ = pane.box(fn(none : view::View) -> Unit {
               let _ = none.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((0.0, comma_tokens::space_lg, 0.0, comma_tokens::space_lg)))

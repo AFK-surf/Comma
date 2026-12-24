@@ -243,6 +243,7 @@ defmodule CommaWeb.ProactiveEvidence do
             })
 
           ctx = %{
+            source_url: item["url"],
             channel_id: channel,
             channel_name: channel_name,
             user_names: user_names,
@@ -262,6 +263,7 @@ defmodule CommaWeb.ProactiveEvidence do
             })
 
           ctx = %{
+            source_url: item["url"],
             channel_id: channel,
             channel_name: channel_name,
             ts: ts,
@@ -848,6 +850,7 @@ defmodule CommaWeb.ProactiveEvidence do
       "kind" => "slack_thread",
       "replies" => length(messages) - 1,
       "owner_replied" => owner_spoke?(Enum.filter(tl(messages), &later?(&1["ts"], since)), owner),
+      :owner_thread => if(owner_has_text_in?(messages, owner), do: ctx[:source_url]),
       "owner_in_thread" => owner_in_thread(messages, owner, truncated?),
       "human_participants" => thread_human_participants(messages, ctx),
       "latest" => messages |> Enum.take(-@thread_tail) |> Enum.map(&brief(&1, ctx))
@@ -993,6 +996,7 @@ defmodule CommaWeb.ProactiveEvidence do
       "window_seconds" => @channel_window,
       "messages" => length(all_msgs),
       "owner_replied" => owner_replied?,
+      :owner_thread => if(owner_has_text_in?(thread_replies, owner), do: ctx[:source_url]),
       "first" => Enum.map(first_raw, &brief(&1, ctx))
     }
     |> maybe_put("before", before)
@@ -1041,11 +1045,15 @@ defmodule CommaWeb.ProactiveEvidence do
 
   defp owner_has_text_in?(messages, owner) when is_binary(owner) and owner != "" do
     Enum.any?(messages, fn msg ->
-      msg["user"] == owner and is_binary(msg["text"]) and String.trim(msg["text"]) != ""
+      msg["user"] == owner and is_nil(msg["bot_id"]) and is_binary(msg["text"]) and
+        String.trim(msg["text"]) != ""
     end)
   end
 
   defp owner_has_text_in?(_messages, _owner), do: false
+
+  @doc false
+  def display(entries), do: Enum.map(List.wrap(entries), &Map.delete(&1, :owner_thread))
 
   defp find_owner_reply(messages, first_raw, owner) when is_binary(owner) and owner != "" do
     owner_msgs = Enum.filter(messages, &(&1["user"] == owner))

@@ -302,7 +302,7 @@ test "dock cards: the chat's question, label proposals and its own requests are 
     comma_app_state::Message::{ id: "root", from: "Comma", at_ms: 1000L, parts: [comma_app_state::Part::Card(comma_app_state::Card::Agent(folded_ask))] },
     comma_app_state::Message::{ id: "root-r2", from: "Comma", at_ms: 2000L, parts: [htr_question("q2", "Which region?")] },
   ]
-  let proposal = comma_app_state::LabelProposalRow::{ id: "lp-1", op: "create", names: ["Finance"], task_title: "", summary: "", status: "pending", application_status: "", application_error: "", colors: [""], label_id: "", color: "", label_ids: [], task_id: "", conversation: "", created_ms: 0L }
+  let proposal = comma_app_state::LabelProposalRow::{ id: "lp-1", op: "create", names: ["Finance"], descriptions: [""], description: "", task_title: "", summary: "", status: "pending", application_status: "", application_error: "", colors: [""], label_id: "", color: "", label_ids: [], task_id: "", conversation: "", created_ms: 0L }
   let cards = chat_attention_cards(chat, fn(_c) { comma_app_state::card_state_blank() }, 0L, [proposal], [], folded~)
   let by_id = fn(id : String) -> Option[AttentionCard] {
     for c in cards {

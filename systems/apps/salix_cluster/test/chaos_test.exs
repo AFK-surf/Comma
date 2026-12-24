@@ -33,7 +33,17 @@ defmodule SalixCluster.ChaosTest do
     prev = SystemsRuntime.get_env(:salix_store, :s3_backend)
     SystemsRuntime.put_env(:salix_store, :s3_backend, Fake)
     start_supervised!(Fake)
-    on_exit(fn -> SystemsRuntime.put_env(:salix_store, :s3_backend, prev) end)
+    Fake.reset()
+
+    on_exit(fn ->
+      if SystemsRuntime.Proc.whereis(Fake) do
+        Fake.clear_blackhole()
+        Fake.reset()
+      end
+
+      SystemsRuntime.put_env(:salix_store, :s3_backend, prev)
+    end)
+
     {:ok, agent: SalixAgent.TestSupport.new_agent_id()}
   end
 

@@ -887,3 +887,41 @@ int comma_os_bonjour_stop(void) {
   pthread_mutex_unlock(&comma_bonjour_mu);
   return 1;
 }
+
+/* Returns UTC offset in seconds (east of UTC is positive) for an IANA timezone at `instant_ms` (Unix ms).
+ * Returns 1 on success and writes `*out_sec`, or 0 if invalid/unknown. */
+int comma_os_tz_offset_sec(const char *tz, int64_t instant_ms, int *out_sec) {
+  if (!tz || !tz[0] || !out_sec) return 0;
+  if (strcmp(tz, "UTC") == 0 || strcmp(tz, "Etc/UTC") == 0 || strcmp(tz, "Etc/GMT") == 0) {
+    *out_sec = 0;
+    return 1;
+  }
+  size_t len = 0;
+  int prev_slash = 1;
+  for (const unsigned char *p = (const unsigned char *)tz; *p; p++) {
+    unsigned char c = *p;
+    if (++len > 128) return 0;
+    if (c == '/') {
+      if (prev_slash) return 0;
+      prev_slash = 1;
+    } else if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+               c == '_' || c == '+' || c == '-' || c == '.') {
+      prev_slash = 0;
+    } else {
+      return 0;
+    }
+  }
+  if (prev_slash) return 0;
+  if (strstr(tz, "..") != NULL) return 0;
+
+  CFStringRef cf_name = CFStringCreateWithCString(kCFAllocatorDefault, tz, kCFStringEncodingUTF8);
+  if (!cf_name) return 0;
+  CFTimeZoneRef cf_tz = CFTimeZoneCreateWithName(kCFAllocatorDefault, cf_name, false);
+  CFRelease(cf_name);
+  if (!cf_tz) return 0;
+
+  CFAbsoluteTime at = (double)instant_ms / 1000.0 - kCFAbsoluteTimeIntervalSince1970;
+  *out_sec = (int)CFTimeZoneGetSecondsFromGMT(cf_tz, at);
+  CFRelease(cf_tz);
+  return 1;
+}

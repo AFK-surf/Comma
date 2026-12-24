@@ -206,6 +206,84 @@ fn Core::suggestions_value(self : Core, t : SugTopic) -> Option[Array[comma_prot
   }
 }
 
+fn Core::refuse_suggestions_topic(self : Core, t : SugTopic) -> Unit {
+  let key = t.key()
+  self.sug.shown.set(key, t)
+  self.sug.in_flight.remove(key)
+  self.sug.recheck.remove(key)
+  self.sug.deferred_epoch.remove(key)
+  self.sug.drop_kept(key)
+  self.sug.failed.set(key, true)
+  self.bump_suggestions()
+}
+
+fn sug_key_pair(s : String) -> (String, String) {
+  let mut group = ""
+  let mut conv = ""
+  for part in s.split(" ") {
+    let p = part.to_string()
+    if group == "" {
+      group = p
+    } else if conv == "" {
+      conv = p
+    }
+  }
+  (group, conv)
+}
+
+fn Core::refuse_host_group_suggestions(self : Core) -> Unit {
+  let mut changed = false
+  for k in self.sug.shown.keys() {
+    match self.sug.shown.get(k) {
+      Some(t) =>
+        if self.is_host_group_task(t.group, t.conv) {
+          let already = self.sug.failed.get(k).is_some() &&
+            self.sug.kept.get(k).is_none() &&
+            self.sug.in_flight.get(k).is_none() &&
+            self.sug.recheck.get(k).is_none() &&
+            self.sug.deferred_epoch.get(k).is_none()
+          self.sug.in_flight.remove(k)
+          self.sug.recheck.remove(k)
+          self.sug.deferred_epoch.remove(k)
+          self.sug.drop_kept(k)
+          self.sug.failed.set(k, true)
+          if !already {
+            changed = true
+          }
+        }
+      None => ()
+    }
+  }
+  for k in self.sug.kept.keys() {
+    match self.sug.kept.get(k) {
+      Some(e) => {
+        let (group, conv) = sug_key_pair(e.conv_key)
+        if self.is_host_group_task(group, conv) {
+          self.sug.in_flight.remove(k)
+          self.sug.recheck.remove(k)
+          self.sug.deferred_epoch.remove(k)
+          self.sug.drop_kept(k)
+          changed = true
+        }
+      }
+      None => ()
+    }
+  }
+  for k in self.sug.in_flight.keys() {
+    let (group, conv) = sug_key_pair(k)
+    if self.is_host_group_task(group, conv) {
+      self.sug.in_flight.remove(k)
+      self.sug.recheck.remove(k)
+      self.sug.deferred_epoch.remove(k)
+      changed = true
+    }
+  }
+  if changed {
+    self.sug.evict()
+    self.bump_suggestions()
+  }
+}
+
 // The chat shows the suggestions of (group, conversation) after `message` ("" none) in `locale`.
 fn Core::show_suggestions(self : Core, group : String, conv : String, message : String, locale : String) -> Unit {
   if group == "" || conv == "" || locale == "" {
@@ -220,13 +298,25 @@ fn Core::show_suggestions(self : Core, group : String, conv : String, message : 
       None => ()
     }
   }
+  if self.is_host_group_task(group, conv) {
+    if self.sug.shown.get(key).is_some() &&
+      self.sug.failed.get(key).is_some() &&
+      self.sug.kept.get(key).is_none() &&
+      self.sug.in_flight.get(key).is_none() &&
+      self.sug.recheck.get(key).is_none() &&
+      self.sug.deferred_epoch.get(key).is_none() {
+      return
+    }
+    self.refuse_suggestions_topic(t)
+    return
+  }
   if self.sug.shown.get(key).is_some() {
     return
   }
   self.sug.shown.set(key, t)
-  self.observe_suggestions()
   self.sug.failed.remove(key)
   self.sug.deferred_epoch.remove(key)
+  self.observe_suggestions()
   let signal = self.sug.signals.get(t.conv_key())
   let tail = match signal {
     Some(s) => s.tail
@@ -249,7 +339,7 @@ fn Core::show_suggestions(self : Core, group : String, conv : String, message : 
   }
   if busy {
     self.sug.recheck.set(key, true)
-  } else {
+  } else if self.sug.in_flight.get(key).is_none() {
     self.sug.recheck.remove(key)
     self.start_suggestions_read(t)
   }
@@ -279,6 +369,10 @@ fn Core::stop_suggestions(self : Core, t : SugTopic) -> Unit {
 
 fn Core::start_suggestions_read(self : Core, t : SugTopic) -> Unit {
   let key = t.key()
+  if self.is_host_group_task(t.group, t.conv) {
+    self.refuse_suggestions_topic(t)
+    return
+  }
   let signal = self.sug.signals.get(t.conv_key())
   let (tail, epoch) = match signal {
     Some(s) => (s.tail, s.idle_epoch)
@@ -322,13 +416,13 @@ fn Core::observe_suggestions(self : Core) -> Unit {
     }
     seen.set(t.conv_key(), true)
     match self.chats.get(t.conv) {
-      Some(c) => if c.group_id == t.group && c.history_known { self.observe_conversation(t.conv_key(), Some(chat_tail(c)), chat_busy(c)) }
+      Some(c) => if c.group_id == t.group && c.history_known { self.observe_conversation(t.conv_key(), Some(chat_tail(c)), self.chat_busy(c)) }
       None => ()
     }
   }
 }
 
-// `observeSnapshot`'s tail: the newest seq, the last canonical message's id.
+// `observeSnapshot`'s tail: the newest seq, the last canonical message's id, and conversation status.
 fn chat_tail(c : ChatState) -> String {
   let mut high = 0L
   for m in c.messages {
@@ -338,11 +432,18 @@ fn chat_tail(c : ChatState) -> String {
     }
   }
   let last = if c.messages.length() > 0 { c.messages[c.messages.length() - 1].message_id } else { "" }
-  high.to_string() + ":" + last
+  high.to_string() + ":" + last + ":" + c.conv_status
 }
 
-// `observeSnapshot`'s busy: a reply streaming, or a send not yet answered by one.
-fn chat_busy(c : ChatState) -> Bool {
+fn active_non_waiting(ps : Option[comma_protocol::ParticipantStatus]) -> Bool {
+  match ps {
+    Some(p) => p.state == "active" && !p.waiting
+    None => false
+  }
+}
+
+// `observeSnapshot`'s busy: a reply streaming, a send not yet answered by one, or any active non-waiting participant.
+fn Core::chat_busy(self : Core, c : ChatState) -> Bool {
   if c.presentation.active.is_some() {
     return true
   }
@@ -350,6 +451,18 @@ fn chat_busy(c : ChatState) -> Bool {
     match s.status {
       SendStatus::Failed(_) => ()
       _ => return true
+    }
+  }
+  let (line_ps, participants) = match self.shown_task(c.conversation_id) {
+    Some(sc) if sc.received_statuses => (sc.shown.line, sc.shown.participants)
+    _ => (c.participant_status, self.tasks.participants.get(c.conversation_id).unwrap_or([]))
+  }
+  if active_non_waiting(line_ps) {
+    return true
+  }
+  for p in participants {
+    if p.state == "active" && !p.waiting {
+      return true
     }
   }
   false
@@ -452,6 +565,10 @@ fn Core::on_suggestions(self : Core, key : String, read : SugRead, answer : Opti
     Some(t) => t
     // (no longer shown: nothing of it is applied)
     None => return
+  }
+  if self.is_host_group_task(t.group, t.conv) {
+    self.refuse_suggestions_topic(t)
+    return
   }
   let signal = self.sug.signals.get(t.conv_key())
   let (current_tail, current_busy, current_epoch) = match signal {

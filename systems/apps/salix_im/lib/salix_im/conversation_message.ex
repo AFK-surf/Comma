@@ -517,6 +517,14 @@ defmodule SalixIM.ConversationMessage do
 
   defp verification_code_zh?(_text), do: false
 
+  @doc "Byte ranges to keep intact when formatting a message with a known code."
+  def verification_code_ranges(text, code) do
+    case verification_code_regex(code) do
+      {:ok, pattern} -> Regex.scan(pattern, text, return: :index) |> List.flatten()
+      :error -> []
+    end
+  end
+
   defp verification_code_regex(code) do
     compact = String.replace(code, ~r/[ -]+/u, "")
 

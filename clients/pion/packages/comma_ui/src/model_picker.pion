@@ -5,6 +5,7 @@
 
 import "comma_icons"
 import "comma_tokens"
+import "ecma_string"
 import "headless"
 import "signals"
 import "ui"
@@ -200,17 +201,9 @@ pub fn ModelPicker::pick_model(self : ModelPicker, id : Option[String]) -> Bool 
 }
 
 ///|
-/// `s` in lower case (the filter's words, a model's name and id compared so).
+/// `s` in Unicode lower case (the filter's words, a model's name and id compared so).
 pub fn picker_lower(s : String) -> String {
-  let up = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-  let low = "abcdefghijklmnopqrstuvwxyz"
-  let b = StringBuilder::new()
-  for i in 0..<s.length() {
-    let c = s.view(i, i + 1).to_string()
-    let k = up.index_of(c)
-    b.write_string(if k >= 0 { low.view(k, k + 1).to_string() } else { c })
-  }
-  b.to_string()
+  ecma_string::to_lower_case(s)
 }
 
 ///|

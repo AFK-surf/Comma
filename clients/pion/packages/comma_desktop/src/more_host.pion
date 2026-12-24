@@ -809,10 +809,12 @@ pub fn MoreHost::sync_lane(self : MoreHost) -> Unit {
               let why = self.interrupted_reason
               self.interrupted_reason = ""
               self.act(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingCaptureIssue(why)))
-            } else {
+            } else if signals::untracked(fn() { self.bridge.model.pref_on("meetingHideRecorder", false) }) {
+              // Only toast when the floating RecSaved card is hidden; otherwise the toast overlays its action buttons.
               self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::msg("ui_meeting_recorder_saved"), "", comma_app_state::NoticeTone::NoticeDone)))
             }
-            self.act(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Uploaded(signals::untracked(fn() { self.bridge.model.more.meeting_local_path.get() }))))
+            let local_path = signals::untracked(fn() { self.bridge.model.more.meeting_local_path.get() })
+            self.act(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Uploaded(saved_upload_ref(st.task, local_path))))
           } else if st.status == "error" {
             self.act(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::UploadError(if st.error == "" { "upload_failed" } else { st.error })))
           }
@@ -827,6 +829,18 @@ pub fn MoreHost::sync_lane(self : MoreHost) -> Unit {
       let ts = if self.last_observed_ms >= 0L { self.last_observed_ms } else { clock_monotonic_us() / 1000L }
       self.apply_presence(ts)
     }
+  }
+}
+
+fn saved_upload_ref(task : Option[(String, String, String)], local_path : String) -> String {
+  let fallback = if local_path.starts_with("task:") || local_path.starts_with("path:") { "path:" + local_path } else { local_path }
+  match task {
+    Some((_, tid, ws)) => {
+      let tid_ok = tid != "" && !tid.contains(":") && !tid.contains("/") && !tid.contains("\\") && !tid.contains(" ") && !tid.contains("\n") && !tid.contains("\r") && !tid.contains("\t")
+      let ws_ok = ws != "" && !ws.contains(":") && !ws.contains("\n") && !ws.contains("\r")
+      if tid_ok && ws_ok { "task:" + ws + ":" + tid } else { fallback }
+    }
+    None => fallback
   }
 }
 

@@ -223,17 +223,17 @@ enum InviteSaid {
   InviteReady(String, Bool)
 }
 
-// (a read that failed is said only while its link is the one entered: one put away says nothing)
+// (a preview error is shown even when the link was rejected before producing `entered`, matching AcceptInviteDialog.tsx)
 fn invite_said(f : comma_app_state::SettingsFeed) -> InviteSaid {
+  match f.failed {
+    Some(("invite:enter", code)) =>
+      return if code == "not_found" || code == "http_404" { InviteSaid::InviteGone } else { InviteSaid::InviteUnread }
+    _ => ()
+  }
   match f.entered {
     None => InviteSaid::InviteQuiet
     Some(e) =>
-      if f.failed is Some(("invite:enter", _)) {
-        match f.failed {
-          Some((_, code)) => if code == "not_found" || code == "http_404" { InviteSaid::InviteGone } else { InviteSaid::InviteUnread }
-          None => InviteSaid::InviteQuiet
-        }
-      } else if e.kind != "invite" {
+      if e.kind != "invite" {
         InviteSaid::InviteUnread
       } else if !e.ready {
         InviteSaid::InviteReading
@@ -246,23 +246,43 @@ fn invite_said(f : comma_app_state::SettingsFeed) -> InviteSaid {
 // (Use an invite link (AcceptInviteDialog.tsx): Dialog's input variant: the link pasted, under it whose it is (or that
 // it is gone, not read, the person's own); Accept once it is someone else's; accepted, a toast names them and it
 // closes. Read and accepted as Settings › Task requests' Enter invite is (`EnterInvite`, `AcceptEntered`), put away as
-// it closes (`ClearInvite`).)
+// it closes (`ClearEnteredInvite`, preserving any created invite link).)
 fn accept_invite_dialog(f : Frame, add : AddPeople) -> Unit {
   let m = f.model
   let link = ui::Field::new()
+  let entered_text = signals::signal("")
+  let snap : signals::Ref[(String, Bool)] = signals::ref_new(("", false))
   let asked : signals::Ref[Bool] = signals::ref_new(false)
   // (the words last read: a keystroke that leaves them as they were reads nothing again)
   let sent : signals::Ref[String] = signals::ref_new("")
-  let read = fn() { invite_said(m.settings_feed.get()) }
+  let read = fn() {
+    if entered_text.get() == "" {
+      InviteSaid::InviteQuiet
+    } else {
+      invite_said(m.settings_feed.get())
+    }
+  }
   let said = fn() -> String {
-    match read() {
+    if !add.entering.get() {
+      return snap.v.0
+    }
+    let st = read()
+    let s = match st {
       InviteSaid::InviteGone => msg("task_requests_invite_gone")
       InviteSaid::InviteUnread => msg("task_requests_invite_unread")
       InviteSaid::InviteReady(name, own) => if own { msg("task_requests_invite_own") } else { msg("people_accept_from", args=[("name", name)]) }
       _ => ""
     }
+    let b = match st { InviteSaid::InviteGone | InviteSaid::InviteUnread => true; _ => false }
+    snap.v = (s, b)
+    s
   }
-  let bad = fn() { match read() { InviteSaid::InviteGone | InviteSaid::InviteUnread => true; _ => false } }
+  let bad = fn() {
+    if !add.entering.get() {
+      return snap.v.1
+    }
+    match read() { InviteSaid::InviteGone | InviteSaid::InviteUnread => true; _ => false }
+  }
   let can = fn() { match read() { InviteSaid::InviteReady(_, own) => !own && !m.settings_busy("invite:accept"); _ => false } }
   let close = fn() { comma_ui::cause(fn() { add.entering.set(false) }) }
   let accept = fn() {
@@ -277,15 +297,24 @@ fn accept_invite_dialog(f : Frame, add : AddPeople) -> Unit {
       return
     }
     sent.v = t
-    act_do(m, if t == "" { comma_app_state::SettingsCmd::ClearInvite } else { comma_app_state::SettingsCmd::EnterInvite(t) })
+    entered_text.set(t)
+    act_do(m, if t == "" { comma_app_state::SettingsCmd::ClearEnteredInvite } else { comma_app_state::SettingsCmd::EnterInvite(t) })
   }
-  // (closed: the link and its read go)
+  // (opened: start clean without clearing core's created invite; closed: keep exit fade frozen and clear only if user entered text)
   let _ = f.layer.node().reacts(fn() { add.entering.get() }, fn(on : Bool) -> Unit {
-    if !on {
+    if on {
       asked.v = false
       sent.v = ""
+      entered_text.set("")
       link.set("")
-      act_do(m, comma_app_state::SettingsCmd::ClearInvite)
+      snap.v = ("", false)
+    } else {
+      let had_entered = sent.v != ""
+      asked.v = false
+      sent.v = ""
+      if had_entered {
+        act_do(m, comma_app_state::SettingsCmd::ClearEnteredInvite)
+      }
     }
   }, at_start=false)
   // (accepted: `people_accepted` and closed; refused: `task_requests_failed`, the dialog kept)
@@ -315,6 +344,10 @@ fn accept_invite_dialog(f : Frame, add : AddPeople) -> Unit {
   }, actions=fn(a : view::View) {
     let _ = comma_ui::dialog_action_node(a, fn() { msg("people_cancel") }, close)
     let _ = comma_ui::dialog_action_node(a, fn() { msg("people_accept") }, accept, hierarchy=comma_ui::Hierarchy::Primary, disabled=fn() { !can() })
+  }, on_closed=fn() {
+    link.set("")
+    entered_text.set("")
+    snap.v = ("", false)
   })
 }
 

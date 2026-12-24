@@ -577,13 +577,20 @@ defmodule CommaWeb.SlackLocalMirror do
          opts =
            [
              limit: parse_limit(params["limit"], 50),
+             cursor: blank_nil(params["cursor"]),
              oldest: blank_nil(params["oldest"]),
              latest: blank_nil(params["latest"]),
              inclusive: parse_bool(params["inclusive"])
            ]
            |> Enum.reject(fn {_k, v} -> is_nil(v) end),
-         {:ok, %{messages: [_ | _] = messages}} <- reader.replies(scope, root_ts, opts) do
-      {:ok, %{"ok" => true, "messages" => Enum.map(messages, &normalize_message/1)}}
+         {:ok, %{messages: [_ | _] = messages} = page} <- reader.replies(scope, root_ts, opts) do
+      {:ok,
+       %{
+         "ok" => true,
+         "messages" => Enum.map(messages, &normalize_message/1),
+         "has_more" => page.has_more?,
+         "response_metadata" => %{"next_cursor" => page.next_cursor || ""}
+       }}
     else
       _ -> :miss
     end
@@ -628,7 +635,12 @@ defmodule CommaWeb.SlackLocalMirror do
 
   defp reader_ready?(_reader, _fun, _arity), do: false
 
-  defp covered?(scope, needed_us) do
+  defp covered?(%{"workspace_id" => team, "channel_id" => id} = scope, needed_us) do
+    match?({:ok, _}, cache_get({:public_channel_name, team, id})) and
+      watermark_covers?(scope, needed_us)
+  end
+
+  defp watermark_covers?(scope, needed_us) do
     case SlackMirrorBackfillLedger.watermark(scope) do
       {:ok, %{"exhausted" => true}} ->
         true
@@ -723,9 +735,13 @@ defmodule CommaWeb.SlackLocalMirror do
   defp blank_nil(""), do: nil
   defp blank_nil(value) when is_binary(value), do: value
 
-  defp verified_public_channel?(channel) when is_map(channel) do
+  defp verified_public_channel?(channel) do
+    is_map(channel) and public_channel_flags?(channel) and
+      valid_channel_name?(channel["id"], channel["name"])
+  end
+
+  defp public_channel_flags?(channel) do
     public_channel?(channel["id"]) and
-      valid_channel_name?(channel["id"], channel["name"]) and
       channel["is_channel"] == true and
       channel["is_private"] == false and
       channel["is_group"] != true and
@@ -733,30 +749,27 @@ defmodule CommaWeb.SlackLocalMirror do
       channel["is_mpim"] != true
   end
 
-  defp verified_public_channel?(_other), do: false
-
   defp dm_or_mpim?(%{} = channel), do: channel["is_im"] == true or channel["is_mpim"] == true
 
-  defp cache_channel_entry(workspace_id, user_id, %{"id" => channel_id, "name" => name} = channel)
+  defp cache_channel_entry(workspace_id, user_id, %{"id" => channel_id} = channel)
        when is_binary(channel_id) and channel_id != "" do
+    name = channel["name"]
+
     cond do
-      dm_or_mpim?(channel) or String.starts_with?(channel_id, "D") ->
-        :ok
-
-      not valid_channel_name?(channel_id, name) ->
-        :ok
-
-      verified_public_channel?(channel) ->
-        cache_put(
-          {:public_channel_name, workspace_id, channel_id},
-          String.trim(name),
-          @channel_id_name_ttl_ms
-        )
+      public_channel_flags?(channel) ->
+        if valid_channel_name?(channel_id, name) do
+          cache_put(
+            {:public_channel_name, workspace_id, channel_id},
+            String.trim(name),
+            @channel_id_name_ttl_ms
+          )
+        end
 
       String.starts_with?(channel_id, ["C", "G"]) ->
         cache_delete({:public_channel_name, workspace_id, channel_id})
 
-        if is_binary(user_id) and user_id != "" do
+        if is_binary(user_id) and user_id != "" and not dm_or_mpim?(channel) and
+             valid_channel_name?(channel_id, name) do
           cache_put(
             {:member_channel_name, workspace_id, user_id, channel_id},
             String.trim(name),

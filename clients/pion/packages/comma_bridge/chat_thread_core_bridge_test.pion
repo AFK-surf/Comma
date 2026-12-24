@@ -174,3 +174,50 @@ test "optimistic sends keep their own time across a long idle gap" {
     debug_assert(msgs[1].at_ms == want, "pending \{stamp}: expected \{want}, got \{msgs[1].at_ms}")
   }
 }
+
+test "P-419: chat_reply_previews_of_view forwards matching server excerpts and drops mismatched targets" {
+  let rows = ctb_rows([
+    "{\"message_id\":\"a1\",\"kind\":\"message\",\"actor_type\":\"agent\",\"reply_to_message_id\":\"r0\",\"thread_root_message_id\":\"r0\",\"content\":[{\"type\":\"text\",\"text\":\"Reply one\"}],\"reply_preview\":{\"message_id\":\"r0\",\"role\":\"user\",\"actor_type\":\"user\",\"user_id\":\"u-sam\",\"author_name\":\"Sam\",\"text\":\"Windowed-out root\"}}",
+    "{\"message_id\":\"a2\",\"kind\":\"message\",\"actor_type\":\"agent\",\"reply_to_message_id\":\"r1\",\"content\":[{\"type\":\"text\",\"text\":\"Reply two\"}],\"reply_preview\":{\"message_id\":\"r1\",\"role\":\"assistant\",\"actor_type\":\"agent\",\"actor_role\":\"worker\",\"text\":\"Direct parent excerpt\"}}",
+    "{\"message_id\":\"a3\",\"kind\":\"message\",\"actor_type\":\"agent\",\"reply_to_message_id\":\"r2\",\"thread_root_message_id\":\"r2\",\"content\":[{\"type\":\"text\",\"text\":\"Mismatch\"}],\"reply_preview\":{\"message_id\":\"other\",\"role\":\"user\",\"actor_type\":\"user\",\"text\":\"Wrong id\"}}",
+  ])
+  let v = comma_core::ChatView::{ hosted: false, conversation_id: "c", group_id: "g", title: "", rows, composer: "", has_older: false, older_cursor: "", loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, sync_warning: "", activity: None, reply_wait: comma_core::ReplyWait::NotAwaited }
+  let previews = chat_reply_previews_of_view(v)
+  debug_assert(previews.length() == 2, "expected 2 matching previews, got \{previews.length()}")
+  debug_assert(previews[0].0 == "a1" && previews[0].1.message_id == "r0" && previews[0].1.text == "Windowed-out root", "a1 matches thread_root r0")
+  debug_assert(previews[1].0 == "a2" && previews[1].1.message_id == "r1" && previews[1].1.text == "Direct parent excerpt", "a2 falls back to reply_to r1")
+}
+
+test "P-419 R2: collaborative preview targeting direct parent P != thread_root R is forwarded" {
+  let rows = ctb_rows([
+    "{\"message_id\":\"w1\",\"kind\":\"message\",\"actor_type\":\"agent\",\"role_label\":\"worker\",\"reply_to_message_id\":\"p1\",\"thread_root_message_id\":\"r0\",\"content\":[{\"type\":\"text\",\"text\":\"Worker reply\"}],\"reply_preview\":{\"message_id\":\"p1\",\"role\":\"user\",\"actor_type\":\"user\",\"user_id\":\"u-sam\",\"author_name\":\"Sam\",\"text\":\"Direct parent excerpt\"}}",
+    "{\"message_id\":\"a2\",\"kind\":\"message\",\"actor_type\":\"agent\",\"reply_to_message_id\":\"p1\",\"thread_root_message_id\":\"r0\",\"content\":[{\"type\":\"text\",\"text\":\"Root reply\"}],\"reply_preview\":{\"message_id\":\"r0\",\"role\":\"user\",\"actor_type\":\"user\",\"text\":\"Thread root excerpt\"}}",
+    "{\"message_id\":\"a3\",\"kind\":\"message\",\"actor_type\":\"agent\",\"reply_to_message_id\":\"p1\",\"thread_root_message_id\":\"r0\",\"content\":[{\"type\":\"text\",\"text\":\"Wrong preview\"}],\"reply_preview\":{\"message_id\":\"x9\",\"role\":\"user\",\"actor_type\":\"user\",\"text\":\"Unrelated excerpt\"}}",
+  ])
+  let v = comma_core::ChatView::{ hosted: false, conversation_id: "c", group_id: "g", title: "", rows, composer: "", has_older: false, older_cursor: "", loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, sync_warning: "", activity: None, reply_wait: comma_core::ReplyWait::NotAwaited }
+  let previews = chat_reply_previews_of_view(v)
+  debug_assert(previews.length() == 2, "expected direct-parent P and thread-root R previews, got \{previews.length()}")
+  debug_assert(previews[0].0 == "w1" && previews[0].1.message_id == "p1", "w1 keeps direct parent p1 when r0 != p1")
+  debug_assert(previews[1].0 == "a2" && previews[1].1.message_id == "r0", "a2 keeps thread root r0")
+}
+
+test "P-420 R2: chat_question_answers_of_view preserves explicit question_answer markers for out-of-window cards" {
+  let rows = ctb_rows([
+    "{\"message_id\":\"u-ans\",\"kind\":\"message\",\"actor_type\":\"user\",\"user_id\":\"u-lin\",\"reply_to_message_id\":\"q0\",\"thread_root_message_id\":\"q0\",\"content\":[{\"type\":\"question_answer\",\"question_message_id\":\"q0\",\"answers\":[]},{\"type\":\"text\",\"text\":\"Yes\"}]}",
+    "{\"message_id\":\"u-norm\",\"kind\":\"message\",\"actor_type\":\"user\",\"user_id\":\"u-lin\",\"reply_to_message_id\":\"q0\",\"thread_root_message_id\":\"q0\",\"content\":[{\"type\":\"text\",\"text\":\"Normal reply\"}]}",
+  ])
+  let v = comma_core::ChatView::{ hosted: false, conversation_id: "c", group_id: "g", title: "", rows, composer: "", has_older: false, older_cursor: "", loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, sync_warning: "", activity: None, reply_wait: comma_core::ReplyWait::NotAwaited }
+  let qas = chat_question_answers_of_view(v)
+  debug_assert(qas.length() == 1 && qas[0] == "u-ans", "only explicit question_answer message preserved")
+}
+
+test "P-419 R3: question_answer preview targeting Q != reply_to P != thread_root R is forwarded" {
+  let rows = ctb_rows([
+    "{\"message_id\":\"u-qa\",\"kind\":\"message\",\"actor_type\":\"user\",\"user_id\":\"u-lin\",\"reply_to_message_id\":\"p1\",\"thread_root_message_id\":\"r0\",\"content\":[{\"type\":\"question_answer\",\"question_message_id\":\"q9\",\"answers\":[]},{\"type\":\"text\",\"text\":\"Yes\"}],\"reply_preview\":{\"message_id\":\"q9\",\"role\":\"assistant\",\"actor_type\":\"agent\",\"actor_role\":\"router\",\"text\":\"Ship release?\"}}",
+    "{\"message_id\":\"u-bad\",\"kind\":\"message\",\"actor_type\":\"user\",\"user_id\":\"u-lin\",\"reply_to_message_id\":\"p1\",\"thread_root_message_id\":\"r0\",\"content\":[{\"type\":\"question_answer\",\"question_message_id\":\"q9\",\"answers\":[]},{\"type\":\"text\",\"text\":\"No\"}],\"reply_preview\":{\"message_id\":\"x0\",\"role\":\"assistant\",\"actor_type\":\"agent\",\"text\":\"Unrelated\"}}",
+  ])
+  let v = comma_core::ChatView::{ hosted: false, conversation_id: "c", group_id: "g", title: "", rows, composer: "", has_older: false, older_cursor: "", loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, sync_warning: "", activity: None, reply_wait: comma_core::ReplyWait::NotAwaited }
+  let previews = chat_reply_previews_of_view(v)
+  debug_assert(previews.length() == 1, "expected 1 matching question_answer preview, got \{previews.length()}")
+  debug_assert(previews[0].0 == "u-qa" && previews[0].1.message_id == "q9" && previews[0].1.text == "Ship release?", "u-qa keeps preview for q9 even when reply_to=p1 and thread_root=r0")
+}

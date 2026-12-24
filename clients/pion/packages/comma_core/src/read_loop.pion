@@ -231,6 +231,8 @@ fn Core::read_close(self : Core, c : ChatState) -> Unit {
     c.release_timer = -1
   }
   self.set_shown(c, task_shown_none)
+  c.activity = None
+  reset_activity_cursor(c)
   c.detail_round = c.detail_round + 1
 }
 
@@ -367,6 +369,8 @@ fn Core::took_detail(self : Core, c : ChatState, v : json::Json, etag : String) 
       record_detail(c, conversation, v, etag)
       // (a coding Task's detail carries its run: shown with the transcript, before the stream's first frame)
       self.took_shown_run(c, comma_protocol::conversation_run(v))
+      // Clear any prior refusal before releasing queued uploads or restored sends.
+      c.error = None
       match conversation.messages {
         Some(ms) => {
           self.merge_canonical(c, ms, resumed=conversation.after_seq.is_some(), question_answers=conversation.question_answers)
@@ -384,7 +388,6 @@ fn Core::took_detail(self : Core, c : ChatState, v : json::Json, etag : String) 
         None => ()
       }
       c.history_known = true
-      c.error = None
       self.read_live(c)
       if conversation.kind == "agent_task" {
         c.refresh_needed = false
@@ -605,10 +608,37 @@ fn chat_held(c : ChatState) -> Bool {
   c.open || c.release_timer >= 0
 }
 
+// (`Boolean(row.card ?? row.decision ?? row.need)`, core.ts:393: a row as decoded has an object or null in each)
+fn station_row_asks(raw : json::Json) -> Bool {
+  for key in ["card", "decision", "need"] {
+    match raw.get(key) {
+      None | Some(json::Json::Null) => ()
+      Some(_) => return true
+    }
+  }
+  false
+}
+
 ///|
 /// The live conversation and version the host can accept, independent of the feed page.
 pub fn Core::task_review(self : Core, conv : String) -> Option[(String, String, Int64)] {
-  if conv == "" || comma_protocol::is_station_hosted_task_id(conv) || self.membership_of(conv) is Some(_) { return None }
+  if conv == "" || self.membership_of(conv) is Some(_) { return None }
+  if comma_protocol::is_station_hosted_task_id(conv) {
+    let opened = self.stations.open.get(conv)?
+    if self.current_workspace != Some(opened.ws) { return None }
+    let c = self.chats.get(conv)?
+    // (only a known chat asking nothing is ready for review)
+    let row = self.station_row(opened.station, parse_station_thread_num(opened.thread)?)?
+    if station_row_asks(row.raw) { return None }
+    // StationTasks.shownStatus uses activity time (then creation time, then 1), not the index revision.
+    for t in self.tasks.station_items {
+      if t.id == conv && t.group_id == c.group_id && (t.status == "ready_for_review" || t.status == "escalated") {
+        let version = t.updated_at.unwrap_or(1.0).to_int64()
+        if version > 0L { return Some((conv, t.group_id, version)) }
+      }
+    }
+    return None
+  }
   match self.shown_task(conv) {
     Some(c) if c.review_version > 0L && c.group_id != "" && c.conv_status == "ready_for_review" => Some((conv, c.group_id, c.review_version))
     _ => None

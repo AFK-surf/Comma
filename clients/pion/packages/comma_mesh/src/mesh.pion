@@ -1,73 +1,18 @@
-// This device's endpoint on the mesh, through the clients' iroh (clients/packages/mesh/native: the phones' library,
-// built for the desktops too, `systems/station/scripts/native.ts` part client-mesh): its `mesh.*` operations
-// (`clients/packages/core/src/hosts/mobile-mesh.ts` says each), and a station reached on it over `comma/mesh/1`
-// (`clients/packages/mesh/src/client.ts`: the control stream's `hello`, then a stream for each request).
+// This device's endpoint on the mesh: the `mesh.*` operations (src/driver.pion does them, on a thread of its own), and a
+// station reached on it over `comma/mesh/1` (`clients/packages/mesh/src/client.ts`: the control stream's `hello`, then
+// a stream for each request).
 //
-// The library is loaded where the app carries it (`mesh_load`); without it the mesh is unavailable, and said so. In its
-// place the mesh in Pion (src/driver.pion) does the same operations where the environment's COMMA_MESH_BACKEND is
-// `pion`; `native`, or none, is the library. The mesh answers on its own threads; `MeshCaller` takes the answers on the
-// thread that asks, so it belongs to one thread: the worker that reaches stations. It keeps only the operations it still
-// waits for: an answer to one it gave up or forgot is dropped as it comes, and one aborted never comes.
+// `MeshCaller` takes the answers on the thread that asks, so it belongs to one thread: the worker that reaches
+// stations. It keeps only the operations it still waits for: an answer to one it gave up or forgot is dropped as it
+// comes, and one aborted never comes.
 
 import "json"
-
-extern "C" fn comma_mesh_load(path : Ptr) -> Int
-extern "C" fn comma_mesh_open() -> Int
-extern "C" fn comma_mesh_send(id : Int64, op : Ptr, args : Ptr, args_len : Int64, bytes : Ptr, bytes_len : Int64, has_bytes : Int) -> Unit
-extern "C" fn comma_mesh_cancel(id : Int64) -> Unit
-extern "C" fn comma_mesh_next(timeout_ms : Int) -> Ptr
-extern "C" fn comma_mesh_answer_free(a : Ptr) -> Unit
-extern "C" fn comma_mesh_close() -> Unit
-extern "C" fn comma_mesh_wake() -> Unit
-extern "C" fn comma_mesh_test_answer(id : Int64) -> Unit
-extern "C" fn comma_mesh_test_end() -> Unit
-
-///|
-/// The library's file name on `os` ("macos", "linux", "windows"), as native.ts names the part's file.
-pub fn mesh_library_name(os : String) -> String {
-  match os {
-    "macos" => "libcomma_mesh.dylib"
-    "windows" => "comma_mesh.dll"
-    _ => "libcomma_mesh.so"
-  }
-}
-
-/// Which mesh runs, or ran last: 0 the library's, 1 the one in Pion.
-let backend : AtomicInt = AtomicInt::new(0)
-
-fn in_pion() -> Bool {
-  backend.load() == 1
-}
-
-///|
-/// Loads the library at `path` and starts the mesh: false when there is no such library, or it is not the mesh's. The
-/// mesh in Pion asks for no library.
-pub fn mesh_load(path : String) -> Bool {
-  if asks_pion(asked_backend()) {
-    backend.store(1)
-    return pion_mesh_open()
-  }
-  if path == "" {
-    return false
-  }
-  if comma_mesh_load(path.as_cstr()) == 0 {
-    return false
-  }
-  backend.store(0)
-  comma_mesh_open() != 0
-}
-
-///|
-/// Stops the mesh: every endpoint, connection and stream goes, and what was under way is never answered.
-pub fn mesh_close() -> Unit {
-  if in_pion() { pion_mesh_close() } else { comma_mesh_close() }
-}
 
 ///|
 /// Ends the wait of the thread taking the mesh's answers (`MeshCaller::next_or_woken`), or its next one if it is not
 /// waiting yet: that thread has other work. Any thread may call it.
 pub fn mesh_wake() -> Unit {
-  if in_pion() { the_gate.wake() } else { comma_mesh_wake() }
+  the_gate.wake()
 }
 
 ///|
@@ -79,40 +24,18 @@ pub struct MeshAnswer {
   pub bytes : Option[Bytes]
 }
 
-/// The mesh's next answer, waited for up to `timeout_ms` as `comma_mesh_next` waits.
+/// The mesh's next answer, waited for up to `timeout_ms` as `Gate::next` waits.
 fn next_answer(timeout_ms : Int) -> Option[MeshAnswer] {
-  if in_pion() {
-    let said = the_gate.next(timeout_ms)?
-    let mut bytes : Option[Bytes] = None
-    match said.bytes {
-      Some(cell) => cell.with_lock(fn(a : Array[Bytes]) -> Unit { bytes = a.pop() })
-      None => ()
-    }
-    return Some(MeshAnswer::{ id: said.id, json: json::parse(said.json).unwrap_or(json::Json::Null), error: said.error, bytes })
+  let said = the_gate.next(timeout_ms)?
+  let mut bytes : Option[Bytes] = None
+  match said.bytes {
+    Some(cell) => cell.with_lock(fn(a : Array[Bytes]) -> Unit { bytes = a.pop() })
+    None => ()
   }
-  let p = comma_mesh_next(timeout_ms)
-  if ptr_is_null(p) { None } else { Some(take_answer(p)) }
+  Some(MeshAnswer::{ id: said.id, json: json::parse(said.json).unwrap_or(json::Json::Null), error: said.error, bytes })
 }
 
-fn take_answer(p : Ptr) -> MeshAnswer {
-  let id = ptr_read_i64(p, 0L)
-  let jl = ptr_read_i64(p, 16L).to_int()
-  let el = ptr_read_i64(p, 32L).to_int()
-  let bl = ptr_read_i64(p, 48L).to_int()
-  let has = ptr_read_i64(p, 56L) != 0L
-  let j = if jl > 0 {
-    match json::parse_bytes(bytes_from_ptr(ptr_read_ptr(p, 8L), jl)) {
-      Ok(v) => v
-      Err(_) => json::Json::Null
-    }
-  } else {
-    json::Json::Null
-  }
-  let error = if el > 0 { bytes_from_ptr(ptr_read_ptr(p, 24L), el).to_string() } else { "" }
-  let bytes = if has { Some(if bl > 0 { bytes_from_ptr(ptr_read_ptr(p, 40L), bl) } else { Bytes::new(0) }) } else { None }
-  comma_mesh_answer_free(p)
-  MeshAnswer::{ id, json: j, error, bytes }
-}
+let CANCELLED_CONNECT_TTL_MS : Int64 = 30000L
 
 ///|
 /// Asks the mesh and takes its answers, on one thread.
@@ -122,10 +45,14 @@ pub struct MeshCaller {
   pending : Map[Int64, Bool]
   // Answers taken while another was waited for.
   early : Map[Int64, MeshAnswer]
+  // Cancelled `mesh.connect` ids mapped to expiry ms so racing success handles are closed without leaking `pending`.
+  cancelled_connects : Map[Int64, Int64]
+  // How many operations were cancelled or aborted.
+  mut cancels : Int
 }
 
 pub fn MeshCaller::new() -> MeshCaller {
-  MeshCaller::{ next: 1L, pending: Map::new(), early: Map::new() }
+  MeshCaller::{ next: 1L, pending: Map::new(), early: Map::new(), cancelled_connects: Map::new(), cancels: 0 }
 }
 
 ///|
@@ -144,19 +71,10 @@ pub fn MeshCaller::start(self : MeshCaller, op : String, args : json::Json, byte
     Ok(s) => s
     Err(_) => "{}"
   }
-  if in_pion() {
-    pion_mesh_post(Ask::Run(id, op, text, match bytes {
-      Some(b) => Some(Mutex::new([b]))
-      None => None
-    }))
-    return id
-  }
-  let raw = text.to_bytes()
-  match bytes {
-    Some(b) => comma_mesh_send(id, op.as_cstr(), bytes_data_ptr(raw), raw.length().to_int64(), bytes_data_ptr(b), b.length().to_int64(), 1)
-    // (no bytes: the library reads none, whatever the pointer)
-    None => comma_mesh_send(id, op.as_cstr(), bytes_data_ptr(raw), raw.length().to_int64(), bytes_data_ptr(raw), 0L, 0)
-  }
+  mesh_post(Ask::Run(id, op, text, match bytes {
+    Some(b) => Some(Mutex::new([b]))
+    None => None
+  }))
   id
 }
 
@@ -170,8 +88,75 @@ pub fn MeshCaller::forget(self : MeshCaller, id : Int64) -> Unit {
 ///|
 /// Gives operation `id` up: the mesh stops it, and an answer already on its way is dropped.
 pub fn MeshCaller::cancel(self : MeshCaller, id : Int64) -> Unit {
-  if in_pion() { pion_mesh_post(Ask::Cancel(id)) } else { comma_mesh_cancel(id) }
+  self.cancels = self.cancels + 1
+  mesh_post(Ask::Cancel(id))
   self.forget(id)
+}
+
+///|
+/// Cancels an in-flight `mesh.connect`, releasing `pending` immediately and remembering its id until TTL so a racing
+/// success handle can be closed (returns the answer immediately if it already arrived in `early`).
+pub fn MeshCaller::cancel_connect(self : MeshCaller, id : Int64, now_ms : Int64) -> Option[MeshAnswer] {
+  self.cancels = self.cancels + 1
+  match self.early.get(id) {
+    Some(a) => {
+      self.early.remove(id)
+      self.pending.remove(id)
+      return Some(a)
+    }
+    None => ()
+  }
+  mesh_post(Ask::Cancel(id))
+  self.forget(id)
+  self.cancelled_connects.set(id, now_ms + CANCELLED_CONNECT_TTL_MS)
+  None
+}
+
+///|
+/// Drops expired `cancelled_connects` entries (for a cancelled connect that is never answered).
+pub fn MeshCaller::prune_cancelled(self : MeshCaller, now_ms : Int64) -> Unit {
+  let expired : Array[Int64] = []
+  for k in self.cancelled_connects.keys() {
+    match self.cancelled_connects.get(k) {
+      Some(exp) if exp <= now_ms => expired.push(k)
+      _ => ()
+    }
+  }
+  for k in expired {
+    self.cancelled_connects.remove(k)
+  }
+}
+
+///|
+/// Earliest expiry timestamp (ms) among cancelled connects awaiting late answers, or `None` when empty.
+pub fn MeshCaller::next_cancelled_connect_deadline(self : MeshCaller) -> Option[Int64] {
+  let mut due : Option[Int64] = None
+  for k in self.cancelled_connects.keys() {
+    match self.cancelled_connects.get(k) {
+      Some(exp) =>
+        match due {
+          None => due = Some(exp)
+          Some(cur) => if exp < cur { due = Some(exp) }
+        }
+      None => ()
+    }
+  }
+  due
+}
+
+fn MeshCaller::take_cancelled_connect(self : MeshCaller, a : MeshAnswer) -> Bool {
+  if !(self.cancelled_connects.get(a.id) is Some(_)) {
+    return false
+  }
+  self.cancelled_connects.remove(a.id)
+  if a.error == "" {
+    let conn = answer_id(a)
+    if conn >= 0L {
+      let k = self.start("mesh.close", json::Json::obj([("id", json::Json::Int(conn)), ("code", json::Json::Int(MESH_CLOSE_DONE.to_int64())), ("reason", json::Json::Str("cancelled"))]), None)
+      self.forget(k)
+    }
+  }
+  true
 }
 
 ///|
@@ -199,6 +184,7 @@ pub fn MeshCaller::next_for(self : MeshCaller, want : (Int64) -> Bool, timeout_m
       None => continue
     }
     if !(self.pending.get(a.id) is Some(_)) {
+      let _ = self.take_cancelled_connect(a)
       continue
     }
     self.pending.remove(a.id)
@@ -244,6 +230,8 @@ pub fn MeshCaller::next_or_woken(self : MeshCaller, want : (Int64) -> Bool, time
         return Some(a)
       }
       self.early.set(a.id, a)
+    } else {
+      let _ = self.take_cancelled_connect(a)
     }
     if left == 0 {
       return None
@@ -399,10 +387,11 @@ pub fn mesh_dial(c : MeshCaller, endpoint : MeshEndpoint, addr : MeshAddr, crede
 }
 
 fn hello(c : MeshCaller, conn : Int64, remote : String, credential : () -> String, timeout_ms : Int) -> Result[MeshStation, MeshError] {
-  let opened = c.call("mesh.openBi", jid(conn))?
+  // (the stream opens with the hello on it)
+  let said = mesh_encode_frame(mesh_control_json(MeshControl::Hello(credential())))?
+  let opened = c.call("mesh.openBi", jid(conn), bytes=Some(said))?
   let control = answer_id(opened)
   let reader = MeshFrameReader::new()
-  write_control(c, control, MeshControl::Hello(credential()))?
   match control_frame(c, control, reader, timeout_ms)? {
     MeshControl::Welcome => Ok(MeshStation::{ conn, remote, control, control_reader: reader, credential })
     MeshControl::Refused(code, message) => Err(MeshError::new(code, message))

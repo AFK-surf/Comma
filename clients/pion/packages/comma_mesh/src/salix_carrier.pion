@@ -21,8 +21,9 @@ let salix_routes_most : Int = 4096
 let salix_ping_us : Int64 = 60000000L
 /// A socket not registered by then is given up.
 let salix_register_us : Int64 = 30000000L
-/// Bytes a socket holds that the system has not taken; what comes past them is lost, as on any network.
-let salix_unsent_most : Int = 131072
+/// Bytes a socket holds that the system has not taken, some 1024 datagrams; what comes past them is lost, as on any
+/// network. Less loses packets of a transfer whose rate the relay would have carried.
+let salix_unsent_most : Int = 1310720
 /// How long a socket being closed has for its last words.
 let salix_farewell_us : Int64 = 500000L
 
@@ -145,15 +146,15 @@ enum SalixSaid {
 }
 
 struct SalixCarriers {
-  io : Int64
+  tcp : TcpWaiter
   roots : Roots
   seed : Bytes
   mut sockets : Array[SalixSocket]
   routes : SalixRoutes
 }
 
-fn SalixCarriers::new(io : Int64, roots : Roots, seed : Bytes) -> SalixCarriers {
-  SalixCarriers::{ io, roots, seed, sockets: [], routes: SalixRoutes::new() }
+fn SalixCarriers::new(tcp : TcpWaiter, roots : Roots, seed : Bytes) -> SalixCarriers {
+  SalixCarriers::{ tcp, roots, seed, sockets: [], routes: SalixRoutes::new() }
 }
 
 /// Opens a socket named `id` at `address` with `ticket` (`<id>.<secret>`), for the operation `op`.
@@ -163,7 +164,7 @@ fn SalixCarriers::carry(self : SalixCarriers, id : Int64, op : Int64, address : 
     Err(e) => return Err("the Salix relay: " + e)
   }
   let path = u.path() + "?ticket=" + salix_query_value(ticket)
-  match RelayLink::dial(self.io, LinkTarget::{ ..t, path }, self.roots) {
+  match RelayLink::dial(self.tcp, LinkTarget::{ ..t, path }, self.roots, None) {
     Ok(link) => {
       self.sockets.push(SalixSocket::{ id, op, ticket, link, registered: false, closing: false, until: now + salix_register_us, ping_at: 0L })
       Ok(())

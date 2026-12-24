@@ -95,13 +95,10 @@ pub fn desktop_key_down(
 }
 
 ///|
-/// The window's keys: the desktop's step, then comma_bridge's shortcuts (set after `comma_bridge::install_keys`, whose
-/// handler this one takes the place of with the same steps).
+/// The window's keys: installs `comma_bridge::install_keys` once with the desktop step as `before`, keeping bridge
+/// `held` auto-repeat filtering active.
 pub fn install_desktop_keys(root : view::View, bridge : comma_bridge::Bridge, primary : Int, quick? : QuickChat, clip? : comma_host::ClipboardHost) -> Unit {
-  ui::set_window_key_handler(fn(code : Int, mods : Int) -> Bool {
-    if desktop_key_down(bridge, code, mods, primary, root~, quick?=quick, clip?=clip) {
-      return true
-    }
-    comma_bridge::handle_window_key(root, bridge, code, mods)
+  comma_bridge::install_keys(root, bridge, before=fn(code : Int, mods : Int) -> Bool {
+    desktop_key_down(bridge, code, mods, primary, root~, quick?=quick, clip?=clip)
   })
 }

@@ -9,6 +9,7 @@
 import "comma_app_state"
 import "comma_i18n"
 import "comma_icons"
+import "comma_protocol"
 import "comma_tokens"
 import "comma_ui"
 import "headless"
@@ -881,7 +882,7 @@ fn about_category(c : view::View, f : Frame) -> Unit {
       row_button(x, fn() { msg("settings_about_check_updates") }, fn() { check_updates(m) }, busy=fn() {
         match m.update.get() {
           comma_app_state::UpdateView::Checking | comma_app_state::UpdateView::Downloading(_, _) => true
-          _ => false
+          _ => m.update_checking.get()
         }
       })
     }, last=true)
@@ -937,8 +938,8 @@ fn follow_updates(f : Frame) -> Unit {
   let was : signals::Ref[Option[comma_app_state::UpdateView]] = signals::ref_new(None)
   let asks_was = signals::ref_new(-1)
   let offered = signals::ref_new(false)
-  f.layer.node().reacts(fn() { (m.update.get(), m.update_asks.get(), m.route.get() != comma_app_state::Route::Login) }, fn(seen : (comma_app_state::UpdateView, Int, Bool)) {
-    let (now, asks, signed_in) = seen
+  f.layer.node().reacts(fn() { (m.update.get(), m.update_asks.get(), m.route.get() != comma_app_state::Route::Login, m.update_checking.get()) }, fn(seen : (comma_app_state::UpdateView, Int, Bool, Bool)) {
+    let (now, asks, signed_in, checking) = seen
     if !signed_in && offered.v {
       m.unsay(update_toast)
       offered.v = false
@@ -951,11 +952,15 @@ fn follow_updates(f : Frame) -> Unit {
     if before == Some(now) {
       match now {
         comma_app_state::UpdateView::Checking | comma_app_state::UpdateView::Downloading(_, _) => if joined { say_update(m, now) }
-        comma_app_state::UpdateView::ReadyOnRestart(_) =>
+        comma_app_state::UpdateView::ReadyOnRestart(_) => {
           if signed_in && !offered.v {
             say_update(m, now)
             offered.v = true
           }
+          if !checking {
+            m.update_asked = false
+          }
+        }
         _ => ()
       }
       return
@@ -971,7 +976,15 @@ fn follow_updates(f : Frame) -> Unit {
       say_update(m, now)
       match now {
         comma_app_state::UpdateView::ReadyOnRestart(_) => offered.v = true
-        _ => ()
+        _ => offered.v = false
+      }
+    } else if offered.v {
+      match now {
+        comma_app_state::UpdateView::ReadyOnRestart(_) => ()
+        _ => {
+          m.unsay(update_toast)
+          offered.v = false
+        }
       }
     }
     // (the asked check over: what follows is the schedule's own)
@@ -2624,7 +2637,7 @@ fn settings_rail(side : view::View, m : comma_app_state::AppModel) -> Unit {
         // its rows clear of the scrollbar)
         let _ = g.gap(view::Live::Is(comma_tokens::space_xl)).padding(view::Live::Is((0.0, 0.0, comma_tokens::css_scroll_area_scrollbar_size + comma_tokens::css_scroll_area_scrollbar_inset + comma_tokens::space_xs, comma_tokens::space_xl)))
         let groups = comma_app_state::settings_groups_for("", tab_label, team=k.2.0, guest=k.2.1, platform=m.platform, web=k.4, condensed=k.5, proactivity=k.7)
-        if k.0.trim(" ").to_string() != "" {
+        if comma_protocol::trim_es_whitespace(k.0) != "" {
           let tabs : Array[comma_app_state::SettingsTab] = []
           for grp in groups {
             for t in grp.1 {

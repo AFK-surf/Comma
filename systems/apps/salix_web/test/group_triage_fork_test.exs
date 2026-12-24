@@ -727,4 +727,75 @@ defmodule SalixWeb.GroupTriageForkTest do
                Jason.encode!(%{"kind" => "reply", "text" => too_long})
              )
   end
+
+  test "internal chat accepts escalate decision and external chat deterministically rejects it",
+       %{identity: identity, billing_ctx: billing_ctx} do
+    start_supervised!(
+      {ScriptedLLM,
+       [
+         {:final,
+          ~s({"kind":"escalate","summary":"Unowned prod billing alert needs Router investigation and lead escalation."})},
+         {:final, ~s({"kind":"escalate","summary":"Should be rejected in external chat"})}
+       ]}
+    )
+
+    assert {:ok,
+            %{
+              "kind" => "escalate",
+              "summary" =>
+                "Unowned prod billing alert needs Router investigation and lead escalation."
+            }} =
+             GroupTriageFork.evaluate(
+               %{
+                 "provider" => "slack",
+                 "connect_id" => "con_1",
+                 "chat_id" => "C0OPS",
+                 "internal_chat?" => true,
+                 "messages" => [%{"message_id" => "200.1", "text" => "billing queue stuck"}]
+               },
+               identity,
+               billing_context: billing_ctx,
+               router_loader: fn _ -> {:error, :not_found} end,
+               llm_resolver: fn _ -> {:ok, %{}} end,
+               file_backend: %{read: fn _, _ -> {:error, :not_found} end, list: fn _, _ -> [] end}
+             )
+
+    assert {:error, :invalid_model_answer} =
+             GroupTriageFork.evaluate(
+               %{
+                 "provider" => "slack",
+                 "connect_id" => "con_1",
+                 "chat_id" => "C0EXT",
+                 "internal_chat?" => false,
+                 "messages" => [%{"message_id" => "200.2", "text" => "external question"}]
+               },
+               identity,
+               billing_context: billing_ctx,
+               router_loader: fn _ -> {:error, :not_found} end,
+               llm_resolver: fn _ -> {:ok, %{}} end
+             )
+
+    # Direct parse_decision/1 and parse_decision/2 boundary checks.
+    escalate_json = ~s({"kind":"escalate","summary":"Need lead input on deploy window"})
+    assert {:error, :invalid_model_answer} = GroupTriageFork.parse_decision(escalate_json)
+    assert {:error, :invalid_model_answer} = GroupTriageFork.parse_decision(escalate_json, false)
+
+    assert {:ok, %{"kind" => "escalate", "summary" => "Need lead input on deploy window"}} =
+             GroupTriageFork.parse_decision(escalate_json, true)
+
+    assert {:error, :invalid_model_answer} =
+             GroupTriageFork.parse_decision(~s({"kind":"escalate","summary":"   "}), true)
+
+    assert {:error, :invalid_model_answer} =
+             GroupTriageFork.parse_decision(
+               Jason.encode!(%{"kind" => "escalate", "summary" => String.duplicate("x", 1_001)}),
+               true
+             )
+
+    assert {:error, :invalid_model_answer} =
+             GroupTriageFork.parse_decision(
+               ~s({"kind":"escalate","summary":"ok","extra":"nope"}),
+               true
+             )
+  end
 end

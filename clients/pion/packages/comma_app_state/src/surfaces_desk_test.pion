@@ -133,10 +133,12 @@ test "attachments & send: thread isolation, blocks Attaching, refuses empty send
   debug_assert(m.dispatch(AppAction::SendTo("home", "   ")).length() == 0, "empty send with only refused attachment must not send")
   debug_assert(m.attachments_for("home").length() == 1, "refused attachment stays visible so user sees error")
 
-  // Attach a valid file and send with blank text -> uses default attachment lead-in.
+  // The ready file stays with its refused sibling until the latter is removed.
   let _ = m.dispatch(AppAction::Surface(SurfaceAct::Picked(PickFor::PickAttach, [PickedFile::{ name: "ok.txt", size: 10L }])))
   let aid2 = m.attachments_for("home")[1].id
   let _ = m.dispatch(AppAction::Surface(SurfaceAct::AttachmentSaid(aid2, AttachStage::Attached("/ws/ok.txt"))))
+  debug_assert(m.dispatch(AppAction::SendTo("home", "")).length() == 0 && m.attachments_for("home").length() == 2, "no partial attachment-only send")
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::RemoveAttachment(aid)))
   let sent = m.dispatch(AppAction::SendTo("home", ""))
   debug_assert(sent == [Effect::SendMessage("home", "I've attached some files:\n\nAttached files in your workspace:\n- ok.txt (workspace file: /ws/ok.txt)")], "attachment-only send composed")
   debug_assert(m.attachments_for("home").length() == 0, "home attachments cleared after send")
@@ -186,7 +188,7 @@ test "browser tabs, Home review snooze/done, TryPluginInChat draft handoff, and 
   }
   let groups = palette_groups("", many, [], fn(s : Shortcut) { s.title_key() })
   debug_assert(groups.length() == 2 && groups[0].entries.length() == 20, "capped at 20 tasks")
-  debug_assert(groups[0].entries[0] == PaletteEntry::PaletteTask("t-199"), "newest task first")
+  debug_assert(groups[0].entries[0] == PaletteEntry::PaletteTask("t-199", ""), "newest task first")
 }
 
 test "Quick Chat draft epoch bump is scoped by ws_id so stale workspace read callbacks do not clobber active workspace" {

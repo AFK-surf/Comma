@@ -1,0 +1,623 @@
+// Daily scheduled delivery tests for Home Recommendations (P-441):
+// 1:1 with `clients/packages/core/src/recommendations.ts` (`DELIVERY_GRACE_MS`, `msUntilDailyDelivery`, `#nextWait`).
+
+import "comma_protocol"
+
+fn dr_tz_mock(tz : String, instant_ms : Int64) -> Option[Int] {
+  match tz {
+    "UTC" | "Etc/UTC" => Some(0)
+    "Asia/Shanghai" => Some(28800)
+    // America/New_York DST boundaries for 2026:
+    // Spring forward: 2026-03-08 02:00 EST -> 03:00 EDT (07:00:00 UTC = 1772953200000L)
+    // Fall back:      2026-11-01 02:00 EDT -> 01:00 EST (06:00:00 UTC = 1793512800000L)
+    "America/New_York" =>
+      if instant_ms >= 1772953200000L && instant_ms < 1793512800000L {
+        Some(-14400)
+      } else {
+        Some(-18000)
+      }
+    _ => None
+  }
+}
+
+fn dr_settings(schedule_on : Bool, hour : Int, minute : Int, tz : String) -> String {
+  "\"settings\":{\"sourceRevision\":1,\"sourcesCheckedAt\":\"2026-06-15T00:00:00Z\",\"relevanceMode\":\"member\",\"autoEnableNewSources\":true,\"schedule\":{\"enabled\":" +
+  (if schedule_on { "true" } else { "false" }) +
+  ",\"hour\":" + hour.to_string() +
+  ",\"minute\":" + minute.to_string() +
+  ",\"timezone\":\"" + tz +
+  "\"},\"sources\":[{\"appId\":\"slack\",\"appName\":\"Slack\",\"connectionId\":\"conn_1\",\"enabled\":true,\"kind\":\"im_connect\",\"label\":\"Slack\"}]}"
+}
+
+fn dr_count_gets(h : FakeHost, path : String) -> Int {
+  let mut n = 0
+  for s in h.sent {
+    if s.req.method == "GET" && (s.req.path == path || s.req.path.starts_with(path + "?")) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn dr_envelope(state : String, generation : Int, schedule_on : Bool, hour : Int, minute : Int, tz : String) -> String {
+  "{\"state\":\"" + state + "\"," + dr_settings(schedule_on, hour, minute, tz) +
+  ",\"snapshot\":{\"protocolVersion\":1,\"templateCatalogVersion\":1,\"generation\":" + generation.to_string() +
+  ",\"generatedAt\":1781481600000,\"sourceRevision\":1,\"warnings\":[],\"summary\":[{\"kind\":\"markdown\",\"text\":\"Daily.\"}],\"cards\":[]}}"
+}
+
+fn dr_host_at(now_ms : Int64) -> FakeHost {
+  let h = fu_host()
+  h.now = now_ms
+  h.core.now = now_ms
+  h.core.set_tz_offset_sec(dr_tz_mock)
+  h
+}
+
+test "daily delivery math: fixed offset before, exactly at, and after target" {
+  // 2026-06-15 07:59:00 Asia/Shanghai (UTC+8) -> target 08:00 same day = 60_000 ms
+  let before = 1781481540000L
+  debug_assert(ms_until_daily_delivery(8, 0, "Asia/Shanghai", before, dr_tz_mock) == Some(60000L), "1 min before")
+
+  // 2026-06-15 08:00:00 Asia/Shanghai -> cand == now must jump to next day (86_400_000 ms)
+  let exact = 1781481600000L
+  debug_assert(ms_until_daily_delivery(8, 0, "Asia/Shanghai", exact, dr_tz_mock) == Some(86400000L), "exact target jumps to next day")
+
+  // 2026-06-15 08:01:00 Asia/Shanghai -> next day 08:00 (86_340_000 ms)
+  let after = 1781481660000L
+  debug_assert(ms_until_daily_delivery(8, 0, "Asia/Shanghai", after, dr_tz_mock) == Some(86340000L), "1 min after jumps to next day")
+}
+
+test "daily delivery math: DST spring-forward missing time is skipped" {
+  // 2026-03-08 06:59:00 UTC (01:59 EST). 02:30 does not exist on 2026-03-08 -> next valid is 2026-03-09 02:30 EDT (1773037800000L).
+  let now = 1772953140000L
+  let expected = 1773037800000L - now
+  debug_assert(ms_until_daily_delivery(2, 30, "America/New_York", now, dr_tz_mock) == Some(expected), "spring-forward skips missing 02:30 to next day")
+}
+
+test "daily delivery math: DST fall-back repeated time picks next future occurrence" {
+  // 2026-11-01 01:30 occurs twice: 05:30 UTC (EDT, 1793511000000L) and 06:30 UTC (EST, 1793514600000L).
+  let before_first = 1793509200000L // 05:00 UTC (01:00 EDT)
+  debug_assert(ms_until_daily_delivery(1, 30, "America/New_York", before_first, dr_tz_mock) == Some(1800000L), "before first 01:30 takes EDT")
+
+  let between = 1793511900000L // 05:45 UTC (01:45 EDT)
+  debug_assert(ms_until_daily_delivery(1, 30, "America/New_York", between, dr_tz_mock) == Some(2700000L), "between repeated 01:30s takes EST")
+
+  let after_second = 1793516400000L // 07:00 UTC (02:00 EST) -> next day 2026-11-02 01:30 EST (1793601000000L)
+  debug_assert(ms_until_daily_delivery(1, 30, "America/New_York", after_second, dr_tz_mock) == Some(1793601000000L - after_second), "after both 01:30s takes next day")
+}
+
+test "daily delivery math: unknown timezone and invalid hour/minute return None" {
+  let now = 1781481540000L
+  debug_assert(ms_until_daily_delivery(8, 0, "Invalid/Zone", now, dr_tz_mock) is None, "unknown tz")
+  debug_assert(ms_until_daily_delivery(8, 0, "", now, dr_tz_mock) is None, "empty tz")
+  debug_assert(ms_until_daily_delivery(-1, 0, "UTC", now, dr_tz_mock) is None, "negative hour")
+  debug_assert(ms_until_daily_delivery(24, 0, "UTC", now, dr_tz_mock) is None, "hour 24")
+  debug_assert(ms_until_daily_delivery(8, -1, "UTC", now, dr_tz_mock) is None, "negative minute")
+  debug_assert(ms_until_daily_delivery(8, 60, "UTC", now, dr_tz_mock) is None, "minute 60")
+  debug_assert(ms_until_daily_delivery(8, 0, "UTC", 8640000000000001L, dr_tz_mock) is None, "now above JS Date max")
+  debug_assert(ms_until_daily_delivery(8, 0, "UTC", -8640000000000001L, dr_tz_mock) is None, "now below JS Date min")
+}
+
+test "daily delivery timer fires at delay + grace and reschedules for next day" {
+  let now = 1781481540000L // 2026-06-15 07:59:00 Asia/Shanghai
+  let h = dr_host_at(now)
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  let get_path = "/v1/comma/workspaces/ws_1/recommendations"
+  debug_assert(h.respond("GET", get_path, 200, dr_envelope("fresh", 1, true, 8, 0, "Asia/Shanghai")), "initial fresh")
+
+  let sent_before = dr_count_gets(h, get_path)
+  // Advance to 1ms before delay (60s) + grace (120s) = 180s
+  h.advance(179999L)
+  debug_assert(dr_count_gets(h, get_path) == sent_before, "does not fire before delay + grace")
+
+  // Cross the 180s boundary: fires GET automatically
+  h.advance(1L)
+  debug_assert(dr_count_gets(h, get_path) == sent_before + 1 && h.has_request("GET", get_path), "fires GET at delay + grace")
+
+  // Respond with next snapshot at 08:02:00 Asia/Shanghai -> next day 08:00 (86_280s) + 120s grace = 86_400s
+  debug_assert(h.respond("GET", get_path, 200, dr_envelope("fresh", 2, true, 8, 0, "Asia/Shanghai")), "next snapshot")
+  let sent_after = dr_count_gets(h, get_path)
+  h.advance(86399999L)
+  debug_assert(dr_count_gets(h, get_path) == sent_after, "next day timer not fired early")
+  h.advance(1L)
+  debug_assert(dr_count_gets(h, get_path) == sent_after + 1, "next day timer fires on schedule")
+}
+
+test "daily delivery timer updates on SettingsPatch and cancels when schedule disabled" {
+  let now = 1781481540000L // 2026-06-15 07:59:00 Asia/Shanghai
+  let h = dr_host_at(now)
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  let get_path = "/v1/comma/workspaces/ws_1/recommendations"
+  debug_assert(h.respond("GET", get_path, 200, dr_envelope("fresh", 1, true, 8, 0, "Asia/Shanghai")), "initial fresh")
+
+  // Read briefing settings so SetBriefing can issue PATCH
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("briefing")))
+  debug_assert(h.respond("GET", get_path, 200, dr_envelope("fresh", 1, true, 8, 0, "Asia/Shanghai")), "settings loaded")
+
+  // Move schedule to 08:10 (11m + 2m grace = 780s)
+  h.cmd(CoreCmd::Extra(ExtraCmd::SetBriefing("time", "08:10")))
+  debug_assert(h.respond("PATCH", get_path + "/settings", 200, dr_envelope("fresh", 1, true, 8, 10, "Asia/Shanghai")), "time patched")
+
+  let sent_before = dr_count_gets(h, get_path)
+  h.advance(180000L) // old 08:00 + 2m time must NOT fire
+  debug_assert(dr_count_gets(h, get_path) == sent_before, "old schedule canceled on patch")
+  h.advance(600000L) // reaches 780s total
+  debug_assert(dr_count_gets(h, get_path) == sent_before + 1 && h.has_request("GET", get_path), "new 08:10 schedule fires")
+  debug_assert(h.respond("GET", get_path, 200, dr_envelope("fresh", 2, true, 8, 10, "Asia/Shanghai")), "refreshed")
+
+  // Disable schedule: timer must cancel
+  h.cmd(CoreCmd::Extra(ExtraCmd::SetBriefing("schedule", "false")))
+  debug_assert(h.respond("PATCH", get_path + "/settings", 200, dr_envelope("fresh", 2, false, 8, 10, "Asia/Shanghai")), "schedule disabled")
+  let sent_disabled = dr_count_gets(h, get_path)
+  h.advance(90000000L)
+  debug_assert(dr_count_gets(h, get_path) == sent_disabled, "no GET when schedule disabled")
+}
+
+test "fast reopen within 60s preserves daily delivery timer without cold GET" {
+  let now = 1781481540000L // 2026-06-15 07:59:00 Asia/Shanghai
+  let h = dr_host_at(now)
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  let get_path = "/v1/comma/workspaces/ws_1/recommendations"
+  debug_assert(h.respond("GET", get_path, 200, dr_envelope("fresh", 1, true, 8, 0, "Asia/Shanghai")), "initial fresh")
+
+  // Close and reopen within 60s for same (ws, timezone): no cold GET, timer still armed.
+  h.advance(5000L)
+  h.cmd(CoreCmd::CloseRecommendations)
+  let sent_before = dr_count_gets(h, get_path)
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(dr_count_gets(h, get_path) == sent_before, "no cold GET on fast reopen")
+
+  // Remaining time until 08:00 + 2m grace = 175s
+  h.advance(174999L)
+  debug_assert(dr_count_gets(h, get_path) == sent_before, "not fired 1ms early after fast reopen")
+  h.advance(1L)
+  debug_assert(dr_count_gets(h, get_path) == sent_before + 1 && h.has_request("GET", get_path), "fires on schedule after fast reopen")
+}
+
+test "close, workspace switch, and stale epoch fences prevent stray daily delivery GET" {
+  let now = 1781481540000L
+  let h = fu_host_two_ws()
+  h.now = now
+  h.core.now = now
+  h.core.set_tz_offset_sec(dr_tz_mock)
+
+  h.cmd(CoreCmd::OpenRecommendations("ws_1", "Asia/Shanghai"))
+  let ws1_path = "/v1/comma/workspaces/ws_1/recommendations"
+  debug_assert(h.respond("GET", ws1_path, 200, dr_envelope("fresh", 1, true, 8, 0, "Asia/Shanghai")), "ws1 loaded")
+
+  // Close cancels timer
+  h.cmd(CoreCmd::CloseRecommendations)
+  let sent_after_close = dr_count_gets(h, ws1_path)
+  h.advance(200000L)
+  debug_assert(dr_count_gets(h, ws1_path) == sent_after_close, "close cancels daily timer")
+
+  // Reopen ws_1 with a fresh host at `now`, then switch to ws_2: old ws_1 timer does not fire
+  let h2 = fu_host_two_ws()
+  h2.now = now
+  h2.core.now = now
+  h2.core.set_tz_offset_sec(dr_tz_mock)
+  h2.cmd(CoreCmd::OpenRecommendations("ws_1", "Asia/Shanghai"))
+  debug_assert(h2.respond("GET", ws1_path, 200, dr_envelope("fresh", 2, true, 8, 0, "Asia/Shanghai")), "ws1 reopened")
+  h2.cmd(CoreCmd::OpenRecommendations("ws_2", "Asia/Shanghai"))
+  let ws2_path = "/v1/comma/workspaces/ws_2/recommendations"
+  debug_assert(h2.respond("GET", ws2_path, 200, dr_envelope("fresh", 1, false, 8, 0, "Asia/Shanghai")), "ws2 loaded without schedule")
+  let sent_after_switch = dr_count_gets(h2, ws1_path) + dr_count_gets(h2, ws2_path)
+  h2.advance(200000L)
+  debug_assert(dr_count_gets(h2, ws1_path) + dr_count_gets(h2, ws2_path) == sent_after_switch, "workspace switch drops previous daily timer")
+}
+
+test "unknown timezone arms no timer; server_refreshing and discovery_wait preempt daily delivery" {
+  let now = 1781481540000L
+  let h = dr_host_at(now)
+  let get_path = "/v1/comma/workspaces/ws_1/recommendations"
+  h.cmd(CoreCmd::OpenRecommendations("", "Invalid/Zone"))
+  debug_assert(h.respond("GET", get_path, 200, dr_envelope("fresh", 1, true, 8, 0, "Invalid/Zone")), "unknown tz fresh")
+  let sent_unknown = dr_count_gets(h, get_path)
+  h.advance(90000000L)
+  debug_assert(dr_count_gets(h, get_path) == sent_unknown, "unknown tz arms no timer")
+
+  // server_refreshing (2s) takes priority over daily delivery
+  let h2 = dr_host_at(now)
+  h2.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h2.respond("GET", get_path, 200, dr_envelope("refreshing", 1, true, 8, 0, "Asia/Shanghai")), "refreshing envelope")
+  let sent_r = dr_count_gets(h2, get_path)
+  h2.advance(REC_RUN_POLL_MS)
+  debug_assert(dr_count_gets(h2, get_path) == sent_r + 1, "server_refreshing polls at 2s ahead of daily schedule")
+
+  // discovery_wait (1.5s) takes priority over daily delivery
+  let h3 = dr_host_at(now)
+  h3.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  let discovery_env = "{\"state\":\"empty\",\"settings\":{\"sourceRevision\":1,\"sourcesCheckedAt\":null,\"relevanceMode\":\"member\",\"autoEnableNewSources\":true,\"schedule\":{\"enabled\":true,\"hour\":8,\"minute\":0,\"timezone\":\"Asia/Shanghai\"},\"sources\":[]},\"snapshot\":null}"
+  debug_assert(h3.respond("GET", get_path, 200, discovery_env), "discovery envelope")
+  let sent_d = dr_count_gets(h3, get_path)
+  h3.advance(REC_DISCOVERY_MS)
+  debug_assert(dr_count_gets(h3, get_path) == sent_d + 1, "discovery_wait polls at 1.5s ahead of daily schedule")
+}
+
+test "P1-1: grace-window fast reopen and same-schedule dismiss still fire today's delivery GET" {
+  // 2026-06-15 07:59:50 Asia/Shanghai = 1781481590000L; target 08:00:00 + 2m grace = 08:02:00 (+130_000 ms)
+  let t0 = 1781481590000L
+  let get_path = "/v1/comma/workspaces/ws_1/recommendations"
+
+  // (a) 07:59:50 read -> 08:00:10 close & fast reopen -> 08:02:00 fires exactly 1 GET
+  let h1 = dr_host_at(t0)
+  h1.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h1.respond("GET", get_path, 200, dr_envelope("fresh", 1, true, 8, 0, "Asia/Shanghai")), "h1 loaded")
+  h1.advance(20000L) // 08:00:10
+  h1.cmd(CoreCmd::CloseRecommendations)
+  let before1 = dr_count_gets(h1, get_path)
+  h1.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(dr_count_gets(h1, get_path) == before1, "h1 fast reopen sends no cold GET")
+  h1.advance(109999L) // 08:01:59.999
+  debug_assert(dr_count_gets(h1, get_path) == before1, "h1 does not fire 1ms early")
+  h1.advance(1L) // 08:02:00.000
+  debug_assert(dr_count_gets(h1, get_path) == before1 + 1, "h1 fires today's delivery GET at 08:02:00")
+
+  // (b) 07:59:50 read -> 08:00:10 dismiss row & receive same-schedule 200 -> 08:02:00 fires exactly 1 GET
+  let h2 = dr_host_at(t0)
+  h2.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h2.respond("GET", get_path, 200, dr_envelope("fresh", 1, true, 8, 0, "Asia/Shanghai")), "h2 loaded")
+  h2.advance(20000L) // 08:00:10
+  let before2 = dr_count_gets(h2, get_path)
+  h2.cmd(CoreCmd::DismissRecommendation("slack:1", "https://example.com/t/1"))
+  debug_assert(h2.respond("POST", get_path + "/dismissals", 200, dr_envelope("fresh", 1, true, 8, 0, "Asia/Shanghai")), "dismiss answered")
+  h2.advance(109999L) // 08:01:59.999
+  debug_assert(dr_count_gets(h2, get_path) == before2, "h2 does not fire 1ms early after dismiss")
+  h2.advance(1L) // 08:02:00.000
+  debug_assert(dr_count_gets(h2, get_path) == before2 + 1, "h2 fires today's delivery GET at 08:02:00 after dismiss")
+}
+
+test "P1-2: settings and snapshot merge independently across predated GET and stale/null PATCH" {
+  let now = 1781481540000L // 2026-06-15 07:59:00 Asia/Shanghai
+  let get_path = "/v1/comma/workspaces/ws_1/recommendations"
+
+  // (a) PATCH(schedule=false, gen=1) lands first, then older GET(schedule=true, gen=2) lands:
+  //     keeps gen=2 snapshot, keeps schedule=false, arms no timer.
+  let h1 = dr_host_at(now)
+  h1.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h1.respond("GET", get_path, 200, dr_envelope("fresh", 1, true, 8, 0, "Asia/Shanghai")), "h1 initial")
+  h1.cmd(CoreCmd::Extra(ExtraCmd::Open("briefing")))
+  debug_assert(h1.respond("GET", get_path, 200, dr_envelope("fresh", 1, true, 8, 0, "Asia/Shanghai")), "h1 settings loaded")
+  // Trigger a refresh GET that stays in flight while PATCH completes first.
+  h1.cmd(CoreCmd::VisitRecommendations)
+  debug_assert(h1.has_request("GET", get_path), "h1 second GET in flight")
+  h1.cmd(CoreCmd::Extra(ExtraCmd::SetBriefing("schedule", "false")))
+  debug_assert(h1.respond("PATCH", get_path + "/settings", 200, dr_envelope("fresh", 1, false, 8, 0, "Asia/Shanghai")), "h1 PATCH off")
+  // Now the predated GET returns gen=2 with stale schedule=true.
+  debug_assert(h1.respond("GET", get_path, 200, dr_envelope("fresh", 2, true, 8, 0, "Asia/Shanghai")), "h1 predated GET gen=2")
+  match h1.core.recommendations().envelope {
+    Some(e) => {
+      debug_assert(!e.settings.schedule_on, "h1 confirmed schedule=false survives predated GET")
+      match e.snapshot {
+        Some(s) => debug_assert(s.generation == 2L, "h1 adopts newer gen=2 snapshot")
+        None => debug_assert(false, "h1 expected gen=2 snapshot")
+      }
+    }
+    None => debug_assert(false, "h1 expected envelope")
+  }
+  match h1.core.kept_json("recommendations:ws_1") {
+    Some(k) =>
+      match comma_protocol::decode_recommendation_envelope(k, "$") {
+        Ok(e) => {
+          debug_assert(!e.settings.schedule_on, "h1 disk cache keeps schedule=false")
+          match e.snapshot {
+            Some(s) => debug_assert(s.generation == 2L, "h1 disk cache stores gen=2")
+            None => debug_assert(false, "h1 disk cache expected gen=2")
+          }
+        }
+        Err(_) => debug_assert(false, "h1 disk cache decode failed")
+      }
+    None => debug_assert(false, "h1 expected disk cache")
+  }
+  let sent1 = dr_count_gets(h1, get_path)
+  h1.advance(90000000L)
+  debug_assert(dr_count_gets(h1, get_path) == sent1, "h1 arms no timer when schedule stays false")
+
+  // (b) GET(schedule=true, gen=2) lands first, then PATCH(schedule=false, gen=1) and PATCH(schedule=false, snapshot=null):
+  //     keeps gen=2 snapshot, disables schedule, cancels timer.
+  let h2 = dr_host_at(now)
+  h2.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h2.respond("GET", get_path, 200, dr_envelope("fresh", 2, true, 8, 0, "Asia/Shanghai")), "h2 gen=2 loaded")
+  h2.cmd(CoreCmd::Extra(ExtraCmd::Open("briefing")))
+  debug_assert(h2.respond("GET", get_path, 200, dr_envelope("fresh", 2, true, 8, 0, "Asia/Shanghai")), "h2 settings loaded")
+  h2.cmd(CoreCmd::Extra(ExtraCmd::SetBriefing("schedule", "false")))
+  debug_assert(h2.respond("PATCH", get_path + "/settings", 200, dr_envelope("fresh", 1, false, 8, 0, "Asia/Shanghai")), "h2 PATCH gen=1 off")
+  match h2.core.recommendations().envelope {
+    Some(e) => {
+      debug_assert(!e.settings.schedule_on, "h2 lower-gen PATCH disables schedule")
+      match e.snapshot {
+        Some(s) => debug_assert(s.generation == 2L, "h2 keeps gen=2 snapshot on lower-gen PATCH")
+        None => debug_assert(false, "h2 expected gen=2 snapshot")
+      }
+    }
+    None => debug_assert(false, "h2 expected envelope")
+  }
+  match h2.core.kept_json("recommendations:ws_1") {
+    Some(k) =>
+      match comma_protocol::decode_recommendation_envelope(k, "$") {
+        Ok(e) => {
+          debug_assert(!e.settings.schedule_on, "h2 disk cache keeps schedule=false after lower-gen PATCH")
+          match e.snapshot {
+            Some(s) => debug_assert(s.generation == 2L, "h2 disk cache keeps gen=2 after lower-gen PATCH")
+            None => debug_assert(false, "h2 disk cache expected gen=2")
+          }
+        }
+        Err(_) => debug_assert(false, "h2 disk cache decode failed")
+      }
+    None => debug_assert(false, "h2 expected disk cache")
+  }
+  let sent2 = dr_count_gets(h2, get_path)
+  h2.advance(90000000L)
+  debug_assert(dr_count_gets(h2, get_path) == sent2, "h2 cancels timer on lower-gen PATCH")
+
+  // Re-enable then disable with snapshot=null PATCH
+  h2.cmd(CoreCmd::Extra(ExtraCmd::SetBriefing("schedule", "true")))
+  let null_patch_on = "{\"state\":\"fresh\"," + dr_settings(true, 8, 0, "Asia/Shanghai") + ",\"snapshot\":null}"
+  debug_assert(h2.respond("PATCH", get_path + "/settings", 200, null_patch_on), "h2 null PATCH on")
+  match h2.core.recommendations().envelope {
+    Some(e) => {
+      debug_assert(e.settings.schedule_on, "h2 null PATCH enables schedule")
+      match e.snapshot {
+        Some(s) => debug_assert(s.generation == 2L, "h2 keeps gen=2 snapshot on null PATCH")
+        None => debug_assert(false, "h2 expected gen=2 snapshot after null PATCH")
+      }
+    }
+    None => debug_assert(false, "h2 expected envelope after null PATCH")
+  }
+  h2.cmd(CoreCmd::Extra(ExtraCmd::SetBriefing("schedule", "false")))
+  let null_patch_off = "{\"state\":\"fresh\"," + dr_settings(false, 8, 0, "Asia/Shanghai") + ",\"snapshot\":null}"
+  debug_assert(h2.respond("PATCH", get_path + "/settings", 200, null_patch_off), "h2 null PATCH off")
+  match h2.core.recommendations().envelope {
+    Some(e) => {
+      debug_assert(!e.settings.schedule_on, "h2 null PATCH disables schedule")
+      match e.snapshot {
+        Some(s) => debug_assert(s.generation == 2L, "h2 keeps gen=2 snapshot after null PATCH off")
+        None => debug_assert(false, "h2 expected gen=2 snapshot after null PATCH off")
+      }
+    }
+    None => debug_assert(false, "h2 expected envelope after null PATCH off")
+  }
+  let sent2b = dr_count_gets(h2, get_path)
+  h2.advance(90000000L)
+  debug_assert(dr_count_gets(h2, get_path) == sent2b, "h2 cancels timer after null PATCH off")
+}
+
+test "SettingsPatch null snapshot: enabled+refreshing preserves snapshot and polls 2s; all sources disabled withdraws snapshot" {
+  let now = 1781481540000L
+  let get_path = "/v1/comma/workspaces/ws_1/recommendations"
+
+  // 1) enabled + snapshot:null + state:"refreshing" keeps gen=2 snapshot and polls at 2s.
+  let h1 = dr_host_at(now)
+  h1.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h1.respond("GET", get_path, 200, dr_envelope("fresh", 2, true, 8, 0, "Asia/Shanghai")), "h1 gen=2 loaded")
+  h1.cmd(CoreCmd::Extra(ExtraCmd::Open("briefing")))
+  debug_assert(h1.respond("GET", get_path, 200, dr_envelope("fresh", 2, true, 8, 0, "Asia/Shanghai")), "h1 settings loaded")
+  h1.cmd(CoreCmd::Extra(ExtraCmd::SetBriefing("member", "false")))
+  let refreshing_patch = "{\"state\":\"refreshing\"," + dr_settings(true, 8, 0, "Asia/Shanghai") + ",\"snapshot\":null}"
+  debug_assert(h1.respond("PATCH", get_path + "/settings", 200, refreshing_patch), "h1 refreshing null PATCH")
+  match h1.core.recommendations().envelope {
+    Some(e) => {
+      debug_assert(e.state == "refreshing", "h1 enters refreshing state")
+      match e.snapshot {
+        Some(s) => debug_assert(s.generation == 2L, "h1 preserves gen=2 snapshot while refreshing")
+        None => debug_assert(false, "h1 expected gen=2 snapshot preserved")
+      }
+    }
+    None => debug_assert(false, "h1 expected envelope")
+  }
+  let sent_r = dr_count_gets(h1, get_path)
+  h1.advance(REC_RUN_POLL_MS)
+  debug_assert(dr_count_gets(h1, get_path) == sent_r + 1, "h1 polls at 2s for refreshing PATCH")
+
+  // 2) all sources disabled + snapshot:null + state:"empty" withdraws prior snapshot.
+  let h2 = dr_host_at(now)
+  h2.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h2.respond("GET", get_path, 200, dr_envelope("fresh", 2, true, 8, 0, "Asia/Shanghai")), "h2 gen=2 loaded")
+  h2.cmd(CoreCmd::Extra(ExtraCmd::Open("briefing")))
+  debug_assert(h2.respond("GET", get_path, 200, dr_envelope("fresh", 2, true, 8, 0, "Asia/Shanghai")), "h2 settings loaded")
+  h2.cmd(CoreCmd::Extra(ExtraCmd::SetBriefing("source:conn_1", "false")))
+  let empty_disabled = "{\"state\":\"empty\",\"settings\":{\"sourceRevision\":1,\"sourcesCheckedAt\":\"2026-06-15T00:00:00Z\",\"relevanceMode\":\"member\",\"autoEnableNewSources\":true,\"schedule\":{\"enabled\":true,\"hour\":8,\"minute\":0,\"timezone\":\"Asia/Shanghai\"},\"sources\":[{\"appId\":\"slack\",\"appName\":\"Slack\",\"connectionId\":\"conn_1\",\"enabled\":false,\"kind\":\"im_connect\",\"label\":\"Slack\"}]},\"snapshot\":null}"
+  debug_assert(h2.respond("PATCH", get_path + "/settings", 200, empty_disabled), "h2 disabled empty PATCH")
+  match h2.core.recommendations().envelope {
+    Some(e) => {
+      debug_assert(e.state == "empty", "h2 state becomes empty")
+      debug_assert(e.snapshot is None, "h2 withdraws old snapshot when all sources disabled")
+    }
+    None => debug_assert(false, "h2 expected envelope")
+  }
+}
+
+test "v4 P1-1: stale GET(rev=1, gen=1) cannot revive snapshot after PATCH(rev=2, all disabled, null)" {
+  let now = 1781481540000L
+  let get_path = "/v1/comma/workspaces/ws_1/recommendations"
+  let h = dr_host_at(now)
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h.respond("GET", get_path, 200, dr_envelope("fresh", 1, true, 8, 0, "Asia/Shanghai")), "initial rev=1 gen=1")
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("briefing")))
+  debug_assert(h.respond("GET", get_path, 200, dr_envelope("fresh", 1, true, 8, 0, "Asia/Shanghai")), "settings loaded")
+  // Keep a rev=1 GET in flight while PATCH(rev=2, all disabled, snapshot:null) lands first.
+  h.cmd(CoreCmd::VisitRecommendations)
+  debug_assert(h.has_request("GET", get_path), "rev=1 GET in flight")
+  h.cmd(CoreCmd::Extra(ExtraCmd::SetBriefing("source:conn_1", "false")))
+  let rev2_empty = "{\"state\":\"empty\",\"settings\":{\"sourceRevision\":2,\"sourcesCheckedAt\":\"2026-06-15T00:00:00Z\",\"relevanceMode\":\"member\",\"autoEnableNewSources\":true,\"schedule\":{\"enabled\":true,\"hour\":8,\"minute\":0,\"timezone\":\"Asia/Shanghai\"},\"sources\":[{\"appId\":\"slack\",\"appName\":\"Slack\",\"connectionId\":\"conn_1\",\"enabled\":false,\"kind\":\"im_connect\",\"label\":\"Slack\"}]},\"snapshot\":null}"
+  debug_assert(h.respond("PATCH", get_path + "/settings", 200, rev2_empty), "PATCH rev=2 empty")
+  // Now late rev=1 gen=1 GET arrives.
+  debug_assert(h.respond("GET", get_path, 200, dr_envelope("fresh", 1, true, 8, 0, "Asia/Shanghai")), "late GET rev=1 gen=1")
+  match h.core.recommendations().envelope {
+    Some(e) => {
+      debug_assert(e.snapshot is None, "memory snapshot stays None")
+      debug_assert(!e.any_source_enabled(), "memory sources stay disabled")
+    }
+    None => debug_assert(false, "expected envelope")
+  }
+  match h.core.kept_json("recommendations:ws_1") {
+    Some(k) => {
+      debug_assert(rec_json_source_rev(k) == Some(2L), "disk cache stays at rev=2")
+      match comma_protocol::decode_recommendation_envelope(k, "$") {
+        Ok(e) => {
+          debug_assert(e.snapshot is None, "disk cache snapshot stays None")
+          debug_assert(!e.any_source_enabled(), "disk cache sources stay disabled")
+        }
+        Err(_) => debug_assert(false, "disk cache decode failed")
+      }
+    }
+    None => debug_assert(false, "expected disk cache")
+  }
+}
+
+test "v4 P1-2: Dismiss arriving at exact due_at consumes daily delivery once and fences late TimerFired" {
+  let t0 = 1781481590000L // 2026-06-15 07:59:50 Asia/Shanghai
+  let get_path = "/v1/comma/workspaces/ws_1/recommendations"
+  let h = dr_host_at(t0)
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h.respond("GET", get_path, 200, dr_envelope("fresh", 1, true, 8, 0, "Asia/Shanghai")), "loaded at 07:59:50")
+  let old_timer_id = match h.core.rec.poll_timer {
+    Some(id) => id
+    None => {
+      debug_assert(false, "expected armed poll timer")
+      -1
+    }
+  }
+  h.cmd(CoreCmd::DismissRecommendation("slack:1", "https://example.com/t/1"))
+  // Jump wall clock straight to 08:02:00.000 WITHOUT dispatching the old timer first.
+  let t_due = t0 + 130000L
+  h.now = t_due
+  h.core.now = t_due
+  let before = dr_count_gets(h, get_path)
+  debug_assert(h.respond("POST", get_path + "/dismissals", 200, dr_envelope("fresh", 1, true, 8, 0, "Asia/Shanghai")), "dismiss lands at exact due_at")
+  debug_assert(dr_count_gets(h, get_path) == before + 1, "due_at <= now consumed immediately with 1 GET")
+  // Complete the catch-up GET so reading == false before delivering the stale timer ID via real Input::TimerFired.
+  debug_assert(h.respond("GET", get_path, 200, dr_envelope("fresh", 1, true, 8, 0, "Asia/Shanghai")), "catch-up GET completed")
+  let _ = h.core.step(t_due, Input::TimerFired(old_timer_id))
+  debug_assert(dr_count_gets(h, get_path) == before + 1, "stale TimerFired fenced via Input::TimerFired, no 2nd GET")
+  // Next day's 08:02:00 timer still fires normally.
+  h.advance(86400000L - 1L)
+  debug_assert(dr_count_gets(h, get_path) == before + 1, "next day does not fire 1ms early")
+  h.advance(1L)
+  debug_assert(dr_count_gets(h, get_path) == before + 2, "next day delivery fires at 08:02:00")
+}
+
+test "v4 P2: late Dismiss with stale schedule=true cannot overwrite confirmed PATCH schedule=false" {
+  let now = 1781481540000L
+  let get_path = "/v1/comma/workspaces/ws_1/recommendations"
+  let h = dr_host_at(now)
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h.respond("GET", get_path, 200, dr_envelope("fresh", 2, true, 8, 0, "Asia/Shanghai")), "loaded gen=2 on")
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("briefing")))
+  debug_assert(h.respond("GET", get_path, 200, dr_envelope("fresh", 2, true, 8, 0, "Asia/Shanghai")), "settings loaded")
+  // Send Dismiss first (capturing old settings_seq), then PATCH(schedule=false).
+  h.cmd(CoreCmd::DismissRecommendation("slack:1", "https://example.com/t/1"))
+  h.cmd(CoreCmd::Extra(ExtraCmd::SetBriefing("schedule", "false")))
+  // PATCH lands first, then Dismiss returns with same sourceRevision=1, same generation=2, stale schedule=true.
+  debug_assert(h.respond("PATCH", get_path + "/settings", 200, dr_envelope("fresh", 2, false, 8, 0, "Asia/Shanghai")), "PATCH off lands first")
+  debug_assert(h.respond("POST", get_path + "/dismissals", 200, dr_envelope("fresh", 2, true, 8, 0, "Asia/Shanghai")), "late dismiss returns stale schedule=true")
+  match h.core.recommendations().envelope {
+    Some(e) => debug_assert(!e.settings.schedule_on, "memory schedule stays false after late dismiss")
+    None => debug_assert(false, "expected envelope")
+  }
+  match h.core.kept_json("recommendations:ws_1") {
+    Some(k) =>
+      match comma_protocol::decode_recommendation_envelope(k, "$") {
+        Ok(e) => debug_assert(!e.settings.schedule_on, "disk cache schedule stays false after late dismiss")
+        Err(_) => debug_assert(false, "disk cache decode failed")
+      }
+    None => debug_assert(false, "expected disk cache")
+  }
+  let sent = dr_count_gets(h, get_path)
+  h.advance(90000000L)
+  debug_assert(dr_count_gets(h, get_path) == sent, "no daily timer armed after late dismiss")
+}
+
+test "v5 bounds: ms_until_daily_delivery enforces exact +/- 3 day JS Date margin" {
+  let day_ms = 86400000L
+  let min_ok = -8640000000000000L + 3L * day_ms
+  let max_ok = 8640000000000000L - 3L * day_ms
+  debug_assert(ms_until_daily_delivery(8, 0, "UTC", min_ok - 1L, dr_tz_mock) is None, "min_ok - 1ms rejected")
+  debug_assert(ms_until_daily_delivery(8, 0, "UTC", min_ok, dr_tz_mock) is Some(_), "min_ok accepted")
+  debug_assert(ms_until_daily_delivery(8, 0, "UTC", max_ok, dr_tz_mock) is Some(_), "max_ok accepted")
+  debug_assert(ms_until_daily_delivery(8, 0, "UTC", max_ok + 1L, dr_tz_mock) is None, "max_ok + 1ms rejected")
+}
+
+test "v5 P1: in-flight Visit GET at 08:02:00 keeps daily_due_at until stale GET settles then fires catch-up GET" {
+  let t0 = 1781481590000L // 2026-06-15 07:59:50 Asia/Shanghai
+  let get_path = "/v1/comma/workspaces/ws_1/recommendations"
+  let h = dr_host_at(t0)
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h.respond("GET", get_path, 200, dr_envelope("fresh", 1, true, 8, 0, "Asia/Shanghai")), "initial load")
+  // 08:01:58: Visit fires GET (still < 08:02:00 so daily_due_at not yet consumed).
+  h.advance(128000L)
+  h.cmd(CoreCmd::VisitRecommendations)
+  debug_assert(h.has_request("GET", get_path), "visit GET in flight")
+  // 08:01:59: same-schedule Dismiss completes, bumping mutation_seq so the visit GET will be dropped.
+  h.advance(1000L)
+  h.cmd(CoreCmd::DismissRecommendation("slack:1", "https://example.com/t/1"))
+  debug_assert(h.respond("POST", get_path + "/dismissals", 200, dr_envelope("fresh", 1, true, 8, 0, "Asia/Shanghai")), "dismiss settles")
+  // 08:02:00: daily timer fires while visit GET is in flight -> cannot send yet, must keep daily_due_at.
+  h.advance(1000L)
+  let before_settle = dr_count_gets(h, get_path)
+  // 08:02:01: stale visit GET returns and is dropped by mutation_seq -> schedule_recommendations fires catch-up GET!
+  h.advance(1000L)
+  debug_assert(h.respond("GET", get_path, 200, dr_envelope("fresh", 1, true, 8, 0, "Asia/Shanghai")), "stale visit GET returns")
+  debug_assert(dr_count_gets(h, get_path) == before_settle + 1, "catch-up GET fires immediately after stale GET settles")
+}
+
+test "v5 P2-1: reopening after due_at consumes daily_due_at once on the cold GET and arms next day" {
+  let t0 = 1781481590000L // 2026-06-15 07:59:50 Asia/Shanghai
+  let get_path = "/v1/comma/workspaces/ws_1/recommendations"
+  let h = dr_host_at(t0)
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h.respond("GET", get_path, 200, dr_envelope("fresh", 1, true, 8, 0, "Asia/Shanghai")), "initial load")
+  h.cmd(CoreCmd::CloseRecommendations)
+  // Jump to 08:03:00 (past 08:02:00 due_at) and reopen Home.
+  let t_reopen = t0 + 190000L
+  h.now = t_reopen
+  h.core.now = t_reopen
+  let before = dr_count_gets(h, get_path)
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(dr_count_gets(h, get_path) == before + 1, "reopen sends 1 cold GET")
+  debug_assert(h.respond("GET", get_path, 200, dr_envelope("fresh", 1, true, 8, 0, "Asia/Shanghai")), "same-gen fresh reply")
+  debug_assert(dr_count_gets(h, get_path) == before + 1, "does NOT fire a 2nd GET after same-gen fresh reply")
+  // Next day 08:02:00 = 24h - 1m = 86_340_000ms after 08:03:00
+  h.advance(86340000L - 1L)
+  debug_assert(dr_count_gets(h, get_path) == before + 1, "next day does not fire 1ms early")
+  h.advance(1L)
+  debug_assert(dr_count_gets(h, get_path) == before + 2, "next day delivery fires at 08:02:00")
+}
+
+test "v5 P2-2: per-workspace rec_settings_seq protects ws_1 disk cache even after switching to ws_2" {
+  let now = 1781481540000L
+  let p1 = "/v1/comma/workspaces/ws_1/recommendations"
+  let p2 = "/v1/comma/workspaces/ws_2/recommendations"
+  let h = dr_host_at(now)
+  h.cmd(CoreCmd::OpenRecommendations("ws_1", "Asia/Shanghai"))
+  debug_assert(h.respond("GET", p1, 200, dr_envelope("fresh", 2, true, 8, 0, "Asia/Shanghai")), "ws_1 loaded")
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("briefing")))
+  debug_assert(h.respond("GET", p1, 200, dr_envelope("fresh", 2, true, 8, 0, "Asia/Shanghai")), "ws_1 settings loaded")
+  // Send Dismiss on ws_1 (captures settings_seq[ws_1] == 0), then PATCH(schedule=false) on ws_1.
+  h.cmd(CoreCmd::DismissRecommendation("slack:1", "https://example.com/t/1"))
+  h.cmd(CoreCmd::Extra(ExtraCmd::SetBriefing("schedule", "false")))
+  debug_assert(h.respond("PATCH", p1 + "/settings", 200, dr_envelope("fresh", 2, false, 8, 0, "Asia/Shanghai")), "ws_1 PATCH off")
+  // Switch to ws_2 before ws_1's late Dismiss returns.
+  h.cmd(CoreCmd::OpenRecommendations("ws_2", "Asia/Shanghai"))
+  debug_assert(h.respond("GET", p2, 200, dr_envelope("fresh", 1, true, 8, 0, "Asia/Shanghai")), "ws_2 loaded")
+  // Now ws_1's late Dismiss arrives with stale schedule=true, same sourceRevision=1, same generation=2.
+  debug_assert(h.respond("POST", p1 + "/dismissals", 200, dr_envelope("fresh", 2, true, 8, 0, "Asia/Shanghai")), "late ws_1 dismiss")
+  match h.core.kept_json("recommendations:ws_1") {
+    Some(k) =>
+      match comma_protocol::decode_recommendation_envelope(k, "$") {
+        Ok(e) => debug_assert(!e.settings.schedule_on, "ws_1 disk cache stays schedule=false after late dismiss")
+        Err(_) => debug_assert(false, "ws_1 disk cache decode failed")
+      }
+    None => debug_assert(false, "ws_1 disk cache missing")
+  }
+  // Switching back to ws_1 sees schedule=false and arms no timer.
+  h.cmd(CoreCmd::OpenRecommendations("ws_1", "Asia/Shanghai"))
+  debug_assert(h.respond("GET", p1, 200, dr_envelope("fresh", 2, false, 8, 0, "Asia/Shanghai")), "ws_1 reopened")
+  match h.core.recommendations().envelope {
+    Some(e) => debug_assert(!e.settings.schedule_on, "reopened ws_1 stays schedule=false")
+    None => debug_assert(false, "expected ws_1 envelope")
+  }
+  let sent = dr_count_gets(h, p1)
+  h.advance(90000000L)
+  debug_assert(dr_count_gets(h, p1) == sent, "no timer armed after reopening ws_1")
+}

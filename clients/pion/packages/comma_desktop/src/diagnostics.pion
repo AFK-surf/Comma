@@ -2,10 +2,26 @@
 // desk worker. A dump, symlink, stale file or malformed name never reaches read.
 import "comma_app_state"
 import "comma_bridge"
+import "hostapi"
 import "json"
 import "ui"
 
-fn scan_crashes(dir : String, now : Int64, read : (String) -> Option[String], found : (String, String) -> Unit, discard~ : Bool = false) -> Unit {
+// The `.pending` markers this run made and has not settled, kept by the desk
+// worker alone on its own thread. Its loop's end lets go of the rest, so a
+// report read as the app quits is never held, whoever still hears of it.
+struct CrashClaims {
+  held : Map[String, Bool]
+}
+
+fn CrashClaims::new() -> CrashClaims {
+  CrashClaims::{ held: Map::new() }
+}
+
+fn CrashClaims::release(self : CrashClaims) -> Unit {
+  for path in self.held.keys() { finish_crash(path, false, claims=self) }
+}
+
+fn scan_crashes(dir : String, now : Int64, read : (String) -> Option[String], found : (String, String) -> Unit, discard~ : Bool = false, claims~ : CrashClaims = CrashClaims::new()) -> Unit {
   if ls_fs_kind(dir) != "dir" { return }
   let names = match ls_fs_list_dir_whole(dir) { Some(xs) => xs; None => return }
   for name in names {
@@ -26,12 +42,13 @@ fn scan_crashes(dir : String, now : Int64, read : (String) -> Option[String], fo
     match read(path) {
       Some(text) => {
         // Reserve before crossing threads. A crash between enqueue and receipt
-        // must not replay the same report. A declined handoff releases the slot.
+        // must not replay the same report. A send without a 2xx releases the slot.
         if native_mkdir_exclusive(path + ".pending") == 0 {
+          claims.held.set(path, true)
           if ls_fs_kind(path + ".sent") == "none" {
             found(path, text)
           } else {
-            let _ = ls_fs_rmdir_empty(path + ".pending")
+            finish_crash(path, false, claims~)
           }
         }
       }
@@ -40,9 +57,13 @@ fn scan_crashes(dir : String, now : Int64, read : (String) -> Option[String], fo
   }
 }
 
-fn finish_crash(path : String, queued : Bool) -> Unit {
-  if queued {
-    let _ = ls_fs_rename_dir(path + ".pending", path + ".sent")
+// `received`: the server answered 2xx. Only then is the report settled. Otherwise,
+// or where the marker cannot be renamed, it stays for the next launch's scan. The
+// log line is release-verify.ps1's receipt: it never names the report.
+fn finish_crash(path : String, received : Bool, claims~ : CrashClaims = CrashClaims::new()) -> Unit {
+  claims.held.remove(path)
+  if received && ls_fs_rename_dir(path + ".pending", path + ".sent") == 0 {
+    hostapi::log("diagnostics: crash_upload_http_2xx")
   } else {
     let _ = ls_fs_rmdir_empty(path + ".pending")
   }

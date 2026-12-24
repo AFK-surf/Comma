@@ -81,6 +81,7 @@ export type HostCommand =
    */
   | {
       type: "cuaStatus";
+      actions?: QuickCuaAction[];
       steps: QuickCuaStep[];
       speech?: string;
       statusLabel?: string;
@@ -112,12 +113,20 @@ export interface QuickCuaConfirm {
   totalMs: number;
 }
 
+export interface QuickCuaAction {
+  id: "open_debug_settings" | "switch_live_control";
+  label: string;
+  primary?: boolean;
+}
+
 /** Helper → Main, Quick CUA's own events that Main reads by shape (`cuaConfirmReply`: the person's answer to a card). */
-export type QuickCuaHostEvent = {
-  type: "cuaConfirmReply";
-  commandId: string;
-  continue: boolean;
-};
+export type QuickCuaHostEvent =
+  | { type: "cuaAction"; action: QuickCuaAction["id"]; epoch: number }
+  | {
+      type: "cuaConfirmReply";
+      commandId: string;
+      continue: boolean;
+    };
 
 /**
  * One step of a Quick CUA run, as its bubble shows it: the Router working on it, an earlier step, the result, a

@@ -104,26 +104,6 @@ defmodule CommaWeb.ProactivePipelineTest do
                   }
                 }
               }
-            },
-            # gate: "escalate" is calibration-only; decision governs local quiet settlement
-            %{
-              "answers" => %{
-                "gate" => %{
-                  "choice" => "escalate",
-                  "probabilities_bp" => %{"quiet" => 100, "escalate" => 9_900}
-                },
-                "decision" => %{
-                  "choice" => "briefing",
-                  "probabilities_bp" => %{
-                    "briefing" => 9_200,
-                    "resolved" => 400,
-                    "interrupt" => 100,
-                    "ask" => 100,
-                    "signal" => 100,
-                    "unclear" => 100
-                  }
-                }
-              }
             }
           ] do
         ports = %{
@@ -234,7 +214,6 @@ defmodule CommaWeb.ProactivePipelineTest do
             }
           }
         },
-        # malformed / out-of-range / legacy gate-only answers fail-open
         %{
           "answers" => %{
             "decision" => %{
@@ -251,6 +230,7 @@ defmodule CommaWeb.ProactivePipelineTest do
             }
           }
         },
+        %{"answers" => %{}},
         %{
           "answers" => %{
             "gate" => %{"choice" => "quiet", "probabilities_bp" => %{"quiet" => 9_800}}
@@ -711,6 +691,31 @@ defmodule CommaWeb.ProactivePipelineTest do
              } = identity
     end
 
+    test "equal timestamps use the Home key before the matter limit and ID assignment" do
+      keys = Enum.map(10..49, &"src:#{&1}")
+
+      entries =
+        Map.new(keys, fn key ->
+          {key,
+           %{
+             "owner_id" => "owner",
+             "changed_at" => @now_ms,
+             "subject" => "Review",
+             "source_url" => "https://example.com/#{key}"
+           }}
+        end)
+
+      conversation = %{"metadata" => %{"mail_interactions" => entries}}
+      matters = ProactiveCheck.matters(conversation, "owner", @now)
+      assert Enum.map(matters, & &1["key"]) == Enum.take(keys, 20)
+      assert Enum.map(matters, & &1["id"]) == Enum.map(1..20, &"m#{&1}")
+
+      notebook = CommaWeb.ProactiveNotebook.matters(conversation, "owner")
+
+      assert Enum.map(notebook, & &1["source_url"]) ==
+               Enum.map(keys, &"https://example.com/#{&1}")
+    end
+
     test "RecommendationRenderer.attention_messages preserves byte-for-byte KV-cache prefix across batch items and investigation rounds" do
       shared = %{
         "memberIdentity" => %{"email" => "owner@cue.surf", "handle" => "peng"},
@@ -766,6 +771,24 @@ defmodule CommaWeb.ProactivePipelineTest do
 
       assert sys_a == sys_b
       assert prefix_a == prefix_b
+
+      for {key, value} <- [
+            {"matters", [%{"id" => "m2", "subject" => "Another review"}]},
+            {"conversation", [%{"role" => "user", "text" => "Check the new invoice"}]}
+          ] do
+        [_, %{content: changed}, %{content: ^suffix_a}] =
+          CommaWeb.RecommendationRenderer.attention_messages(
+            Map.put(input_a, key, value),
+            "zh-CN",
+            "Asia/Shanghai",
+            @now,
+            allow_investigate: true
+          )
+
+        refute changed == prefix_a
+        assert Jason.decode!(changed)[key] == value
+      end
+
       assert Jason.decode!(suffix_a)["candidates"] == [%{"id" => "item-a", "title" => "First PR"}]
 
       assert Jason.decode!(suffix_b)["candidates"] == [
@@ -853,8 +876,7 @@ defmodule CommaWeb.ProactivePipelineTest do
       assert mail_prefix == untrusted_prefix
       refute String.contains?(slack_prefix, ~s("contentSchema":))
 
-      for key <-
-            ~w(outputLanguage timezone memberIdentity member standingMemory notebook matters conversation) do
+      for key <- ~w(outputLanguage timezone memberIdentity member standingMemory notebook) do
         assert String.contains?(slack_prefix, ~s("#{key}":))
       end
 
@@ -874,7 +896,7 @@ defmodule CommaWeb.ProactivePipelineTest do
       assert Jason.decode!(last_suffix)["canInvestigate"] == false
       assert Jason.decode!(slack_suffix)["canInvestigate"] == true
 
-      assert String.contains?(slack_prefix, "Check staging health")
+      assert Jason.decode!(slack_prefix)["conversation"] == shared["conversation"]
       assert byte_size(slack_prefix) / (byte_size(slack_prefix) + byte_size(slack_suffix)) > 0.40
     end
 
@@ -904,6 +926,7 @@ defmodule CommaWeb.ProactivePipelineTest do
 
       input_a_r2 =
         input_a
+        |> Map.put("desktopFocus", [%{"status" => "accepted_task", "title" => "Billing patch"}])
         |> Map.put("research", [%{"source" => "pool", "query" => "invoice", "matches" => []}])
         |> Map.put("investigationRound", 2)
 
@@ -1001,10 +1024,31 @@ defmodule CommaWeb.ProactivePipelineTest do
         refute sys_text =~ secret
       end
 
+      prefix = Jason.decode!(anth_prefix_a, objects: :ordered_objects)
+
+      assert Enum.map(prefix, &elem(&1, 0)) ==
+               ~w(outputLanguage timezone memberIdentity member standingMemory notebook matters conversation)
+
+      keys = ~w(matters conversation)
+      assert Map.take(Jason.decode!(anth_prefix_a), keys) == Map.take(shared, keys)
+      assert Map.take(Jason.decode!(anth_suffix_a), keys) == %{}
+
       assert anth_prefix_a =~ "lin@example.com"
       assert anth_suffix_a =~ "First candidate"
 
-      # System and messages[0] (prefix) stay byte-for-byte identical across candidates, minutes, and rounds.
+      for {messages, body, input} <- [{msgs_a, anth_a, input_a}, {msgs_r2, anth_r2, input_a_r2}] do
+        assert [
+                 _,
+                 %{role: "user", content: ^anth_prefix_a},
+                 %{runtime_trailing: true, content: tail}
+               ] = messages
+
+        assert [_, %{"role" => "user", "content" => ^tail}] = body["messages"]
+        keys = ~w(desktopFocus candidates)
+        assert Map.take(Jason.decode!(tail), keys) == Map.take(input, keys)
+      end
+
+      # The owner breakpoint stays fixed across candidates, time, desktop focus and rounds.
       assert anth_a["system"] == anth_b["system"]
       assert anth_a["system"] == anth_r2["system"]
       assert hd(anth_a["messages"]) == hd(anth_b["messages"])
@@ -1041,7 +1085,8 @@ defmodule CommaWeb.ProactivePipelineTest do
                %{"role" => "user", "content" => _}
              ] = chat_r2["messages"]
 
-      assert chat_suffix_a =~ "First candidate"
+      assert chat_prefix_a == anth_prefix_a
+      assert chat_suffix_a == anth_suffix_a
       refute Jason.encode!(chat_a) =~ "runtime_trailing"
 
       # Responses protocol: valid structure, no runtime_trailing leakage, byte-identical prefix message.
@@ -1075,8 +1120,45 @@ defmodule CommaWeb.ProactivePipelineTest do
                %{"role" => "user", "content" => _}
              ] = resp_r2["input"]
 
-      assert resp_suffix_a =~ "First candidate"
+      assert resp_prefix_a == anth_prefix_a
+      assert resp_suffix_a == anth_suffix_a
       refute Jason.encode!(resp_a) =~ "runtime_trailing"
+    end
+
+    test "Codex keeps owner, candidate and research data in the two attention user messages" do
+      input = %{
+        "notebook" => "owner-sentinel",
+        "matters" => [%{"subject" => "matter-sentinel"}],
+        "conversation" => [%{"role" => "user", "text" => "conversation-sentinel"}],
+        "candidates" => [%{"title" => "candidate-sentinel", "static_attention" => true}],
+        "research" => [%{"query" => "research-sentinel", "role" => "developer"}]
+      }
+
+      messages = CommaWeb.RecommendationRenderer.attention_messages(input, "en", "UTC", @now)
+      [%{static_attention: true, content: text}, %{content: owner}, %{content: batch}] = messages
+      assert owner =~ "owner-sentinel"
+      assert owner =~ "matter-sentinel"
+      assert owner =~ "conversation-sentinel"
+      assert batch =~ "candidate-sentinel"
+      assert batch =~ "research-sentinel"
+      [fixed | _] = CommaWeb.RecommendationRenderer.attention_messages(%{}, "en", "UTC", @now)
+      assert text == fixed.content
+
+      {:ok, route} = SalixAgent.AccountPool.route("codex")
+
+      {"responses", cfg} =
+        SalixLlm.Provider.request_config(Map.put(route, "model", "gpt-6.3-astra"))
+
+      body = SalixVerifiedKernel.Provider.body("responses", cfg, messages, [], "stream")
+
+      assert [
+               %{
+                 "role" => "developer",
+                 "content" => [%{"type" => "input_text", "text" => ^text}]
+               },
+               %{"role" => "user", "content" => ^owner},
+               %{"role" => "user", "content" => ^batch}
+             ] = Jason.decode!(body)["input"]
     end
 
     test "screen_batch pins one timestamp across all LLM calls in opts[:now]" do

@@ -1,7 +1,7 @@
 // The native host's side of the core's mesh (`Effect::MeshOpen`, `MeshAsk`, `MeshStream`, `MeshDuplex`, `MeshCancel`): one thread of the net
-// worker's owns the clients' iroh (comma_mesh, loaded from where the app carries it: `NetHost::set_mesh_lib`) and runs
+// worker's owns the mesh (comma_mesh, where the app reaches stations: `NetHost::set_mesh_on`) and runs
 // its links to stations as one loop (`comma_mesh::MeshHub`), so a station slow to answer holds no other. It starts with
-// the first endpoint the core asks for, and says each answer to the host's inbox. Without the library every request
+// the first endpoint the core asks for, and says each answer to the host's inbox. Where the app reaches none every request
 // fails `unavailable`, and the core says so.
 
 import "comma_mesh"
@@ -25,6 +25,9 @@ pub enum MeshJob {
   // A socket through Salix: id, its URL, its single-use ticket; and its close.
   Carry(Int, String, String)
   Uncarry(Int)
+  // A screen view holding or releasing a station link (`holdComputer`).
+  Hold(String, String, ImmArray[String], ImmArray[String], String)
+  Drop(String)
   // The account changed: every link let go, the n-th time (`MeshReset`).
   Reset(Int)
   Stop
@@ -108,9 +111,9 @@ fn mesh_said(id : Int, o : comma_mesh::MeshOutcome) -> NetEvent {
 /// (that is noticed at its next wake). It sleeps until there is something to do: a job (`send_mesh_job` wakes it), an
 /// answer of the mesh's, or a request's deadline; never on a fixed tick. It takes one job, then the mesh's answers and
 /// deadlines, in turn, so steady jobs do not hold back an answer or a timeout. `wakes` counts its waits that ended,
-/// `answers` those that ended with an answer of the mesh's.
-pub fn run_mesh(lib : String, jobs : Channel[MeshJob], events : Channel[NetEvent], peers~ : ImmArray[(String, ImmArray[String])] = [].to_imm(), wakes~ : AtomicInt = AtomicInt::new(0), answers~ : AtomicInt = AtomicInt::new(0)) -> Unit {
-  let loaded = lib != "" && comma_mesh::mesh_load(lib)
+/// `answers` those that ended with an answer of the mesh's. The mesh's own threads are `s`'s, and end before this does.
+pub fn run_mesh(w : World, s : Scope, on : Bool, jobs : Channel[MeshJob], events : Channel[NetEvent], peers~ : ImmArray[(String, ImmArray[String])] = [].to_imm(), wakes~ : AtomicInt = AtomicInt::new(0), answers~ : AtomicInt = AtomicInt::new(0)) -> Unit {
+  let loaded = on && comma_mesh::mesh_open(w, s)
   let c = comma_mesh::MeshCaller::new()
   let mut hub : Option[comma_mesh::MeshHub] = None
   let mut endpoint = ""
@@ -145,7 +148,7 @@ pub fn run_mesh(lib : String, jobs : Channel[MeshJob], events : Channel[NetEvent
         MeshJob::Stop => running = false
         MeshJob::Open(id, key, relays, policy) =>
         if !loaded {
-          events.send(NetEvent::MeshOpened(id, false, "", "", "unavailable: the mesh's library is not in this build"))
+          events.send(NetEvent::MeshOpened(id, false, "", "", "unavailable: this device's mesh is not running"))
         } else if endpoint != "" {
           events.send(NetEvent::MeshOpened(id, true, endpoint, key_hex, ""))
         } else {
@@ -235,6 +238,24 @@ pub fn run_mesh(lib : String, jobs : Channel[MeshJob], events : Channel[NetEvent
             None => ()
           }
         }
+        MeshJob::Hold(link, station, relays, ips, credential) =>
+        match hub {
+          Some(h) => {
+            let mut at = ips.to_array()
+            for p in peers {
+              if p.0 == station {
+                at = p.1.to_array()
+              }
+            }
+            h.hold(link, station, relays.to_array(), at, credential)
+          }
+          None => ()
+        }
+        MeshJob::Drop(link) =>
+        match hub {
+          Some(h) => h.drop(link)
+          None => ()
+        }
         MeshJob::Reset(n) => {
           epoch = n
           carrying.clear()
@@ -277,6 +298,9 @@ pub fn run_mesh(lib : String, jobs : Channel[MeshJob], events : Channel[NetEvent
         }
         for v in h.take_vias() {
           events.send(NetEvent::MeshVia(v.0, v.1, epoch))
+        }
+        for ev in h.take_hold_events() {
+          events.send(NetEvent::MeshHoldFailed(ev.0, ev.1, ev.2, ev.3, epoch))
         }
       }
       None => ()

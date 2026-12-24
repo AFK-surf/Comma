@@ -24,10 +24,6 @@
 # COMMA_FEED_BASE: the public base URL of the release feeds (src/release.pion: `<base>/comma/pion/<channel>/<platform>/
 #   release.json`); without it the build asks no feed unless told one (--update-feed, COMMA_UPDATE_FEED).
 # --prebuilt: a release build of comma_desktop made already (this script then builds nothing).
-# --mesh-lib (COMMA_MESH_LIB): the clients' iroh the app reaches stations with (clients/pion/packages/comma_mesh), put in
-#   resources/native/<os>/<arch>/; without it, R2's prebuilt one (systems/station/scripts/native.ts fetch client-mesh)
-#   when there is one, else none, said so: that build reaches no station. With --staging-full a build with none fails.
-#   COMMA_MESH_FETCH=0: never fetch R2's (an offline test then sees only --mesh-lib / COMMA_MESH_LIB).
 # --notch-host (COMMA_NOTCH_HOST): the notch's helper made already; without it, built here
 #   (clients/apps/electron/native/macos/NotchHost, `swift build -c release`, as the Electron app's). macOS only.
 # --file-card-host (COMMA_PROACTIVE_FILE_CARD_HOST): Proactivity's file card helper made already; without it, built here
@@ -54,13 +50,11 @@ notch_host="${COMMA_NOTCH_HOST:-}"
 file_card_host="${COMMA_PROACTIVE_FILE_CARD_HOST:-}"
 computer_use_app="${COMMA_COMPUTER_USE_APP:-}"
 synch_bin="${COMMA_SYNCH_BIN:-}"
-mesh_lib="${COMMA_MESH_LIB:-}"
 station_bundle_arg="${COMMA_STATION_BUNDLE:-}"
 opendropkit_bin="${COMMA_OPENDROPKIT:-}"
 sleep_guard_bin="${COMMA_SLEEP_GUARD_DAEMON:-}"
 sleep_guard_plist="${COMMA_SLEEP_GUARD_PLIST:-}"
 skydive_host_bin="${COMMA_SKYDIVE_HOST:-}"
-skydive_rtc_lib="${COMMA_SKYDIVE_RTC:-}"
 staging_full="${COMMA_STAGING_FULL:-0}"
 notarize_mode="${COMMA_MACOS_NOTARIZE_MODE:-single}"
 channel="${COMMA_CHANNEL:-staging}"
@@ -79,20 +73,18 @@ while [ $# -gt 0 ]; do
     --file-card-host) file_card_host="${2:?--file-card-host needs a file}"; shift 2 ;;
     --computer-use-app) computer_use_app="${2:?--computer-use-app needs an app}"; shift 2 ;;
     --synch) synch_bin="${2:?--synch needs a file}"; shift 2 ;;
-    --mesh-lib) mesh_lib="${2:?--mesh-lib needs a file}"; shift 2 ;;
     --station-bundle) station_bundle_arg="${2:?--station-bundle needs a directory}"; shift 2 ;;
     --opendropkit) opendropkit_bin="${2:?--opendropkit needs a file}"; shift 2 ;;
     --sleep-guard) sleep_guard_bin="${2:?--sleep-guard needs a file}"; shift 2 ;;
     --sleep-guard-plist) sleep_guard_plist="${2:?--sleep-guard-plist needs a file}"; shift 2 ;;
     --skydive-host) skydive_host_bin="${2:?--skydive-host needs a file}"; shift 2 ;;
-    --skydive-rtc) skydive_rtc_lib="${2:?--skydive-rtc needs a file}"; shift 2 ;;
     --staging-full) staging_full=1; shift ;;
     --notarize) notarize_mode="${2:?--notarize needs single or none}"; shift 2 ;;
     -*) echo "package.sh: unknown option $1" >&2; exit 2 ;;
     *) [ -z "$out" ] || { echo "package.sh: one output directory" >&2; exit 2; }; out="$1"; shift ;;
   esac
 done
-[ -n "$out" ] || { echo "usage: package.sh <out_dir> [--channel staging|prod] [--version <v>] [--version-code <n>] [--prebuilt <exe>] [--mac-apps-host <exe>] [--notch-host <exe>] [--file-card-host <exe>] [--computer-use-app <app>] [--synch <exe>] [--mesh-lib <lib>] [--station-bundle <dir>] [--opendropkit <exe>] [--sleep-guard <exe>] [--sleep-guard-plist <plist>] [--staging-full] [--notarize single|none]" >&2; exit 2; }
+[ -n "$out" ] || { echo "usage: package.sh <out_dir> [--channel staging|prod] [--version <v>] [--version-code <n>] [--prebuilt <exe>] [--mac-apps-host <exe>] [--notch-host <exe>] [--file-card-host <exe>] [--computer-use-app <app>] [--synch <exe>] [--station-bundle <dir>] [--opendropkit <exe>] [--sleep-guard <exe>] [--sleep-guard-plist <plist>] [--staging-full] [--notarize single|none]" >&2; exit 2; }
 if [ "$staging_full" = "1" ]; then
   COMMA_STATION_REQUIRED=1
   COMMA_SYNCH_REQUIRED=1
@@ -135,28 +127,6 @@ here="$(cd "$(dirname "$0")/.." && pwd)"
 clients="$(cd "$here/../../.." && pwd)"
 repo="$(cd "$clients/.." && pwd)"
 archive="$repo/systems/station/scripts/package-archive.py"
-# Puts the clients' iroh for native.ts target $1 into directory $2 (--mesh-lib, else R2's prebuilt one), and says
-# where; nothing when there is none.
-bundle_mesh() {
-  local src="$mesh_lib" dir
-  if [ -z "$src" ] && [ "${COMMA_MESH_FETCH:-1}" != "0" ] && command -v node > /dev/null 2>&1 && dir="$(node "$repo/systems/station/scripts/native.ts" fetch client-mesh "$1" 2> /dev/null)"; then
-    src="$(find "$dir" -maxdepth 1 -type f -name '*comma_mesh*' | head -1)"
-  fi
-  if [ -z "$src" ]; then
-    # (a Staging build people are moved to reaches their stations: its mesh library is required, never a note)
-    if [ "$staging_full" = "1" ]; then
-      echo "package.sh: --staging-full set but no mesh library for $1 (--mesh-lib / COMMA_MESH_LIB, or R2's prebuilt client-mesh through node): this build would reach no station" >&2
-      exit 1
-    fi
-    echo "package.sh: note: no mesh library for $1 (set --mesh-lib / COMMA_MESH_LIB): this build reaches no station" >&2
-    return 0
-  fi
-  [ -f "$src" ] || { echo "package.sh: mesh library not found at $src" >&2; exit 1; }
-  mkdir -p "$2"
-  cp "$src" "$2/$(basename "$src")"
-  mesh_dst="$2/$(basename "$src")"
-}
-mesh_dst=""
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
 if [ -n "$prebuilt" ]; then
@@ -374,41 +344,36 @@ case "$(uname -s)" in
     file_card_dst="$app/Contents/Resources/native/darwin/$mac_arch/ProactiveFileCardHost"
     cp "$file_card_host" "$file_card_dst"
     chmod 755 "$file_card_dst"
-    # Bundle prebuilt SkydiveHost + libskydive_rtc.dylib from overrides or pinned monoid.garden public release.
+    # Bundle prebuilt standalone SkydiveHost from override or pinned monoid.garden public release.
     skydive_host_dst="$app/Contents/Resources/native/darwin/$mac_arch/SkydiveHost"
     if [ -z "$skydive_host_bin" ] && [ -f "$clients/apps/electron/dist/native/darwin/$mac_arch/SkydiveHost" ]; then
       skydive_host_bin="$clients/apps/electron/dist/native/darwin/$mac_arch/SkydiveHost"
     fi
-    if [ -z "$skydive_rtc_lib" ] && [ -f "$clients/apps/electron/dist/native/darwin/$mac_arch/libskydive_rtc.dylib" ]; then
-      skydive_rtc_lib="$clients/apps/electron/dist/native/darwin/$mac_arch/libskydive_rtc.dylib"
-    fi
-    if { [ -z "$skydive_host_bin" ] || [ -z "$skydive_rtc_lib" ]; } && [ "${COMMA_SKYDIVE_FETCH:-1}" != "0" ] && command -v node >/dev/null 2>&1; then
+    if [ -z "$skydive_host_bin" ] && [ "${COMMA_SKYDIVE_FETCH:-1}" != "0" ] && command -v node >/dev/null 2>&1; then
       skydive_stage="$out/skydive-release"
-      fetch_args=(--platform darwin --arch "$mac_arch" --out-dir "$skydive_stage")
-      [ -n "$skydive_host_bin" ] && fetch_args+=(--host "$skydive_host_bin")
-      [ -n "$skydive_rtc_lib" ] && fetch_args+=(--rtc "$skydive_rtc_lib")
-      if node "$clients/scripts/fetch-skydive-release.mjs" "${fetch_args[@]}"; then
+      if node "$clients/scripts/fetch-skydive-release.mjs" --platform darwin --arch "$mac_arch" --out-dir "$skydive_stage"; then
         skydive_host_bin="$skydive_stage/SkydiveHost"
-        skydive_rtc_lib="$skydive_stage/libskydive_rtc.dylib"
       elif [ "${COMMA_SKYDIVE_REQUIRED:-0}" = "1" ]; then
         echo "package.sh: failed to fetch pinned Skydive release for darwin/$mac_arch" >&2
         exit 1
       fi
     fi
-    if [ -n "$skydive_host_bin" ] && [ -n "$skydive_rtc_lib" ]; then
+    if [ -n "$skydive_host_bin" ]; then
       [ -f "$skydive_host_bin" ] || { echo "package.sh: SkydiveHost not found at $skydive_host_bin" >&2; exit 1; }
-      [ -f "$skydive_rtc_lib" ] || { echo "package.sh: libskydive_rtc.dylib not found at $skydive_rtc_lib" >&2; exit 1; }
       skydive_dir="$app/Contents/Resources/native/darwin/$mac_arch"
       mkdir -p "$skydive_dir"
       cp "$skydive_host_bin" "$skydive_host_dst"
       chmod 755 "$skydive_host_dst"
-      cp "$skydive_rtc_lib" "$skydive_dir/libskydive_rtc.dylib"
-      chmod 755 "$skydive_dir/libskydive_rtc.dylib"
+      skydive_notices="$(dirname "$skydive_host_bin")/THIRD_PARTY_NOTICES"
+      if [ -f "$skydive_notices" ]; then
+        cp "$skydive_notices" "$skydive_dir/THIRD_PARTY_NOTICES"
+        chmod 644 "$skydive_dir/THIRD_PARTY_NOTICES"
+      fi
     elif [ "${COMMA_SKYDIVE_REQUIRED:-0}" = "1" ]; then
-      echo "package.sh: COMMA_SKYDIVE_REQUIRED / --staging-full set but SkydiveHost + libskydive_rtc.dylib missing (pass --skydive-host/--skydive-rtc or allow fetch-skydive-release.mjs)" >&2
+      echo "package.sh: COMMA_SKYDIVE_REQUIRED / --staging-full set but SkydiveHost missing (pass --skydive-host or allow fetch-skydive-release.mjs)" >&2
       exit 1
     else
-      echo "package.sh: note: SkydiveHost not bundled (set --skydive-host/--skydive-rtc or run with fetch-skydive-release.mjs)" >&2
+      echo "package.sh: note: SkydiveHost not bundled (set --skydive-host or run with fetch-skydive-release.mjs)" >&2
     fi
     computer_use_script="$repo/systems/station/computer-use/scripts/package-computer-use-helper.sh"
     computer_use_dst="$app/Contents/Resources/native/darwin/$mac_arch/CommaComputerUseHelper.app"
@@ -493,8 +458,6 @@ case "$(uname -s)" in
       echo "package.sh: COMMA_SYNCH_REQUIRED=1 but synch binary was not found (set --synch / COMMA_SYNCH_BIN)" >&2
       exit 1
     fi
-    # (signed with the bundle's other Mach-O files below)
-    [ "$mac_arch" = "arm64" ] && bundle_mesh darwin-arm64 "$app/Contents/Resources/native/darwin/$mac_arch"
     opendropkit_dst=""
     if [ -z "$opendropkit_bin" ]; then
       for cand_odk in \
@@ -770,7 +733,6 @@ NODEENT
     echo "file_card_host $(size_of "$file_card_dst")"
     echo "computer_use_app $(du -sk "$computer_use_dst" | cut -f1)KiB"
     [ -n "$synch_dst" ] && echo "synch $(size_of "$synch_dst")"
-    [ -n "$mesh_dst" ] && echo "mesh_lib $(size_of "$mesh_dst")"
     [ -n "$opendropkit_dst" ] && echo "opendropkit $(size_of "$opendropkit_dst")"
     [ -n "$sg_dst" ] && echo "sleep_guard $(size_of "$sg_dst")"
     [ "$station_bytes" -gt 0 ] && echo "comma_station $station_bytes"
@@ -863,7 +825,6 @@ NODEENT
       echo "package.sh: COMMA_SYNCH_REQUIRED=1 but synch binary was not found (set --synch / COMMA_SYNCH_BIN)" >&2
       exit 1
     fi
-    [ "$linux_arch" = "x64" ] && bundle_mesh linux-x64 "$pkg/resources/native/linux/$linux_arch"
     # (Invar's Linux host reads the build number from VERSION's last number)
     case "$version" in
       *".$code") echo "$version" > "$pkg/VERSION" ;;
@@ -911,7 +872,6 @@ INSTALL
     ldd "$pkg/comma_desktop"
     sizes
     [ -n "$synch_dst" ] && echo "synch $(size_of "$synch_dst")"
-    [ -n "$mesh_dst" ] && echo "mesh_lib $(size_of "$mesh_dst")"
     [ "$station_bytes" -gt 0 ] && echo "comma_station $station_bytes"
     echo "icon comma.png $(size_of "$pkg/resources/comma.png")"
     echo "resources $(du -sk "$pkg/resources" | cut -f1)KiB"

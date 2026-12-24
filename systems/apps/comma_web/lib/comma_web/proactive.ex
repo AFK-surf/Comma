@@ -79,49 +79,127 @@ defmodule CommaWeb.Proactive do
     end
   end
 
-  @doc """
-  A reminder as a chat message: the model's text, then its source link. Text
-  that already names the link keeps it once.
-  """
-  def message(text, title, url) when is_binary(url) and url != "" do
-    if contains_url?(text, url),
-      do: text,
-      else: text <> "\n\n" <> link(title, url)
-  end
+  @block_marker ~r/^ {0,3}(?:>|(?:[-+*]|\d+[.)]|[#]{1,6})(?:[ \t]|$)|(?:-{3,}|_{3,}|\*{3,})[ \t]*\r?$)/m
+  @block_start ~r/^(?: {4}|\t| {0,3}(?:`{3,}|~{3,}|\[[^\]\n]+\]:))/
 
-  def message(text, _title, _url), do: text
+  @doc "Keeps a complete source URL in place or adds a separate link to the reminder."
+  def message(text, title, url, opts \\ [])
 
-  @doc """
-  Appends a localized inline Markdown source link (`[原邮件](url)` for `zh*`
-  locales, `[Original email](url)` otherwise) after a space when `url` is a
-  valid `http://`/`https://` URL not already present in `text`.
-  """
-  def inline_source_link(text, url, locale) when is_binary(text) and is_binary(url) do
-    trimmed = String.trim(url)
+  def message(text, title, url, opts) when is_binary(text) and is_binary(url) do
+    url = String.trim(url, " ")
 
-    if valid_http_url?(trimmed) and not contains_url?(text, trimmed) do
-      label =
-        if is_binary(locale) and String.starts_with?(String.downcase(String.trim(locale)), "zh"),
-          do: "原邮件",
-          else: "Original email"
+    with {uri, target} <- source_target(url),
+         false <- contains_url?(text, target) do
+      source = markdown_link(source_label(uri, title, opts), target)
 
-      text <> " [" <> label <> "](" <> link_target(trimmed) <> ")"
+      cond do
+        text == "" ->
+          source
+
+        String.contains?(text, "\n") or Regex.match?(@block_start, text) or
+            Regex.match?(@block_marker, text) ->
+          source <> "\n\n" <> text
+
+        true ->
+          text <> " " <> source
+      end
     else
-      text
+      _ -> text
     end
   end
 
-  def inline_source_link(text, _url, _locale), do: text
+  def message(text, _, _, _), do: text
 
-  defp valid_http_url?(url) when is_binary(url) do
-    case URI.parse(url) do
-      %URI{scheme: scheme, host: host}
-      when scheme in ["http", "https"] and is_binary(host) and host != "" ->
-        true
+  @doc "Keeps the code in the original text and the subject out of the link."
+  def inline_source_link(text, url, locale, _code \\ nil),
+    do: message(text, nil, url, pool: "code", locale: locale)
 
-      _ ->
-        false
+  defp source_label(uri, title, opts) do
+    host = String.downcase(uri.host)
+    toolkit = opts[:toolkit]
+
+    cond do
+      opts[:pool] == "code" ->
+        if zh?(opts[:locale]), do: "原邮件", else: "Original email"
+
+      host == "github.com" ->
+        github_label(uri.path)
+
+      host == "linear.app" or toolkit == "linear" ->
+        "Linear"
+
+      toolkit == "slack" or String.ends_with?(host, ".slack.com") ->
+        String.slice(slack_channel(opts[:channel]) || "Slack", 0, 33)
+
+      calendar?(%{uri | host: host}, opts) ->
+        "Meeting"
+
+      host == "mail.google.com" or toolkit in ~w(gmail outlook) ->
+        "Email"
+
+      true ->
+        if String.contains?(title || "", ["`", "\\", "<", ">"]), do: "Source", else: title
     end
+  end
+
+  defp github_label(path) do
+    case Regex.run(~r"^/[^/]+/[^/]+/(pull|issues)/(\d+)(?:/|$)", path || "") do
+      [_, "pull", n] -> "PR ##{n}"
+      [_, "issues", n] -> "Issue ##{n}"
+      _ -> "GitHub"
+    end
+  end
+
+  defp slack_channel(name) do
+    case Comma.ProviderDisplay.channel_label("slack", name) do
+      nil ->
+        nil
+
+      channel ->
+        unless Regex.match?(~r/^#(?:[CDG][A-Z0-9]{7,}|\d*)$|[\s<>\[\]\\]/u, channel), do: channel
+    end
+  end
+
+  defp calendar?(uri, opts) do
+    opts[:pool] == "prep" or opts[:toolkit] in ~w(googlecalendar outlookcalendar calendar) or
+      uri.host == "calendar.google.com" or
+      (uri.host in ~w(outlook.office.com outlook.office365.com outlook.live.com) and
+         String.starts_with?(uri.path || "", "/calendar/"))
+  end
+
+  defp zh?(locale),
+    do: is_binary(locale) and String.starts_with?(String.downcase(String.trim(locale)), "zh")
+
+  @doc "Whether a source URL can appear in a reminder."
+  def source_url?(url), do: not is_nil(source_target(url))
+
+  defp source_target("https://" <> _ = url) do
+    target = link_target(url)
+
+    # The credential scanner treats an apostrophe as the end of a URL.
+    with false <- Regex.match?(~r/[\p{Cc}<>]/u, url),
+         {:ok, %URI{host: host, userinfo: nil} = uri} when host not in [nil, ""] <-
+           URI.new(URI.encode(target, &(&1 < 128 and &1 != ?'))),
+         false <- String.contains?(host, "%"),
+         false <- sensitive_url?(uri) do
+      {uri, target}
+    else
+      _ -> nil
+    end
+  end
+
+  defp source_target(_), do: nil
+
+  defp sensitive_url?(uri) do
+    # A fragment can contain its own route and query.
+    fragment = String.replace(uri.fragment || "", "?", "&")
+    query = String.replace((uri.query || "") <> "&" <> fragment, "&amp;", "&")
+    check = URI.to_string(%{uri | query: query, fragment: nil})
+
+    SalixStore.CredentialRedaction.contains_credential?(check) or
+      Enum.any?(URI.query_decoder(query), fn {key, _} ->
+        String.downcase(key) in ~w(otp code pin passcode verify_code verification_code auth_code one_time_code)
+      end)
   end
 
   @doc """
@@ -221,35 +299,31 @@ defmodule CommaWeb.Proactive do
       end)
   end
 
-  @md_or_http_url_re ~r/\[(?:\\.|[^\]\\])*\]\((https?:\/\/(?:\\.|[^\s()\\]|\([^\s()]*\))+)\)|(https?:\/\/(?:[^\s<>\]\)\("'）】，。；、|]+|\([^\s<>\]\)\("'）】，。；、|]*\))+)/u
-
-  defp contains_url?(text, url) when is_binary(text) and is_binary(url) do
-    expected =
-      MapSet.new([
-        url,
-        link_target(url),
-        url |> String.replace(" ", "%20") |> String.replace(")", "%29")
-      ])
-
-    @md_or_http_url_re
-    |> Regex.scan(text)
-    |> Enum.any?(fn
-      [_, md_target] when md_target != "" ->
-        MapSet.member?(expected, md_target)
-
-      [_, "", bare_url] when bare_url != "" ->
-        MapSet.member?(expected, Comma.ProactiveText.strip_trailing_url_punct(bare_url))
-
-      _ ->
-        false
-    end)
+  defp contains_url?(text, target) do
+    case MDEx.parse_document(text) do
+      {:ok, doc} -> links_to?(doc, target)
+      _ -> false
+    end
   end
 
-  @doc "A Markdown link to a source, or its escaped title when it has no URL."
-  def link(title, url) when is_binary(url) and url != "",
-    do: "[" <> link_label(title) <> "](" <> link_target(url) <> ")"
+  defp links_to?(%MDEx.Link{url: url}, target), do: link_target(url) == target
+  defp links_to?(%MDEx.Image{}, _), do: false
 
-  def link(title, _url), do: link_label(title)
+  defp links_to?(%MDEx.Text{literal: text}, target),
+    do: Enum.any?(Comma.ProactiveText.scan_https_urls(text), &(link_target(&1) == target))
+
+  defp links_to?(%{nodes: nodes}, target), do: Enum.any?(nodes, &links_to?(&1, target))
+  defp links_to?(_, _), do: false
+
+  @doc "A Markdown link to a source, or its escaped title when it has no URL."
+  def link(title, url) do
+    case source_target(url) do
+      {_, target} -> markdown_link(title, target)
+      nil -> link_label(title)
+    end
+  end
+
+  defp markdown_link(title, target), do: "[" <> link_label(title) <> "](" <> target <> ")"
 
   defp link_label(title) do
     label =
@@ -259,7 +333,7 @@ defmodule CommaWeb.Proactive do
       |> String.slice(0, 80)
 
     label = if label == "", do: "Source", else: label
-    Regex.replace(~r/[\\\[\]]/u, label, fn mark -> "\\" <> mark end)
+    Regex.replace(~r/[\\\[\]`]|(?<=\]):/u, label, fn mark -> "\\" <> mark end)
   end
 
   defp link_target(url) do
@@ -267,6 +341,9 @@ defmodule CommaWeb.Proactive do
     |> String.replace(" ", "%20")
     |> String.replace("(", "%28")
     |> String.replace(")", "%29")
+    |> String.replace("[", "%5B")
+    |> String.replace("]", "%5D")
+    |> String.replace("`", "%60")
   end
 
   def scope(ctx) do

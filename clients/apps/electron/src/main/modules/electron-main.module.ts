@@ -1929,12 +1929,32 @@ export async function createElectronMainContext(
         skydiveOverlay = deps.skydive.createOverlay({
           onCancel: () => skydiveClient?.cancel(),
           onDismiss: () => skydiveClient?.dismiss(),
+          onAction: (id) => skydiveClient?.action(id),
           onControl: (action, value) => skydiveClient?.control(action, value),
           onConfirmReply: (commandId, proceed) =>
             skydiveClient?.confirmReply(commandId, proceed),
         });
       }
       skydiveClient = new SkydiveClient({
+        platform:
+          process.platform === "darwin"
+            ? "macos"
+            : process.platform === "win32"
+              ? "windows"
+              : "other",
+        onAction: (id) => {
+          skydiveOverlay?.hide();
+          quickChat?.closeCua();
+          const openDebug = () => deps.quickChat?.openRoute("/settings?category=debug");
+          if (id === "open_debug_settings") openDebug();
+          else if (process.platform === "darwin") {
+            void appPreferencesService
+              .update({
+                clientSettings: { quickControlComputerEngine: "live_control" },
+              })
+              .catch(openDebug);
+          }
+        },
         host: skydiveHost,
         tell: (command) => {
           if (process.platform === "win32" && skydiveOverlay) {

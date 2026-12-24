@@ -99,7 +99,7 @@ test "P1-080: the pointer lights the row it moves over at once; its Task shows i
   debug_assert(pp_ground(t, first) == 0L, "the first row no longer lit")
   debug_assert(t.all(view::Role::Region, label="Alpha plan").length() == 1, "the preview waits for the pointer to rest")
   t.run_shown(90.0)
-  debug_assert(m.more.palette_preview.get() == "t-c" && t.all(view::Role::Region, label="Gamma plan").length() == 1, "rested 150 ms: the third Task previewed")
+  debug_assert(m.more.palette_preview.get().id == "t-c" && t.all(view::Role::Region, label="Gamma plan").length() == 1, "rested 150 ms: the third Task previewed")
   t.dispose()
 }
 
@@ -140,8 +140,8 @@ test "P1-295 / P2-078: a Message hit's excerpt under its title, the words marked
   let title = pp_runs(t, "Weekly report")
   debug_assert(pp_weight_of(title, "rep") == comma_tokens::weight_medium && pp_weight_of(title, "Weekly ") == comma_tokens::weight_regular && pp_weight_of(title, "ort") == comma_tokens::weight_regular, "rep in 500, the rest 450")
   m.act(comma_app_state::AppAction::PaletteType("bluebird"))
-  let hit = comma_app_state::TaskHit::{ id: "c_weekly", title: "周报", title_marks: [], excerpt: "the bluebird line 7", excerpt_marks: [(4, 12)], message: "m_7", updated_ms: comma_app_state::fixture_now_ms }
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(Some(comma_app_state::PaletteFound::{ query: "bluebird", status: "ready", hits: [hit], files: [] })))))
+  let hit = comma_app_state::TaskHit::{ id: "c_weekly", group: "", title: "周报", title_marks: [], excerpt: "the bluebird line 7", excerpt_marks: [(4, 12)], message: "m_7", updated_ms: comma_app_state::fixture_now_ms }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(Some(comma_app_state::PaletteFound::{ query: "bluebird", group: "", status: "ready", hits: [hit], files: [] })))))
   t.run_for(300.0)
   debug_assert(t.all(view::Role::Button, label="周报").length() == 1, "the Task found")
   let sub = pp_runs(t, "the bluebird line 7")
@@ -163,7 +163,7 @@ test "P1-296: a Task never opened previews its skeleton, then its Messages; a fa
   let m = comma_app_state::AppModel::new(tasks=[pp_task("t-new", "Never opened", 1)], threads=[])
   let fx = effects_of(m)
   let t = pp_open(m)
-  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadTaskPreview("t-new"))), "its conversation asked as it shows")
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::FocusTaskPreview(Some(("", "t-new", "", ""))))), "its conversation asked as it shows")
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskPreviews([("t-new", comma_app_state::TaskPreviewState::PreviewLoading)]))))
   t.run_for(200.0)
   debug_assert(t.all(view::Role::Status, label=msg("common_loading")).length() == 1, "the skeleton")
@@ -182,7 +182,7 @@ test "P1-296: a Task never opened previews its skeleton, then its Messages; a fa
   t.run_for(100.0)
   let mut again = false
   for i, e in fx {
-    if i >= before && e == comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadTaskPreview("t-new")) {
+    if i >= before && e == comma_app_state::Effect::More(comma_app_state::MoreCmd::FocusTaskPreview(Some(("", "t-new", "", "")))) {
       again = true
     }
   }
@@ -249,10 +249,10 @@ test "P2-280: the Comma mark while the Tasks are searched with nothing else; the
   let m = comma_app_state::AppModel::new(tasks=[])
   let t = pp_open(m)
   m.act(comma_app_state::AppAction::PaletteType("zzqx"))
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(Some(comma_app_state::PaletteFound::{ query: "zzqx", status: "searching", hits: [], files: [] })))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(Some(comma_app_state::PaletteFound::{ query: "zzqx", group: "", status: "searching", hits: [], files: [] })))))
   t.run_for(300.0)
   debug_assert(t.all(view::Role::Image, label="Animated Comma logo").length() == 1 && !shows(t, msg("search_palette_no_results")), "the Comma mark, not No results")
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(Some(comma_app_state::PaletteFound::{ query: "zzqx", status: "error", hits: [], files: [] })))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(Some(comma_app_state::PaletteFound::{ query: "zzqx", group: "", status: "error", hits: [], files: [] })))))
   t.run_for(300.0)
   debug_assert(shows(t, msg("search_palette_unavailable")) && t.all(view::Role::Image, label="Animated Comma logo").length() == 0, "unavailable")
   t.dispose()
@@ -262,14 +262,14 @@ test "P2-375: a file an Agent attached found by name under its Task; Enter opens
   let m = comma_app_state::AppModel::new(tasks=[pp_task("t-T", "T", 1)], threads=[])
   let t = pp_open(m)
   m.act(comma_app_state::AppAction::PaletteType("q3"))
-  let f = comma_app_state::TaskFileHit::{ task: "t-T", task_title: "T", message: "m_1", index: 0, name: "q3.xlsx", image: false, mime: "", size: 10L, created_ms: comma_app_state::fixture_now_ms }
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(Some(comma_app_state::PaletteFound::{ query: "q3", status: "ready", hits: [], files: [f] })))))
+  let f = comma_app_state::TaskFileHit::{ task: "t-T", group: "", task_title: "T", message: "m_1", index: 0, name: "q3.xlsx", image: false, mime: "", size: 10L, created_ms: comma_app_state::fixture_now_ms }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(Some(comma_app_state::PaletteFound::{ query: "q3", group: "", status: "ready", hits: [], files: [f] })))))
   t.run_for(300.0)
   debug_assert(t.all(view::Role::Button, label="q3.xlsx").length() == 1 && shows(t, "T"), "the file, its Task under it")
   let rows = comma_app_state::palette_flat(palette_groups_now(m))
   let mut at = -1
   for i, r in rows {
-    if r == comma_app_state::PaletteEntry::PaletteTaskFile("t-T", "m_1", 0) {
+    if r == comma_app_state::PaletteEntry::PaletteTaskFile("t-T", "", "m_1", 0) {
       at = i
     }
   }
@@ -280,6 +280,30 @@ test "P2-375: a file an Agent attached found by name under its Task; Enter opens
   t.run_for(600.0)
   debug_assert(m.route.get() == comma_app_state::Route::Tasks(m.tasks_view.get(), None, Some("t-T")), "routed to T")
   debug_assert(m.right_sidebar_open.get() && m.more.preview_tabs.get().active == Some("att:m_1:0") && shows(t, "q3.xlsx"), "the file's tab shown in the Chat Sidebar")
+  t.dispose()
+}
+
+test "palette_seen normalizes ES whitespace words and matches NFKC PaletteFound" {
+  let m = comma_app_state::AppModel::new(tasks=[pp_task("t-recent", "Recent task", 1)], threads=[])
+  let stale = Some(comma_app_state::PaletteFound::{ query: "ZX99", group: "", status: "searching", hits: [], files: [] })
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(stale))))
+  let seen_ws = palette_seen(m, comma_app_state::Palette::{ query: "\u{3000}", active: 0 })
+  debug_assert(seen_ws.words == "", "fullwidth space produces empty words")
+  debug_assert(seen_ws.shows == comma_app_state::PaletteShows::PaletteRows, "fullwidth space shows recent tasks instead of waiting")
+  debug_assert(seen_ws.groups.length() > 0 && seen_ws.groups[0].heading == "search_palette_tasks", "fullwidth space keeps default task group first")
+
+  let hit = comma_app_state::TaskHit::{ id: "c_zx", group: "", title: "ZX99 hit", title_marks: [], excerpt: "", excerpt_marks: [], message: "m_1", updated_ms: comma_app_state::fixture_now_ms }
+  let found_zx = Some(comma_app_state::PaletteFound::{ query: "ZX99", group: "", status: "ready", hits: [hit], files: [] })
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(found_zx))))
+  let seen_fw = palette_seen(m, comma_app_state::Palette::{ query: " \u{3000}ＺＸ９９ ", active: 0 })
+  debug_assert(seen_fw.words == "ＺＸ９９", "display words preserve original fullwidth characters")
+  debug_assert(seen_fw.shows == comma_app_state::PaletteShows::PaletteRows, "fullwidth query with normalized ready response shows rows")
+
+  let t = pp_open(m)
+  m.act(comma_app_state::AppAction::PaletteType(" \u{3000}ＺＸ９９ "))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(found_zx))))
+  t.run_for(300.0)
+  debug_assert(t.all(view::Role::Button, label="ZX99 hit").length() == 1 && t.all(view::Role::Image, label="Animated Comma logo").length() == 0, "window renders normalized hit without spinning forever")
   t.dispose()
 }
 
@@ -464,14 +488,14 @@ test "palette pointer: crossing the 2 px between rows never gives the lit row ba
   let row0 = pp_row(t, "Row task 0")
   let row5 = pp_row(t, "Row task 5")
   let row6 = pp_row(t, "Row task 6")
-  debug_assert(m.more.palette_preview.get() == "" || m.more.palette_preview.get() == "t-0", "the first Task previewed")
+  debug_assert(m.more.palette_preview.get().id == "" || m.more.palette_preview.get().id == "t-0", "the first Task previewed")
   debug_assert(row6.1 - (row5.1 + row5.3) > 1.0, "a gap between rows: \{row5.1 + row5.3} to \{row6.1}")
   let (x, y5) = pp_mid(row5)
   pp_step(t, x, y5)
   debug_assert(pp_active(m) == 5, "row 5 lit at once")
   // (row 0's ground eased out (50 ms), the pointer's wait on row 5 not over yet)
   t.run_shown(48.0)
-  debug_assert(pp_ground(t, row0) == 0L && m.more.palette_preview.get() != "t-5", "row 0 no longer lit, row 5 not previewed yet")
+  debug_assert(pp_ground(t, row0) == 0L && m.more.palette_preview.get().id != "t-5", "row 0 no longer lit, row 5 not previewed yet")
   // (into the gap's middle: across it, resting 30 ms, then 150 ms)
   let gap = row5.1 + row5.3 + 1.0
   let mut ms = 0.0
@@ -494,7 +518,7 @@ test "palette pointer: crossing the 2 px between rows never gives the lit row ba
   }
   debug_assert(pp_active(m) == 6 && pp_ground(t, row6) == bg, "row 6 lit")
   t.run_shown(150.0)
-  debug_assert(m.more.palette_preview.get() == "t-6", "rested on row 6: its Task previewed")
+  debug_assert(m.more.palette_preview.get().id == "t-6", "rested on row 6: its Task previewed")
   t.dispose()
 }
 
@@ -517,7 +541,7 @@ test "palette pointer: a row passed over quickly gives the lit row back as the p
   // (rested on for 100 ms and more: its Task previewed, the row kept as the pointer leaves)
   pp_step(t, x4, y4)
   t.run_shown(150.0)
-  debug_assert(m.more.palette_preview.get() == "t-4", "row 4 rested on: its Task previewed")
+  debug_assert(m.more.palette_preview.get().id == "t-4", "row 4 rested on: its Task previewed")
   let (qx, qy) = pp_mid(t.get(view::Role::Region, label="Row task 4").rect)
   pp_step(t, qx, qy)
   t.run_shown(150.0)

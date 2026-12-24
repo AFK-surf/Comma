@@ -790,6 +790,30 @@ private extension NSAttributedString {
     }
 }
 
+@MainActor
+private func quickCuaActionButton(_ action: QuickCuaAction, palette: QuickCuaPalette, scale: CGFloat) -> CALayer {
+    let primary = action.primary == true
+    let font = NSFont.systemFont(ofSize: 12, weight: .medium)
+    let text = NSAttributedString(string: action.label, attributes: [
+        .font: font, .foregroundColor: primary ? palette.buttonGlyph : palette.text,
+    ])
+    let button = CALayer()
+    button.bounds.size = CGSize(width: ceil(text.size().width) + 24, height: 26)
+    button.cornerRadius = 13
+    button.cornerCurve = .continuous
+    button.backgroundColor = (primary ? palette.button : palette.surface).cgColor
+    button.borderWidth = 0.5
+    button.borderColor = (primary ? NSColor.clear : palette.border).cgColor
+    let label = CATextLayer()
+    label.string = text
+    label.contentsScale = scale
+    label.alignmentMode = .center
+    let height = ceil(font.ascender - font.descender)
+    label.frame = CGRect(x: 0, y: ((26 - height) / 2).rounded(), width: button.bounds.width, height: height)
+    button.addSublayer(label)
+    return button
+}
+
 /// A step opens its Task when clicked. The icon stays beside the first line.
 @MainActor
 final class QuickCuaBubble {
@@ -816,7 +840,13 @@ final class QuickCuaBubble {
         }
     }
 
-    init(_ step: QuickCuaStep, palette: QuickCuaPalette, scale: CGFloat) {
+    private var buttons: [(QuickCuaAction.ID, CALayer)] = []
+
+    func action(at point: CGPoint) -> QuickCuaAction.ID? {
+        buttons.first { $0.1.frame.contains(point) }?.0
+    }
+
+    init(_ step: QuickCuaStep, actions: [QuickCuaAction] = [], palette: QuickCuaPalette, scale: CGFloat) {
         self.step = step
         layer.addSublayer(icon)
         layer.addSublayer(spinner)
@@ -828,12 +858,12 @@ final class QuickCuaBubble {
         label.isWrapped = true
         label.truncationMode = .none
         label.contentsScale = scale
-        show(step, palette: palette, scale: scale)
+        show(step, actions: actions, palette: palette, scale: scale)
     }
 
     var height: CGFloat { layer.bounds.height }
 
-    func show(_ step: QuickCuaStep, palette: QuickCuaPalette, scale: CGFloat) {
+    func show(_ step: QuickCuaStep, actions: [QuickCuaAction] = [], palette: QuickCuaPalette, scale: CGFloat) {
         self.step = step
         palette.dress(layer, height: Self.minimumHeight)
         let font = NSFont.systemFont(ofSize: 13, weight: .medium)
@@ -846,8 +876,26 @@ final class QuickCuaBubble {
         let height = Self.minimumHeight + max(0, size.height - lineHeight)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        layer.bounds = CGRect(x: 0, y: 0, width: 36 + size.width + 10, height: height)
-        label.frame = CGRect(x: 36, y: (height - size.height) / 2, width: size.width, height: size.height)
+        for (_, button) in buttons { button.removeFromSuperlayer() }
+        buttons.removeAll()
+        let width = actions.isEmpty ? 46 + size.width : Self.maximumWidth
+        var x = width - 12
+        var y: CGFloat = 10
+        for action in actions {
+            let button = quickCuaActionButton(action, palette: palette, scale: scale)
+            if x - button.bounds.width < 12 {
+                y += button.bounds.height + 8
+                x = width - 12
+            }
+            x -= button.bounds.width
+            button.frame.origin = CGPoint(x: x, y: y)
+            layer.addSublayer(button)
+            buttons.append((action.id, button))
+            x -= 8
+        }
+        let extra = actions.isEmpty ? 0 : y + 26
+        layer.bounds = CGRect(x: 0, y: 0, width: width, height: height + extra)
+        label.frame = CGRect(x: 36, y: extra + (height - size.height) / 2, width: size.width, height: size.height)
         // The panel's unflipped layers count up from the bottom.
         let firstLine = label.frame.maxY - min(lineHeight, size.height) / 2
         let iconFrame = CGRect(x: 12, y: (firstLine - 8).rounded(), width: 16, height: 16)

@@ -12,6 +12,7 @@
 // token as its label alone, in the link's ink and medium weight (`text-markdown-text-link font-medium`).
 
 import "comma_icons"
+import "comma_protocol"
 import "comma_tokens"
 import "comma_ui"
 import "text"
@@ -109,17 +110,32 @@ fn sorted_tokens(toks : Array[ComposerToken]) -> Array[ComposerToken] {
 }
 
 ///|
-/// Words written as the Agent reads them made tokens again where they name a Task, a model, a person to work with or a
-/// person's Comma (`[label](comma:task/…)`, `comma:model/`, `comma:share/`, `comma:request/`): the words shown and their
-/// tokens.
+/// Words written as the Agent reads them made tokens again where they name a Task, a model, a person to work with,
+/// a person's Comma, or a Slack channel/member/DM (`[label](comma:task/…)`, `comma:model/`, `comma:share/`,
+/// `comma:request/`, and `comma_protocol::parse_slack_mention_at`): the words shown and their tokens.
 pub fn project_tokens(wire : String) -> (String, Array[ComposerToken]) {
   let b = StringBuilder::new()
   let toks : Array[ComposerToken] = []
   let n = u_len(wire)
   let mut i = 0
+  let mut byte_pos = 0
   let mut shown = 0
   while i < n {
     if u_at(wire, i) == 0x5B {
+      match comma_protocol::parse_slack_mention_at(wire, byte_pos) {
+        Some(sm) => {
+          let whole = wire.slice(byte_pos, sm.end).to_string()
+          let label = sm.label()
+          let label_len = u_len(label)
+          b.write_string(label)
+          toks.push(ComposerToken::{ from: shown, to: shown + label_len, label, wire: whole, detail: "" })
+          shown += label_len
+          i += u_len(whole)
+          byte_pos = sm.end
+          continue
+        }
+        None => ()
+      }
       match link_at(wire, i) {
         Some((label, end)) => {
           let whole = u_slice(wire, i, end)
@@ -127,6 +143,7 @@ pub fn project_tokens(wire : String) -> (String, Array[ComposerToken]) {
           toks.push(ComposerToken::{ from: shown, to: shown + u_len(label), label, wire: whole, detail: "" })
           shown += u_len(label)
           i = end
+          byte_pos += whole.length()
           continue
         }
         None => ()
@@ -134,9 +151,11 @@ pub fn project_tokens(wire : String) -> (String, Array[ComposerToken]) {
     }
     // (a pair of surrogates is one character: copied whole)
     let step = if u_at(wire, i) >= 0xD800 && u_at(wire, i) <= 0xDBFF && i + 1 < n { 2 } else { 1 }
-    b.write_string(u_slice(wire, i, i + step))
+    let ch = u_slice(wire, i, i + step)
+    b.write_string(ch)
     shown += step
     i += step
+    byte_pos += ch.length()
   }
   (b.to_string(), toks)
 }
@@ -438,18 +457,64 @@ pub fn mentioned_skill_ids(wire : String) -> Array[String] {
   out
 }
 
-///|
-/// Dictation's words put in at `caret` (model/dictation.ts `insertDictationText`): trimmed, a space between them and a
-/// letter or digit of plain ASCII each side touches, none otherwise; the words and the caret after them.
-pub fn insert_dictation(text : String, caret : Int, words : String) -> (String, Int) {
-  let w = words.trim(" \t\r\n").to_string()
-  let c = if caret < 0 || caret > u_len(text) { u_len(text) } else { caret }
-  if w == "" {
-    return (text, c)
+fn dictation_span(text : String, start : Int, end : Int) -> (Int, Int) {
+  let n = u_len(text)
+  let clamp = fn(p : Int) { if p < 0 { 0 } else if p > n { n } else { p } }
+  let a = clamp(if start <= end { start } else { end })
+  let b = clamp(if start <= end { end } else { start })
+  let is_mid = fn(p : Int) {
+    p > 0 && p < n && u_at(text, p) >= 0xDC00 && u_at(text, p) <= 0xDFFF && u_at(text, p - 1) >= 0xD800 && u_at(text, p - 1) <= 0xDBFF
   }
+  let lo = if is_mid(a) { a - 1 } else { a }
+  (lo, if a == b { lo } else if is_mid(b) { b + 1 } else { b })
+}
+
+fn is_js_whitespace(u : Int) -> Bool {
+  (u >= 0x0009 && u <= 0x000D) || u == 0x0020 || u == 0x00A0 || u == 0x1680 || (u >= 0x2000 && u <= 0x200A) || u == 0x2028 || u == 0x2029 || u == 0x202F || u == 0x205F || u == 0x3000 || u == 0xFEFF
+}
+
+fn trim_dictation_words(s : String) -> String {
+  let n = u_len(s)
+  let mut lo = 0
+  let mut hi = n
+  while lo < hi && is_js_whitespace(u_at(s, lo)) { lo += 1 }
+  while hi > lo && is_js_whitespace(u_at(s, hi - 1)) { hi -= 1 }
+  if lo == 0 && hi == n { s } else if lo == hi { "" } else { u_slice(s, lo, hi) }
+}
+
+///|
+/// Dictation replacing `[start, end)` (model/dictation.ts `insertDictationText`): normalizes/clamps without splitting
+/// UTF-16 surrogate pairs, keeps `text` with caret at range end when trimmed `words` is empty, adds ASCII word spaces.
+pub fn insert_dictation_range(text : String, start : Int, end : Int, words : String) -> (String, Int) {
+  let w = trim_dictation_words(words)
+  let (lo, hi) = dictation_span(text, start, end)
+  if w == "" {
+    return (text, hi)
+  }
+  let n = u_len(text)
   let alnum = fn(u : Int) { (u >= 0x30 && u <= 0x39) || (u >= 0x41 && u <= 0x5A) || (u >= 0x61 && u <= 0x7A) }
-  let before = if c > 0 && alnum(u_at(text, c - 1)) && alnum(u_at(w, 0)) { " " } else { "" }
-  let after = if c < u_len(text) && alnum(u_at(text, c)) && alnum(u_at(w, u_len(w) - 1)) { " " } else { "" }
-  let put = before + w + after
-  (u_slice(text, 0, c) + put + u_slice(text, c, u_len(text)), c + before.length() + u_len(w))
+  let before = if lo > 0 && alnum(u_at(text, lo - 1)) && alnum(u_at(w, 0)) { " " } else { "" }
+  let after = if hi < n && alnum(u_at(text, hi)) && alnum(u_at(w, u_len(w) - 1)) { " " } else { "" }
+  (u_slice(text, 0, lo) + before + w + after + u_slice(text, hi, n), lo + before.length() + u_len(w))
+}
+
+///|
+/// Tokens after replacing `[start, end)` in `was` with non-empty dictation `words`: drops overlaps, shifts trailing.
+pub fn tokens_after_dictation(toks : Array[ComposerToken], was : String, start : Int, end : Int, now : String, words : String) -> Array[ComposerToken] {
+  if trim_dictation_words(words) == "" || toks.length() == 0 {
+    return toks
+  }
+  let (lo, hi) = dictation_span(was, start, end)
+  let delta = u_len(now) - u_len(was)
+  let out : Array[ComposerToken] = []
+  for t in toks {
+    if t.to <= lo { out.push(t) } else if t.from >= hi { out.push(ComposerToken::{ ..t, from: t.from + delta, to: t.to + delta }) }
+  }
+  out
+}
+
+///|
+/// Dictation at `caret` (delegates to `insert_dictation_range`).
+pub fn insert_dictation(text : String, caret : Int, words : String) -> (String, Int) {
+  insert_dictation_range(text, caret, caret, words)
 }

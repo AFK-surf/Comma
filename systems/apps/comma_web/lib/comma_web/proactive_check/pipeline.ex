@@ -20,6 +20,7 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
   alias CommaWeb.{
     MemberPortrait,
     ProactiveAttentionSource,
+    ProactiveBriefing,
     ProactiveCheck,
     ProactiveEvidence,
     ProactiveOtpFastPath,
@@ -885,7 +886,7 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
 
     input =
       ProactiveCheck.attention_input(
-        [matter],
+        [ProactiveCheck.Screening.with_card_feedback(matter, context[:card_feedback])],
         history,
         statements,
         now,
@@ -922,7 +923,11 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
       end
 
     standing_memory = context[:standing_memory] || []
-    ports = Map.update!(ports, :llm, &bounded_llm(&1, ports, deadline_ms))
+
+    ports =
+      ports
+      |> Map.update!(:llm, &bounded_llm(&1, ports, deadline_ms))
+      |> Map.put(:locale, context[:locale])
 
     investigate_loop(
       matter,
@@ -939,13 +944,28 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
       1,
       investigation_max_rounds(matter),
       deadline_ms,
-      MapSet.new(),
+      linked_outcomes(matter),
       [],
       [],
       standing_memory,
       standing_memory != []
     )
   end
+
+  defp linked_outcomes(%{"toolkit" => "slack", "url" => url} = matter) when is_binary(url) do
+    truncated? =
+      Enum.any?(List.wrap(matter["linked"]), fn
+        %{"kind" => "slack_thread", "truncated" => true} -> true
+        %{"kind" => "slack_channel_after", "thread_truncated" => true} -> true
+        _ -> false
+      end)
+
+    if truncated? or matter["thread_truncated"] == true,
+      do: %{{"slack_thread", String.downcase(url)} => :partial},
+      else: %{}
+  end
+
+  defp linked_outcomes(_matter), do: %{}
 
   @passive_repo_relationships ~w(failed_in_your_repo open_in_your_repo)
 
@@ -1026,7 +1046,7 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
          round,
          max_rounds,
          deadline_ms,
-         seen_queries,
+         query_outcomes,
          all_queries,
          all_findings,
          guard_standing_memory,
@@ -1060,7 +1080,10 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
     llm_opts = [
       now: now,
       allow_investigate: can_investigate?,
-      allowed_research_sources: permitted_sources
+      allowed_research_sources: permitted_sources,
+      reply_draft:
+        files(all_findings) != [] and matter["toolkit"] in ~w(gmail slack) and
+          not ProactiveTrust.untrusted?(matter)
     ]
 
     with {:ok, answer, next_input, next_can_strip_retry?} <-
@@ -1086,6 +1109,18 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
                  else: nil
                )
            ) do
+      {decision, ports, all_findings, query_outcomes} =
+        prepare_verification(
+          decision,
+          ports,
+          all_findings,
+          query_outcomes,
+          can_investigate?,
+          deadline_ms
+        )
+
+      decision = verified_decision(decision, ports, query_outcomes, all_findings, now)
+
       case decision do
         :unclear when can_investigate? ->
           if answer["decision"] == "investigate" do
@@ -1112,7 +1147,7 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
               max_rounds,
               max_rounds,
               deadline_ms,
-              seen_queries,
+              query_outcomes,
               all_queries,
               ProactiveResearch.merge_findings(all_findings, [policy_finding]),
               guard_standing_memory,
@@ -1126,6 +1161,7 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
                pool: nil,
                rounds: round,
                local: local,
+               query_outcomes: query_outcomes,
                queries: all_queries,
                findings: all_findings
              }}
@@ -1134,87 +1170,86 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
         {:investigate, queries} ->
           fresh_queries =
             Enum.reject(queries, fn q ->
-              MapSet.member?(seen_queries, {q["source"], String.downcase(q["query"])})
+              Map.has_key?(query_outcomes, ProactiveResearch.query_key(q))
             end)
 
-          remaining_ms =
-            if deadline_ms == :infinity,
-              do: :infinity,
-              else: deadline_ms - clock_monotonic_ms(ports)
+          remaining_ms = research_time(ports, deadline_ms)
 
-          if fresh_queries == [] or (remaining_ms != :infinity and remaining_ms <= 1_000) do
-            investigate_loop(
-              matter,
-              next_input,
-              now,
-              known,
-              env,
-              local,
-              effective_notebook,
-              identity,
-              timezone,
-              ports,
-              false,
-              max_rounds,
-              max_rounds,
-              deadline_ms,
-              seen_queries,
-              all_queries,
-              all_findings,
-              guard_standing_memory,
-              next_can_strip_retry?
-            )
-          else
-            sources = Map.get(ports, :sources, %{})
-            run_research = Map.get(sources, :run_research, &ProactiveResearch.run/3)
+          final? = fresh_queries == [] or remaining_ms <= 1_000
 
-            research_opts =
-              [
-                allowed_sources: ProactiveTrust.allowed_research_sources(matter),
-                allow_web_read: ProactiveEvidence.unfurl_allowed_matter?(matter)
-              ]
-              |> then(fn opts ->
-                if is_integer(remaining_ms),
-                  do: Keyword.put(opts, :timeout_ms, min(10_000, remaining_ms)),
-                  else: opts
-              end)
+          results =
+            cond do
+              final? ->
+                ProactiveResearch.failed_queries(fresh_queries, :timeout)
 
-            findings =
-              if is_nil(env), do: [], else: run_research.(fresh_queries, env, research_opts)
+              is_nil(env) ->
+                ProactiveResearch.failed_queries(fresh_queries, :unavailable)
 
-            next_seen =
-              Enum.reduce(fresh_queries, seen_queries, fn q, acc ->
-                MapSet.put(acc, {q["source"], String.downcase(q["query"])})
-              end)
+              true ->
+                run = get_in(ports, [:sources, :run_research]) || (&ProactiveResearch.run_batch/3)
 
-            merged_findings = ProactiveResearch.merge_findings(all_findings, findings)
+                run.(fresh_queries, env,
+                  allowed_sources: permitted_sources,
+                  allow_web_read: "web_read" in permitted_sources,
+                  timeout_ms: min(10_000, remaining_ms)
+                )
+            end
 
-            investigate_loop(
-              matter,
-              next_input,
-              now,
-              known,
-              env,
-              local,
-              effective_notebook,
-              identity,
-              timezone,
-              ports,
-              allow_investigate?,
-              round + 1,
-              max_rounds,
-              deadline_ms,
-              next_seen,
-              all_queries ++ fresh_queries,
-              merged_findings,
-              guard_standing_memory,
-              next_can_strip_retry?
-            )
-          end
+          batch = ProactiveResearch.batch(fresh_queries, results)
+
+          investigate_loop(
+            matter,
+            next_input,
+            now,
+            known,
+            env,
+            local,
+            effective_notebook,
+            identity,
+            timezone,
+            ports,
+            not final?,
+            if(final?, do: max_rounds, else: round + 1),
+            max_rounds,
+            deadline_ms,
+            Map.merge(query_outcomes, batch.query_outcomes),
+            all_queries ++ fresh_queries,
+            ProactiveResearch.merge_findings(all_findings, batch.findings),
+            guard_standing_memory,
+            next_can_strip_retry?
+          )
 
         {:handoff, item, message} ->
           attached_local = if item["decision"] == "signal", do: local, else: []
-          item = ProactiveCheck.attach_research(item, attached_local, all_findings)
+
+          evidence =
+            Enum.map(all_findings, fn
+              %{"source" => "github_file", "matches" => [%{"text" => text} = file]} = entry ->
+                snippet = file |> Map.delete("text") |> Map.put("snippet", text)
+                %{entry | "matches" => [snippet]}
+
+              entry ->
+                entry
+            end)
+
+          item = ProactiveCheck.attach_research(item, attached_local, evidence)
+
+          item =
+            if map_size(query_outcomes) > 0 do
+              attempts =
+                for {{source, target}, status} <- query_outcomes,
+                    do: [source, target, Atom.to_string(status)]
+
+              Map.put(item, "queryOutcomes", attempts)
+            else
+              item
+            end
+
+          item =
+            if is_map(answer["replyDraft"]) and not failed?(query_outcomes),
+              do: Map.put(item, "replyDraft", answer["replyDraft"]),
+              else: item
+
           pool = ProactiveCheck.pool_for(item, now)
 
           {{:ok, {:handoff, item, message}},
@@ -1224,6 +1259,7 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
              pool: pool,
              rounds: round,
              local: local,
+             query_outcomes: query_outcomes,
              queries: all_queries,
              findings: all_findings
            }}
@@ -1236,6 +1272,7 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
              pool: nil,
              rounds: round,
              local: local,
+             query_outcomes: query_outcomes,
              queries: all_queries,
              findings: all_findings
            }}
@@ -1249,9 +1286,152 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
            pool: nil,
            rounds: round,
            local: local,
+           query_outcomes: query_outcomes,
            queries: all_queries,
            findings: all_findings
          }}
+    end
+  end
+
+  defp research_time(_ports, :infinity), do: :infinity
+  defp research_time(ports, deadline), do: deadline - clock_monotonic_ms(ports)
+
+  defp prepare_verification(
+         {:handoff, item, message} = proposal,
+         ports,
+         findings,
+         outcomes,
+         allowed?,
+         deadline
+       ) do
+    missing =
+      if ProactiveBriefing.eligible?(item, message) do
+        ProactiveBriefing.file_queries(item)
+        |> ProactiveResearch.normalize_queries(
+          allowed_sources: ProactiveTrust.allowed_research_sources(item)
+        )
+        |> Enum.reject(&Map.has_key?(outcomes, ProactiveResearch.query_key(&1)))
+      else
+        []
+      end
+
+    cond do
+      missing == [] ->
+        {proposal, ports, findings, outcomes}
+
+      not allowed? ->
+        failed = ProactiveResearch.failed_queries(missing, :timeout)
+
+        {proposal, ports, ProactiveResearch.merge_findings(findings, failed),
+         Map.merge(outcomes, ProactiveResearch.batch(missing, failed).query_outcomes)}
+
+      true ->
+        {queries, thread} =
+          case get_in(ports, [:sources, :screening_plan]) do
+            plan when is_function(plan, 2) -> plan.(item, research_time(ports, deadline))
+            _ -> {missing, []}
+          end
+
+        queries =
+          ProactiveResearch.normalize_queries(queries,
+            allowed_sources: ProactiveTrust.allowed_research_sources(item)
+          )
+
+        thread_outcomes = ProactiveResearch.batch(thread, thread).query_outcomes
+
+        {{:investigate, queries}, Map.put(ports, :proposal, item),
+         ProactiveResearch.merge_findings(findings, thread), Map.merge(outcomes, thread_outcomes)}
+    end
+  end
+
+  defp prepare_verification(decision, ports, findings, outcomes, _, _),
+    do: {decision, ports, findings, outcomes}
+
+  defp files(entries), do: Enum.filter(entries, &(&1["source"] == "github_file"))
+  defp repo(query), do: query |> String.split(["@", ":"], parts: 2) |> hd() |> String.downcase()
+
+  defp failed?(outcomes), do: Enum.any?(outcomes, fn {_, status} -> status != :ok end)
+
+  defp verified_decision({:investigate, _} = decision, _, _, _, _), do: decision
+
+  defp verified_decision(decision, ports, outcomes, findings, now) do
+    cond do
+      match?({:handoff, %{"assessment" => %{"code" => true}}, _}, decision) ->
+        decision
+
+      failed?(outcomes) ->
+        unavailable(decision, ports, outcomes, now)
+
+      length(files(findings)) <
+        Enum.count(outcomes, fn {{source, _}, _} -> source == "github_file" end) or
+          Enum.any?(files(findings), &(&1["matches"] == [])) ->
+        :unclear
+
+      true ->
+        decision
+    end
+  end
+
+  defp file_failed?(outcomes) do
+    Enum.any?(outcomes, fn {{source, _}, status} -> source == "github_file" and status != :ok end)
+  end
+
+  defp unavailable(decision, ports, outcomes, now) do
+    candidates = for {:handoff, item, _} <- [decision], do: item
+
+    item =
+      Enum.find(
+        candidates ++ List.wrap(ports[:proposal]),
+        &(ProactiveCheck.pool_for(&1, now) == "reserve")
+      )
+
+    cond do
+      match?(
+        {:settle, reason, %{"veto" => veto}} when reason != "resolved" and veto != "unroutable",
+        decision
+      ) ->
+        decision
+
+      is_map(item) ->
+        zh? = is_binary(ports[:locale]) and String.starts_with?(ports[:locale], "zh")
+
+        scope =
+          for {{source, target}, status} <- outcomes,
+              status != :ok,
+              String.starts_with?(source, "github_"),
+              do: repo(target)
+
+        scope =
+          case Enum.uniq(scope) do
+            [] -> if zh?, do: "关联事项", else: "the linked item"
+            repos -> Enum.join(repos, ", ")
+          end
+
+        denied? = Enum.any?(outcomes, fn {_, status} -> status in [:denied, :no_grant] end)
+
+        message =
+          case {zh?, denied?} do
+            {true, true} ->
+              "读取 #{scope} 时访问被拒，无法核实最新状态。能确认读取权限吗？"
+
+            {true, false} ->
+              "无法核实 #{scope} 的最新状态。能确认是否仍有阻塞吗？"
+
+            {false, true} ->
+              "Access denied. I could not verify #{scope}. Can you confirm read access?"
+
+            {false, false} ->
+              "I could not verify #{scope}. Is this still blocked?"
+          end
+
+        {:handoff, Map.put(item, "reason", message), message}
+
+      match?({:settle, "resolved", _}, decision) or
+          (match?({:handoff, _, _}, decision) and file_failed?(outcomes)) ->
+        :unclear
+
+      true ->
+        decision
     end
   end
 
@@ -1636,7 +1816,10 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
           []
       end
 
-    direct ++ queries ++ card_strings
+    case answer["replyDraft"] do
+      %{"body" => body} when is_binary(body) -> [body | direct ++ queries ++ card_strings]
+      _ -> direct ++ queries ++ card_strings
+    end
   end
 
   defp normalize_echo_text(text) when is_binary(text) do

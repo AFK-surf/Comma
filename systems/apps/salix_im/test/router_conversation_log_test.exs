@@ -1791,4 +1791,74 @@ defmodule SalixIM.RouterConversationLogTest do
 
   def delivery_event(_, _, metadata, owner),
     do: SystemsRuntime.Proc.send(owner, {:delivery_observation, metadata})
+
+  test "provider input entry carries conversation_message_id and redelivers with deterministic request_id",
+       ctx do
+    source = "im_provider:slack:sl_1:C1:T1:1700000001.000100"
+
+    origin = %{
+      "provider" => "slack",
+      "agent_group_id" => ctx.group,
+      "source_actor_type" => "provider_user",
+      "source_message_id" => source,
+      "source_text" => "please check this",
+      "provider_context" => %{
+        "connect_id" => "sl_1",
+        "channel_id" => "C1",
+        "thread_ts" => "T1",
+        "message_ts" => "1700000001.000100",
+        "user_id" => "U1"
+      }
+    }
+
+    assert {:ok, appended} =
+             RouterConversationInput.append_provider_input(ctx.group, source, %{
+               content: "Slack message from Lin in #ops:\nplease check this",
+               role: "user",
+               session_id: ctx.agent["router_session_id"],
+               trusted_origin: origin
+             })
+
+    assert {:ok, binding, [message]} = source_batch(ctx)
+    assert {:ok, entry} = ConversationSource.entry(binding, message)
+    assert entry.conversation_message_id == appended["message_id"]
+    assert entry.conversation_source["conversation_id"] == ctx.conversation["conversation_id"]
+
+    assert entry.conversation_source["participant_id"] ==
+             ctx.conversation["router_participant_id"]
+
+    refute Map.has_key?(entry.conversation_source, "message_id")
+
+    request_id = "external-turn-unsettled:" <> source
+
+    assert {:ok, %{"delivery_status" => "queued"}} =
+             SalixIM.ConversationServer.redeliver_group_conversation_agent_message(
+               ctx.group,
+               entry.conversation_source["conversation_id"],
+               %{
+                 "participant_id" => entry.conversation_source["participant_id"],
+                 "message_id" => entry.conversation_message_id,
+                 "request_id" => request_id
+               }
+             )
+
+    # Idempotent repeat with the same request_id returns "exists".
+    assert {:ok, %{"delivery_status" => "exists"}} =
+             SalixIM.ConversationServer.redeliver_group_conversation_agent_message(
+               ctx.group,
+               entry.conversation_source["conversation_id"],
+               %{
+                 "participant_id" => entry.conversation_source["participant_id"],
+                 "message_id" => entry.conversation_message_id,
+                 "request_id" => request_id
+               }
+             )
+
+    assert {:ok, binding2, [_, redelivery_msg]} = source_batch(ctx)
+    assert {:ok, redelivery_entry} = ConversationSource.entry(binding2, redelivery_msg)
+
+    expected_source = source <> ":redelivery:" <> SalixStore.Crypto.hex(request_id)
+    assert redelivery_entry.source_message_id == expected_source
+    assert redelivery_entry.payload[:trusted_origin] == origin
+  end
 end

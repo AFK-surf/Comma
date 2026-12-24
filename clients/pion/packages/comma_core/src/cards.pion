@@ -110,21 +110,24 @@ fn question_of(m : comma_protocol::SalixMessage) -> Option[comma_protocol::Quest
 // Agent's input, a runtime note, an internal event, the client's context) is none of these, and a platform's message
 // is the person's or an Agent's as its platform says (`platform_message.role`).
 fn Core::settled_questions(self : Core, c : ChatState) -> Map[String, CardState] {
-  let fold = should_fold_thread_replies(c)
   let mut sending = false
   let external : Array[comma_protocol::SalixMessage] = []
   for d in deciders_of(c) {
     external.push(d)
   }
   for s in c.sends {
-    // (a reply `scope=main` folds into a thread is that thread's words, no words of the chat's: visibleMainPending)
-    let plain = !s.client_request_id.starts_with("question-answer:") && !(fold && c.reply_for.contains(s.client_request_id))
-    // (one accepted is among the messages, or soon is: it is read there, where it stands)
-    match s.status {
-      SendStatus::Sending => if plain { sending = true }
-      _ => ()
+    // (an answer or a targeted reply addresses one message alone and closes no other card, whether folded or not:
+    // questionStates.ts:144)
+    let is_reply = match c.reply_for.get(s.client_request_id) {
+      Some(r) => r != ""
+      None => false
     }
-    if !plain {
+    let plain = !s.client_request_id.starts_with("question-answer:") && !is_reply
+    // (every un-discarded pending send — sending, failed, or accepted before its canonical message lands — sits at
+    // the tail in `combineMessages`)
+    if plain {
+      sending = true
+    } else {
       match self.send_decider(c, s) {
         Some(d) => external.push(d)
         None => ()
@@ -291,10 +294,10 @@ fn decided_state(d : comma_protocol::SalixMessage, question : String) -> CardSta
   }
 }
 
-// A send still in `c.sends` as the decider it is (`combineMessages`): a card's answer (its picks as sent) or, where
-// `scope=main` folds it, a reply; `sending` or `failed` as the send stands, taken (`Accepted`) as delivered (a
-// message of the conversation with a seq is preferred to it). An answer whose picks this run never knew (kept from
-// before a restart) is one with none, and never counts as delivered. None for any other send.
+// A send still in `c.sends` as the decider it is (`combineMessages`): a card's answer (its picks as sent) or a reply
+// to one message; `sending` or `failed` as the send stands, taken (`Accepted`) as delivered (a message of the
+// conversation with a seq is preferred to it). An answer whose picks this run never knew (kept from before a
+// restart) is one with none, and never counts as delivered. None for any other send.
 fn Core::send_decider(self : Core, c : ChatState, s : PendingSend) -> Option[comma_protocol::SalixMessage] {
   let content : Array[json::Json] = []
   let mut reply_to : Option[String] = None
@@ -326,14 +329,12 @@ fn Core::send_decider(self : Core, c : ChatState, s : PendingSend) -> Option[com
     }
     content.push(comma_protocol::jobj(block))
     reply_to = Some(a.question_message_id)
-  } else if should_fold_thread_replies(c) {
+  } else {
     match c.reply_for.get(s.client_request_id) {
       Some(r) if r != "" => reply_to = Some(r)
       _ => return None
     }
     content.push(comma_protocol::jobj([("type", comma_protocol::jstr("text")), ("text", comma_protocol::jstr(s.text))]))
-  } else {
-    return None
   }
   let pairs : Array[(String, json::Json)] = [
     ("message_id", comma_protocol::jstr("pending:" + s.client_request_id)),
@@ -483,6 +484,9 @@ fn Core::answer_card(self : Core, conv : String, answer : comma_protocol::Questi
   let c = match self.chats.get(conv) {
     Some(c) => c
     None => return
+  }
+  if is_conversation_unavailable(c).is_some() {
+    return
   }
   let card = match question_in(c, answer.question_message_id) {
     Some(q) => q
@@ -825,6 +829,47 @@ fn LocationFeed::receive(self : LocationFeed, e : comma_protocol::SseEvent) -> U
   self.version = self.version + 1
 }
 
+fn Core::cancel_request_actions(self : Core, key : String) -> Unit {
+  let ids : Array[Int] = []
+  for id in self.pending.keys() {
+    match self.pending.get(id) {
+      Some(Pending::Live(_, LiveReq::RequestAction(k, _))) if k == key => ids.push(id)
+      _ => ()
+    }
+  }
+  for id in ids {
+    self.cancel_request(id)
+  }
+}
+
+fn Core::refuse_requests_feed(self : Core, f : ReqFeed) -> Unit {
+  f.watching = false
+  self.close_feed(f)
+  self.cancel_request_actions(feed_key(f.group, f.conversation))
+  f.incarnation = f.incarnation + 1
+  f.retry = 0
+  f.requests = []
+  f.busy.clear()
+  f.failures = []
+  f.loading = false
+  f.error = true
+  f.action_error = Some("not_found")
+  self.bump_cards()
+}
+
+fn Core::refuse_host_group_feeds(self : Core) -> Unit {
+  for k in self.live.feeds.keys() {
+    match self.live.feeds.get(k) {
+      Some(f) =>
+        if self.is_host_group_task(f.group, f.conversation) &&
+          (f.watching || f.stream_id.is_some() || f.action_error != Some("not_found") || f.requests.length() > 0 || f.busy.length() > 0 || f.failures.length() > 0) {
+          self.refuse_requests_feed(f)
+        }
+      None => ()
+    }
+  }
+}
+
 fn Core::watch_requests(self : Core, group : String, conv : String) -> Unit {
   if comma_protocol::is_station_hosted_task_id(conv) {
     return
@@ -852,6 +897,15 @@ fn Core::watch_requests(self : Core, group : String, conv : String) -> Unit {
       f
     }
   }
+  if self.is_host_group_task(group, conv) {
+    self.refuse_requests_feed(f)
+    return
+  }
+  if f.action_error == Some("not_found") {
+    f.loading = true
+    f.error = false
+    f.action_error = None
+  }
   f.watching = true
   self.open_feed(f)
   self.bump_cards()
@@ -870,6 +924,10 @@ fn Core::unwatch_requests(self : Core, group : String, conv : String) -> Unit {
 
 fn Core::open_feed(self : Core, f : ReqFeed) -> Unit {
   if f.stream_id.is_some() || !f.watching || comma_protocol::is_station_hosted_task_id(f.conversation) {
+    return
+  }
+  if self.is_host_group_task(f.group, f.conversation) {
+    self.refuse_requests_feed(f)
     return
   }
   match self.open_stream(comma_protocol::agent_requests_events_path(f.group, f.conversation)) {
@@ -936,9 +994,13 @@ fn Core::on_requests_stream_opened(self : Core, id : Int, status : Int, body : B
   let refusal = comma_protocol::session_refusal(status, comma_protocol::parse_body(body))
   match feed {
     Some(f) =>
-      match refusal {
-        comma_protocol::SessionRefusal::NotSession => self.feed_lost(f, true)
-        _ => self.close_feed(f)
+      if status == 404 && self.is_host_group_task(f.group, f.conversation) {
+        self.refuse_requests_feed(f)
+      } else {
+        match refusal {
+          comma_protocol::SessionRefusal::NotSession => self.feed_lost(f, true)
+          _ => self.close_feed(f)
+        }
       }
     None =>
       match refusal {
@@ -1068,6 +1130,10 @@ fn Core::request_action(self : Core, group : String, conv : String, req : String
       }
     }
   }
+  if self.is_host_group_task(group, conv) {
+    self.refuse_requests_feed(f)
+    return
+  }
   if !f.can_answer(req) {
     return
   }
@@ -1083,6 +1149,9 @@ fn Core::on_request_action(self : Core, key : String, req : String, r : Result[j
   let f = match self.live.feeds.get(key) {
     Some(f) => f
     None => return
+  }
+  if self.is_host_group_task(f.group, f.conversation) {
+    return
   }
   let keep : Array[String] = []
   for b in f.busy {

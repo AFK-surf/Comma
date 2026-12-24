@@ -6,10 +6,18 @@ defmodule SalixIM.Ports.GroupTriageFork do
   Router's recent same-chat conversation and allowed workspace files without
   mutating the Router's durable session, writing to Postgres/S3, or blocking
   active Router turns.
+
+  Supported decisions:
+  * `%{"kind" => "silence", "reason_code" => String.t()}`
+  * `%{"kind" => "reply", "text" => String.t()}`
+  * `%{"kind" => "escalate", "summary" => String.t()}` (internal-only chats only)
   """
 
+  @type decision ::
+          %{required(String.t()) => String.t()}
+
   @callback evaluate(request :: map(), identity :: map(), opts :: keyword()) ::
-              {:ok, map()} | {:error, term()}
+              {:ok, decision()} | {:error, term()}
 
   @callback reserve_egress(identity :: map()) :: term()
   @callback record_egress(identity :: map(), payload :: map(), reservation :: term()) :: :ok

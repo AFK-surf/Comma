@@ -1,21 +1,5 @@
-// Shell chrome state gates: recent tasks fall back to workspace tasks ordered by last updated (P1-299), and the Inbox
-// list page keeps its left rail down to its 320px floor while an open conversation needs 560px (P2-079).
-
-test "recent tasks: workspace tasks by updated_ms desc even before any are opened" {
-  let m = AppModel::new(tasks=[
-    TaskItem::{ id: "t-old", title: "Older task", state: TaskState::Done, assignee: "", priority: 0, updated_ms: 1000L, report: "" },
-    TaskItem::{ id: "t-new", title: "Newest task", state: TaskState::InProgress, assignee: "", priority: 0, updated_ms: 3000L, report: "" },
-    TaskItem::{ id: "t-mid", title: "Middle task", state: TaskState::NeedsReview, assignee: "", priority: 0, updated_ms: 2000L, report: "" },
-  ])
-  // Before any task is opened in this session, recent_tasks lists workspace tasks by updated_ms desc.
-  let rec = m.recent_tasks()
-  debug_assert(rec.length() == 3, "lists all three workspace tasks")
-  debug_assert(rec[0].id == "t-new" && rec[1].id == "t-mid" && rec[2].id == "t-old", "sorted by updated_ms desc")
-  // Opening t-old puts it first without duplicating it in the fallback tail.
-  m.dispatch(AppAction::Navigate(Route::Tasks(TasksView::Board, None, Some("t-old")))) |> ignore
-  let rec2 = m.recent_tasks()
-  debug_assert(rec2.length() == 3 && rec2[0].id == "t-old" && rec2[1].id == "t-new" && rec2[2].id == "t-mid", "opened first, then remaining by updated_ms desc")
-}
+// Shell chrome state gates: the Inbox list page keeps its left rail down to its 320px floor while an open conversation
+// needs 560px (P2-079).
 
 test "Inbox breakpoint: route content minimums keep the fixed 44px rail across narrow and wide frames" {
   debug_assert(Route::Place(Nav::Inbox).content_min_width() == inbox_conversation_rail_width, "Inbox list min width is 320")

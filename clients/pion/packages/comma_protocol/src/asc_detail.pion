@@ -85,6 +85,40 @@ pub struct AscAppReview {
 }
 
 #derive(Eq)
+pub struct AscVersionRef { id : String; version_string : String; app_store_state : String }
+#derive(Eq)
+pub struct AscLoc { locale : String; name : String; subtitle : String; description : String; keywords : String; promotional_text : String; whats_new : String }
+#derive(Eq)
+pub struct AscAppInfoLocs { id : String; localizations : Array[AscLoc] }
+#derive(Eq)
+pub struct AscMetaVersion { id : String; version_string : String; app_store_state : String; editable : Bool; localizations : Array[AscLoc] }
+#derive(Eq)
+pub struct AscMetadata { app_id : String; editable_version : Option[AscVersionRef]; live_version : Option[AscVersionRef]; app_infos : Array[AscAppInfoLocs]; versions : Array[AscMetaVersion] }
+#derive(Eq)
+pub struct AscReviewReply { id : String; response_body : String; state : String; last_modified_date : String }
+#derive(Eq)
+pub struct AscCustomerReview { id : String; rating : Int; title : String; body : String; reviewer_nickname : String; territory : String; created_date : String; response : Option[AscReviewReply] }
+#derive(Eq)
+pub struct AscAnalytics { ongoing_enabled : Bool; status : String }
+#derive(Eq)
+pub struct AscStoreListing { name : String; version : String; average_user_rating : Option[Double]; user_rating_count : Option[Int]; primary_genre : String }
+#derive(Eq)
+pub struct AscChartPlacement { device : String; rank : Option[Int]; in_top_limit : Bool; chart_size : Int }
+#derive(Eq)
+pub struct AscCategoryRankings { country : String; chart : String; limit : Int; primary_genre : String; checked_at : String; iphone : AscChartPlacement; ipad : AscChartPlacement }
+#derive(Eq)
+pub struct AscKeywordRank { keyword : String; rank : Option[Int]; in_top_limit : Bool; total_results : Int }
+#derive(Eq)
+pub struct AscKeywordRanks { country : String; limit : Int; checked_at : String; rankings : Array[AscKeywordRank] }
+#derive(Eq)
+pub struct AscAso {
+  app_id : String; country : String; keyword_source : String
+  metadata : Option[AscMetadata]; reviews : Option[Array[AscCustomerReview]]
+  analytics : Option[AscAnalytics]; store_listing : Option[AscStoreListing]
+  category_rankings : Option[AscCategoryRankings]; keyword_ranks : Option[AscKeywordRanks]
+}
+
+#derive(Eq)
 pub enum AscDetail {
   Info(AscInfo)
   Purchases(Array[AscGroup])
@@ -92,6 +126,7 @@ pub enum AscDetail {
   AppClips(Array[AscClip])
   XcodeCloud(AscXcodeCloud)
   AppReview(AscAppReview)
+  Aso(AscAso)
   Other
 }
 
@@ -253,6 +288,116 @@ fn asc_app_review(v : json::Json, app : String) -> Result[AscAppReview, DecodeEr
   Ok(AscAppReview::{ app_id: if raw_app == "" { app } else { raw_app }, submissions, review_detail })
 }
 
+fn asc_ver_ref(v : json::Json, k : String, p : String) -> Result[Option[AscVersionRef], DecodeError] {
+  match null_obj(v, k, p)? {
+    None => Ok(None)
+    Some(o) => Ok(Some(AscVersionRef::{ id: req_str(o, "id", p + "." + k)?, version_string: s_or(o, "version_string", p + "." + k)?, app_store_state: s_or(o, "app_store_state", p + "." + k)? }))
+  }
+}
+fn asc_locs(v : json::Json, p : String) -> Result[Array[AscLoc], DecodeError] {
+  let out : Array[AscLoc] = []
+  for i, l in null_arr(v, "localizations", p)? {
+    let q = p + ".localizations[" + i.to_string() + "]"
+    out.push(AscLoc::{ locale: s_or(l, "locale", q)?, name: s_or(l, "name", q)?, subtitle: s_or(l, "subtitle", q)?, description: s_or(l, "description", q)?, keywords: s_or(l, "keywords", q)?, promotional_text: s_or(l, "promotional_text", q)?, whats_new: s_or(l, "whats_new", q)? })
+  }
+  Ok(out)
+}
+fn asc_placement(v : json::Json, k : String, want : String, p : String) -> Result[AscChartPlacement, DecodeError] {
+  let q = p + "." + k
+  guard null_obj(v, k, p)? is Some(o) else { return Err(DecodeError::new(q, "expected placement")) }
+  let device = req_str(o, "device", q)?
+  let rank = null_int(o, "rank", q)?
+  let chart_size = null_int(o, "chart_size", q)?.unwrap_or(0)
+  if device != want || chart_size < 0 || (rank is Some(r) && r < 1) { return Err(DecodeError::new(q, "invalid placement")) }
+  Ok(AscChartPlacement::{ device, rank, in_top_limit: null_bool(o, "in_top_limit", q)?, chart_size })
+}
+fn decode_kw_obj(v : json::Json, p : String) -> Result[AscKeywordRanks, DecodeError] {
+  let country = ascii_lower(req_str(v, "country", p)?); let limit = req_int(v, "limit", p)?.to_int()
+  if country == "" || limit < 1 { return Err(DecodeError::new(p, "invalid keyword_ranks header")) }
+  let rankings : Array[AscKeywordRank] = []
+  for i, row in req_array(v, "rankings", p)? {
+    let q = p + ".rankings[" + i.to_string() + "]"
+    let keyword = req_str(row, "keyword", q)?; let rank = null_int(row, "rank", q)?; let total_results = null_int(row, "total_results", q)?.unwrap_or(0)
+    if keyword == "" || total_results < 0 || (rank is Some(r) && r < 1) { return Err(DecodeError::new(q, "invalid keyword rank")) }
+    rankings.push(AscKeywordRank::{ keyword, rank, in_top_limit: null_bool(row, "in_top_limit", q)?, total_results })
+  }
+  Ok(AscKeywordRanks::{ country, limit, checked_at: req_str(v, "checked_at", p)?, rankings })
+}
+fn check_app(v : json::Json, app : String, p : String) -> Result[Unit, DecodeError] {
+  if opt_str(v, "app_id", p)? is Some(id) && id != app { Err(DecodeError::new(p + ".app_id", "wrong app")) } else { Ok(()) }
+}
+pub fn decode_asc_keyword_ranks(v : json::Json, app : String, country : String) -> Result[AscKeywordRanks, DecodeError] {
+  if !(v is json::Json::Object(_)) { return Err(DecodeError::new("$", "expected object")) }
+  check_app(v, app, "$")?
+  let kr = decode_kw_obj(v, "$")?
+  if kr.country != ascii_lower(country) { return Err(DecodeError::new("$.country", "wrong country")) }
+  Ok(kr)
+}
+fn asc_aso(v : json::Json, app : String) -> Result[AscAso, DecodeError] {
+  let app_id = req_str(v, "app_id", "$")?; let country = ascii_lower(req_str(v, "country", "$")?)
+  if app_id != app || !asc_markets.contains(country) { return Err(DecodeError::new("$", "wrong app or country")) }
+  let keyword_source = match v.get("keyword_source") {
+    None | Some(json::Json::Null) => ""
+    Some(json::Json::Str(s)) => s
+    Some(o) if o is json::Json::Object(_) => s_or(o, "source", "$.keyword_source")?
+    _ => return Err(DecodeError::new("$.keyword_source", "expected object, string or null"))
+  }
+  let metadata = match null_obj(v, "metadata", "$")? {
+    None => None
+    Some(m) => {
+      check_app(m, app, "$.metadata")?
+      let app_infos : Array[AscAppInfoLocs] = []; let versions : Array[AscMetaVersion] = []
+      for i, ai in null_arr(m, "app_infos", "$.metadata")? { let q = "$.metadata.app_infos[" + i.to_string() + "]"; app_infos.push(AscAppInfoLocs::{ id: req_str(ai, "id", q)?, localizations: asc_locs(ai, q)? }) }
+      for i, mv in null_arr(m, "versions", "$.metadata")? { let q = "$.metadata.versions[" + i.to_string() + "]"; versions.push(AscMetaVersion::{ id: req_str(mv, "id", q)?, version_string: s_or(mv, "version_string", q)?, app_store_state: s_or(mv, "app_store_state", q)?, editable: null_bool(mv, "editable", q)?, localizations: asc_locs(mv, q)? }) }
+      Some(AscMetadata::{ app_id: s_or(m, "app_id", "$.metadata")?, editable_version: asc_ver_ref(m, "editable_version", "$.metadata")?, live_version: asc_ver_ref(m, "live_version", "$.metadata")?, app_infos, versions })
+    }
+  }
+  let reviews = match null_obj(v, "reviews", "$")? {
+    None => None
+    Some(ro) => {
+      check_app(ro, app, "$.reviews")?
+      let list : Array[AscCustomerReview] = []
+      for i, r in req_array(ro, "reviews", "$.reviews")? {
+        let q = "$.reviews.reviews[" + i.to_string() + "]"; let rating = req_int(r, "rating", q)?.to_int()
+        if rating < 1 || rating > 5 { return Err(DecodeError::new(q + ".rating", "out of range")) }
+        let response = match null_obj(r, "response", q)? {
+          None => None
+          Some(rp) => Some(AscReviewReply::{ id: req_str(rp, "id", q + ".response")?, response_body: s_or(rp, "response_body", q + ".response")?, state: s_or(rp, "state", q + ".response")?, last_modified_date: s_or(rp, "last_modified_date", q + ".response")? })
+        }
+        list.push(AscCustomerReview::{ id: req_str(r, "id", q)?, rating, title: s_or(r, "title", q)?, body: s_or(r, "body", q)?, reviewer_nickname: s_or(r, "reviewer_nickname", q)?, territory: s_or(r, "territory", q)?, created_date: s_or(r, "created_date", q)?, response })
+      }
+      Some(list)
+    }
+  }
+  let analytics = match null_obj(v, "analytics", "$")? {
+    None => None
+    Some(an) => { check_app(an, app, "$.analytics")?; Some(AscAnalytics::{ ongoing_enabled: req_bool(an, "ongoing_enabled", "$.analytics")?, status: s_or(an, "status", "$.analytics")? }) }
+  }
+  let store_listing = match null_obj(v, "store_listing", "$")? {
+    None => None
+    Some(sl) => {
+      check_app(sl, app, "$.store_listing")?
+      let avg = nullish_num(sl, "average_user_rating", "$.store_listing")?; let cnt = null_int(sl, "user_rating_count", "$.store_listing")?
+      if (avg is Some(x) && !(x >= 0.0 && x <= 5.0)) || (cnt is Some(n) && n < 0) { return Err(DecodeError::new("$.store_listing", "out of range")) }
+      Some(AscStoreListing::{ name: s_or(sl, "name", "$.store_listing")?, version: s_or(sl, "version", "$.store_listing")?, average_user_rating: avg, user_rating_count: cnt, primary_genre: s_or(sl, "primary_genre", "$.store_listing")? })
+    }
+  }
+  let category_rankings = match null_obj(v, "category_rankings", "$")? {
+    None => None
+    Some(cr) => {
+      check_app(cr, app, "$.category_rankings")?
+      let cc = ascii_lower(req_str(cr, "country", "$.category_rankings")?); let limit = req_int(cr, "limit", "$.category_rankings")?.to_int()
+      if cc != country || limit < 1 { return Err(DecodeError::new("$.category_rankings", "invalid header")) }
+      Some(AscCategoryRankings::{ country: cc, chart: req_str(cr, "chart", "$.category_rankings")?, limit, primary_genre: s_or(cr, "primary_genre", "$.category_rankings")?, checked_at: req_str(cr, "checked_at", "$.category_rankings")?, iphone: asc_placement(cr, "iphone", "iphone", "$.category_rankings")?, ipad: asc_placement(cr, "ipad", "ipad", "$.category_rankings")? })
+    }
+  }
+  let keyword_ranks = match null_obj(v, "keyword_ranks", "$")? {
+    None => None
+    Some(ko) => { check_app(ko, app, "$.keyword_ranks")?; let kr = decode_kw_obj(ko, "$.keyword_ranks")?; if kr.country != country { return Err(DecodeError::new("$.keyword_ranks.country", "wrong country")) }; Some(kr) }
+  }
+  Ok(AscAso::{ app_id, country, keyword_source, metadata, reviews, analytics, store_listing, category_rankings, keyword_ranks })
+}
+
 pub fn decode_asc_detail(v : json::Json, name : String, app : String) -> Result[AscDetail, DecodeError] {
   if !(v is json::Json::Object(_)) { return Err(DecodeError::new("$", "expected view")) }
   if opt_str(v, "app_id", "$")? is Some(id) && id != app { return Err(DecodeError::new("$.app_id", "wrong app")) }
@@ -290,6 +435,7 @@ pub fn decode_asc_detail(v : json::Json, name : String, app : String) -> Result[
     "app-clips" => Ok(AscDetail::AppClips(asc_app_clips(v)?))
     "xcode-cloud" => Ok(AscDetail::XcodeCloud(asc_xcode_cloud(v)?))
     "app-review" => Ok(AscDetail::AppReview(asc_app_review(v, app)?))
+    "aso" => Ok(AscDetail::Aso(asc_aso(v, app)?))
     _ => Ok(AscDetail::Other)
   }
 }

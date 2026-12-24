@@ -82,3 +82,84 @@ test "A Team Workspace cannot accept an Inbox request with a stale computer sele
   accept(comma_app_state::RequestPlace::RequestDefault)
   debug_assert(host.has_request("POST", path), "workspace default still works")
 }
+
+fn cold_bridge_with_kept(kept : Array[(String, String)]) -> (comma_core::FakeHost, Bridge, () -> Unit) {
+  let host = comma_core::FakeHost::new(test_info())
+  for e in kept {
+    host.store.set(e.0, e.1)
+  }
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let settle = fn() {
+    let _ = sig.apply(host.core)
+    b.sync()
+  }
+  host.start()
+  settle()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login")
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"tok_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+  settle()
+  debug_assert(host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}"), "profile")
+  debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, JOINED_WS), "workspaces")
+  debug_assert(host.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\"}}"), "bootstrap")
+  settle()
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "the Router chat")
+  settle()
+  (host, b, settle)
+}
+
+test "cold snapshot bridge: cached non-live memberships still triggers ReadMemberships and blocks outside_candidate until live" {
+  let (host1, _b1, settle1) = signed_in_host(JOINED_WS)
+  settle1()
+  joined_reread(host1, settle1, JOINED_PAGE)
+  let kept : Array[(String, String)] = []
+  for k in host1.store.keys() {
+    if host1.store.get(k) is Some(v) {
+      kept.push((k, v))
+    }
+  }
+
+  let (host2, b2, settle2) = cold_bridge_with_kept(kept)
+  debug_assert(host2.core.memberships() is Some(_), "cached memberships visible on cold start")
+  debug_assert(!host2.core.memberships_live(), "cached memberships start non-live")
+  debug_assert(!host2.has_request("GET", JOINED_MS), "memberships not yet fetched on Home")
+
+  // A message from another member must still dispatch ReadMemberships when only cached snapshot is present.
+  let member_msg = "{\"data\":[{\"message_id\":\"m_other\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"user\",\"user_id\":\"u_other\",\"content\":[{\"type\":\"text\",\"text\":\"Hello\"}]}]}"
+  debug_assert(home_history(host2, "g_1", "r_1", member_msg), "home history answered")
+  settle2()
+  settle2()
+  debug_assert(host2.has_request("GET", JOINED_MS), "more_wire still dispatches ReadMemberships with cached non-live snapshot")
+  debug_assert(host2.respond("GET", JOINED_MS, 500, "{}"), "transient memberships failure")
+  settle2()
+  debug_assert(host2.core.memberships() is Some(_) && !host2.core.memberships_live(), "500 keeps cached snapshot non-live")
+
+  // Open an unknown group task; 500 releases hold_open into chat_view while memberships remain non-live.
+  host2.cmd(comma_core::CoreCmd::OpenTaskIn("g_other", "t_other"))
+  settle2()
+  debug_assert(host2.respond("GET", JOINED_MS, 500, "{}"), "second transient memberships failure")
+  settle2()
+  debug_assert(b2.task_location("t_other") == ("ws_1", "g_other"), "t_other location resolved via chat_view")
+  debug_assert(host2.core.memberships() is Some(_) && !host2.core.memberships_live(), "still non-live after second 500")
+  debug_assert(!b2.outside_candidate("t_other"), "outside_candidate must be false while memberships are non-live")
+
+  // Once live memberships return without t_other, outside_candidate becomes true.
+  joined_reread(host2, settle2, JOINED_PAGE)
+  debug_assert(host2.core.memberships_live(), "memberships now live")
+  debug_assert(b2.outside_candidate("t_other"), "outside_candidate becomes true once live memberships exclude t_other")
+}

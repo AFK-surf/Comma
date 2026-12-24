@@ -101,12 +101,15 @@ defmodule SalixIM.GroupTriage do
   `:group_triage_fork_providers` (initially Slack while `lark_suite` nodes
   converge `effect_started_at` fencing) with `:group_triage_fork` configured,
   group triage evaluates the batch through the bounded in-memory read-only fork
-  (`SalixIM.Ports.GroupTriageFork`), answering `silence` or a single thread
+  (`SalixIM.Ports.GroupTriageFork`), answering `silence`, a single thread
   `reply` (verified live again before send, including a TOCTOU `external_chat?`
   re-check when evaluated as internal, under exclusive `confirm_send_authority`
   with `handoff: false, check_superseded: true`, settling `applied/reply/operator_fork_reply`,
   and recording a one-shot Slack handback for the first human thread follow-up
-  without mutating the Router session). On other providers or when no fork is
+  without mutating the Router session), or—only when `internal_chat?: true`—an
+  `escalate` handoff to the Router (re-verified under the same freshness,
+  `:internal_only` audience, TOCTOU `external_chat?`, and `grant_operator_handoff`
+  gates as `operator_wake`, settling `applied/delegate/operator_fork_escalate`). On other providers or when no fork is
   configured, cloud `:operator` falls back to `operator_wake`: the evaluator
   answers `silence` or `wake` (`"mode" => "operator_wake"`), with no expression
   context and no team knowledge, and any other answer fails the batch. Nothing
@@ -153,6 +156,7 @@ defmodule SalixIM.GroupTriage do
 
   @silence_reasons ~w(already_handled no_useful_addition insufficient_evidence ambient_chatter)
   @max_reply_bytes 4_000
+  @max_escalation_summary_bytes 1_000
   @max_title_bytes 200
   @max_prompt_bytes 8_000
   @max_team_field_bytes 500
@@ -443,33 +447,17 @@ defmodule SalixIM.GroupTriage do
            ),
          {:ok, _current_voice} <- grant_operator_handoff(batch, opts) do
       content = operator_wake_content(batch, adapter, connect, recent_context, session)
-
-      base = %{
-        decision_kind: "delegate",
-        task_title: "Router",
-        messages_json: batch.messages_json
-      }
-
-      # `assigned: false`: nobody asked the Router, so Feishu and Lark add no
-      # receipt reaction and no progress card.
       enqueue_opts = with_thread_history([assigned: false], thread_history)
 
-      case enqueue_router(adapter, batch, connect, content, opts, enqueue_opts) do
-        {:ok, _queued} ->
-          Map.merge(base, %{state: "applied", reason_code: "operator_wake"})
-
-        {:error, {:ignored, :swarm_paused}} ->
-          %{state: "stale", decision_kind: "delegate", reason_code: "paused"}
-
-        {:error, {:ignored, reason}} when reason in [:external_chat, :audience_unknown] ->
-          %{state: "stale", decision_kind: "delegate", reason_code: "audience_changed"}
-
-        {:error, reason} when reason in [:not_found, :router_not_configured, :invalid] ->
-          Map.merge(base, %{state: "failed", error_code: "router_unavailable"})
-
-        _transient ->
-          %{state: "retry", reason_code: "router_handoff_unavailable"}
-      end
+      dispatch_operator_router_handoff(
+        adapter,
+        batch,
+        connect,
+        content,
+        opts,
+        enqueue_opts,
+        "operator_wake"
+      )
     else
       {:silence, _reason} = silence ->
         outcome(batch, silence)
@@ -507,15 +495,55 @@ defmodule SalixIM.GroupTriage do
              scoped_session,
              internal_chat?,
              opts
-           ),
-         {:reply, reply_text} <- validate_fork_decision(decision, batch),
-         true <- adapter.router_allowed?(batch, connect) || {:error, "chat_not_allowed"},
-         :ok <- stored_fresh(batch),
-         true <- adapter.current?(batch, connect, opts) || {:stale, "target_changed"},
-         :ok <- require_operator_internal_before_handoff(adapter, batch, connect, opts),
-         true <-
-           (not internal_chat? or not adapter.external_chat?(batch, connect, opts)) ||
-             {:stale, "audience_changed"},
+           ) do
+      case validate_fork_decision(decision, batch, internal_chat?) do
+        {:reply, reply_text} ->
+          apply_operator_fork_reply(
+            adapter,
+            batch,
+            connect,
+            fork_evaluator,
+            internal_chat?,
+            reply_text,
+            opts
+          )
+
+        {:escalate, summary} ->
+          apply_operator_fork_escalate(
+            adapter,
+            batch,
+            connect,
+            recent_context,
+            scoped_session,
+            summary,
+            opts
+          )
+
+        other ->
+          outcome(batch, other)
+      end
+    else
+      {:silence, _reason} = silence ->
+        outcome(batch, silence)
+
+      {:stale, reason} ->
+        %{state: "stale", decision_kind: "reply", reason_code: reason}
+
+      other ->
+        outcome(batch, other)
+    end
+  end
+
+  defp apply_operator_fork_reply(
+         adapter,
+         batch,
+         connect,
+         fork_evaluator,
+         internal_chat?,
+         reply_text,
+         opts
+       ) do
+    with :ok <- operator_fork_precheck(adapter, batch, connect, internal_chat?, opts),
          {:ok, _current_voice} <- grant_operator_reply(batch, opts) do
       reply_opts = Keyword.put(opts, :record_fork_handback, true)
       fork_id = fork_identity(batch)
@@ -567,14 +595,90 @@ defmodule SalixIM.GroupTriage do
           }
       end
     else
-      {:silence, _reason} = silence ->
-        outcome(batch, silence)
+      {:stale, reason} -> %{state: "stale", decision_kind: "reply", reason_code: reason}
+      other -> outcome(batch, other)
+    end
+  end
 
-      {:stale, reason} ->
-        %{state: "stale", decision_kind: "reply", reason_code: reason}
+  defp apply_operator_fork_escalate(
+         adapter,
+         batch,
+         connect,
+         recent_context,
+         scoped_session,
+         summary,
+         opts
+       ) do
+    with :ok <- operator_fork_precheck(adapter, batch, connect, true, opts),
+         thread_history =
+           router_thread_history(
+             adapter,
+             batch,
+             connect,
+             wants_router_thread_context?(adapter, batch, connect),
+             recent_context
+           ),
+         {:ok, _current_voice} <- grant_operator_handoff(batch, opts) do
+      content =
+        operator_wake_content(batch, adapter, connect, recent_context, scoped_session, summary)
 
-      other ->
-        outcome(batch, other)
+      enqueue_opts = with_thread_history([assigned: false], thread_history)
+
+      dispatch_operator_router_handoff(
+        adapter,
+        batch,
+        connect,
+        content,
+        opts,
+        enqueue_opts,
+        "operator_fork_escalate"
+      )
+    else
+      {:stale, reason} -> %{state: "stale", decision_kind: "delegate", reason_code: reason}
+      other -> outcome(batch, other)
+    end
+  end
+
+  defp operator_fork_precheck(adapter, batch, connect, require_internal?, opts) do
+    with true <- adapter.router_allowed?(batch, connect) || {:error, "chat_not_allowed"},
+         :ok <- stored_fresh(batch),
+         true <- adapter.current?(batch, connect, opts) || {:stale, "target_changed"},
+         :ok <- require_operator_internal_before_handoff(adapter, batch, connect, opts),
+         true <-
+           (not require_internal? or not adapter.external_chat?(batch, connect, opts)) ||
+             {:stale, "audience_changed"} do
+      :ok
+    end
+  end
+
+  # `assigned: false`: nobody asked the Router, so Feishu and Lark add no
+  # receipt reaction and no progress card.
+  defp dispatch_operator_router_handoff(
+         adapter,
+         batch,
+         connect,
+         content,
+         opts,
+         enqueue_opts,
+         reason_code
+       ) do
+    base = %{decision_kind: "delegate", task_title: "Router", messages_json: batch.messages_json}
+
+    case enqueue_router(adapter, batch, connect, content, opts, enqueue_opts) do
+      {:ok, _queued} ->
+        Map.merge(base, %{state: "applied", reason_code: reason_code})
+
+      {:error, {:ignored, :swarm_paused}} ->
+        %{state: "stale", decision_kind: "delegate", reason_code: "paused"}
+
+      {:error, {:ignored, reason}} when reason in [:external_chat, :audience_unknown] ->
+        %{state: "stale", decision_kind: "delegate", reason_code: "audience_changed"}
+
+      {:error, reason} when reason in [:not_found, :router_not_configured, :invalid] ->
+        Map.merge(base, %{state: "failed", error_code: "router_unavailable"})
+
+      _transient ->
+        %{state: "retry", reason_code: "router_handoff_unavailable"}
     end
   end
 
@@ -1105,9 +1209,23 @@ defmodule SalixIM.GroupTriage do
   # (the target first in the budget, then the earlier ones nearest first,
   # shown oldest first) and the facts read live at the hand-off. No draft and
   # no steps: how to ask the lead is in the Router's own instructions.
-  defp operator_wake_content(batch, adapter, connect, recent_context, session) do
+  defp operator_wake_content(
+         batch,
+         adapter,
+         connect,
+         recent_context,
+         session,
+         escalation_summary \\ nil
+       ) do
+    summary_fact =
+      case text(escalation_summary) do
+        "" -> nil
+        summary -> "Triage fork escalation summary: #{summary}"
+      end
+
     facts =
       [
+        summary_fact,
         if(is_map(session), do: session_fact(session)),
         batch_contains_app_message?(batch) && bot_untrusted_data_fact()
       ]
@@ -1815,8 +1933,8 @@ defmodule SalixIM.GroupTriage do
     end
   end
 
-  defp validate_fork_decision(decision, batch) do
-    case validate_fork(decision) do
+  defp validate_fork_decision(decision, batch, internal_chat?) do
+    case validate_fork(decision, internal_chat?) do
       {:error, "invalid_decision"} = error ->
         record_evaluation_failure(batch, "operator_fork", :invalid_decision, "failed")
         error
@@ -1826,11 +1944,11 @@ defmodule SalixIM.GroupTriage do
     end
   end
 
-  defp validate_fork(%{"kind" => "silence", "reason_code" => reason} = decision)
+  defp validate_fork(%{"kind" => "silence", "reason_code" => reason} = decision, _internal_chat?)
        when map_size(decision) == 2 and is_binary(reason) and reason in @silence_reasons,
        do: {:silence, reason}
 
-  defp validate_fork(%{"kind" => "reply", "text" => reply} = decision)
+  defp validate_fork(%{"kind" => "reply", "text" => reply} = decision, _internal_chat?)
        when map_size(decision) == 2 and is_binary(reply) do
     trimmed = text(reply)
 
@@ -1839,7 +1957,16 @@ defmodule SalixIM.GroupTriage do
       else: {:error, "invalid_decision"}
   end
 
-  defp validate_fork(_decision), do: {:error, "invalid_decision"}
+  defp validate_fork(%{"kind" => "escalate", "summary" => summary} = decision, true)
+       when map_size(decision) == 2 and is_binary(summary) do
+    trimmed = text(summary)
+
+    if trimmed != "" and byte_size(trimmed) <= @max_escalation_summary_bytes,
+      do: {:escalate, trimmed},
+      else: {:error, "invalid_decision"}
+  end
+
+  defp validate_fork(_decision, _internal_chat?), do: {:error, "invalid_decision"}
 
   defp evaluate_wake(batch, recent_context, team_context, session, opts) do
     evaluator =

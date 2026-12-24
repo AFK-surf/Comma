@@ -100,6 +100,13 @@ defmodule SalixStore.ActingPerson do
     if unnamed?(ctx), do: raise(guidance()), else: origin(ctx)
   end
 
+  @doc "Whether `source_message_id` names an unaddressed Group Triage batch."
+  @spec group_triage_source_id?(term()) :: boolean()
+  def group_triage_source_id?(id) when is_binary(id),
+    do: String.contains?(String.trim(id), ":triage:")
+
+  def group_triage_source_id?(_id), do: false
+
   @doc false
   # The string-keyed form for a provider context (it may cross JSON).
   def encode({kind, origin, source}) when kind in [:person, :source],

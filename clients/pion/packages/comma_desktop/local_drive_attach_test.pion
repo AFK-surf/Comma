@@ -1,0 +1,323 @@
+// Regression tests for P-455: reading local node `synch:` Drive files safely on `SynchHost`
+// and routing them through `Bridge::deliver_local_drive_read` without `CoreCmd::ReadDriveFile`.
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_net"
+import "comma_protocol"
+import "signals"
+
+struct LaRig {
+  dir : String
+  root : String
+  outside : String
+  st : SynchWorkerState
+  app : comma_bridge::DemoApp
+  b : comma_bridge::Bridge
+  cmds : Array[String]
+  uploads : Array[(String, String)]
+}
+
+fn la_bytes_text(data : ImmArray[Byte]) -> String {
+  let buf = Bytes::new(data.length())
+  for i in 0..<data.length() {
+    buf[i] = data[i]
+  }
+  buf.to_string()
+}
+
+fn la_rig(w : World) -> LaRig {
+  let dir = "/tmp/comma-local-attach-" + comma_net::os_random_i64().abs().to_string()
+  let root = dir + "/notes"
+  let outside = dir + "/outside"
+  let _ = fs_mkdir_p(w, root + "/docs")
+  let _ = fs_mkdir_p(w, outside)
+  let _ = fs_write(w, root + "/docs/hello.md", "local-node-hello")
+  let _ = fs_write(w, root + "/empty.txt", "")
+  let _ = fs_write(w, outside + "/secret.txt", "top-secret")
+  let _ = proc_exec_capture(w, ["/bin/ln", "-s", outside + "/secret.txt", root + "/docs/leak.txt"])
+  let st = SynchWorkerState::new()
+  st.data_dir = dir
+  st.local_root = root
+  st.node_status = "ready"
+  st.spaces.push(("notes", "Notes", root, true))
+  let cmds : Array[String] = []
+  let uploads : Array[(String, String)] = []
+  let app = comma_bridge::DemoApp::new(comma_core::HostInfo::{
+    channel: comma_protocol::CommaChannel::Staging,
+    client: comma_protocol::ClientIdentity::{ kind: "electron", platform: "darwin", version: Some("0.1.0-test") },
+    client_kind: comma_protocol::ClientKind::Electron,
+    seed: 7L,
+    google: true,
+    timezone: None,
+  }, fn(_s : comma_core::Settings) { () })
+  let base = app.ports(fn(_u : String) { () }, comma_app_state::Platform::MacOS, false)
+  let ports = comma_bridge::BridgePorts::{
+    ..base,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      match c {
+        comma_core::CoreCmd::ReadDriveFile(id) => cmds.push("ReadDriveFile:" + id)
+        comma_core::CoreCmd::UploadGroupFile(_, name, data) => {
+          cmds.push("UploadGroupFile:" + name)
+          uploads.push((name, la_bytes_text(data)))
+        }
+        comma_core::CoreCmd::UploadGroupFileIn(_, _, name, data) => {
+          cmds.push("UploadGroupFileIn:" + name)
+          uploads.push((name, la_bytes_text(data)))
+        }
+        _ => ()
+      }
+      (base.dispatch)(c)
+    },
+  }
+  let b = comma_bridge::Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b.model.workspace_local_drive.set(true)
+  LaRig::{ dir, root, outside, st, app, b, cmds, uploads }
+}
+
+fn la_done(w : World, r : LaRig) -> Unit {
+  let _ = proc_exec_capture(w, ["/bin/rm", "-rf", r.dir])
+}
+
+test "P-455: read_local_synch_file_for_attach enforces containment, symlink refusal, default 50 MiB cap, multi-chunk >10 MiB read, and held launch" (w : World) {
+  let r = la_rig(w)
+  debug_assert(comma_protocol::DRIVE_HOSTED_READ_MAX == 52428800, "default local attach cap matches DRIVE_HOSTED_READ_MAX (50 MB)")
+  let ok = read_local_synch_file_for_attach(w, r.st, "synch:notes:docs/hello.md", desktop_os())
+  debug_assert(match ok { Ok(b) => b.to_bytes().to_string() == "local-node-hello"; Err(_) => false }, "valid local file read")
+  let empty = read_local_synch_file_for_attach(w, r.st, "synch:notes:empty.txt", desktop_os())
+  debug_assert(match empty { Ok(b) => b.to_bytes().length() == 0; Err(_) => false }, "empty regular file read cleanly")
+  // Default max_bytes (no override): sparse 50 MiB + 1 byte file must be rejected with too_large,
+  // while a >10 MiB multi-chunk file (> 10_000_000 chunk_max) reads back with exact length and boundary bytes.
+  let over50 = r.root + "/over50m.bin"
+  let over10 = r.root + "/over10m.bin"
+  let _ = proc_exec_capture(w, ["/bin/sh", "-c", "dd if=/dev/zero of=\"$1\" bs=1 count=0 seek=52428801 2>/dev/null", "_", over50])
+  let _ = proc_exec_capture(w, ["/bin/sh", "-c", "printf 'HEAD' > \"$1\" && dd if=/dev/zero of=\"$1\" bs=1 count=0 seek=10500000 2>/dev/null && printf 'TAIL' | dd of=\"$1\" bs=1 seek=10500000 conv=notrunc 2>/dev/null", "_", over10])
+  let def_over = read_local_synch_file_for_attach(w, r.st, "synch:notes:over50m.bin", desktop_os())
+  debug_assert(def_over is Err("too_large"), "default 50 MiB cap rejects 52428801-byte file with too_large")
+  let def_10m = read_local_synch_file_for_attach(w, r.st, "synch:notes:over10m.bin", desktop_os())
+  match def_10m {
+    Ok(b) => {
+      let raw = b.to_bytes()
+      debug_assert(raw.length() == 10500004, "default cap reads >10 MiB multi-chunk file length: " + raw.length().to_string())
+      let head_want = "HEAD".to_bytes()
+      let tail_want = "TAIL".to_bytes()
+      debug_assert(raw[0] == head_want[0] && raw[1] == head_want[1] && raw[2] == head_want[2] && raw[3] == head_want[3], "multi-chunk head bytes match")
+      debug_assert(raw[10500000] == tail_want[0] && raw[10500001] == tail_want[1] && raw[10500002] == tail_want[2] && raw[10500003] == tail_want[3], "multi-chunk tail bytes match")
+    }
+    Err(e) => panic("expected >10 MiB file read to succeed under default 50 MiB cap: " + e)
+  }
+  let big = read_local_synch_file_for_attach(w, r.st, "synch:notes:docs/hello.md", desktop_os(), max_bytes=4L)
+  debug_assert(big is Err("too_large"), "oversized file rejected with too_large")
+  let trav = read_local_synch_file_for_attach(w, r.st, "synch:notes:../outside/secret.txt", desktop_os())
+  debug_assert(trav is Err(_), "path traversal rejected")
+  let sym = read_local_synch_file_for_attach(w, r.st, "synch:notes:docs/leak.txt", desktop_os())
+  debug_assert(match sym { Err(e) => e.contains("symlink"); Ok(_) => false }, "symlink escape rejected")
+  let dir_err = read_local_synch_file_for_attach(w, r.st, "synch:notes:docs", desktop_os())
+  debug_assert(dir_err is Err("invalid_path"), "directory rejected")
+  let miss = read_local_synch_file_for_attach(w, r.st, "synch:notes:docs/missing.md", desktop_os())
+  debug_assert(miss is Err("not_found"), "missing file rejected")
+  let no_sp = read_local_synch_file_for_attach(w, r.st, "synch:unknown:a.md", desktop_os())
+  debug_assert(no_sp is Err("unavailable"), "unknown space root rejected")
+  let bad_id = read_local_synch_file_for_attach(w, r.st, "task:t1:m1:0", desktop_os())
+  debug_assert(bad_id is Err("invalid_path"), "non-synch id rejected")
+  // Held launch fails closed without reading disk.
+  r.st.held = "deferred:handoff"
+  let evs : Array[SynchEv] = []
+  synch_worker_step(w, r.st, SynchCmd::ReadFileForAttach(7, "synch:notes:docs/hello.md", "", ""), fn(ev : SynchEv) { evs.push(ev) })
+  let mut held_failed = false
+  for ev in evs {
+    if ev is SynchEv::FileReadForAttach(7, Err("deferred:handoff")) {
+      held_failed = true
+    }
+  }
+  debug_assert(held_failed, "held launch emits FileReadForAttach error")
+  la_done(w, r)
+}
+
+test "P-455: install_synch_host runs real Configure and uploads exact local Drive bytes without CoreCmd::ReadDriveFile" (w : World) {
+  let r = la_rig(w)
+  let worker = SynchLink::new()
+  let host = install_synch_host(r.b, worker, r.dir, r.root, "")
+  let target_id = "synch:" + SYNCH_DEFAULT_SPACE + ":docs/hello.md"
+  r.b.model.local_drive_said.v = Some((comma_app_state::drive_local_off(), [], [
+    comma_app_state::DriveFile::{ id: target_id, space: SYNCH_DEFAULT_SPACE, path: ["docs"], name: "hello.md", folder: false, size: 16L, modified_ms: 100L, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body: "", mime: "" },
+  ]))
+  let cfg_st = SynchWorkerState::new()
+  let mut saw_configure = false
+  match worker.cmds.recv_timeout(0L) {
+    Ok(Some(cmd)) =>
+      match cmd {
+        SynchCmd::Configure(_, _, _) => {
+          saw_configure = true
+          let evs : Array[SynchEv] = []
+          synch_worker_step(w, cfg_st, cmd, fn(ev : SynchEv) { evs.push(ev) })
+          for ev in evs {
+            host.on_event(ev)
+          }
+        }
+        _ => ()
+      }
+    _ => ()
+  }
+  debug_assert(saw_configure && cfg_st.space_root(SYNCH_DEFAULT_SPACE) == Some(r.root), "real Configure populated default space root")
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AttachDriveFile("home", target_id, "hello.md"))))
+  let mut saw_read = false
+  match worker.cmds.recv_timeout(0L) {
+    Ok(Some(SynchCmd::ReadFileForAttach(req_id, fid, exp_origin, exp_root))) => {
+      saw_read = fid == target_id
+      let evs : Array[SynchEv] = []
+      synch_worker_step(w, cfg_st, SynchCmd::ReadFileForAttach(req_id, fid, exp_origin, exp_root), fn(ev : SynchEv) { evs.push(ev) })
+      for ev in evs {
+        host.on_event(ev)
+      }
+    }
+    _ => ()
+  }
+  debug_assert(saw_read, "AttachDriveFile queued SynchCmd::ReadFileForAttach")
+  debug_assert(!r.cmds.contains("ReadDriveFile:" + target_id), "must not dispatch CoreCmd::ReadDriveFile for local node file")
+  let items = signals::untracked(fn() { r.b.model.pasted_for("home").items })
+  debug_assert(items.length() == 1 && items[0].name == "hello.md" && items[0].size == 16L, "local file attached to home draft")
+  debug_assert(r.uploads.length() == 1 && r.uploads[0].0 == "hello.md" && r.uploads[0].1 == "local-node-hello", "final uploaded bytes match local file content")
+  la_done(w, r)
+}
+
+test "P-455 R5: refuses peer-B versions, peer-filtered views, and changed roots without reading or uploading local bytes" (w : World) {
+  let r = la_rig(w)
+  let _ = fs_write(w, r.root + "/docs/report.pdf", "device-A-bytes")
+  let worker = SynchLink::new()
+  let host = install_synch_host(r.b, worker, r.dir, r.root, "")
+  let cfg_st = SynchWorkerState::new()
+  match worker.cmds.recv_timeout(0L) {
+    Ok(Some(cmd)) => {
+      let evs : Array[SynchEv] = []
+      synch_worker_step(w, cfg_st, cmd, fn(ev : SynchEv) { evs.push(ev) })
+      for ev in evs {
+        host.on_event(ev)
+      }
+    }
+    _ => panic("expected initial Configure")
+  }
+  cfg_st.own_origin = "peer-A"
+  let report_id = "synch:" + SYNCH_DEFAULT_SPACE + ":docs/report.pdf"
+  let peer_only_id = "synch:" + SYNCH_DEFAULT_SPACE + ":docs/only-on-b.pdf"
+  let step_read = fn(fid : String, name : String) -> Option[SynchEv] {
+    r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AttachDriveFile("home", fid, name))))
+    match worker.cmds.recv_timeout(0L) {
+      Ok(Some(SynchCmd::ReadFileForAttach(req_id, qfid, exp_o, exp_r))) => {
+        debug_assert(qfid == fid, "queued matching id")
+        let mut out : Option[SynchEv] = None
+        synch_worker_step(w, cfg_st, SynchCmd::ReadFileForAttach(req_id, qfid, exp_o, exp_r), fn(ev : SynchEv) {
+          out = Some(ev)
+          host.on_event(ev)
+        })
+        out
+      }
+      _ => None
+    }
+  }
+  // 1) A/B same path, different bytes: local file exists on A, but directory picks peer-B -> refused, zero uploads.
+  let m1 : Map[String, (String, String)] = Map::new()
+  m1.set(report_id, ("peer-B", "root-B"))
+  r.b.model.local_node_said.set(m1)
+  let w1 : Map[String, (String, String)] = Map::new()
+  w1.set(report_id, ("peer-B", "root-B"))
+  cfg_st.listed_said = w1
+  let ev1 = step_read(report_id, "report.pdf")
+  debug_assert(ev1 is Some(SynchEv::FileReadForAttach(_, Err("remote_version_unsupported"))), "A/B collision with peer-B version refused")
+  debug_assert(r.uploads.length() == 0, "must never upload device A bytes when peer-B version is selected")
+  // 2) Only B has the file: refused as remote_version_unsupported (not not_found), zero uploads.
+  let m2 : Map[String, (String, String)] = Map::new()
+  m2.set(peer_only_id, ("peer-B", "root-B2"))
+  r.b.model.local_node_said.set(m2)
+  let w2 : Map[String, (String, String)] = Map::new()
+  w2.set(peer_only_id, ("peer-B", "root-B2"))
+  cfg_st.listed_said = w2
+  let ev2 = step_read(peer_only_id, "only-on-b.pdf")
+  debug_assert(ev2 is Some(SynchEv::FileReadForAttach(_, Err("remote_version_unsupported"))), "peer-B-only file refused before disk lookup")
+  debug_assert(r.uploads.length() == 0, "zero uploads for peer-B-only file")
+  // 3) Peer-filtered view with no expected_origin: refused before touching disk, zero uploads.
+  cfg_st.origin = "peer-B"
+  cfg_st.listed_said = Map::new()
+  r.b.model.local_node_said.set(Map::new())
+  let ev3 = step_read(report_id, "report.pdf")
+  debug_assert(ev3 is Some(SynchEv::FileReadForAttach(_, Err("remote_version_unsupported"))), "peer-filtered view refused without expected_origin")
+  debug_assert(r.uploads.length() == 0, "zero uploads under peer filter")
+  cfg_st.origin = ""
+  // 4) Version changed between pick (root-1) and worker read (root-2): refused, zero uploads.
+  let pick4 : Map[String, (String, String)] = Map::new()
+  pick4.set(report_id, ("peer-A", "root-1"))
+  r.b.model.local_node_said.set(pick4)
+  let worker4 : Map[String, (String, String)] = Map::new()
+  worker4.set(report_id, ("peer-A", "root-2"))
+  cfg_st.listed_said = worker4
+  let ev4 = step_read(report_id, "report.pdf")
+  debug_assert(ev4 is Some(SynchEv::FileReadForAttach(_, Err("version_changed"))), "changed root refused before reading")
+  debug_assert(r.uploads.length() == 0, "zero uploads after root changed")
+  // 5) R6 independent checks:
+  // (a) peer-B filter rejects even when expected and listed both retain stale peer-A entries.
+  let sa : Map[String, (String, String)] = Map::new()
+  sa.set(report_id, ("peer-A", "root-1"))
+  let wa : Map[String, (String, String)] = Map::new()
+  wa.set(report_id, ("peer-A", "root-1"))
+  cfg_st.origin = "peer-B"
+  r.b.model.local_node_said.set(sa)
+  cfg_st.listed_said = wa
+  let eva = step_read(report_id, "report.pdf")
+  debug_assert(eva is Some(SynchEv::FileReadForAttach(_, Err("remote_version_unsupported"))), "R6a: peer filter rejects stale peer-A entries")
+  debug_assert(r.uploads.length() == 0, "R6a: zero uploads")
+  cfg_st.origin = ""
+  // (b) expected_root set, but entry disappeared from listed_said or listed_root became empty -> version_changed.
+  let sb1 : Map[String, (String, String)] = Map::new()
+  sb1.set(report_id, ("peer-A", "root-1"))
+  r.b.model.local_node_said.set(sb1)
+  cfg_st.listed_said = Map::new()
+  let evb1 = step_read(report_id, "report.pdf")
+  debug_assert(evb1 is Some(SynchEv::FileReadForAttach(_, Err("version_changed"))), "R6b1: missing listed_said entry rejects when expected_root is set")
+  debug_assert(r.uploads.length() == 0, "R6b1: zero uploads")
+  let sb2 : Map[String, (String, String)] = Map::new()
+  sb2.set(report_id, ("peer-A", "root-1"))
+  let wb2 : Map[String, (String, String)] = Map::new()
+  wb2.set(report_id, ("peer-A", ""))
+  r.b.model.local_node_said.set(sb2)
+  cfg_st.listed_said = wb2
+  let evb2 = step_read(report_id, "report.pdf")
+  debug_assert(evb2 is Some(SynchEv::FileReadForAttach(_, Err("version_changed"))), "R6b2: empty listed_root rejects when expected_root is set")
+  debug_assert(r.uploads.length() == 0, "R6b2: zero uploads")
+  // (c) expected=(peer-A, root-1), listed=(peer-B, root-1) -> listed_origin check rejects independently.
+  let sc : Map[String, (String, String)] = Map::new()
+  sc.set(report_id, ("peer-A", "root-1"))
+  let wc : Map[String, (String, String)] = Map::new()
+  wc.set(report_id, ("peer-B", "root-1"))
+  r.b.model.local_node_said.set(sc)
+  cfg_st.listed_said = wc
+  let evc = step_read(report_id, "report.pdf")
+  debug_assert(evc is Some(SynchEv::FileReadForAttach(_, Err("remote_version_unsupported"))), "R6c: listed_origin rejects independently")
+  debug_assert(r.uploads.length() == 0, "R6c: zero uploads")
+  // (d) expected=(peer-B, root-1), listed=(peer-A, root-1) -> expected_origin check rejects independently.
+  let sd : Map[String, (String, String)] = Map::new()
+  sd.set(report_id, ("peer-B", "root-1"))
+  let wd : Map[String, (String, String)] = Map::new()
+  wd.set(report_id, ("peer-A", "root-1"))
+  r.b.model.local_node_said.set(sd)
+  cfg_st.listed_said = wd
+  let evd = step_read(report_id, "report.pdf")
+  debug_assert(evd is Some(SynchEv::FileReadForAttach(_, Err("remote_version_unsupported"))), "R6d: expected_origin rejects independently")
+  debug_assert(r.uploads.length() == 0, "R6d: zero uploads")
+  // 6) Matching local version (own_origin == expected_origin == listed_origin == peer-A, matching root): uploads exact A bytes.
+  let match5 : Map[String, (String, String)] = Map::new()
+  match5.set(report_id, ("peer-A", "root-1"))
+  r.b.model.local_node_said.set(match5)
+  let w5 : Map[String, (String, String)] = Map::new()
+  w5.set(report_id, ("peer-A", "root-1"))
+  cfg_st.listed_said = w5
+  let ev5 = step_read(report_id, "report.pdf")
+  debug_assert(ev5 is Some(SynchEv::FileReadForAttach(_, Ok(_))), "matching local version reads cleanly")
+  debug_assert(r.uploads.length() == 1 && r.uploads[0].0 == "report.pdf" && r.uploads[0].1 == "device-A-bytes", "uploads exact local device-A bytes")
+  la_done(w, r)
+}

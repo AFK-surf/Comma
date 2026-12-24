@@ -3,7 +3,7 @@
 // Sidebar's browser tabs, Home's decision deck (HomeFirstPrinciples.tsx: a Task's review accepted on the server
 // (`tasks.accept`), a briefing row dismissed after its Undo window (`DISMISS_UNDO_WINDOW_MS`, sent at once when Home
 // is left), the settled note with its Undo, and `reviewSnooze.ts`'s snoozes, kept per workspace in this device's
-// preferences until their time), the recent tasks (the window bar's clock), Plugins' manage
+// preferences until their time), Plugins' manage
 // mode and "Try in Chat" (its prompt prefilled in the Router chat's composer), the task outline, the workspaces, and
 // the notices (toasts) all of them say. All of it changes through `AppAction::Surface`; what the host is asked
 // comes back as `Effect::Surface`.
@@ -438,8 +438,10 @@ pub enum SurfaceFx {
   RefreshDrive
   // Home asked again: its tasks and the Router chat's unread replies.
   RefreshHome
+  // The composer's microphone: started, stopped (what it heard kept, to be transcribed), or given up (nothing kept).
   StartVoice
   StopVoice
+  CancelVoice
   OpenUrl(String)
   // A task's link onto the clipboard (its id).
   CopyTaskLink(String)
@@ -499,8 +501,6 @@ pub struct SurfaceState {
   mut refresh_after_dismiss : Bool
   upcoming_dismissed : signals::Signal[Array[String]]
   accepting : signals::Signal[Array[String]]
-  // The tasks opened, the newest first (at most `recent_tasks_kept`).
-  recent : signals::Signal[Array[String]]
   notice : signals::Signal[Option[Notice]]
   notice_queue : signals::Signal[Array[Notice]]
   // The keys of toasts said with `stays` let go since the shell last took them (`AppModel::unsay`: sonner's
@@ -554,10 +554,6 @@ pub struct SurfaceState {
 }
 
 ///|
-/// How many tasks the recent menu keeps.
-pub let recent_tasks_kept : Int = 8
-
-///|
 /// The surfaces as they start.
 pub fn SurfaceState::new() -> SurfaceState {
   SurfaceState::{
@@ -582,7 +578,6 @@ pub fn SurfaceState::new() -> SurfaceState {
     refresh_after_dismiss: false,
     upcoming_dismissed: signals::signal([]),
     accepting: signals::signal([]),
-    recent: signals::signal([]),
     notice: signals::signal(None),
     notice_queue: signals::signal([]),
     notices_gone: signals::signal([]),
@@ -629,7 +624,8 @@ pub fn AppModel::review_tasks(self : AppModel) -> Array[TaskItem] {
   let snoozed = self.ui.review_snoozed.get()
   let now = self.clock.get()
   let out : Array[TaskItem] = []
-  for t in filter_tasks(self.tasks.get(), Some(TaskState::NeedsReview)) {
+  // (`RouteScreens.tsx:923`: Home's list is read without the Tasks stations host)
+  for t in filter_tasks(self.salix_tasks(), Some(TaskState::NeedsReview)) {
     if done.contains(t.id) {
       continue
     }
@@ -646,64 +642,12 @@ pub fn AppModel::review_tasks(self : AppModel) -> Array[TaskItem] {
   out
 }
 
-///|
-/// The recent tasks the window bar's clock lists (at most `recent_tasks_kept`): the tasks opened, the newest first,
-/// that are still known; then the Workspace's other tasks, the last updated first (AppCommandPalette.tsx's history:
-/// `workspaceTasks` by `updatedAt` desc), so it is never empty while the Workspace has tasks.
-pub fn AppModel::recent_tasks(self : AppModel) -> Array[TaskItem] {
-  let out : Array[TaskItem] = []
-  let ts = self.tasks.get()
-  for id in self.ui.recent.get() {
-    match find_task(ts, id) {
-      Some(t) => if out.length() < recent_tasks_kept { out.push(t) }
-      None => ()
-    }
-  }
-  // (the last updated of those not listed yet, one at a time: a handful picked from the Workspace's tasks)
-  let listed : Array[String] = []
-  for t in out {
-    listed.push(t.id)
-  }
-  while out.length() < recent_tasks_kept {
-    let mut best = -1
-    let mut i = 0
-    while i < ts.length() {
-      if !listed.contains(ts[i].id) && (best < 0 || ts[i].updated_ms > ts[best].updated_ms) {
-        best = i
-      }
-      i += 1
-    }
-    if best < 0 {
-      break
-    }
-    listed.push(ts[best].id)
-    out.push(ts[best])
-  }
-  out
-}
-
-// (the route now noted: a task opened goes first in the recent tasks)
+// (the route now noted)
 fn AppModel::note_route(self : AppModel) -> Unit {
   // (the Inbox's thread held while it is the one open: let go as the route leaves it; a thread's link held for Home's
   // chat, as the route leaves Home)
   self.rt_hold()
   self.rt_route_moved()
-  let id = match signals::untracked(fn() { self.route.get() }) {
-    Route::InboxOpen(i) if inbox_thread_of(i) is Some(_) => return
-    Route::Tasks(_, _, Some(i)) | Route::InboxOpen(i) => i
-    _ => return
-  }
-  let now = signals::untracked(fn() { self.ui.recent.get() })
-  if now.length() > 0 && now[0] == id {
-    return
-  }
-  let next : Array[String] = [id]
-  for x in now {
-    if x != id && next.length() < recent_tasks_kept {
-      next.push(x)
-    }
-  }
-  self.ui.recent.set(next)
 }
 
 ///|
@@ -910,7 +854,7 @@ fn AppModel::admit_picked(self : AppModel, thread : String, p : PickFor, files :
   match p {
     PickFor::PickCardImages(_) | PickFor::PickNewTask | PickFor::PickAvatar | PickFor::PickRebindAttachment(_, _, _) => []
     PickFor::PickAttach => {
-      let used = self.attachments_for(thread).length() + self.pasted_for(thread).items.length()
+      let used = self.attachment_count(thread)
       let room = if used >= ATTACHMENTS_MAX { 0 } else { ATTACHMENTS_MAX - used }
       let now = signals::untracked(fn() { ui.attachments.get() }).copy()
       let ids : Array[Int] = []

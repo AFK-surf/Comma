@@ -223,6 +223,68 @@ defmodule SalixVerifiedKernel.Provider.Request do
     }
   end
 
+  defp responses_parts(
+         %{base_url: "subscription://worker/v1", model: model},
+         [%{role: "system", static_attention: true, content: text} | users] = messages,
+         [],
+         mode
+       )
+       when model in ["gpt-6.2-sol", "gpt-6.3-astra"] and mode in ["complete", "stream"] and
+              is_binary(text) do
+    {input, instructions} = Messages.responses_parts(messages)
+
+    if instructions != nil and Enum.all?(users, &(Messages.openai_role(&1) == "user")) do
+      developer = %{
+        "role" => "developer",
+        "content" => [%{"type" => "input_text", "text" => text}]
+      }
+
+      {[developer | input], "Follow the developer instructions in the input."}
+    else
+      {input, instructions}
+    end
+  end
+
+  defp responses_parts(
+         %{base_url: "subscription://worker/v1", model: model},
+         [
+           %{
+             role: "summary",
+             system_part: "static_prompt",
+             static_router_instructions: true,
+             content: text
+           }
+           | rest
+         ] = messages,
+         [_ | _],
+         mode
+       )
+       when model in ["gpt-6.2-sol", "gpt-6.3-astra"] and mode in ["complete", "stream"] and
+              is_binary(text) do
+    {input, instructions} = Messages.responses_parts(messages)
+
+    if is_binary(instructions) and instructions != "" and instructions == String.trim(text) and
+         not Enum.any?(rest, &other_context?/1) and
+         not Enum.any?(input, &(field(&1, "type") == "compaction")) do
+      developer = %{
+        "role" => "developer",
+        "content" => [%{"type" => "input_text", "text" => instructions}]
+      }
+
+      {[developer | input], "Follow the developer instructions in the input."}
+    else
+      {input, instructions}
+    end
+  end
+
+  defp responses_parts(_cfg, messages, _tools, _mode), do: Messages.responses_parts(messages)
+
+  defp other_context?(message) do
+    Messages.openai_role(message) in ["system", "summary", "provider_context", "compaction"] or
+      field(message, "system_part") in ["handover_preamble", "static_prompt"] or
+      field(message, "type") == "compaction"
+  end
+
   def body(protocol, cfg, messages, tools, mode) do
     model = cfg_get(cfg, :model)
     tool_defs = if tools == [], do: nil, else: Enum.map(tools, &tool_spec(protocol, &1))
@@ -266,7 +328,7 @@ defmodule SalixVerifiedKernel.Provider.Request do
         if mode == "stream", do: Map.put(value, "stream", true), else: value
 
       protocol == "responses" ->
-        {input, instructions} = Messages.responses_parts(messages)
+        {input, instructions} = responses_parts(cfg, messages, tools, mode)
 
         value =
           %{"model" => model, "input" => input}

@@ -491,78 +491,99 @@ pub fn router_thread_pane(
     // --- Composer ---
     // (one composer for each thread, made again as another shows: its words, long pastes and staged texts are that
     // thread's own (`rt:<workspace>/<group>/<conversation>/<root>`), its draft the core's for it)
+    let parent_unavailable = fn() -> Bool {
+      if m.chat_error_for("home") == "cannot-open" {
+        return true
+      }
+      let target = m.rt.target.get()
+      if target == "" {
+        return false
+      }
+      for entry in m.more.chat_errors.get() {
+        if entry.1 == "cannot-open" && entry.0 != "" && target.ends_with("/" + entry.0) {
+          return true
+        }
+      }
+      let (et, ek) = m.more.chat_error.get()
+      ek == "cannot-open" && et != "" && target.ends_with("/" + et)
+    }
     let _ = pane.box(fn(z : view::View) -> Unit {
       // (`.comma-router-thread-composer`: `pt-md px-xl pb-xl`)
-      let _ = z.shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_md, comma_tokens::space_xl, comma_tokens::space_xl)))
-      z.switch_by(shown_root, fn(slot : view::View, root : String) -> Unit {
-        if root == "" {
-          return
-        }
-        let thread = "rt:" + m.rt.target.untracked() + "/" + root
-        let draft_now = fn() -> String {
-          match m.rt.pane.untracked() {
-            Some(p) if p.root_id == root => p.draft
-            _ => ""
+      z.show(fn() { !parent_unavailable() }, fn(open_z : view::View) -> Unit {
+        let _ = open_z.shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_md, comma_tokens::space_xl, comma_tokens::space_xl)))
+        open_z.switch_by(shown_root, fn(slot : view::View, root : String) -> Unit {
+          if root == "" {
+            return
           }
-        }
-        let field = ui::Field::new(text=draft_now())
-        let seeded = signals::ref_new(draft_now() != "" || (match m.rt.pane.untracked() { Some(p) => p.root_id == root; None => false }))
-        let _ = compact_composer(slot, field, fn(s : String) {
-          follow.v = true
-          touched()
-          m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Send(s)))
-        }, placeholder=msg("router_thread_reply_placeholder"), model=m, thread~, keeps_draft=false, voice=false, attach=false, accepts=fn(s : String) {
-          signals::untracked(fn() { m.rt_open_root() == root && m.rt_can_send(s) })
-        }, pending=fn() { m.rt_sending() })
-        // (its draft as the core reads it, the first time, and a refused send's words back into an empty composer: put
-        // through the composer's own way in, its words and tokens one)
-        slot.reacts(fn() {
-          match m.rt.pane.get() {
-            Some(p) if p.root_id == root => Some(p.draft)
-            _ => None
+          let thread = "rt:" + m.rt.target.untracked() + "/" + root
+          let draft_now = fn() -> String {
+            match m.rt.pane.untracked() {
+              Some(p) if p.root_id == root => p.draft
+              _ => ""
+            }
           }
-        }, fn(d : Option[String]) -> Unit {
-          match d {
-            Some(words) => {
-              if !seeded.v {
-                seeded.v = true
-                if words != "" && field.text() == "" {
+          let field = ui::Field::new(text=draft_now())
+          let seeded = signals::ref_new(draft_now() != "" || (match m.rt.pane.untracked() { Some(p) => p.root_id == root; None => false }))
+          let _ = compact_composer(slot, field, fn(s : String) {
+            if signals::untracked(parent_unavailable) {
+              return
+            }
+            follow.v = true
+            touched()
+            m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Send(s)))
+          }, placeholder=msg("router_thread_reply_placeholder"), model=m, thread~, keeps_draft=false, voice=false, attach=false, accepts=fn(s : String) {
+            signals::untracked(fn() { !parent_unavailable() && m.rt_open_root() == root && m.rt_can_send(s) })
+          }, pending=fn() { m.rt_sending() })
+          // (its draft as the core reads it, the first time, and a refused send's words back into an empty composer: put
+          // through the composer's own way in, its words and tokens one)
+          slot.reacts(fn() {
+            match m.rt.pane.get() {
+              Some(p) if p.root_id == root => Some(p.draft)
+              _ => None
+            }
+          }, fn(d : Option[String]) -> Unit {
+            match d {
+              Some(words) => {
+                if !seeded.v {
+                  seeded.v = true
+                  if words != "" && field.text() == "" {
+                    m.rt_fill(thread, words)
+                  }
+                } else if words != "" && field.text() == "" {
                   m.rt_fill(thread, words)
                 }
-              } else if words != "" && field.text() == "" {
-                m.rt_fill(thread, words)
               }
+              None => ()
             }
-            None => ()
-          }
+          })
+          slot.reacts(fn() { field.text() }, fn(words : String) -> Unit {
+            if seeded.v && words != draft_now() {
+              m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::SetDraft(words)))
+            }
+          }, at_start=false)
+          // (Escape in the composer: out of it first, so M and K step again; the next Escape closes the thread)
+          let _ = slot.on_key_first(fn(k : view::Key) -> Bool {
+            if k.code == ui::key_escape && k.mods == 0 && field.focused() && !field.composing() {
+              field.let_go()
+              true
+            } else {
+              false
+            }
+          })
+          // (how the thread opened: replying puts the keyboard in its composer, browsing leaves it on the thread; R too)
+          slot.reacts(fn() {
+            match opened_now() {
+              Some(o) if o.root == root => (o.seq, o.intent == comma_app_state::ThreadIntent::ThreadReply)
+              _ => (0, false)
+            }
+          }, fn(k : (Int, Bool)) -> Unit {
+            if k.0 > 0 {
+              if k.1 { field.focus() } else { let _ = pane.tree.focus_to(Some(pane.id()), visible=false) }
+            }
+          })
+          slot.reacts(fn() { m.rt.compose.get() }, fn(_n : Int) -> Unit { field.focus() }, at_start=false)
         })
-        slot.reacts(fn() { field.text() }, fn(words : String) -> Unit {
-          if seeded.v && words != draft_now() {
-            m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::SetDraft(words)))
-          }
-        }, at_start=false)
-        // (Escape in the composer: out of it first, so M and K step again; the next Escape closes the thread)
-        let _ = slot.on_key_first(fn(k : view::Key) -> Bool {
-          if k.code == ui::key_escape && k.mods == 0 && field.focused() && !field.composing() {
-            field.let_go()
-            true
-          } else {
-            false
-          }
-        })
-        // (how the thread opened: replying puts the keyboard in its composer, browsing leaves it on the thread; R too)
-        slot.reacts(fn() {
-          match opened_now() {
-            Some(o) if o.root == root => (o.seq, o.intent == comma_app_state::ThreadIntent::ThreadReply)
-            _ => (0, false)
-          }
-        }, fn(k : (Int, Bool)) -> Unit {
-          if k.0 > 0 {
-            if k.1 { field.focus() } else { let _ = pane.tree.focus_to(Some(pane.id()), visible=false) }
-          }
-        })
-        slot.reacts(fn() { m.rt.compose.get() }, fn(_n : Int) -> Unit { field.focus() }, at_start=false)
-      })
+      }, at_once=true)
     })
   })
 }

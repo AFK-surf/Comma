@@ -34,6 +34,8 @@ struct HeldSend {
   // Non-empty when this held send belongs to Quick Chat: releases through `Core::quick_chat_send(quick_chat_ws, crid, all)`
   // once all required uploads finish, preserving frozen workspace, `client_request_id`, and `message_type = "quick_chat"`.
   quick_chat_ws : String
+  // Present when this held Quick Chat entry is a retry/post paused mid-probe: preserves (group_id, conv, attempt) in strict FIFO order.
+  qc_retry : Option[(String, String, Int)]
 }
 
 ///|
@@ -408,6 +410,7 @@ fn Core::enqueue_home_plain(self : Core, words : String) -> Unit {
     reply_to: None,
     created_at: self.now,
     quick_chat_ws: "",
+    qc_retry: None,
   })
   self.keep_home_sends()
 }
@@ -442,12 +445,6 @@ fn Core::send_after_uploads(self : Core, thread : String, text : String, files :
   if words == "" && files.length() == 0 {
     return
   }
-  let crid = self.send_id()
-  self.note_send_made()
-  let file_list : Array[HeldAttachment] = []
-  for idx, f in files.to_array() {
-    file_list.push(HeldAttachment::{ id: crid + ":" + idx.to_string(), name: f.0, upload_key: f.1, ready_path: "" })
-  }
   let conv = if thread == "home" {
     match self.home_conversation() {
       Some(cv) => Some(cv)
@@ -460,6 +457,20 @@ fn Core::send_after_uploads(self : Core, thread : String, text : String, files :
     }
   } else {
     Some(thread)
+  }
+  match conv {
+    Some(cv) =>
+      match self.chats.get(cv) {
+        Some(c) if is_conversation_unavailable(c).is_some() => return
+        _ => ()
+      }
+    None => ()
+  }
+  let crid = self.send_id()
+  self.note_send_made()
+  let file_list : Array[HeldAttachment] = []
+  for idx, f in files.to_array() {
+    file_list.push(HeldAttachment::{ id: crid + ":" + idx.to_string(), name: f.0, upload_key: f.1, ready_path: "" })
   }
   let held = match conv {
     Some(cv) =>
@@ -492,20 +503,20 @@ fn Core::send_after_uploads(self : Core, thread : String, text : String, files :
           self.await_reply(c, crid)
           self.keep_sends(c)
           self.ver_chats = self.ver_chats + 1
-          HeldSend::{ thread, conv: cv, crid, text: words, files: file_list, reply_to, created_at: self.now, quick_chat_ws: "" }
+          HeldSend::{ thread, conv: cv, crid, text: words, files: file_list, reply_to, created_at: self.now, quick_chat_ws: "", qc_retry: None }
         }
         None => {
           if file_list.length() > 0 {
             self.live.held_files.set(crid, file_list.copy())
           }
-          HeldSend::{ thread, conv: "", crid, text: words, files: file_list, reply_to: None, created_at: self.now, quick_chat_ws: "" }
+          HeldSend::{ thread, conv: "", crid, text: words, files: file_list, reply_to: None, created_at: self.now, quick_chat_ws: "", qc_retry: None }
         }
       }
     None => {
       if file_list.length() > 0 {
         self.live.held_files.set(crid, file_list.copy())
       }
-      HeldSend::{ thread, conv: "", crid, text: words, files: file_list, reply_to: None, created_at: self.now, quick_chat_ws: "" }
+      HeldSend::{ thread, conv: "", crid, text: words, files: file_list, reply_to: None, created_at: self.now, quick_chat_ws: "", qc_retry: None }
     }
   }
   self.live.held.push(held)
@@ -561,6 +572,29 @@ fn Core::quick_chat_send_after_uploads(
   for idx, f in files.to_array() {
     file_list.push(HeldAttachment::{ id: crid + ":" + idx.to_string(), name: f.0, upload_key: f.1, ready_path: f.2 })
   }
+  match self.known_home_for(ws.id) {
+    Some(cv) =>
+      match self.chats.get(cv) {
+        Some(c) =>
+          match is_conversation_unavailable(c) {
+            Some(why) => {
+              if file_list.length() > 0 {
+                self.live.qc_send_files.set(crid, self.snapshot_qc_held_files(file_list, why))
+                if self.has_pending_send_in_home(ws.id, crid) {
+                  self.live.held_files.set(crid, file_list.copy())
+                }
+              }
+              self.fail_in_home(ws.id, crid, why)
+              self.live.qc_sends.set(crid, QuickChatSendStatus::QuickChatFailed(ws.id, why, ""))
+              self.bump_qc()
+              return
+            }
+            None => ()
+          }
+        None => ()
+      }
+    None => ()
+  }
   if file_list.length() > 0 {
     self.live.held_files.set(crid, file_list.copy())
   }
@@ -578,6 +612,7 @@ fn Core::quick_chat_send_after_uploads(
     reply_to: None,
     created_at: self.now,
     quick_chat_ws: ws.id,
+    qc_retry: None,
   })
   self.release_held()
 }
@@ -643,10 +678,57 @@ fn Core::has_earlier_pending_send(self : Core, c : ChatState, crid : String) -> 
   false
 }
 
-// Whether `conv` already has an in-flight message POST, an earlier queued/uploading message, or a strictly earlier
-// unfinished row ahead of `crid`.
+// True when a session probe/reconcile, its Adopt/Invalidate vault hop, or a GuestHandoff is active on the current epoch.
+fn Core::session_probe_in_flight(self : Core) -> Bool {
+  if self.guest_handoff_in_flight {
+    return true
+  }
+  for id in self.pending.keys() {
+    match self.pending.get(id) {
+      Some(Pending::Probe(epoch, _)) | Some(Pending::WebReconcile(epoch)) if epoch == self.epoch => return true
+      _ => ()
+    }
+  }
+  for id in self.vault_pending.keys() {
+    match self.vault_pending.get(id) {
+      Some(VaultPending::Adopt(epoch, _)) | Some(VaultPending::Invalidate(epoch, _)) if epoch == self.epoch => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+fn Core::is_plain_held_qc(self : Core, crid : String) -> Bool {
+  if is_point_request(crid) {
+    return false
+  }
+  for h in self.live.held {
+    if h.quick_chat_ws != "" && h.files.length() == 0 && h.crid == crid {
+      return true
+    }
+  }
+  false
+}
+
+fn Core::resume_held_after_probe(self : Core) -> Unit {
+  if self.session_probe_in_flight() || self.lease().is_none() {
+    return
+  }
+  self.release_held()
+  for conv in self.chats.keys() {
+    match self.chats.get(conv) {
+      Some(c) if c.open => self.advance_restored_sends(c)
+      _ => ()
+    }
+  }
+  self.rt_flush_held_sends()
+  self.feed_flush_held_replies()
+}
+
+// Whether `conv` already has an in-flight message POST, an earlier queued/uploading message, a strictly earlier
+// unfinished row ahead of `crid`, or an active session probe.
 fn Core::conv_busy(self : Core, conv : String, crid~ : String = "") -> Bool {
-  if self.live.inflight_sends.get(conv).is_some() || self.has_held_for_conv(conv) {
+  if self.session_probe_in_flight() || self.live.inflight_sends.get(conv).is_some() || self.has_held_for_conv(conv) {
     return true
   }
   match self.chats.get(conv) {
@@ -665,7 +747,7 @@ fn Core::clear_inflight_send(self : Core, conv : String, crid : String) -> Unit 
 // Enqueue a plain-text (or already-composed, including card answer) send behind an earlier held or in-flight message in
 // the same conversation.
 fn Core::enqueue_ordered_send(self : Core, conv : String, crid : String, text : String) -> Unit {
-  self.live.held.push(HeldSend::{ thread: conv, conv, crid, text, files: [], reply_to: None, created_at: self.now, quick_chat_ws: "" })
+  self.live.held.push(HeldSend::{ thread: conv, conv, crid, text, files: [], reply_to: None, created_at: self.now, quick_chat_ws: "", qc_retry: None })
   self.ver_chats = self.ver_chats + 1
 }
 
@@ -726,6 +808,9 @@ fn Core::rebind_send_attachment(self : Core, conv : String, crid : String, att_i
   let c = match self.chats.get(target) {
     Some(x) => x
     None => return
+  }
+  if is_conversation_unavailable(c).is_some() {
+    return
   }
   let mut is_failed = false
   for s in c.sends {
@@ -808,20 +893,34 @@ fn Core::snapshot_qc_held_files(
 
 // Settle every held message's PendingSend before dropping the queue (workspace switch or sign-out), so no message stays
 // permanently `Sending`; attachment requirements remain in `held_files` so retries never send bare text without files.
-fn Core::fail_all_held(self : Core, reason : String) -> Unit {
+fn Core::fail_all_held(self : Core, reason : String, keep_plain~ : Bool = false) -> Unit {
   if self.live.held.length() == 0 {
     return
   }
   let items = self.live.held.copy()
   self.live.held.clear()
   for h in items {
+    if keep_plain && h.files.length() == 0 && (
+      (h.quick_chat_ws == "" && (h.conv != "" || h.thread == "home")) ||
+      (h.quick_chat_ws != "" && !is_point_request(h.crid))
+    ) {
+      self.live.held.push(h)
+      continue
+    }
     if h.quick_chat_ws != "" && h.crid != "" {
       let code = if h.files.length() > 0 { "chat_upload_failed" } else { reason }
+      let msg = if h.files.length() > 0 {
+        "Quick Chat upload failed"
+      } else if reason == "session_changed" {
+        "The session changed before the send finished."
+      } else {
+        "The session ended before the send."
+      }
       if h.files.length() > 0 {
         self.live.qc_send_files.set(h.crid, self.snapshot_qc_held_files(h.files, code))
       }
-      self.fail_in_home(h.quick_chat_ws, h.crid, code)
-      self.live.qc_sends.set(h.crid, QuickChatSendStatus::QuickChatFailed(h.quick_chat_ws, code, "Quick Chat upload failed"))
+      self.fail_in_home(h.quick_chat_ws, h.crid, code, release=false)
+      self.live.qc_sends.set(h.crid, QuickChatSendStatus::QuickChatFailed(h.quick_chat_ws, code, msg))
       self.bump_qc()
       continue
     }
@@ -837,11 +936,115 @@ fn Core::fail_all_held(self : Core, reason : String) -> Unit {
   }
 }
 
+// Cancel in-flight send HTTP requests and timeouts from superseded leases, settle their visible `Sending` state so
+// nothing wedges across `409 session_changed` or sign-out, and keep plain FIFO-queued sends on same-account renewal.
+fn Core::settle_sends_on_lease_close(self : Core, same_account : Bool) -> Unit {
+  let current_gen = self.lease_gen()
+  let reason = if same_account { "session_changed" } else { "signed_out" }
+  let cancel_ids : Array[Int] = []
+  let rt_fails : Array[(RouterThreadTarget, String, Option[comma_protocol::ThreadSummary], Option[comma_protocol::ThreadSummary], Int)] = []
+  let feed_fails : Array[(String, String)] = []
+  for id in self.pending.keys() {
+    match self.pending.get(id) {
+      Some(Pending::SendMsg(gen, _, _)) if gen != current_gen => cancel_ids.push(id)
+      Some(Pending::Live(gen, LiveReq::QuickChatSend(_, _, _, _, _, _))) if gen != current_gen => cancel_ids.push(id)
+      Some(Pending::Live(gen, LiveReq::QuickChatEnsureHome(_, _, _, _))) if gen != current_gen => cancel_ids.push(id)
+      Some(Pending::RouterThreads(gen, RtReq::Send(g, t, crid, prev_s, opt_s))) if gen != current_gen => {
+        cancel_ids.push(id)
+        rt_fails.push((t, crid, prev_s, opt_s, g))
+      }
+      Some(Pending::Feed(gen, FeedReq::Reply(group, conv, _, _))) if gen != current_gen => {
+        cancel_ids.push(id)
+        feed_fails.push((group, conv))
+      }
+      _ => ()
+    }
+  }
+  for id in cancel_ids {
+    self.cancel_request(id)
+  }
+  if !same_account && self.rt.held_sends.length() > 0 {
+    let held_rt = self.rt.held_sends.copy()
+    self.rt.held_sends.clear()
+    for item in held_rt {
+      let (g, t, crid, _, _, prev_s, opt_s) = item
+      rt_fails.push((t, crid, prev_s, opt_s, g))
+    }
+  }
+  if !same_account && self.live.feed_held_replies.length() > 0 {
+    let held_feed = self.live.feed_held_replies.copy()
+    self.live.feed_held_replies.clear()
+    for item in held_feed {
+      feed_fails.push((item.0, item.1))
+    }
+  }
+  for f in rt_fails {
+    let still_pending = match self.rt.threads.get(rt_thread_key(f.0)) {
+      Some(d) => {
+        let mut found = false
+        for p in d.pending {
+          if p.client_request_id == f.1 {
+            found = true
+            break
+          }
+        }
+        found
+      }
+      None => true
+    }
+    if f.4 == self.rt.generation {
+      if still_pending {
+        self.rt.last_error = Some(reason)
+        self.rt.send_failed.push((f.0, f.1))
+        self.rt_drop_failed_send(rt_thread_key(f.0), f.1, f.2, f.3)
+      } else if !self.rt.send_done.contains((f.0, f.1)) {
+        self.rt.send_done.push((f.0, f.1))
+        self.bump_rt()
+      }
+    }
+  }
+  for pair in feed_fails {
+    if self.feed.group == pair.0 && self.feed.replies.get(pair.1) == Some("sending") {
+      self.feed.replies.set(pair.1, reason)
+      self.bump_feed()
+    }
+  }
+  self.fail_all_held(reason, keep_plain=same_account)
+  let inflight : Array[(String, String)] = []
+  for conv in self.live.inflight_sends.keys() {
+    match self.live.inflight_sends.get(conv) {
+      Some(crid) => inflight.push((conv, crid))
+      None => ()
+    }
+  }
+  self.live.inflight_sends.clear()
+  for pair in inflight {
+    if comma_protocol::is_station_hosted_task_id(pair.0) {
+      continue
+    }
+    match self.chats.get(pair.0) {
+      Some(c) => {
+        let mut is_sending = false
+        for s in c.sends {
+          if s.client_request_id == pair.1 && (s.status is SendStatus::Sending) {
+            is_sending = true
+            break
+          }
+        }
+        if is_sending {
+          self.set_send_status(c, pair.1, SendStatus::Failed(reason))
+        }
+      }
+      None => ()
+    }
+  }
+}
+
 // The held messages whose files are all in and whose conversation has no earlier in-flight POST: sent once each in
 // strict per-conversation FIFO order (independent conversations transmit concurrently); those with a file that failed:
 // marked failed while keeping their attachment dependency in `held_files`.
 fn Core::release_held(self : Core) -> Unit {
-  if self.live.held.length() == 0 {
+  if self.live.held.length() == 0 || self.session_probe_in_flight() {
     return
   }
   // Take ownership of the queue before iterating so no re-entrant push can ever be overwritten.
@@ -874,20 +1077,74 @@ fn Core::release_held(self : Core) -> Unit {
       if waiting && !failed {
         left.push(h)
       } else if failed {
-        self.live.qc_send_files.set(h.crid, self.snapshot_qc_held_files(h.files, "chat_upload_failed"))
-        self.fail_in_home(h.quick_chat_ws, h.crid, "chat_upload_failed")
-        self.live.qc_sends.set(h.crid, QuickChatSendStatus::QuickChatFailed(h.quick_chat_ws, "chat_upload_failed", "One or more attachments failed to upload."))
-        self.bump_qc()
+        if !(self.live.qc_sends.get(h.crid) is Some(QuickChatSendStatus::QuickChatSent(_, _, _, _))) {
+          self.live.qc_send_files.set(h.crid, self.snapshot_qc_held_files(h.files, "chat_upload_failed"))
+          self.fail_in_home(h.quick_chat_ws, h.crid, "chat_upload_failed", release=false)
+          self.live.qc_sends.set(h.crid, QuickChatSendStatus::QuickChatFailed(h.quick_chat_ws, "chat_upload_failed", "One or more attachments failed to upload."))
+          self.bump_qc()
+        }
       } else {
         let all = words_with_files(h.text, named)
-        let resolved : Array[QuickChatSendFile] = []
-        for idx, pair in named {
-          let uk = if idx < h.files.length() { h.files[idx].upload_key } else { "" }
-          resolved.push(QuickChatSendFile::{ name: pair.0, upload_key: uk, ready_path: pair.1, error: "" })
+        if h.files.length() > 0 {
+          let resolved : Array[QuickChatSendFile] = []
+          for idx, pair in named {
+            let uk = if idx < h.files.length() { h.files[idx].upload_key } else { "" }
+            resolved.push(QuickChatSendFile::{ name: pair.0, upload_key: uk, ready_path: pair.1, error: "" })
+          }
+          self.live.qc_send_files.set(h.crid, resolved)
         }
-        self.live.qc_send_files.set(h.crid, resolved)
-        self.live.held_files.remove(h.crid)
-        self.quick_chat_send(h.quick_chat_ws, h.crid, all)
+        let unavailable_home = match self.known_home_for(h.quick_chat_ws) {
+          Some(cv) =>
+            match self.chats.get(cv) {
+              Some(c) =>
+                match is_conversation_unavailable(c) {
+                  Some(why) => Some((c, why))
+                  None => None
+                }
+              None => None
+            }
+          None => None
+        }
+        match unavailable_home {
+          Some((c, why)) => {
+            if h.files.length() > 0 {
+              self.live.held_files.set(h.crid, h.files.copy())
+            }
+            let mut found = false
+            let mut accepted = false
+            for s in c.sends {
+              if s.client_request_id == h.crid {
+                found = true
+                if s.status is SendStatus::Accepted(_) {
+                  accepted = true
+                }
+              }
+            }
+            if !found {
+              c.sends.push(PendingSend::{ client_request_id: h.crid, text: h.text, status: SendStatus::Failed(why), created_at: h.created_at, message_type: Some("quick_chat") })
+            }
+            if !accepted {
+              self.set_send_status(c, h.crid, SendStatus::Failed(why))
+              self.bump_home()
+            }
+            self.live.qc_sends.set(h.crid, QuickChatSendStatus::QuickChatFailed(h.quick_chat_ws, why, ""))
+            self.bump_qc()
+          }
+          None => {
+            match self.live.qc_sends.get(h.crid) {
+              Some(QuickChatSendStatus::QuickChatSending(_, _)) => {
+                self.live.held_files.remove(h.crid)
+                match h.qc_retry {
+                  Some((group_id, conv, attempt)) =>
+                    self.quick_chat_post_message(h.crid, h.quick_chat_ws, group_id, conv, all, attempt)
+                  None =>
+                    self.quick_chat_send(h.quick_chat_ws, h.crid, all)
+                }
+              }
+              _ => ()
+            }
+          }
+        }
       }
       continue
     }
@@ -951,30 +1208,49 @@ fn Core::release_held(self : Core) -> Unit {
         blocked_lanes.push(lane)
         left.push(h)
       }
-      (_, Some(c)) =>
-        if failed {
-          self.set_send_status(c, h.crid, SendStatus::Failed("chat_upload_failed"))
-        } else if station_chat_of(h.conv) is Some((station, _)) {
-          // A carried document waits only for its upload, never for another message.
-          if !self.post_station_files(c, station, h.crid, h.text, h.files) {
-            self.set_send_status(c, h.crid, SendStatus::Failed("chat_upload_failed"))
+      (_, Some(c)) => {
+        // Reconciled by snapshot/SSE, already accepted/failed, or discarded while queued: never re-POST.
+        let mut still_sending = false
+        for s in c.sends {
+          if s.client_request_id == h.crid && (s.status is SendStatus::Sending) {
+            still_sending = true
+            break
           }
-        } else if self.has_earlier_pending_send(c, h.crid) {
-          left.push(h)
-        } else {
-          let all = words_with_files(h.text, named)
-          self.live.held_files.remove(h.crid)
-          for i, s in c.sends {
-            if s.client_request_id == h.crid {
-              c.sends[i] = PendingSend::{ ..s, text: all }
-            }
-          }
-          self.post_send(c, h.crid, all)
-          if self.live.inflight_sends.get(h.conv).is_some() {
-            blocked_lanes.push(h.conv)
-          }
-          self.keep_sends(c)
         }
+        if !still_sending {
+          continue
+        }
+        match is_conversation_unavailable(c) {
+          Some(why) => self.set_send_status(c, h.crid, SendStatus::Failed(why))
+          None =>
+            if failed {
+              self.set_send_status(c, h.crid, SendStatus::Failed("chat_upload_failed"))
+            } else if station_chat_of(h.conv) is Some((station, _)) {
+              // A carried document waits only for its upload, never for another message.
+              if !self.post_station_files(c, station, h.crid, h.text, h.files) {
+                self.set_send_status(c, h.crid, SendStatus::Failed("chat_upload_failed"))
+              }
+            } else if self.has_earlier_pending_send(c, h.crid) {
+              left.push(h)
+            } else {
+              let all = words_with_files(h.text, named)
+              self.live.held_files.remove(h.crid)
+              let keep_placeholder = all == "" && self.host_rpc.local_file_empty_text.get(h.crid) == Some(true)
+              if !keep_placeholder {
+                for i, s in c.sends {
+                  if s.client_request_id == h.crid {
+                    c.sends[i] = PendingSend::{ ..s, text: all }
+                  }
+                }
+              }
+              self.post_send(c, h.crid, all)
+              if self.live.inflight_sends.get(h.conv).is_some() {
+                blocked_lanes.push(h.conv)
+              }
+              self.keep_sends(c)
+            }
+        }
+      }
       _ => ()
     }
   }

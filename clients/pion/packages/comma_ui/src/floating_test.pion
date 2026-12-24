@@ -759,3 +759,166 @@ test "long popup stays inside the window" {
   debug_assert(r.1 > 0.0 && r.1 + r.3 < 700.0, "fits with edge space")
   t.dispose()
 }
+
+test "dialog: short viewport caps panel height to window_h - 48 and scrolls body while keeping footer visible" {
+  let open = signals::signal(true)
+  let layer = Layer::new()
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      layer_node(root, layer)
+      dialog_node(layer, open, fn() { "Tall dialog" }, body=fn(b : view::View) {
+        for i in 0..<25 {
+          let _ = b.box(fn(row : view::View) -> Unit {
+            let _ = row.height(view::Live::Is(Some(32.0))).words(view::Live::Is("Row \{i}"), look=words_in(comma_tokens::type_small))
+          })
+        }
+      }, actions=fn(f : view::View) {
+        let _ = dialog_action_node(f, fn() { "Cancel" }, fn() { open.set(false) })
+        let _ = dialog_action_node(f, fn() { "Save" }, fn() { () }, hierarchy=Hierarchy::Primary)
+      })
+    },
+    w=640.0,
+    h=280.0,
+    theme=ui_theme,
+    platform=0,
+  )
+  t.run_shown(400.0)
+  let dlg = t.get(view::Role::Dialog, label="Tall dialog").rect
+  debug_assert(dlg.3 <= 280.0 - 48.0 + 0.5, "dialog height capped to window_h - 48 (<=232): \{dlg.3}")
+  let save = t.get(view::Role::Button, label="Save").rect
+  debug_assert(save.1 + save.3 <= dlg.1 + dlg.3 + 0.5 && save.1 + save.3 <= 280.0, "footer Save button stays inside capped dialog and viewport: \{save.1 + save.3} in \{dlg.1 + dlg.3}")
+  // Scroll body down until Row 24 is visible inside the capped dialog while footer Save stays pinned inside
+  for _ in 0..<12 {
+    t.wheel(dlg.0 + dlg.2 / 2.0, dlg.1 + dlg.3 / 2.0, 120.0)
+  }
+  t.run_shown(150.0)
+  let mut saw_last = false
+  for d in t.drawn() {
+    if d.words == "Row 24" && d.alpha > 0.0 && d.y >= dlg.1 && d.y + d.h <= save.1 + 1.0 {
+      saw_last = true
+    }
+  }
+  debug_assert(saw_last, "scrolling short viewport dialog reveals last Row 24 above footer")
+  let save_after = t.get(view::Role::Button, label="Save").rect
+  debug_assert(save_after.1 + save_after.3 <= dlg.1 + dlg.3 + 0.5 && save_after.1 + save_after.3 <= 280.0, "footer Save stays visible after scrolling body")
+  t.dispose()
+}
+
+test "latched: safe on closed first read, retains last open value on close, updates immediately on reopen" {
+  let open = signals::signal(false)
+  let value = signals::signal("initial")
+  let kept = latched(fn() { open.get() }, fn() { value.get() })
+  debug_assert(kept() == "initial", "closed first call returns live value without panicking")
+  open.set(true)
+  value.set("alpha")
+  debug_assert(kept() == "alpha", "open caches alpha")
+  open.set(false)
+  value.set("")
+  debug_assert(kept() == "alpha", "closing retains alpha instead of cleared empty string")
+  value.set("beta")
+  open.set(true)
+  debug_assert(kept() == "beta", "reopening with beta immediately returns beta")
+  open.set(false)
+  value.set("")
+  debug_assert(kept() == "beta", "second close retains beta, never stale alpha")
+  // latched_clearable + dialog_node on_closed: clears after exit fade, skipped on rapid reopen
+  let (kept_c, clear_c) = latched_clearable(fn() { open.get() }, fn() { value.get() })
+  let dlg_open = signals::signal(true)
+  let dlg_val = signals::signal("secret-a")
+  let (dlg_shown, dlg_clear) = latched_clearable(fn() { dlg_open.get() }, fn() { dlg_val.get() })
+  let closed_hits = ui::ref_new(0)
+  let t = layered(fn(_p : view::View, layer : Layer) {
+    dialog_node(layer, dlg_open, fn() { dlg_shown() }, on_closed=fn() {
+      closed_hits.v = closed_hits.v + 1
+      dlg_clear()
+    })
+  })
+  t.run_shown(300.0)
+  open.set(true)
+  value.set("cached")
+  debug_assert(kept_c() == "cached", "latched_clearable caches while open")
+  open.set(false)
+  value.set("")
+  debug_assert(kept_c() == "cached", "latched_clearable retains before clear")
+  clear_c()
+  debug_assert(kept_c() == "", "latched_clearable drops cached value on clear")
+  // Rapid reopen at 50ms must skip stale on_closed and keep secret-b past 250ms
+  cause(fn() {
+    dlg_open.set(false)
+    dlg_val.set("")
+  })
+  t.run_shown(50.0)
+  debug_assert(dlg_shown() == "secret-a" && closed_hits.v == 0, "still latched at 50ms exit: shown=\{dlg_shown()} closed=\{closed_hits.v}")
+  cause(fn() {
+    dlg_val.set("secret-b")
+    dlg_open.set(true)
+  })
+  t.run_shown(250.0)
+  debug_assert(closed_hits.v == 0 && dlg_shown() == "secret-b", "rapid reopen skips stale on_closed and keeps secret-b: shown=\{dlg_shown()} closed=\{closed_hits.v}")
+  // Full close fires on_closed and clears secret-b
+  cause(fn() {
+    dlg_open.set(false)
+    dlg_val.set("")
+  })
+  t.run_shown(50.0)
+  debug_assert(dlg_shown() == "secret-b" && closed_hits.v == 0, "secret-b latched at 50ms exit: shown=\{dlg_shown()} closed=\{closed_hits.v}")
+  t.run_shown(250.0)
+  debug_assert(closed_hits.v == 1 && dlg_shown() == "", "on_closed clears latched value after exit fade completes: shown=\{dlg_shown()} closed=\{closed_hits.v}")
+  t.dispose()
+}
+
+test "dialog_action_node: pending false -> true -> false keeps same button node, Enter order, 14px spinner, and blocks pointer and Enter" {
+  let open = signals::signal(true)
+  let pending = signals::signal(false)
+  let hits = ui::ref_new(0)
+  let second_hits = ui::ref_new(0)
+  let made_btn : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let t = layered(fn(_p : view::View, layer : Layer) {
+    dialog_node(layer, open, fn() { "Confirm deploy" }, actions=fn(f : view::View) {
+      let _ = dialog_action_node(f, fn() { "Cancel" }, fn() { open.set(false) })
+      let first = dialog_action_node(f, fn() { "Deploy" }, fn() { hits.v = hits.v + 1 }, hierarchy=Hierarchy::Primary, pending=fn() { pending.get() })
+      made_btn.v = Some(first)
+      let _ = dialog_action_node(f, fn() { "Deploy now" }, fn() { second_hits.v = second_hits.v + 1 }, hierarchy=Hierarchy::Destructive)
+    })
+  })
+  t.run_shown(400.0)
+  let id_before = t.get(view::Role::Button, label="Deploy").id
+  let returned_ok = match made_btn.v { Some(v) => v.alive() && v.ask_focus(visible=true); None => false }
+  debug_assert(returned_ok, "dialog_action_node returns the live focusable Button node (not wrapper slot)")
+  t.run_shown(50.0)
+  debug_assert(t.focus_said().contains("Deploy"), "returned Button node actually received focus: \{t.focus_said()}")
+  t.click(view::Role::Button, label="Deploy")
+  t.run_shown(100.0)
+  debug_assert(hits.v == 1 && second_hits.v == 0, "idle Deploy clickable")
+  // Switch to pending=true
+  pending.set(true)
+  t.run_shown(150.0)
+  let btn = t.get(view::Role::Button, label="Deploy")
+  debug_assert(btn.id == id_before, "Deploy keeps same Button node id while pending")
+  debug_assert(match made_btn.v { Some(v) => v.alive(); None => false }, "returned Button node stays mounted while pending")
+  debug_assert(btn.disabled, "pending Deploy is disabled")
+  let b = btn.rect
+  let mut spinner_w = 0.0
+  for d in t.drawn() {
+    if d.tint != 0L && d.x >= b.0 && d.x + d.w <= b.0 + b.2 && d.y >= b.1 && d.y + d.h <= b.1 + b.3 && (d.w - tw(3.5)).abs() < 0.5 {
+      spinner_w = d.w
+    }
+  }
+  debug_assert(spinner_w > 0.0, "pending Deploy draws 14px spinner")
+  t.tap(b.0 + b.2 / 2.0, b.1 + b.3 / 2.0)
+  t.key(ui::key_enter)
+  t.run_shown(100.0)
+  debug_assert(hits.v == 1 && second_hits.v == 0, "pending Deploy stays first in Enter order and ignores pointer and Enter")
+  // Restore pending=false
+  pending.set(false)
+  t.run_shown(150.0)
+  let btn_after = t.get(view::Role::Button, label="Deploy")
+  debug_assert(btn_after.id == id_before, "Deploy keeps same Button node id after pending clears")
+  t.click(view::Role::Button, label="Deploy")
+  t.run_shown(100.0)
+  debug_assert(hits.v == 2 && second_hits.v == 0, "restored Deploy clickable again")
+  t.key(ui::key_enter)
+  t.run_shown(100.0)
+  debug_assert(hits.v == 3 && second_hits.v == 0, "restored Deploy stays ahead of second Enter action")
+  t.dispose()
+}

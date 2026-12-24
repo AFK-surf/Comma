@@ -187,6 +187,38 @@ pub fn task_date_window_start(window : String, now_ms : Int64) -> Int64 {
   at - local_offset_min(at - local_offset_min(now_ms).to_int64() * 60000L).to_int64() * 60000L
 }
 
+// Canonical cron spelling matching core task-loop-filter.ts `canonicalCron`: plain patterns share one key across
+// equivalent spellings (`MON-FRI`/`1-5`, `7`/`0`, `09`/`9`, `@daily`/`0 0 * * *`, `0 */1 * * *`/`0 * * * *`);
+// intervals (stepped hours drop their minute offset) and custom/invalid crons fall back to collapsed whitespace.
+fn canonical_cron(cron : String) -> String {
+  match cron_recurrence(cron) {
+    Recurrence::Hourly(minute) => "\{minute} * * * *"
+    Recurrence::Daily(hour, minute) => "\{minute} \{hour} * * *"
+    Recurrence::Weekdays(hour, minute) => "\{minute} \{hour} * * 1-5"
+    Recurrence::Weekly(days, hour, minute) => {
+      let b = StringBuilder::new()
+      for i, d in days {
+        if i > 0 {
+          b.write_string(",")
+        }
+        b.write_string("\{d}")
+      }
+      "\{minute} \{hour} * * " + b.to_string()
+    }
+    Recurrence::Monthly(day, hour, minute) => "\{minute} \{hour} \{day} * *"
+    Recurrence::Interval(_) | Recurrence::Custom => {
+      let b = StringBuilder::new()
+      for i, f in cron_fields(cron) {
+        if i > 0 {
+          b.write_string(" ")
+        }
+        b.write_string(f)
+      }
+      b.to_string()
+    }
+  }
+}
+
 ///|
 /// A Loop's trigger rule as one key, the same for two spellings of one rule (task-loop-filter.ts taskLoopRuleKey):
 /// none for a Loop that ended, a cron without its zone, or a cadence not said.
@@ -201,14 +233,11 @@ pub fn task_loop_rule_key(l : TaskLoop) -> String {
       if zone == "" {
         return ""
       }
-      let b = StringBuilder::new()
-      for f in cron_fields(cron) {
-        if b.to_string() != "" {
-          b.write_string(" ")
-        }
-        b.write_string(f)
+      let c = canonical_cron(cron)
+      if c == "" {
+        return ""
       }
-      "cron:" + b.to_string() + "@" + zone
+      "cron:" + c + "@" + zone
     }
     LoopCadence::NoCadence => ""
   }

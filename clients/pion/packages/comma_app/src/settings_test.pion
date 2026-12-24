@@ -171,6 +171,33 @@ test "Settings: Task labels list the host's labels with their filter; New label 
   t.dispose()
 }
 
+test "Settings: Archived tasks say a failed read after the rows there are, in place of the next page, and read again by Retry" {
+  let row = comma_app_state::ArchivedRow::{ id: "station:st_a:1", title: "Hosted task", from_status: "", archived_ms: 0L }
+  let open = comma_app_state::SettingsCmd::OpenArea("archived")
+  let times = fn(fx : Array[comma_app_state::Effect]) -> Int {
+    let mut n = 0
+    for e in fx { if e == comma_app_state::Effect::Settings(open) { n = n + 1 } }
+    n
+  }
+  for case in [(Some([row]), true), (Some([row]), false), (Some([]), true), (Some([]), false), (None, false)] {
+    let (rows, more) = case
+    let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, archived: rows, archived_more: more, archived_failed: "Could not load archive" }
+    let (m, t, fx) = opened(comma_app_state::SettingsTab::ArchivedTasks, feed~)
+    let has = match rows { Some(xs) => xs.length() > 0; None => false }
+    debug_assert(shows(t, "Hosted task") == has && shows(t, "Could not load archive"), "the rows and the failure")
+    debug_assert(!shows(t, msg("common_load_more")) && !shows(t, msg("tasks_archived_empty")) && !shows(t, msg("tasks_archive_loading")), "nothing else")
+    let before = times(fx)
+    t.tap_text(msg("tasks_archive_retry"))
+    t.run_for(200.0)
+    debug_assert(times(fx) == before + 1, "read again")
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed, archived_failed: "" })))
+    t.run_for(300.0)
+    debug_assert(!shows(t, "Could not load archive") && shows(t, msg("tasks_archive_loading")) == (rows is None) && shows(t, msg("common_load_more")) == more, "asked again: a first read loads")
+    debug_assert(shows(t, msg("tasks_archived_empty")) == (rows is Some(_) && !has && !more), "empty said once read")
+    t.dispose()
+  }
+}
+
 test "Settings: Archived and Shared tasks show the host's rows; Unarchive and Stop sharing act on them" {
   let feed = comma_app_state::SettingsFeed::{
     ..comma_app_state::settings_feed_empty,
@@ -662,7 +689,7 @@ test "Wave 8A: chat_issue_label parity, Session History sidebar entry, Public Ta
   let t0 = ui::Tester::tree(fn(root : view::View) { login_page(root, m0) }, w=1200.0, h=800.0, theme=comma_ui::ui_theme, platform=0)
   m0.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OpenRoute("/s/" + tok)))
   t0.run_for(250.0)
-  debug_assert(shows(t0, msg("share_view_loading")), "Public share loading shown signed out")
+  debug_assert(t0.query(view::Role::Status, label=msg("share_view_loading")).is_some() && t0.query(view::Role::Image, label="Animated Comma logo").is_some() && !shows(t0, msg("share_view_loading")), "Public share loading uses animated logo with status label and no visible text")
   debug_assert(t0.query(view::Role::Group, label="public-share:" + tok).is_none() && t0.query(view::Role::Group, label="public-share").is_some(), "Public share a11y label omits raw token")
   m0.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PublicShare(
     comma_app_state::PublicShareState::PublicShareTask(
@@ -2030,5 +2057,45 @@ test "Labels RV61 reordering 64 rows moves each editor target with its label" {
   t.type_text(" moved")
   t.key(ui::key_enter)
   debug_assert(sent(fx, comma_app_state::SettingsCmd::UpdateLabel("l1", "Label 1 moved", rows[1].color, "Note 1")), "edited the new first row")
+  t.dispose()
+}
+
+test "Labels (P-452): filter uses Unicode case folding and ES whitespace trim" {
+  let rows = [
+    comma_app_state::LabelRow::{ ..label_fixture(), id: "l-cafe", name: "Café", description: "d1" },
+    comma_app_state::LabelRow::{ ..label_fixture(), id: "l-uber", name: "Über", description: "d2" },
+    comma_app_state::LabelRow::{ ..label_fixture(), id: "l-omega", name: "Ωmega", description: "d3" },
+    comma_app_state::LabelRow::{ ..label_fixture(), id: "l-alpha", name: "Alpha", description: "d4" },
+  ]
+  let (_, t, _) = opened(comma_app_state::SettingsTab::Labels, feed=label_test_feed(rows))
+  t.click(view::Role::TextField, label=msg("settings_labels_filter_placeholder"))
+  t.type_text("\u{3000}CAFÉ\u{3000}")
+  t.run_for(100.0)
+  debug_assert(shows(t, "Café") && !shows(t, "Über") && !shows(t, "Ωmega") && !shows(t, "Alpha"), "CAFÉ with U+3000 matches Café only")
+  t.key(ui::key_of_char('a'), mods=ui::mod_cmd)
+  t.type_text("\u{3000}über")
+  t.run_for(100.0)
+  debug_assert(shows(t, "Über") && !shows(t, "Café") && !shows(t, "Ωmega") && !shows(t, "Alpha"), "über matches Über only")
+  t.key(ui::key_of_char('a'), mods=ui::mod_cmd)
+  t.type_text("ω")
+  t.run_for(100.0)
+  debug_assert(shows(t, "Ωmega") && !shows(t, "Café") && !shows(t, "Über") && !shows(t, "Alpha"), "ω matches Ωmega only")
+  t.key(ui::key_of_char('a'), mods=ui::mod_cmd)
+  t.type_text("\u{3000}\t ")
+  t.run_for(100.0)
+  debug_assert(shows(t, "Café") && shows(t, "Über") && shows(t, "Ωmega") && shows(t, "Alpha"), "pure ES whitespace shows all labels")
+  t.key(ui::key_of_char('a'), mods=ui::mod_cmd)
+  t.type_text("Ｃａｆé")
+  t.run_for(100.0)
+  debug_assert(!shows(t, "Café") && !shows(t, "Über") && !shows(t, "Ωmega") && !shows(t, "Alpha"), "fullwidth query does not fold in Labels filter (toLowerCase, not NFKC/NFKD)")
+  t.dispose()
+}
+
+test "Settings sidebar (P-452): pure U+3000 query keeps categories instead of showing empty search" {
+  let (_, t, _) = opened(comma_app_state::SettingsTab::General)
+  t.tap_text(msg("settings_search_placeholder"))
+  t.type_text("\u{3000}")
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("settings_labels")) && !shows(t, msg("settings_search_empty")), "categories retained for pure U+3000")
   t.dispose()
 }

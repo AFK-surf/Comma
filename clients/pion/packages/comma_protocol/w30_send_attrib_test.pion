@@ -1,0 +1,84 @@
+// Pre-R1 protocol tests for W30 (P-470 client_device_id + P-471 client_location on local_file & quick_chat).
+
+import "json"
+
+fn w30_loc() -> ClientLocation {
+  ClientLocation::{
+    latitude: 37.7749,
+    longitude: -122.4194,
+    accuracy_m: Some(15.0),
+    read_at: "2026-12-24T06:00:00Z",
+  }
+}
+
+fn w30_file() -> LocalFileBlock {
+  LocalFileBlock::{
+    local_file_ref: "lfi1_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    display_name: "notes.txt",
+    media_type: "text/plain",
+    size: 42L,
+  }
+}
+
+fn w30_answer() -> QuestionAnswer {
+  QuestionAnswer::{
+    question_message_id: "m_q_1",
+    choice_ids: ["c1"],
+    other: None,
+    skipped: false,
+  }
+}
+
+fn w30_repeat(s : String, n : Int) -> String {
+  let mut out = ""
+  for _ in 0..<n {
+    out = out + s
+  }
+  out
+}
+
+test "w30 protocol P-470/P-471: all send body builders share client_device_id and client_location rules" {
+  let loc = w30_loc()
+  let loc_empty = ClientLocation::{ ..loc, read_at: "" }
+  let dev = "dev_ws_1"
+  let dev_256 = w30_repeat("d", 256)
+  let dev_257 = w30_repeat("d", 257)
+  // 85 * 3 = 255 UTF-8 bytes (allowed), 86 * 3 = 258 UTF-8 bytes (omitted even though char length < 256)
+  let dev_utf8_ok = w30_repeat("设", 85)
+  let dev_utf8_over = w30_repeat("设", 86)
+
+  let bodies : Array[(String, json::Json)] = [
+    ("text", send_text_body("hi", "cr_1", None, Some("Asia/Shanghai"), client_location=Some(loc), client_device_id=Some(dev))),
+    ("local_files", send_local_files_body("see", [w30_file()], "cr_2", None, Some("Asia/Shanghai"), client_location=Some(loc), client_device_id=Some(dev))),
+    ("question_answer", send_question_answer_body("ok", w30_answer(), Some("Asia/Shanghai"), client_location=Some(loc), client_device_id=Some(dev))),
+    ("quick_chat", quick_chat_send_body("ask", "cr_3", Some("Asia/Shanghai"), local_files=[w30_file()], client_location=Some(loc), client_device_id=Some(dev))),
+  ]
+  let expected_loc = encode(client_location_json(loc))
+  for pair in bodies {
+    let (label, j) = pair
+    debug_assert(j.get_str("client_device_id") == Some(dev), label + " includes exact client_device_id")
+    match j.get("client_location") {
+      Some(lv) => debug_assert(encode(lv) == expected_loc, label + " matches shared client_location JSON")
+      None => panic(label + " missing client_location")
+    }
+  }
+
+  let omitted : Array[(String, json::Json)] = [
+    ("text_none", send_text_body("hi", "cr_1", None, None)),
+    ("text_empty_dev", send_text_body("hi", "cr_1", None, None, client_location=Some(loc_empty), client_device_id=Some(""))),
+    ("text_257_dev", send_text_body("hi", "cr_1", None, None, client_device_id=Some(dev_257))),
+    ("text_utf8_over", send_text_body("hi", "cr_1", None, None, client_device_id=Some(dev_utf8_over))),
+    ("local_none", send_local_files_body("see", [w30_file()], "cr_2", None, None)),
+    ("local_empty", send_local_files_body("see", [w30_file()], "cr_2", None, None, client_location=Some(loc_empty), client_device_id=Some(""))),
+    ("qa_empty", send_question_answer_body("ok", w30_answer(), None, client_location=Some(loc_empty), client_device_id=Some(dev_257))),
+    ("qc_empty", quick_chat_send_body("ask", "cr_3", None, client_location=Some(loc_empty), client_device_id=Some(""))),
+  ]
+  for pair in omitted {
+    let (label, j) = pair
+    debug_assert(j.get("client_device_id").is_none(), label + " omits client_device_id")
+    debug_assert(j.get("client_location").is_none(), label + " omits client_location")
+  }
+
+  debug_assert(send_text_body("hi", "cr_b1", None, None, client_device_id=Some(dev_256)).get_str("client_device_id") == Some(dev_256), "256-byte device id kept")
+  debug_assert(send_text_body("hi", "cr_b2", None, None, client_device_id=Some(dev_utf8_ok)).get_str("client_device_id") == Some(dev_utf8_ok), "255-byte UTF-8 device id kept")
+}

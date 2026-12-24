@@ -97,6 +97,8 @@ test("the Claude catalog lists only declared effort levels", () => {
   assert.deepEqual(efforts("claude-sonnet-4-5"), []);
   assert.deepEqual(efforts("claude-opus-4-5"), ["low", "medium", "high"]);
   assert.deepEqual(efforts("claude-sonnet-5-5"), ["low", "medium", "high", "xhigh", "max"]);
+  assert.deepEqual(efforts("claude-opus-5-6"), ["low", "medium", "high", "xhigh", "max"]);
+  assert.deepEqual(efforts("claude-sonnet-5-6"), ["low", "medium", "high", "xhigh", "max"]);
 });
 
 test("a model or route the previous catalog offered is lost unless restored or removed", () => {

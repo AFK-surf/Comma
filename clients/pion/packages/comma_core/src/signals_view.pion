@@ -54,6 +54,21 @@ pub struct CoreSignals {
   mut seen_push : Int
 }
 
+// A structural change may affect both projections. Only Home renders its own draft. Home's conversation is the current
+// workspace's: one switched, lost, listed again or restored moves the account's version alone.
+pub fn Core::home_chat_version(self : Core) -> Int {
+  self.version_home() + self.ver_chats + self.ver_home_drafts + self.ver_account
+}
+
+// A dispatch inside sync can move the core before the host applies its signals.
+pub fn CoreSignals::current_home(self : CoreSignals, core : Core) -> HomeChatView {
+  if self.seen_home == core.home_chat_version() { self.home_chat.untracked() } else { core.home_chat() }
+}
+
+fn Core::chat_cards_version(self : Core) -> Int {
+  self.version_cards() + self.ver_chats
+}
+
 pub fn CoreSignals::new(core : Core) -> CoreSignals {
   CoreSignals::{
     session: signals::signal_ref(core.session()),
@@ -71,7 +86,7 @@ pub fn CoreSignals::new(core : Core) -> CoreSignals {
     drive: signals::signal_ref(core.drive()),
     plugins: signals::signal_ref(core.plugins()),
     push: signals::signal_ref(core.push()),
-    cards_version: signals::signal(core.version_cards() + core.version_chats()),
+    cards_version: signals::signal(core.chat_cards_version()),
     suggestions_version: signals::signal(core.version_suggestions()),
     onboarding_tasks_version: signals::signal(core.version_onboarding_tasks()),
     recommendations: signals::signal_ref(core.recommendations()),
@@ -88,9 +103,9 @@ pub fn CoreSignals::new(core : Core) -> CoreSignals {
     seen_tasks: core.version_tasks(),
     seen_settings: core.version_settings(),
     seen_chats: core.version_chats(),
-    seen_home: core.version_home() + core.version_chats(),
+    seen_home: core.home_chat_version(),
     seen_inbox: core.version_inbox() + core.version_tasks(),
-    seen_cards: core.version_cards() + core.version_chats(),
+    seen_cards: core.chat_cards_version(),
     seen_drive: core.version_drive(),
     seen_plugins: core.version_plugins(),
     seen_push: core.version_push(),
@@ -139,8 +154,8 @@ pub fn CoreSignals::apply(self : CoreSignals, core : Core) -> Int {
       n = n + 1
     }
     // (Home shows its chat and the Inbox the Task list: each moves with them too.)
-    if core.version_home() + core.version_chats() != self.seen_home {
-      self.seen_home = core.version_home() + core.version_chats()
+    if core.home_chat_version() != self.seen_home {
+      self.seen_home = core.home_chat_version()
       self.home_chat.set(core.home_chat())
       n = n + 1
     }
@@ -149,8 +164,8 @@ pub fn CoreSignals::apply(self : CoreSignals, core : Core) -> Int {
       self.inbox.set(core.inbox())
       n = n + 1
     }
-    if core.version_cards() + core.version_chats() != self.seen_cards {
-      self.seen_cards = core.version_cards() + core.version_chats()
+    if core.chat_cards_version() != self.seen_cards {
+      self.seen_cards = core.chat_cards_version()
       self.cards_version.set(self.seen_cards)
       n = n + 1
     }

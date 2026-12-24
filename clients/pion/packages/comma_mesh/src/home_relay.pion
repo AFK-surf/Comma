@@ -26,7 +26,7 @@ struct RelayPacket {
 }
 
 struct Relay {
-  io : Int64
+  tcp : TcpWaiter
   roots : Roots
   /// As the engine names it.
   url : String
@@ -52,9 +52,9 @@ fn relay_name(address : String) -> Result[(String, LinkTarget), String] {
   Ok((u.as_str(), t))
 }
 
-fn Relay::new(io : Int64, roots : Roots, url : String, target : LinkTarget, seed : Bytes, own : Bool, now : Int64) -> Relay {
+fn Relay::new(tcp : TcpWaiter, roots : Roots, url : String, target : LinkTarget, seed : Bytes, own : Bool, now : Int64) -> Relay {
   Relay::{
-    io, roots, url, target, seed, own, link: None, client: None, up: false, began: 0L, backoff: 0L, dial_at: now, must_hear: -1L,
+    tcp, roots, url, target, seed, own, link: None, client: None, up: false, began: 0L, backoff: 0L, dial_at: now, must_hear: -1L,
     nudged: false, used: now, queue: [],
   }
 }
@@ -115,7 +115,7 @@ fn Relay::step(self : Relay, now : Int64, into : Array[iroh_relay::ClientEvent])
       return
     }
     self.began = now
-    match RelayLink::dial(self.io, self.target, self.roots) {
+    match RelayLink::dial(self.tcp, self.target, self.roots, Some(self.seed)) {
       Ok(l) => self.link = Some(l)
       Err(_) => {
         self.down(now)
@@ -161,8 +161,11 @@ fn Relay::turn(self : Relay, l : RelayLink, now : Int64, into : Array[iroh_relay
       c.handle_timeout(now / 1000L)
       if self.nudged {
         self.nudged = false
-        if c_homeless(self.io, l.slot) != 0 {
-          return broke("the relay's connection lost its address")
+        match l.socket {
+          RelaySocket::Connected(s, _) if s.is_local_addr_gone() is Ok(true) => {
+            return broke("the relay's connection lost its address")
+          }
+          _ => ()
         }
         if self.up {
           let _ = c.send_ping(now / 1000L)

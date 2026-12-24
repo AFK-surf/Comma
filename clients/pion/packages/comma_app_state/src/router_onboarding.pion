@@ -429,10 +429,10 @@ fn AppModel::router_onboarding_sync(self : AppModel) -> Array[Effect] {
                 }
               }
             } else {
-              st = RouterOnboarding::{ ..st, sent_task: task.id }
-              self.ro_set(st)
-              for e in self.apply(AppAction::SendTo("home", task.prompt)) {
-                fx.push(e)
+              let sent = self.apply(AppAction::SendTo("home", task.prompt))
+              if sent.length() > 0 {
+                st = RouterOnboarding::{ ..st, sent_task: task.id }
+                fx.extend(sent)
               }
             }
           }

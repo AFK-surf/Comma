@@ -81,9 +81,15 @@ struct SettingsDevicesState {
   mut reading : Option[String]
   mut read_out : Int
   mut read_page : Option[comma_protocol::DevicesPage]
+  mut read_page_raw : Option[json::Json]
   mut read_local : Option[comma_protocol::DeviceRecord]
+  mut read_local_raw : Option[json::Json]
+  mut read_local_id : String
+  mut read_local_absent : String
   mut read_bad : Bool
   mut read_from : Int
+  mut read_ws_ver : Int
+  ws_ver : Map[String, Int]
   queued : Array[String]
   // Each runtime check: `pending` or `failed` by device; the checks running and waiting; the computers looked at on
   // this visit's first read.
@@ -97,11 +103,13 @@ struct SettingsDevicesState {
   patched : Map[String, Int]
   mut access_seq : Int
   access_ops : Map[String, Int]
+  access_done_op : Map[String, Int]
   mut access_busy : Array[String]
   mut access_failed : Bool
   // The rename or removal under way (its device, "" none), its monotonic operation token (workspace-isolated),
   // how many were done, the last refusal's code ("" none), and the voice keys a Comma device's removal still waits on.
   mut manage_op : Int
+  rename_done_op : Map[String, Int]
   mut manage_busy : String
   mut manage_done : Int
   mut manage_error : String
@@ -128,9 +136,15 @@ fn new_settings_devices() -> SettingsDevicesState {
     reading: None,
     read_out: 0,
     read_page: None,
+    read_page_raw: None,
     read_local: None,
+    read_local_raw: None,
+    read_local_id: "",
+    read_local_absent: "",
     read_bad: false,
     read_from: 0,
+    read_ws_ver: 0,
+    ws_ver: Map::new(),
     queued: [],
     checks: Map::new(),
     probing: [],
@@ -141,9 +155,11 @@ fn new_settings_devices() -> SettingsDevicesState {
     patched: Map::new(),
     access_seq: 0,
     access_ops: Map::new(),
+    access_done_op: Map::new(),
     access_busy: [],
     access_failed: false,
     manage_op: 0,
+    rename_done_op: Map::new(),
     manage_busy: "",
     manage_done: 0,
     manage_error: "",
@@ -282,6 +298,95 @@ fn without(xs : Array[String], x : String) -> Array[String] {
   out
 }
 
+fn merge_devices_homepage(page : comma_protocol::DevicesPage, local_rec : Option[comma_protocol::DeviceRecord], absent_local_id : String, cur_local : String) -> Array[comma_protocol::DeviceRecord] {
+  let mut rows : Array[comma_protocol::DeviceRecord] = page.devices.copy()
+  match local_rec {
+    Some(c) => {
+      rows = without_row(rows, c.id)
+      rows.push(c)
+    }
+    None =>
+      if absent_local_id != "" && (cur_local == "" || absent_local_id == cur_local) {
+        rows = without_row(rows, absent_local_id)
+      }
+  }
+  let from = if rows.length() > comma_protocol::DEVICES_KEPT { rows.length() - comma_protocol::DEVICES_KEPT } else { 0 }
+  let out : Array[comma_protocol::DeviceRecord] = []
+  for i, r in rows {
+    if i >= from { out.push(r) }
+  }
+  out
+}
+
+fn sdev_op_key(ws : String, device : String) -> String { ws + "\n" + device }
+
+fn Core::sdev_invalidate_ws(self : Core, ws : String) -> Unit {
+  if ws == "" {
+    return
+  }
+  let x = self.sdev
+  x.ws_ver.set(ws, x.ws_ver.get(ws).unwrap_or(0) + 1)
+  self.save_snapshot(snapshot_key(ws, "devices", ""), None)
+}
+
+fn Core::sdev_access_lost(self : Core, ws : String) -> Unit {
+  let x = self.sdev
+  self.sdev_invalidate_ws(ws)
+  x.version = x.version + 1
+  x.devices = []
+  x.cloud = None
+  x.cursor = ""
+  self.sdev_bump()
+}
+
+fn Core::restore_devices_snapshot(self : Core, ws : String, local : String) -> Bool {
+  let key = snapshot_key(ws, "devices", "")
+  match self.snapshot(key) {
+    Some(v) =>
+      match v.get("page") {
+        Some(page_json) =>
+          match comma_protocol::decode_devices_page(page_json, "$") {
+            Ok(page) => {
+              let local_rec = match v.get("local") {
+                Some(json::Json::Null) | None => None
+                Some(local_json) =>
+                  match comma_protocol::decode_device_record(local_json, "$") {
+                    Ok(c) => if local == "" || c.id == local { Some(c) } else { None }
+                    Err(_) => {
+                      self.save_snapshot(key, None)
+                      return false
+                    }
+                  }
+              }
+              let absent_id = match v.get("local_absent") {
+                Some(json::Json::Str(s)) => s
+                Some(json::Json::Null) | None => ""
+                _ => {
+                  self.save_snapshot(key, None)
+                  return false
+                }
+              }
+              self.sdev.devices = merge_devices_homepage(page, local_rec, absent_id, local)
+              self.sdev.cloud = page.cloud
+              self.sdev.cursor = ""
+              self.sdev.loading = false
+              self.sdev.failed = false
+              true
+            }
+            Err(_) => {
+              self.save_snapshot(key, None)
+              false
+            }
+          }
+        None => {
+          self.save_snapshot(key, None)
+          false
+        }
+      }
+    None => false
+  }
+}
+
 fn Core::on_devices_cmd(self : Core, cmd : DevicesCmd) -> Unit {
   let x = self.sdev
   // Local device identity may be reported by the desktop host before sign-in completes (no lease yet).
@@ -316,6 +421,9 @@ fn Core::on_devices_cmd(self : Core, cmd : DevicesCmd) -> Unit {
         x.loading = true
         x.failed = false
         self.sdev_reset_writes()
+        if ws != "" {
+          let _ = self.restore_devices_snapshot(ws, local)
+        }
       }
       x.open = true
       x.visit = x.visit + 1
@@ -463,11 +571,16 @@ fn Core::sdev_read(self : Core, cursor : String) -> Unit {
   x.reading = Some(cursor)
   x.read_out = 1
   x.read_page = None
+  x.read_page_raw = None
   x.read_local = None
+  x.read_local_raw = None
+  x.read_local_id = if cursor == "" { x.local } else { "" }
+  x.read_local_absent = ""
   x.read_bad = false
   x.read_from = x.version
-  if cursor == "" && x.local != "" {
-    if self.sdev_request("GET", comma_protocol::device_path(ws, x.local), None, DevReq::Local(x.visit, ws, x.local)) {
+  x.read_ws_ver = x.ws_ver.get(ws).unwrap_or(0)
+  if cursor == "" && x.read_local_id != "" {
+    if self.sdev_request("GET", comma_protocol::device_path(ws, x.read_local_id), None, DevReq::Local(x.visit, ws, x.read_local_id)) {
       x.read_out = 2
     }
   }
@@ -510,6 +623,20 @@ fn Core::sdev_read_answer(self : Core, cursor : String) -> Unit {
     return
   }
   x.reading = None
+  if cursor == "" && x.read_local_id != x.local {
+    x.read_page = None
+    x.read_page_raw = None
+    x.read_local = None
+    x.read_local_raw = None
+    x.read_local_id = ""
+    x.read_local_absent = ""
+    x.read_bad = false
+    if x.open && !x.queued.contains("") {
+      x.queued.push("")
+    }
+    self.sdev_read_next()
+    return
+  }
   x.loading = false
   if cursor != "" {
     x.more_loading = false
@@ -520,10 +647,10 @@ fn Core::sdev_read_answer(self : Core, cursor : String) -> Unit {
       // (a later page adds to the rows; the first page replaces what it covers, so a computer deleted elsewhere stops
       // being listed; a row changed after this read started keeps its change)
       let rows : Array[comma_protocol::DeviceRecord] = if cursor != "" { x.devices.copy() } else { [] }
-      let incoming : Array[comma_protocol::DeviceRecord] = page.devices.copy()
-      match current {
-        Some(c) => incoming.push(c)
-        None => ()
+      let incoming : Array[comma_protocol::DeviceRecord] = if cursor == "" {
+        merge_devices_homepage(page, current, x.read_local_absent, x.read_local_id)
+      } else {
+        page.devices.copy()
       }
       for row in incoming {
         let newer = x.patched.get(row.id).unwrap_or(0) > x.read_from
@@ -538,13 +665,6 @@ fn Core::sdev_read_answer(self : Core, cursor : String) -> Unit {
         }
         rows.push(if newer { known.unwrap_or(row) } else { row })
       }
-      if x.local != "" && current is None && cursor == "" {
-        let kept = without_row(rows, x.local)
-        rows.clear()
-        for r in kept {
-          rows.push(r)
-        }
-      }
       // (at most 50 kept, the newest)
       let from = if rows.length() > comma_protocol::DEVICES_KEPT { rows.length() - comma_protocol::DEVICES_KEPT } else { 0 }
       x.devices = []
@@ -556,11 +676,26 @@ fn Core::sdev_read_answer(self : Core, cursor : String) -> Unit {
       if cursor == "" {
         x.cloud = match (page.cloud, x.cloud) {
           (Some(c), Some(was)) if was.id == c.id && x.patched.get(c.id).unwrap_or(0) > x.read_from => Some(was)
+          (Some(c), None) if x.patched.get(c.id).unwrap_or(0) > x.read_from => None
           (c, _) => c
         }
       }
       x.cursor = page.next_cursor
       x.failed = false
+      if cursor == "" && x.read_from == x.version && x.read_ws_ver == x.ws_ver.get(x.workspace).unwrap_or(0) {
+        match x.read_page_raw {
+          Some(raw_page) => {
+            let local_absent = if x.read_local_absent != "" { comma_protocol::jstr(x.read_local_absent) } else { json::Json::Null }
+            let snap = comma_protocol::jobj([
+              ("page", raw_page),
+              ("local", x.read_local_raw.unwrap_or(json::Json::Null)),
+              ("local_absent", local_absent),
+            ])
+            self.save_snapshot(snapshot_key(x.workspace, "devices", ""), Some(snap))
+          }
+          None => ()
+        }
+      }
       self.sdev_schedule_expiry()
       let looked : Array[comma_protocol::DeviceRecord] = page.devices.copy()
       if cursor == "" {
@@ -573,6 +708,10 @@ fn Core::sdev_read_answer(self : Core, cursor : String) -> Unit {
     }
     _ => x.failed = true
   }
+  x.read_page_raw = None
+  x.read_local_raw = None
+  x.read_local_id = ""
+  x.read_local_absent = ""
   // (the first page read again every 15 s while shown)
   if cursor == "" && x.open {
     match x.poll_timer {
@@ -776,23 +915,43 @@ fn Core::on_devs_http(self : Core, gen : Int, req : DevReq, r : HttpResult, time
       }
       self.on_product(gen, r, timed_out, fn(v : json::Json) {
         match comma_protocol::decode_devices_page(v, "$") {
-          Ok(p) => x.read_page = Some(p)
+          Ok(p) => {
+            x.read_page = Some(p)
+            if cursor == "" { x.read_page_raw = Some(v) }
+          }
           Err(_) => x.read_bad = true
         }
-      }, fn(_e : comma_protocol::ApiError) { x.read_bad = true })
+      }, fn(e : comma_protocol::ApiError) {
+        x.read_bad = true
+        if e.status == Some(401) || e.status == Some(403) || (cursor == "" && e.status == Some(404)) {
+          self.sdev_access_lost(ws)
+        }
+      })
       self.sdev_read_answer(cursor)
     }
-    DevReq::Local(visit, ws, _) => {
-      if visit != x.visit || ws != x.workspace {
+    DevReq::Local(visit, ws, req_local) => {
+      if visit != x.visit || ws != x.workspace || req_local != x.read_local_id {
         return
       }
       // (a 404: the workspace has no such computer (yet))
       self.on_product(gen, r, timed_out, fn(v : json::Json) {
         match comma_protocol::decode_device_record(v, "$") {
-          Ok(d) => x.read_local = Some(d)
+          Ok(d) => {
+            x.read_local = Some(d)
+            x.read_local_raw = Some(v)
+          }
           Err(_) => x.read_bad = true
         }
-      }, fn(e : comma_protocol::ApiError) { if e.status != Some(404) { x.read_bad = true } })
+      }, fn(e : comma_protocol::ApiError) {
+        if e.status == Some(404) {
+          x.read_local_absent = req_local
+        } else if e.status == Some(401) || e.status == Some(403) {
+          x.read_bad = true
+          self.sdev_access_lost(ws)
+        } else {
+          x.read_bad = true
+        }
+      })
       self.sdev_read_answer("")
     }
     DevReq::Probe(visit, ws, device) => {
@@ -820,41 +979,79 @@ fn Core::on_devs_http(self : Core, gen : Int, req : DevReq, r : HttpResult, time
     }
     DevReq::Access(op, ws, device) => {
       let cur_ws = self.current_workspace.unwrap_or("")
-      if ws != x.workspace || ws != cur_ws || x.access_ops.get(device) != Some(op) {
-        return
+      let same_ws = ws == x.workspace && ws == cur_ws
+      let active = same_ws && x.access_ops.get(device) == Some(op)
+      if active {
+        x.access_ops.remove(device)
       }
-      x.access_ops.remove(device)
       self.on_product(gen, r, timed_out, fn(v : json::Json) {
         match comma_protocol::decode_device_access(v, "$") {
-          Ok((access, allows)) =>
-            self.sdev_patch(device, fn(d : comma_protocol::DeviceRecord) { Some(comma_protocol::DeviceRecord::{ ..d, access, allows_operations: allows }) })
-          Err(_) => x.access_failed = true
+          Ok((access, allows)) => {
+            self.sdev_invalidate_ws(ws)
+            let k = sdev_op_key(ws, device)
+            let fresher = op > x.access_done_op.get(k).unwrap_or(0)
+            if fresher {
+              x.access_done_op.set(k, op)
+            }
+            if same_ws {
+              if fresher {
+                self.sdev_patch(device, fn(d : comma_protocol::DeviceRecord) { Some(comma_protocol::DeviceRecord::{ ..d, access, allows_operations: allows }) })
+              }
+              if !active {
+                self.sdev_bump()
+                if x.open {
+                  self.sdev_read("")
+                }
+              }
+            }
+          }
+          Err(_) => if active { x.access_failed = true }
         }
-      }, fn(_e : comma_protocol::ApiError) { x.access_failed = true })
-      x.access_busy = without(x.access_busy, device)
-      self.sdev_bump()
-      // (readiness is the Connector's to report: read it now, whatever the answer)
-      self.sdev_settled_change(ws)
+      }, fn(_e : comma_protocol::ApiError) { if active { x.access_failed = true } })
+      if active {
+        x.access_busy = without(x.access_busy, device)
+        self.sdev_bump()
+        // (readiness is the Connector's to report: read it now, whatever the answer)
+        self.sdev_settled_change(ws)
+      }
     }
     DevReq::Rename(op, ws, device) => {
       let cur_ws = self.current_workspace.unwrap_or("")
-      if ws != x.workspace || ws != cur_ws || op != x.manage_op {
-        return
-      }
+      let same_ws = ws == x.workspace && ws == cur_ws
+      let active = same_ws && op == x.manage_op
       self.on_product(gen, r, timed_out, fn(v : json::Json) {
         match comma_protocol::decode_device_record(v, "$") {
           Ok(d) => {
-            self.sdev_patch(device, fn(_r : comma_protocol::DeviceRecord) { Some(d) })
-            x.manage_done = x.manage_done + 1
-            x.manage_error = ""
+            self.sdev_invalidate_ws(ws)
+            let k = sdev_op_key(ws, device)
+            let fresher = op > x.rename_done_op.get(k).unwrap_or(0)
+            if fresher {
+              x.rename_done_op.set(k, op)
+            }
+            if same_ws {
+              if fresher {
+                self.sdev_patch(device, fn(r : comma_protocol::DeviceRecord) { Some(comma_protocol::DeviceRecord::{ ..r, name: d.name }) })
+              }
+              if active {
+                x.manage_done = x.manage_done + 1
+                x.manage_error = ""
+              } else {
+                self.sdev_bump()
+                if x.open {
+                  self.sdev_read("")
+                }
+              }
+            }
           }
-          Err(_) => x.manage_error = "bad_response"
+          Err(_) => if active { x.manage_error = "bad_response" }
         }
-      }, fn(e : comma_protocol::ApiError) { x.manage_error = if e.code == "" { "failed" } else { e.code } })
-      x.manage_busy = ""
-      self.sdev_bump()
-      if x.manage_error == "" {
-        self.sdev_settled_change(ws)
+      }, fn(e : comma_protocol::ApiError) { if active { x.manage_error = if e.code == "" { "failed" } else { e.code } } })
+      if active {
+        x.manage_busy = ""
+        self.sdev_bump()
+        if x.manage_error == "" {
+          self.sdev_settled_change(ws)
+        }
       }
     }
     DevReq::VoiceKeys(op, ws, device) => {
@@ -905,26 +1102,38 @@ fn Core::on_devs_http(self : Core, gen : Int, req : DevReq, r : HttpResult, time
     }
     DevReq::Remove(op, ws, device) => {
       let cur_ws = self.current_workspace.unwrap_or("")
-      if ws != x.workspace || ws != cur_ws || op != x.manage_op {
-        return
-      }
+      let same_ws = ws == x.workspace && ws == cur_ws
+      let active = same_ws && op == x.manage_op
       let done : Array[Bool] = []
       self.on_product(gen, r, timed_out, fn(v : json::Json) {
         match comma_protocol::decode_device_removed(v, "$") {
           Ok(true) => done.push(true)
-          Ok(false) => x.manage_error = "failed"
-          Err(_) => x.manage_error = "bad_response"
+          Ok(false) => if active { x.manage_error = "failed" }
+          Err(_) => if active { x.manage_error = "bad_response" }
         }
-      }, fn(e : comma_protocol::ApiError) { x.manage_error = if e.code == "" { "failed" } else { e.code } })
-      x.manage_busy = ""
+      }, fn(e : comma_protocol::ApiError) { if active { x.manage_error = if e.code == "" { "failed" } else { e.code } } })
       if done.length() > 0 {
-        x.manage_done = x.manage_done + 1
-        x.manage_error = ""
-        x.checks.remove(device)
-        self.sdev_patch(device, fn(_r : comma_protocol::DeviceRecord) { None })
-        self.sdev_settled_change(ws)
+        self.sdev_invalidate_ws(ws)
+        if same_ws {
+          x.checks.remove(device)
+          self.sdev_patch(device, fn(_r : comma_protocol::DeviceRecord) { None })
+          if !active {
+            self.sdev_bump()
+            if x.open {
+              self.sdev_read("")
+            }
+          }
+        }
       }
-      self.sdev_bump()
+      if active {
+        x.manage_busy = ""
+        if done.length() > 0 {
+          x.manage_done = x.manage_done + 1
+          x.manage_error = ""
+          self.sdev_settled_change(ws)
+        }
+        self.sdev_bump()
+      }
     }
   }
 }

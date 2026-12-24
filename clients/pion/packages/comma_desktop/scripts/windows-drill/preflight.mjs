@@ -47,6 +47,7 @@ export const ALL_DRILL = [
   "fwfail",
 ];
 export const NAMED_DRILL = ["leakcheck", "unreadable", "link", "drivelist"];
+export const RELEASE_VERIFY_MODES = ["release_verify"];
 export const TWO_HOP_MODES = [
   "twohop",
   "twohopplain",
@@ -105,12 +106,16 @@ export function planAndValidateInputs(raw) {
 
   const allSet = new Set([...ALL_DRILL, ...NAMED_DRILL]);
   const twoSet = new Set(TWO_HOP_MODES);
+  const rvSet = new Set(RELEASE_VERIFY_MODES);
   const scenarios = [];
   const twohop = [];
+  const releaseVerify = [];
 
   for (const name of list) {
     if (twoSet.has(name)) {
       if (!twohop.includes(name)) twohop.push(name);
+    } else if (rvSet.has(name)) {
+      if (!releaseVerify.includes(name)) releaseVerify.push(name);
     } else if (allSet.has(name)) {
       if (!scenarios.includes(name)) scenarios.push(name);
     } else {
@@ -125,6 +130,10 @@ export function planAndValidateInputs(raw) {
   const realCapRaw = String(raw.realhop_cap_minutes ?? "25").trim() || "25";
   const realExpectRaw = String(raw.realhop_expect ?? "").trim();
   let realExpectClean = realExpectRaw;
+  let prodPkgRun = "";
+  let prodPkgSha256 = "";
+  let stagingPkgRun = "";
+  let stagingPkgSha256 = "";
   const channel = String(raw.channel ?? "").trim() || "staging";
   if (!CHANNELS.includes(channel)) {
     throw new Error(`channel must be staging or prod (got '${channel}')`);
@@ -134,10 +143,30 @@ export function planAndValidateInputs(raw) {
     throw new Error(`channel=prod supports twohop scenarios only (asked: ${scenarios.join(", ")})`);
   }
 
+  if (releaseVerify.length > 0) {
+    prodPkgRun = String(raw.prod_pkg_run ?? "").trim();
+    prodPkgSha256 = String(raw.prod_pkg_sha256 ?? "").trim().toLowerCase();
+    stagingPkgRun = String(raw.staging_pkg_run ?? "").trim();
+    stagingPkgSha256 = String(raw.staging_pkg_sha256 ?? "").trim().toLowerCase();
+    if (!isDigits(prodPkgRun)) {
+      throw new Error("release_verify requires a numeric prod_pkg_run (expected digits only)");
+    }
+    if (!/^[0-9a-f]{64}$/.test(prodPkgSha256)) {
+      throw new Error("release_verify requires a 64-hex prod_pkg_sha256 (expected 64 hexadecimal characters)");
+    }
+    if (!isDigits(stagingPkgRun)) {
+      throw new Error("release_verify requires a numeric staging_pkg_run (expected digits only)");
+    }
+    if (!/^[0-9a-f]{64}$/.test(stagingPkgSha256)) {
+      throw new Error("release_verify requires a 64-hex staging_pkg_sha256 (expected 64 hexadecimal characters)");
+    }
+  }
+
   if (twohop.length === 0) {
     return {
       scenarios,
       twohop,
+      release_verify: releaseVerify,
       normalized: {
         channel,
         transition_run: transitionRun,
@@ -146,6 +175,10 @@ export function planAndValidateInputs(raw) {
         hop1_override: hop1Override ? "true" : "false",
         realhop_cap_minutes: realCapRaw,
         realhop_expect: realExpectClean,
+        prod_pkg_run: prodPkgRun,
+        prod_pkg_sha256: prodPkgSha256,
+        staging_pkg_run: stagingPkgRun,
+        staging_pkg_sha256: stagingPkgSha256,
       },
     };
   }
@@ -212,6 +245,7 @@ export function planAndValidateInputs(raw) {
   return {
     scenarios,
     twohop,
+    release_verify: releaseVerify,
     normalized: {
       channel,
       transition_run: transitionRun,
@@ -220,6 +254,10 @@ export function planAndValidateInputs(raw) {
       hop1_override: hop1Override ? "true" : "false",
       realhop_cap_minutes: realCapRaw,
       realhop_expect: realExpectClean,
+      prod_pkg_run: prodPkgRun,
+      prod_pkg_sha256: prodPkgSha256,
+      staging_pkg_run: stagingPkgRun,
+      staging_pkg_sha256: stagingPkgSha256,
     },
   };
 }
@@ -303,7 +341,20 @@ export async function resolveAutoRealhop({ fetchJson, sleep, log = () => {}, run
 const emptyPlan = (twohop, cap) => ({
   scenarios: [],
   twohop,
-  normalized: { channel: "staging", transition_run: "", fix_run: "", third_run: "", hop1_override: "false", realhop_cap_minutes: cap, realhop_expect: "" },
+  release_verify: [],
+  normalized: {
+    channel: "staging",
+    transition_run: "",
+    fix_run: "",
+    third_run: "",
+    hop1_override: "false",
+    realhop_cap_minutes: cap,
+    realhop_expect: "",
+    prod_pkg_run: "",
+    prod_pkg_sha256: "",
+    staging_pkg_run: "",
+    staging_pkg_sha256: "",
+  },
 });
 
 // The plan job's outputs for any event: workflow_dispatch reads the inputs; workflow_run plans realhop (its
@@ -326,6 +377,10 @@ export async function planFromEnv(env, deps) {
     realhop_cap_minutes: env.REALHOP_CAP_MINUTES ?? "25",
     realhop_expect: env.REALHOP_EXPECT ?? "",
     channel: env.CHANNEL ?? "",
+    prod_pkg_run: env.PROD_PKG_RUN ?? "",
+    prod_pkg_sha256: env.PROD_PKG_SHA256 ?? "",
+    staging_pkg_run: env.STAGING_PKG_RUN ?? "",
+    staging_pkg_sha256: env.STAGING_PKG_SHA256 ?? "",
   });
 }
 
@@ -420,10 +475,41 @@ if ($errors -and $errors.Count -gt 0) {
   $msg = ($errors | ForEach-Object { "line $($_.Extent.StartLineNumber): $($_.Message)" }) -join "; "
   throw "PowerShell syntax error(s): $msg"
 }
-foreach ($dep in @("hop2-faults.ps1", "quickchat-probe.ps1", "settings-check.ps1", "firewall.ps1")) {
+foreach ($dep in @("hop2-faults.ps1", "quickchat-probe.ps1", "settings-check.ps1", "firewall.ps1", "release-verify.ps1")) {
+  $depPath = Join-Path (Split-Path -Parent $path) $dep
+  if (-not (Test-Path -LiteralPath $depPath -PathType Leaf)) {
+    throw "missing required PowerShell script $dep at $depPath"
+  }
   $depErrors = $null
-  $null = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path (Split-Path -Parent $path) $dep), [ref]$null, [ref]$depErrors)
+  $depAst = [System.Management.Automation.Language.Parser]::ParseFile($depPath, [ref]$null, [ref]$depErrors)
   if ($depErrors -and $depErrors.Count -gt 0) { throw "PowerShell syntax error(s) in $($dep): $(($depErrors | ForEach-Object { $_.Message }) -join '; ')" }
+  if ($dep -ceq "release-verify.ps1") {
+    foreach ($rvFn in @("Test-SecondRestartAuth", "Test-SqliteTablesOutput", "Test-CacheLogHealthy", "Test-SecondRestartGate")) {
+      $rvNode = $depAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $rvFn }, $true)
+      if (-not $rvNode) { throw "missing function $rvFn in release-verify.ps1" }
+      Invoke-Expression $rvNode.Extent.Text
+    }
+    $aOk = Test-SecondRestartAuth "AUTH_OK GET /v1/comma/me/profile\`n"
+    if (-not $aOk.ok) { throw "expected AUTH_OK me/profile to pass" }
+    $a401 = Test-SecondRestartAuth "GET /v1/comma/me/profile\`nAUTH_401 GET /v1/comma/me/profile\`n"
+    if ($a401.ok -or -not $a401.auth_401) { throw "expected AUTH_401 to fail second-restart auth" }
+    $aMixed = Test-SecondRestartAuth "AUTH_OK GET /v1/comma/me/profile\`nAUTH_401 GET /v1/comma/workspaces\`n"
+    if ($aMixed.ok) { throw "expected mixed AUTH_OK + AUTH_401 to fail" }
+    $aPathOnly = Test-SecondRestartAuth "GET /v1/comma/me/profile\`n"
+    if ($aPathOnly.ok) { throw "expected path-only line without AUTH_OK to fail" }
+    $aRelogin = Test-SecondRestartAuth "POST /v1/comma/auth/email/login\`nAUTH_OK GET /v1/comma/me/profile\`n"
+    if ($aRelogin.ok) { throw "expected relogin line to fail" }
+    if ((Test-SqliteTablesOutput 1 '{"count":1,"tables":["kv"]}' @("kv")).ok) { throw "expected non-zero sqlite exit to fail" }
+    if ((Test-SqliteTablesOutput 0 '{"count":0,"tables":[]}' @("kv")).ok) { throw "expected empty sqlite db to fail" }
+    if ((Test-SqliteTablesOutput 0 '{"count":1,"tables":["other"]}' @("kv")).ok) { throw "expected sqlite db missing kv table to fail" }
+    if (-not (Test-SqliteTablesOutput 0 '{"count":1,"tables":["kv"]}' @("kv")).ok) { throw "expected valid sqlite db with kv table to pass" }
+    $cDamaged = Test-CacheLogHealthy "cache: damaged database preserved\`ncache: on the device\`n"
+    if ($cDamaged.ok -or -not $cDamaged.bad_cache) { throw "expected damaged database preserved log to fail even with cache: on the device" }
+    $cHealthy = Test-CacheLogHealthy "cache: on the device\`n"
+    if (-not $cHealthy.ok -or $cHealthy.bad_cache) { throw "expected clean cache: on the device log to pass" }
+    if (Test-SecondRestartGate $false $true $true $true $true $true) { throw "expected failed launch1 sqlite check to fail second-restart gate even when launch2 has kv" }
+    if (-not (Test-SecondRestartGate $true $true $true $true $true $true)) { throw "expected healthy launch1 and launch2 checks to pass second-restart gate" }
+  }
 }
 $funcs = @("Test-IsMainAppProcess", "Test-RestWindowComplete", "Format-Invariant", "Pion-Number", "Ver-Compare", "Test-RealHop2", "Real-ReadCap", "Channel-Paths")
 foreach ($fn in $funcs) {
@@ -784,6 +870,122 @@ async function runSelfTest() {
     "unknown scenario",
   );
 
+  // release_verify: opt-in only, never in all, requires both run ids and 64-hex SHA-256 digests
+  const pAll = planAndValidateInputs({
+    scenarios: "all",
+    prod_pkg_run: "123\ninjected=1",
+    prod_pkg_sha256: "BAD\nVALUE",
+    staging_pkg_run: "456",
+    staging_pkg_sha256: "STALE",
+  });
+  if (
+    pAll.release_verify.length !== 0 ||
+    pAll.twohop.length !== 0 ||
+    pAll.normalized.prod_pkg_run !== "" ||
+    pAll.normalized.prod_pkg_sha256 !== "" ||
+    pAll.normalized.staging_pkg_run !== "" ||
+    pAll.normalized.staging_pkg_sha256 !== ""
+  ) {
+    throw new Error(`self-test FAIL [all excludes release_verify and clears outputs]: ${JSON.stringify(pAll)}`);
+  }
+  const prodShaUpper = "5E4B765F8CC7F958A276F2B67D3CB17644AB60DF4CA87FE1316E85A2E3D110D4";
+  const stagShaUpper = "A1B2C3D4E5F60718293A4B5C6D7E8F90123456789ABCDEF0123456789ABCDEF0";
+  const pRv = planAndValidateInputs({
+    scenarios: " release_verify ",
+    prod_pkg_run: " 123456789 ",
+    prod_pkg_sha256: ` ${prodShaUpper} `,
+    staging_pkg_run: " 987654321 ",
+    staging_pkg_sha256: ` ${stagShaUpper} `,
+    channel: "prod",
+  });
+  if (
+    JSON.stringify(pRv.release_verify) !== '["release_verify"]' ||
+    pRv.scenarios.length !== 0 ||
+    pRv.twohop.length !== 0 ||
+    pRv.normalized.prod_pkg_run !== "123456789" ||
+    pRv.normalized.prod_pkg_sha256 !== prodShaUpper.toLowerCase() ||
+    pRv.normalized.staging_pkg_run !== "987654321" ||
+    pRv.normalized.staging_pkg_sha256 !== stagShaUpper.toLowerCase()
+  ) {
+    throw new Error(`self-test FAIL [valid release_verify]: ${JSON.stringify(pRv)}`);
+  }
+  mustThrow(
+    "release_verify missing prod_pkg_run",
+    () =>
+      planAndValidateInputs({
+        scenarios: "release_verify",
+        prod_pkg_sha256: prodShaUpper,
+        staging_pkg_run: "2",
+        staging_pkg_sha256: stagShaUpper,
+      }),
+    "prod_pkg_run",
+  );
+  let badMsg = "";
+  try {
+    planAndValidateInputs({
+      scenarios: "release_verify",
+      prod_pkg_run: "1\nINJECTED_SECRET",
+      prod_pkg_sha256: prodShaUpper,
+      staging_pkg_run: "2",
+      staging_pkg_sha256: stagShaUpper,
+    });
+  } catch (err) {
+    badMsg = err.message;
+  }
+  if (!badMsg.includes("prod_pkg_run") || badMsg.includes("INJECTED_SECRET") || badMsg.includes("\n")) {
+    throw new Error(`self-test FAIL [prod_pkg_run error must not echo raw input]: ${JSON.stringify(badMsg)}`);
+  }
+  mustThrow(
+    "release_verify bad prod_pkg_sha256",
+    () =>
+      planAndValidateInputs({
+        scenarios: "release_verify",
+        prod_pkg_run: "1",
+        prod_pkg_sha256: "deadbeef",
+        staging_pkg_run: "2",
+        staging_pkg_sha256: stagShaUpper,
+      }),
+    "prod_pkg_sha256",
+  );
+  mustThrow(
+    "release_verify non-numeric staging_pkg_run",
+    () =>
+      planAndValidateInputs({
+        scenarios: "release_verify",
+        prod_pkg_run: "1",
+        prod_pkg_sha256: prodShaUpper,
+        staging_pkg_run: "abc",
+        staging_pkg_sha256: stagShaUpper,
+      }),
+    "staging_pkg_run",
+  );
+  mustThrow(
+    "release_verify bad staging_pkg_sha256",
+    () =>
+      planAndValidateInputs({
+        scenarios: "release_verify",
+        prod_pkg_run: "1",
+        prod_pkg_sha256: prodShaUpper,
+        staging_pkg_run: "2",
+        staging_pkg_sha256: "z".repeat(64),
+      }),
+    "staging_pkg_sha256",
+  );
+  const envRvPlan = await planFromEnv(
+    {
+      EVENT_NAME: "workflow_dispatch",
+      ASKED: "release_verify",
+      PROD_PKG_RUN: "101",
+      PROD_PKG_SHA256: prodShaUpper,
+      STAGING_PKG_RUN: "202",
+      STAGING_PKG_SHA256: stagShaUpper,
+    },
+    {},
+  );
+  if (JSON.stringify(envRvPlan.release_verify) !== '["release_verify"]' || envRvPlan.normalized.staging_pkg_run !== "202") {
+    throw new Error(`self-test FAIL [env release_verify]: ${JSON.stringify(envRvPlan)}`);
+  }
+
   // Channel: staging by default, prod for twohop scenarios only
   if (p1.normalized.channel !== "staging") throw new Error(`self-test FAIL [default channel]: ${JSON.stringify(p1.normalized)}`);
   const pProd = planAndValidateInputs({
@@ -922,6 +1124,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         `hop1_override=${planned.normalized.hop1_override}`,
         `realhop_cap_minutes=${planned.normalized.realhop_cap_minutes}`,
         `realhop_expect=${planned.normalized.realhop_expect}`,
+        `release_verify=${JSON.stringify(planned.release_verify)}`,
+        `prod_pkg_run=${planned.normalized.prod_pkg_run}`,
+        `prod_pkg_sha256=${planned.normalized.prod_pkg_sha256}`,
+        `staging_pkg_run=${planned.normalized.staging_pkg_run}`,
+        `staging_pkg_sha256=${planned.normalized.staging_pkg_sha256}`,
       ];
       console.log(`preflight ok: ${JSON.stringify({ parseCheck, pwshCheck })}`);
       for (const l of outLines) console.log(l);

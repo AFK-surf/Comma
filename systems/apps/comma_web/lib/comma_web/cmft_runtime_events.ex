@@ -15,6 +15,11 @@ defmodule CommaWeb.CmftRuntimeEvents do
   surface, or, with `step`, the tool it runs now on its own machine; `idle`
   clears it. A draft is a hint: one that cannot be applied is dropped.
 
+  An idle `cmft_draft` can include `source_message_ids`, the source IDs the
+  station confirms it delivered to this turn. The field is optional.
+  An idle draft also triggers redelivery of unsettled inputs at turn end.
+  If the draft is lost, the next idle report triggers the check.
+
   A Swarm Task Request's own thread (`cft_req:<srq_id>`,
   `CommaWeb.CmftSwarmRequests`): a `working` draft from its mapped machine
   makes the request `running`; its usage is stored and archived but settles
@@ -27,6 +32,10 @@ defmodule CommaWeb.CmftRuntimeEvents do
 
   alias Comma.Ports.CmftControl
   alias CommaWeb.CmftSwarmRequests
+
+  require Logger
+
+  @max_unsettled_redeliveries_per_idle 8
 
   @type source ::
           {:station, String.t()}
@@ -120,20 +129,124 @@ defmodule CommaWeb.CmftRuntimeEvents do
 
       _ =
         safe(fn ->
-          SalixAgent.AgentActor.external_activity(
-            identity.agent_id,
-            session_id,
-            status,
-            preview,
-            timeout: 5_000,
-            source: draft_source(ctx, identity, session_id, status, preview, payload),
-            step: draft_step(status, payload["step"])
-          )
+          case SalixAgent.AgentActor.external_activity(
+                 identity.agent_id,
+                 session_id,
+                 status,
+                 preview,
+                 timeout: 5_000,
+                 source: draft_source(ctx, identity, session_id, status, preview, payload),
+                 source_message_ids: idle_sources(status, payload),
+                 step: draft_step(status, payload["step"])
+               ) do
+            {:ok, %{"status" => "idle", "unsettled" => [_ | _] = unsettled}} ->
+              start_redelivery(unsettled)
+
+            other ->
+              other
+          end
         end)
     end
 
     :ok
   end
+
+  defp idle_sources("idle", %{"source_message_ids" => ids}) when is_list(ids) do
+    {confirmed, _truncated?} = CommaWeb.StationMcp.normalize_source_ids(ids)
+    confirmed
+  end
+
+  defp idle_sources(_, _), do: []
+
+  defp start_redelivery(unsettled) do
+    case safe(fn ->
+           SystemsRuntime.TaskSupervisor.start_child(CommaWeb.LinearAgent.TaskSupervisor, fn ->
+             redeliver_unsettled(unsettled)
+           end)
+         end) do
+      {:ok, _pid} -> :ok
+      _ -> Logger.warning("CMFT could not start unsettled input redelivery")
+    end
+  end
+
+  defp redeliver_unsettled(unsettled) when is_list(unsettled) do
+    {to_send, dropped} = Enum.split(unsettled, @max_unsettled_redeliveries_per_idle)
+
+    if dropped != [] do
+      Salix.Telemetry.emit_operation(
+        "comma_web",
+        "cmft_unsettled_redelivery_dropped",
+        "bft",
+        "dropped",
+        0
+      )
+
+      Logger.warning("cmft unsettled redelivery cap reached; dropped excess entries",
+        dropped_count: length(dropped)
+      )
+    end
+
+    # The system redelivers the same message to its original recipient without exposing it to an operator.
+    client = BridgeForTeams.Salix.Client.impl()
+
+    Enum.each(to_send, fn item ->
+      redeliver_one(client, item)
+    end)
+
+    :ok
+  end
+
+  defp redeliver_one(
+         client,
+         %{
+           "source_message_id" => source_id,
+           "group_id" => group_id,
+           "conversation_id" => conversation_id,
+           "message_id" => message_id,
+           "participant_id" => participant_id
+         }
+       )
+       when is_binary(source_id) and source_id != "" and is_binary(group_id) and group_id != "" and
+              is_binary(conversation_id) and conversation_id != "" and is_binary(message_id) and
+              message_id != "" and is_binary(participant_id) and participant_id != "" do
+    started = SystemsClock.monotonic_time()
+    request_id = "external-turn-unsettled:" <> source_id
+
+    result =
+      safe(fn ->
+        client.redeliver_group_conversation_agent_message(
+          group_id,
+          conversation_id,
+          %{
+            "participant_id" => participant_id,
+            "message_id" => message_id,
+            "request_id" => request_id
+          }
+        )
+      end)
+
+    outcome =
+      case result do
+        {:ok, _} -> "ok"
+        _ -> "error"
+      end
+
+    Salix.Telemetry.emit_operation(
+      "comma_web",
+      "cmft_unsettled_redelivery",
+      "bft",
+      outcome,
+      SystemsClock.monotonic_time() - started
+    )
+
+    if outcome == "error" do
+      Logger.warning("cmft unsettled redelivery failed")
+    end
+
+    :ok
+  end
+
+  defp redeliver_one(_client, _item), do: :ok
 
   # The tool a `working` draft says the machine runs now on its own machine
   # (`step`: its runtime's tool `name` and call `id`). A tool the machine

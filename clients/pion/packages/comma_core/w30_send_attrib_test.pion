@@ -1,0 +1,355 @@
+// Pre-R1 core tests for W30 (P-470 workspace-scoped client_device_id + P-471 client_location on local files / sends,
+// including PointAsk dynamic retry re-reading revoked location and device).
+
+import "comma_protocol"
+import "json"
+
+fn w30_pos() -> comma_protocol::ClientLocation {
+  comma_protocol::ClientLocation::{
+    latitude: 37.7749,
+    longitude: -122.4194,
+    accuracy_m: Some(15.0),
+    read_at: "2026-12-24T06:00:00Z",
+  }
+}
+
+fn w30_expect_new_post(h : FakeHost, before : Int, path : String, label : String) -> json::Json {
+  debug_assert(h.sent.length() == before + 1, label + ": expected exactly 1 new request, before=\{before} after=\{h.sent.length()}")
+  let r = h.sent[before]
+  debug_assert(r.req.method == "POST" && r.req.path.starts_with(path), label + ": expected POST " + path + ", got " + r.req.method + " " + r.req.path)
+  let body = r.req.body.unwrap_or("")
+  debug_assert(body != "", label + ": expected non-empty POST body")
+  match json::parse(body) {
+    Ok(v) => v
+    Err(_) => panic(label + ": invalid JSON body=" + body)
+  }
+}
+
+fn w30_msg_text(j : json::Json) -> Option[String] {
+  match j.get("message") {
+    Some(m) =>
+      match m.get_str("text") {
+        Some(t) => Some(t)
+        None =>
+          match m.get_array("content") {
+            Some(parts) if parts.length() > 0 => parts[0].get_str("text")
+            _ => None
+          }
+      }
+    None => None
+  }
+}
+
+fn w30_opt_json(v : Option[json::Json]) -> Option[String] {
+  match v {
+    Some(j) => Some(comma_protocol::encode(j))
+    None => None
+  }
+}
+
+fn w30_setup_home(h : FakeHost, ws : String, group : String, conv : String, snap_msgs : String) -> String {
+  h.cmd(CoreCmd::SelectWorkspace(ws))
+  h.cmd(CoreCmd::OpenHomeChat)
+  let _ = h.respond("POST", "/v1/comma/groups/" + group + "/assistant-chat", 200, "{\"id\":\"" + conv + "\",\"group_id\":\"" + group + "\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[]}")
+  let ev = "/v1/comma/groups/" + group + "/conversations/" + conv + "/events"
+  let _ = h.stream_accept(ev, 200, "")
+  let _ = h.stream_push(ev, "event: snapshot\ndata: {\"type\":\"snapshot\",\"conversation_id\":\"" + conv + "\",\"group_id\":\"" + group + "\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[" + snap_msgs + "],\"threads_indexed\":true,\"applied_scope\":\"all\"}\n\n")
+  "/v1/comma/groups/" + group + "/conversations/" + conv + "/messages"
+}
+
+fn w30_ack(conv : String, group : String, msg_id : String) -> String {
+  "{\"id\":\"" + conv + "\",\"group_id\":\"" + group + "\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"" + msg_id + "\",\"messages\":[]}"
+}
+
+fn w30_lfi() -> ImmArray[(String, String, String, Int64)] {
+  [("lfi1_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "doc.pdf", "application/pdf", 128L)].to_imm()
+}
+
+fn w30_sample_sc() -> comma_protocol::ScreenContext {
+  comma_protocol::ScreenContext::{
+    app_bundle_id: "com.apple.Safari",
+    app_name: "Safari",
+    window_title: Some("Metrics"),
+    window_url: None,
+    target_role: Some("AXGroup"),
+    target_title: Some("Chart"),
+    target_value: None,
+    target_selected_text: None,
+    target_bounds: Some(comma_protocol::ScreenBounds::{ x: 10.0, y: 20.0, w: 100.0, h: 80.0 }),
+    siblings: [],
+  }
+}
+
+test "w30 core P-470: workspace-scoped client_device_id across all send paths, cleared on unbind and same-account relogin" {
+  let h = qc_host()
+  let c = h.core
+  let p1 = w30_setup_home(h, "ws_1", "g_1", "c_home_1", qa_q("q_w30", 1))
+  h.cmd(CoreCmd::HostRpc(HostRpcCmd::SetClientDevice("ws_1", Some("dev_ws1"))))
+
+  // 1. Plain text
+  let n1 = h.sent.length()
+  h.cmd(CoreCmd::SetComposer("c_home_1", "hello"))
+  h.cmd(CoreCmd::Send("c_home_1"))
+  let j1 = w30_expect_new_post(h, n1, p1, "text")
+  debug_assert(w30_msg_text(j1) == Some("hello") && j1.get_str("client_device_id") == Some("dev_ws1"), "text carries dev_ws1")
+  debug_assert(h.respond("POST", p1, 200, w30_ack("c_home_1", "g_1", "m1")), "ack m1")
+
+  // 2. Local files
+  let n2 = h.sent.length()
+  h.cmd(CoreCmd::SendLocalFiles("c_home_1", "with file", w30_lfi()))
+  let j2 = w30_expect_new_post(h, n2, p1, "local_files")
+  debug_assert(w30_msg_text(j2) == Some("with file") && j2.get_str("client_device_id") == Some("dev_ws1"), "local files carry dev_ws1")
+  debug_assert(h.respond("POST", p1, 200, w30_ack("c_home_1", "g_1", "m2")), "ack m2")
+
+  // 3. Question answer
+  let n3 = h.sent.length()
+  h.cmd(CoreCmd::AnswerCard("c_home_1", "q_w30", ["c1"].to_imm(), None, false))
+  let j3 = w30_expect_new_post(h, n3, p1, "question_answer")
+  debug_assert(j3.get_str("reply_to_message_id") == Some("q_w30") && j3.get_str("client_device_id") == Some("dev_ws1"), "question_answer carries dev_ws1")
+  debug_assert(h.respond("POST", p1, 200, w30_ack("c_home_1", "g_1", "m3")), "ack m3")
+
+  // 4. QuickChatSend
+  let n4 = h.sent.length()
+  h.cmd(CoreCmd::QuickChatSend("ws_1", "qc_w30_00000000001", "quick hello"))
+  let j4 = w30_expect_new_post(h, n4, p1, "quick_chat")
+  debug_assert(j4.get_str("client_request_id") == Some("qc_w30_00000000001") && j4.get_str("client_device_id") == Some("dev_ws1"), "quick_chat carries dev_ws1")
+  debug_assert(h.respond("POST", p1, 200, w30_ack("c_home_1", "g_1", "m4")), "ack m4")
+
+  // 5. TaskFeedCmd::Reply
+  let n5 = h.sent.length()
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Reply("g_1", "c_home_1", "feed reply")))
+  let j5 = w30_expect_new_post(h, n5, p1, "task_feed")
+  debug_assert(w30_msg_text(j5) == Some("feed reply") && j5.get_str("client_device_id") == Some("dev_ws1"), "task_feed reply carries dev_ws1")
+  debug_assert(h.respond("POST", p1, 200, w30_ack("c_home_1", "g_1", "m5")), "ack m5")
+
+  // 6. RouterThreadsCmd::Send
+  let n6 = h.sent.length()
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::Send(rt_target("ws_1", "g_1", "c_home_1", "q_w30"), Some("thread reply"), Some("rt_w30_1"))))
+  let j6 = w30_expect_new_post(h, n6, p1, "router_thread")
+  debug_assert(w30_msg_text(j6) == Some("thread reply") && j6.get_str("client_device_id") == Some("dev_ws1"), "router thread send carries dev_ws1")
+  debug_assert(h.respond("POST", p1, 200, w30_ack("c_home_1", "g_1", "m6")), "ack m6")
+
+  // 7. point_ask_bind
+  match json::parse("{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\",\"point_to_ask_enabled\":true},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Acme Team\",\"kind\":\"team\",\"org_name\":\"Acme\",\"status\":\"ready\"}]}") {
+    Ok(v) => c.on_workspaces(v, request=c.fresh_id())
+    Err(_) => panic("bad workspace json")
+  }
+  debug_assert(c.point_ask_bind(c.account_key(), "ws_1", "c_home_1", "point-ask-w30", "why", w30_sample_sc(), None), "point_ask bound")
+  let n7 = h.sent.length()
+  h.cmd(CoreCmd::QuickChatSend("ws_1", "point-ask-w30", "why"))
+  let j7 = w30_expect_new_post(h, n7, p1, "point_ask")
+  debug_assert(j7.get_str("client_request_id") == Some("point-ask-w30") && j7.get_str("client_device_id") == Some("dev_ws1"), "point_ask carries dev_ws1")
+  debug_assert(h.respond("POST", p1, 200, w30_ack("c_home_1", "g_1", "m7")), "ack m7")
+  c.drop_point_request("point-ask-w30")
+
+  // Switch to unbound workspace ws_2: strictly omit client_device_id
+  let p2 = w30_setup_home(h, "ws_2", "g_2", "c_home_2", qa_q("q_w30_2", 1))
+  let n21 = h.sent.length()
+  h.cmd(CoreCmd::SetComposer("c_home_2", "ws2 text"))
+  h.cmd(CoreCmd::Send("c_home_2"))
+  let j21 = w30_expect_new_post(h, n21, p2, "ws2 text")
+  debug_assert(w30_msg_text(j21) == Some("ws2 text") && j21.get("client_device_id").is_none(), "unbound ws_2 text omits client_device_id")
+  debug_assert(h.respond("POST", p2, 200, w30_ack("c_home_2", "g_2", "m21")), "ack m21")
+
+  let n22 = h.sent.length()
+  h.cmd(CoreCmd::SendLocalFiles("c_home_2", "ws2 file", w30_lfi()))
+  let j22 = w30_expect_new_post(h, n22, p2, "ws2 local_files")
+  debug_assert(w30_msg_text(j22) == Some("ws2 file") && j22.get("client_device_id").is_none(), "unbound ws_2 local files omit client_device_id")
+  debug_assert(h.respond("POST", p2, 200, w30_ack("c_home_2", "g_2", "m22")), "ack m22")
+
+  let n23 = h.sent.length()
+  h.cmd(CoreCmd::QuickChatSend("ws_2", "qc_w30_00000000002", "ws2 quick"))
+  let j23 = w30_expect_new_post(h, n23, p2, "ws2 quick_chat")
+  debug_assert(j23.get_str("client_request_id") == Some("qc_w30_00000000002") && j23.get("client_device_id").is_none(), "unbound ws_2 quick_chat omits client_device_id")
+  debug_assert(h.respond("POST", p2, 200, w30_ack("c_home_2", "g_2", "m23")), "ack m23")
+
+  let n24 = h.sent.length()
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::Send(rt_target("ws_2", "g_2", "c_home_2", "q_w30_2"), Some("ws2 thread"), Some("rt_w30_2"))))
+  let j24 = w30_expect_new_post(h, n24, p2, "ws2 thread")
+  debug_assert(w30_msg_text(j24) == Some("ws2 thread") && j24.get("client_device_id").is_none(), "unbound ws_2 thread send omits client_device_id")
+  debug_assert(h.respond("POST", p2, 200, w30_ack("c_home_2", "g_2", "m24")), "ack m24")
+
+  // Explicit clear on ws_1 removes attribution
+  let _ = w30_setup_home(h, "ws_1", "g_1", "c_home_1", qa_q("q_w30", 1))
+  h.cmd(CoreCmd::HostRpc(HostRpcCmd::SetClientDevice("ws_1", None)))
+  let n8 = h.sent.length()
+  h.cmd(CoreCmd::SetComposer("c_home_1", "after clear"))
+  h.cmd(CoreCmd::Send("c_home_1"))
+  let j8 = w30_expect_new_post(h, n8, p1, "after clear")
+  debug_assert(w30_msg_text(j8) == Some("after clear") && j8.get("client_device_id").is_none(), "cleared ws_1 omits client_device_id")
+  debug_assert(h.respond("POST", p1, 200, w30_ack("c_home_1", "g_1", "m8")), "ack m8")
+
+  // Re-bind ws_1, sign out, sign back in as the SAME account u_1 -> must not leak old binding
+  h.cmd(CoreCmd::HostRpc(HostRpcCmd::SetClientDevice("ws_1", Some("dev_ws1_old"))))
+  h.cmd(CoreCmd::SignOut)
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_2\"}"), "login")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_2\",\"token\":\"bearer-2\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"), "workspaces")
+  debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\"}}"), "bootstrap")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[]}"), "convs")
+  let p1_re = w30_setup_home(h, "ws_1", "g_1", "c_home_1", "")
+  debug_assert(c.client_device_for_workspace("ws_1").is_none(), "same-account relogin drops stale client device binding")
+  let n_re = h.sent.length()
+  h.cmd(CoreCmd::SetComposer("c_home_1", "after relogin"))
+  h.cmd(CoreCmd::Send("c_home_1"))
+  let j_re = w30_expect_new_post(h, n_re, p1_re, "after relogin")
+  debug_assert(w30_msg_text(j_re) == Some("after relogin") && j_re.get("client_device_id").is_none(), "post after same-account relogin omits stale device id")
+}
+
+test "w30 core P-471: local file sends (direct and queued), quick chat, and thread sends share exact client_location gating" {
+  let h = qc_host()
+  let c = h.core
+  let p1 = w30_setup_home(h, "ws_1", "g_1", "c_home_1", qa_q("q_loc", 1))
+  let pos = w30_pos()
+  let expected_loc = comma_protocol::encode(comma_protocol::client_location_json(pos))
+
+  h.cmd(CoreCmd::SetLocationSharing(c.account_key(), "ws_1", true))
+  h.cmd(CoreCmd::ReportClientLocation(c.account_key(), "ws_1", Some(pos)))
+
+  // Plain text baseline
+  let nl1 = h.sent.length()
+  h.cmd(CoreCmd::SetComposer("c_home_1", "text with loc"))
+  h.cmd(CoreCmd::Send("c_home_1"))
+  let jl1 = w30_expect_new_post(h, nl1, p1, "text loc")
+  let text_loc = w30_opt_json(jl1.get("client_location"))
+  debug_assert(w30_msg_text(jl1) == Some("text with loc") && text_loc == Some(expected_loc), "text includes expected client_location")
+  debug_assert(h.respond("POST", p1, 200, w30_ack("c_home_1", "g_1", "ml1")), "ack ml1")
+
+  // Direct local-file send matches plain text byte-for-byte
+  let nl2 = h.sent.length()
+  h.cmd(CoreCmd::SendLocalFiles("c_home_1", "file with loc", w30_lfi()))
+  let jl2 = w30_expect_new_post(h, nl2, p1, "local_files loc")
+  debug_assert(w30_msg_text(jl2) == Some("file with loc") && w30_opt_json(jl2.get("client_location")) == text_loc, "local file send matches plain text client_location")
+  debug_assert(h.respond("POST", p1, 200, w30_ack("c_home_1", "g_1", "ml2")), "ack ml2")
+
+  // QuickChatSend carries the same client_location
+  let nl3 = h.sent.length()
+  h.cmd(CoreCmd::QuickChatSend("ws_1", "qc_loc_000000000001", "qc with loc"))
+  let jl3 = w30_expect_new_post(h, nl3, p1, "quick_chat loc")
+  debug_assert(jl3.get_str("client_request_id") == Some("qc_loc_000000000001") && w30_opt_json(jl3.get("client_location")) == text_loc, "quick_chat matches client_location")
+  debug_assert(h.respond("POST", p1, 200, w30_ack("c_home_1", "g_1", "ml3")), "ack ml3")
+
+  // RouterThreadsCmd::Send carries the same client_location
+  let nl4 = h.sent.length()
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::Send(rt_target("ws_1", "g_1", "c_home_1", "q_loc"), Some("thread with loc"), Some("rt_loc_1"))))
+  let jl4 = w30_expect_new_post(h, nl4, p1, "router_thread loc")
+  debug_assert(w30_msg_text(jl4) == Some("thread with loc") && w30_opt_json(jl4.get("client_location")) == text_loc, "router thread matches client_location")
+  debug_assert(h.respond("POST", p1, 200, w30_ack("c_home_1", "g_1", "ml4")), "ack ml4")
+
+  // Queued SendLocalFiles while another send is in flight: disabling sharing before flush omits client_location
+  let nl5 = h.sent.length()
+  h.cmd(CoreCmd::SetComposer("c_home_1", "blocking first"))
+  h.cmd(CoreCmd::Send("c_home_1"))
+  let _ = w30_expect_new_post(h, nl5, p1, "blocking first")
+  h.cmd(CoreCmd::SendLocalFiles("c_home_1", "queued file", w30_lfi()))
+  debug_assert(h.sent.length() == nl5 + 1, "queued local file waits for first ack")
+  h.cmd(CoreCmd::SetLocationSharing(c.account_key(), "ws_1", false))
+  let nl6 = h.sent.length()
+  debug_assert(h.respond("POST", p1, 200, w30_ack("c_home_1", "g_1", "ml5")), "ack ml5")
+  let jl6 = w30_expect_new_post(h, nl6, p1, "queued local file")
+  debug_assert(w30_msg_text(jl6) == Some("queued file") && jl6.get("client_location").is_none(), "queued local file flushed after disable omits client_location")
+  debug_assert(h.respond("POST", p1, 200, w30_ack("c_home_1", "g_1", "ml6")), "ack ml6")
+
+  // Direct local-file send with sharing disabled strictly omits client_location
+  let nl7 = h.sent.length()
+  h.cmd(CoreCmd::SendLocalFiles("c_home_1", "file no loc", w30_lfi()))
+  let jl7 = w30_expect_new_post(h, nl7, p1, "local_files no loc")
+  debug_assert(w30_msg_text(jl7) == Some("file no loc") && jl7.get("client_location").is_none(), "local file send with sharing off omits client_location")
+  debug_assert(h.respond("POST", p1, 200, w30_ack("c_home_1", "g_1", "ml7")), "ack ml7")
+
+  // Re-enable on ws_1, switch to ws_2 (sharing off) -> omits client_location
+  h.cmd(CoreCmd::SetLocationSharing(c.account_key(), "ws_1", true))
+  h.cmd(CoreCmd::ReportClientLocation(c.account_key(), "ws_1", Some(pos)))
+  let p2 = w30_setup_home(h, "ws_2", "g_2", "c_home_2", "")
+  let nl21 = h.sent.length()
+  h.cmd(CoreCmd::SendLocalFiles("c_home_2", "ws2 file no loc", w30_lfi()))
+  let jl21 = w30_expect_new_post(h, nl21, p2, "ws2 local_files no loc")
+  debug_assert(w30_msg_text(jl21) == Some("ws2 file no loc") && jl21.get("client_location").is_none(), "ws_2 local file send omits client_location")
+  debug_assert(h.respond("POST", p2, 200, w30_ack("c_home_2", "g_2", "ml21")), "ack ml21")
+  let nl22 = h.sent.length()
+  h.cmd(CoreCmd::SetComposer("c_home_2", "ws2 text no loc"))
+  h.cmd(CoreCmd::Send("c_home_2"))
+  let jl22 = w30_expect_new_post(h, nl22, p2, "ws2 text no loc")
+  debug_assert(w30_msg_text(jl22) == Some("ws2 text no loc") && jl22.get("client_location").is_none(), "ws_2 text omits client_location")
+}
+
+test "w30 core P-470/P-471: PointAsk retry preserves request_id/context/text while dropping revoked location and device" {
+  let h = qc_host()
+  let c = h.core
+  let p1 = w30_setup_home(h, "ws_1", "g_1", "c_home_1", "")
+  match json::parse("{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\",\"point_to_ask_enabled\":true}]}") {
+    Ok(v) => c.on_workspaces(v, request=c.fresh_id())
+    Err(_) => panic("bad workspace json")
+  }
+  let pos = w30_pos()
+  let expected_loc = comma_protocol::encode(comma_protocol::client_location_json(pos))
+  h.cmd(CoreCmd::SetLocationSharing(c.account_key(), "ws_1", true))
+  h.cmd(CoreCmd::ReportClientLocation(c.account_key(), "ws_1", Some(pos)))
+  h.cmd(CoreCmd::HostRpc(HostRpcCmd::SetClientDevice("ws_1", Some("dev_ws1"))))
+
+  let id = "point-ask-w30-retry"
+  let sc = w30_sample_sc()
+  debug_assert(c.point_ask_bind(c.account_key(), "ws_1", "c_home_1", id, "why retry", sc, None), "point_ask bound")
+  let n1 = h.sent.length()
+  h.cmd(CoreCmd::QuickChatSend("ws_1", id, "why retry"))
+  let first = w30_expect_new_post(h, n1, p1, "point_ask first attempt")
+  debug_assert(first.get_str("client_request_id") == Some(id), "first request_id")
+  debug_assert(w30_msg_text(first) == Some("why retry"), "first text")
+  debug_assert(first.get("screen_context").is_some(), "first screen_context")
+  debug_assert(w30_opt_json(first.get("client_location")) == Some(expected_loc), "first includes client_location")
+  debug_assert(first.get_str("client_device_id") == Some("dev_ws1"), "first includes client_device_id")
+
+  // 503 triggers retry after 1000ms; revoke location sharing and disconnect device before retry fires
+  debug_assert(h.respond("POST", p1, 503, "{}"), "503 answered")
+  h.cmd(CoreCmd::SetLocationSharing(c.account_key(), "ws_1", false))
+  h.cmd(CoreCmd::HostRpc(HostRpcCmd::SetClientDevice("ws_1", None)))
+
+  let n2 = h.sent.length()
+  h.advance(1000L)
+  let retry = w30_expect_new_post(h, n2, p1, "point_ask retry attempt")
+  debug_assert(retry.get_str("client_request_id") == Some(id), "retry preserves client_request_id")
+  debug_assert(w30_msg_text(retry) == Some("why retry"), "retry preserves text")
+  debug_assert(w30_opt_json(retry.get("screen_context")) == w30_opt_json(first.get("screen_context")), "retry preserves screen_context")
+  debug_assert(retry.get("client_location").is_none(), "retry omits revoked client_location")
+  debug_assert(retry.get("client_device_id").is_none(), "retry omits cleared client_device_id")
+  debug_assert(h.respond("POST", p1, 200, w30_ack("c_home_1", "g_1", "mpa1")), "ack retry")
+}
+
+test "w30 core P-470: 409 session refresh to same account clears prior client_device_id until rebound" {
+  let h = qc_host()
+  let c = h.core
+  let acct = c.account_key()
+  let open_before = c.account_open
+  let p1 = w30_setup_home(h, "ws_1", "g_1", "c_home_1", "")
+  h.cmd(CoreCmd::HostRpc(HostRpcCmd::SetClientDevice("ws_1", Some("dev_s1"))))
+
+  let n1 = h.sent.length()
+  h.cmd(CoreCmd::SetComposer("c_home_1", "in s1"))
+  h.cmd(CoreCmd::Send("c_home_1"))
+  let j1 = w30_expect_new_post(h, n1, p1, "send in s1")
+  debug_assert(j1.get_str("client_device_id") == Some("dev_s1"), "s1 carries dev_s1")
+  debug_assert(h.respond("POST", p1, 200, w30_ack("c_home_1", "g_1", "ms1")), "ack ms1")
+
+  // Real 409 session_changed -> GET /v1/comma/auth/session returns same user (acct) with new session_id s_2
+  aa_change(h, acct, "s_2")
+  debug_assert(c.account_open == open_before, "same account_open across 409 session refresh")
+  debug_assert(c.client_device_for_workspace("ws_1").is_none(), "s1 device cleared on direct session swap")
+
+  let n2 = h.sent.length()
+  h.cmd(CoreCmd::SetComposer("c_home_1", "in s2 before bind"))
+  h.cmd(CoreCmd::Send("c_home_1"))
+  let j2 = w30_expect_new_post(h, n2, p1, "send in s2 before bind")
+  debug_assert(w30_msg_text(j2) == Some("in s2 before bind") && j2.get("client_device_id").is_none(), "s2 omits stale dev_s1")
+  debug_assert(h.respond("POST", p1, 200, w30_ack("c_home_1", "g_1", "ms2")), "ack ms2")
+
+  h.cmd(CoreCmd::HostRpc(HostRpcCmd::SetClientDevice("ws_1", Some("dev_s2"))))
+  let n3 = h.sent.length()
+  h.cmd(CoreCmd::SetComposer("c_home_1", "in s2 bound"))
+  h.cmd(CoreCmd::Send("c_home_1"))
+  let j3 = w30_expect_new_post(h, n3, p1, "send in s2 bound")
+  debug_assert(j3.get_str("client_device_id") == Some("dev_s2"), "s2 carries dev_s2 after rebind")
+  debug_assert(h.respond("POST", p1, 200, w30_ack("c_home_1", "g_1", "ms3")), "ack ms3")
+}

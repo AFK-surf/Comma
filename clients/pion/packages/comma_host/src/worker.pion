@@ -29,11 +29,11 @@ pub struct Place {
   pub keychain_service : String
 }
 
-// Runs the host until the render thread sends `Quit`; `downloads` where a download is written ("" none), `mesh_lib`
-// where the clients' iroh is ("" none: no station is reached), `idle` how the system's idle seconds are read on this
+// Runs the host until the render thread sends `Quit`; `downloads` where a download is written ("" none), `mesh`
+// whether stations are reached, `idle` how the system's idle seconds are read on this
 // thread (the core's presence, activity.pion; -1: not told, as the phones are); `log` where the host's log is told
 // whether the cache opened on the device (`cache_said`).
-pub fn run_net(w : World, calls : Channel[comma_net::NetEvent], sink : Sink, place : Place, downloads~ : String = "", mesh_lib~ : String = "", idle~ : () -> Double = fn() { -1.0 }, log~ : (String) -> Unit = fn(_l : String) { () }) -> Unit {
+pub fn run_net(w : World, calls : Channel[comma_net::NetEvent], sink : Sink, place : Place, downloads~ : String = "", mesh~ : Bool = false, idle~ : () -> Double = fn() { -1.0 }, log~ : (String) -> Unit = fn(_l : String) { () }) -> Unit {
   let (secrets, store, read) = open_stores(w, place, log)
   if !place.memory {
     log(cache_status(store.on_device(), read))
@@ -41,7 +41,7 @@ pub fn run_net(w : World, calls : Channel[comma_net::NetEvent], sink : Sink, pla
   let host = comma_net::NetHost::new(calls, secrets, store, cache_log=log, cold_read=Some(read))
   host.set_idle_reader(idle)
   host.set_downloads(downloads)
-  host.set_mesh_lib(mesh_lib)
+  host.set_mesh_on(mesh)
   host.run(w, fn(ev : comma_net::NetEvent) -> Bool {
     sink.put(ev)
     true

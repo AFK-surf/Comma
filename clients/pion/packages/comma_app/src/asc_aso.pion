@@ -1,0 +1,470 @@
+// ASO detail page (1:1 port of AscAso.tsx; AscScreenshots deferred to wave 4b).
+import "comma_app_state"
+import "comma_protocol"
+import "comma_tokens"
+import "comma_ui"
+import "json"
+import "signals"
+import "ui"
+import "ui_svg"
+import "view"
+
+fn aso_market_locales(cc : String) -> Array[String] {
+  match cc {
+    "gb" => ["en-GB", "en-US"]; "au" => ["en-AU", "en-GB", "en-US"]; "ca" => ["en-CA", "en-US", "fr-CA"]
+    "cn" => ["zh-Hans", "zh-Hant", "en-US"]; "jp" => ["ja", "en-US"]; "kr" => ["ko", "en-US"]; "de" => ["de-DE", "en-US"]; "fr" => ["fr-FR", "en-US"]; _ => ["en-US"]
+  }
+}
+fn aso_genre_category(g : String) -> String {
+  if g == "" { return "" }
+  let up = comma_protocol::ascii_upper(g).replace(" & ", "_AND_"); let b = up.to_bytes(); let mut out = ""; let mut dash = false
+  for i in 0..<b.length() {
+    let c = b[i].to_int() & 0xFF
+    if (c >= 0x41 && c <= 0x5A) || c == 0x5F { out = out + up.slice(i, i + 1).to_string(); dash = false } else if !dash && out != "" { out = out + "_"; dash = true }
+  }
+  let label = msg_or("asc_category_" + ascii_lower(out.trim("_").to_string()), ""); if label != "" { label } else { g }
+}
+fn aso_rating_fmt(r : Double) -> String { let n = (r * 10.0).round().to_int(); (n / 10).to_string() + "." + (n % 10).to_string() }
+fn aso_stars(p : view::View, rating : Double, md~ : Bool = false) -> Unit {
+  let side = if md { comma_ui::tw(3.5) } else { comma_ui::tw(3.0) }
+  let _ = p.box(fn(row : view::View) {
+    asc_row(row, 1.0); let _ = row.shrink(view::Live::Is(0.0))
+    for i in 0..<5 {
+      let on = rating >= i.to_double() + 0.75
+      let _ = ui_svg::svg_node(row, view::Live::By(fn() {
+        let c = comma_ui::colors(); let col = hex_of(if on { c.fg_warning_secondary } else { c.fg_senary })
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\"><path d=\"M8 1.6l1.9 4 4.4.5-3.3 3 .9 4.3L8 11.2l-3.9 2.2.9-4.3-3.3-3 4.4-.5z\" fill=\"" + (if on { col } else { "none" }) + "\" stroke=\"" + col + "\" stroke-linejoin=\"round\" stroke-width=\"1.2\" vector-effect=\"non-scaling-stroke\"/></svg>"
+      }), size=side)
+    }
+  })
+}
+fn aso_over(s : String, limit : Int, bytes : Bool) -> Int {
+  let u = comma_protocol::asc_utf16_len(s) - limit
+  let b = if bytes { s.to_bytes().length() - limit } else { 0 }
+  let o = if b > u { b } else { u }
+  if o > 0 { o } else { 0 }
+}
+fn aso_count(p : view::View, used : () -> Int, limit : Int, over~ : () -> Int = fn() { 0 }) -> Unit {
+  let _ = words_node(p, fn() { used().to_string() + "/" + limit.to_string() }, comma_tokens::type_mini, fn() {
+    let c = comma_ui::colors(); let u = used()
+    if u > limit || over() > 0 { c.utility_error_700 } else if u * 10 >= limit * 9 { c.utility_warning_700 } else { c.text_quaternary }
+  }, max_lines=1).words_tabular(view::Live::Is(Some(true))).shrink(view::Live::Is(0.0))
+}
+fn aso_tier_of(rank : Option[Int]) -> Int { match rank { None => 3; Some(r) if r <= 10 => 0; Some(r) if r <= 50 => 1; _ => 2 } }
+fn aso_tier_bg(tier : Int) -> Int64 {
+  let c = comma_ui::colors()
+  match tier { 0 => c.fg_primary; 1 => comma_ui::alpha(c.fg_primary, 0.55); 2 => comma_ui::alpha(c.fg_primary, 0.28); _ => asc_mix(0.08, 0.09) }
+}
+fn aso_version_of(aso : comma_protocol::AscAso) -> Option[comma_protocol::AscMetaVersion] {
+  guard aso.metadata is Some(md) && !md.versions.is_empty() else { return None }
+  for ver in md.versions { if ver.editable { return Some(ver) } }
+  Some(md.versions[0])
+}
+fn aso_languages(aso : comma_protocol::AscAso, ver : Option[comma_protocol::AscMetaVersion]) -> Array[String] {
+  let out : Array[String] = []
+  if ver is Some(mv) { for l in mv.localizations { if l.locale != "" && !out.contains(l.locale) { out.push(l.locale) } } }
+  if aso.metadata is Some(md) && !md.app_infos.is_empty() {
+    for l in md.app_infos[0].localizations { if l.locale != "" && !out.contains(l.locale) { out.push(l.locale) } }
+  }
+  out
+}
+fn aso_draft_for(aso : comma_protocol::AscAso, ver : Option[comma_protocol::AscMetaVersion], lang : String) -> (String, String, String) {
+  let mut name = ""; let mut sub = ""; let mut kws = ""
+  if aso.metadata is Some(md) && !md.app_infos.is_empty() {
+    for l in md.app_infos[0].localizations { if l.locale == lang { name = l.name; sub = l.subtitle } }
+  }
+  if ver is Some(mv) { for l in mv.localizations { if l.locale == lang { kws = l.keywords } } }
+  (name, sub, kws)
+}
+fn aso_sort_ranks(raw : Array[comma_protocol::AscKeywordRank]) -> Array[comma_protocol::AscKeywordRank] {
+  let out = raw.copy()
+  for i in 1..<out.length() {
+    let cur = out[i]; let mut j = i; let ck = cur.rank.unwrap_or(999999)
+    while j > 0 && out[j - 1].rank.unwrap_or(999999) > ck { out[j] = out[j - 1]; j -= 1 }
+    out[j] = cur
+  }
+  out
+}
+fn aso_sort_reviews(raw : Array[comma_protocol::AscCustomerReview], answered : Array[String]) -> Array[comma_protocol::AscCustomerReview] {
+  let out = raw.copy()
+  for i in 1..<out.length() {
+    let cur = out[i]; let cb = if answered.contains(cur.id) { 1 } else { 0 }; let mut j = i
+    while j > 0 {
+      let prev = out[j - 1]; let pb = if answered.contains(prev.id) { 1 } else { 0 }
+      if pb < cb || (pb == cb && prev.created_date >= cur.created_date) { break }
+      out[j] = prev; j -= 1
+    }
+    out[j] = cur
+  }
+  out
+}
+fn aso_parse_keywords(raw : String) -> Array[String] {
+  let out : Array[String] = []
+  for part in raw.split(",") { let t = review_trim(part); if t != "" && !out.contains(t) { out.push(t); if out.length() > 10 { break } } }
+  out
+}
+fn aso_kw_ok(kws : Array[String]) -> Bool {
+  if kws.is_empty() || kws.length() > 10 { return false }
+  for k in kws { if comma_protocol::asc_utf16_len(k) > 100 { return false } }
+  true
+}
+fn aso_head(sec : view::View, title : String, action : Option[(String, () -> Unit, () -> Bool)]) -> Unit {
+  let _ = sec.box(fn(h : view::View) {
+    asc_row(h, comma_tokens::space_md); let _ = h.height(view::Live::Is(Some(comma_ui::tw(6.0)))); asc_pad(h, comma_tokens::space_lg, 0.0); asc_label(h, title)
+    if action is Some((lbl, press, dis)) { let _ = spring_node(h); asc_text_action(h, lbl, press, disabled=dis) }
+  })
+}
+fn aso_picker(p : view::View, layer : comma_ui::Layer, a11y : String, items : Array[(String, String)], chosen : () -> String, pick : (String) -> Unit, disabled~ : () -> Bool = fn() { false }) -> Unit {
+  let open = signals::signal(false)
+  let label_of = fn(id : String) { for x in items { if x.0 == id { return x.1 } }; id }
+  let anchor = comma_ui::plain_button_node(p, fn() { a11y + ": " + label_of(chosen()) }, fn() { open.set(true) }, fn(b : view::View) {
+    asc_row(b, comma_tokens::space_xs)
+    let _ = b.height(view::Live::Is(Some(comma_ui::tw(6.0)))).padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_xs, 0.0)))
+    comma_ui::face(b, fn() { comma_tokens::radius_md }, asc_well_bg, edge=fn() { (comma_tokens::border_width_0_5, asc_mix(0.09, 0.08)) })
+    let _ = words_node(b, fn() { label_of(chosen()) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+    let _ = comma_ui::icon_node(b, ic("ChevronDownSmallIcon"), comma_ui::tw(3.5), fn() { comma_ui::colors().fg_quaternary })
+  }, disabled=disabled)
+  comma_ui::menu_node(layer, anchor, open, fn() {
+    let rows : Array[comma_ui::MenuRow] = []; let cur = chosen()
+    for it in items { rows.push(comma_ui::menu_item(it.1, fn() { pick(it.0) }, checked=it.0 == cur, key=it.0)) }
+    rows
+  }, label=a11y, width=comma_ui::tw(40.0))
+}
+fn aso_dot(p : view::View, tier : Int, shrink~ : Bool = false) -> Unit {
+  let _ = p.box(fn(d : view::View) {
+    let s = comma_ui::tw(2.0)
+    let _ = d.width(view::Live::Is(Some(s))).height(view::Live::Is(Some(s))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { aso_tier_bg(tier) }))
+    if shrink { let _ = d.shrink(view::Live::Is(0.0)) }
+  })
+}
+fn aso_placement(p : view::View, device : String, icon : String, pl : comma_protocol::AscChartPlacement, limit : Int) -> Unit {
+  let _ = p.box(fn(row : view::View) {
+    asc_row(row, comma_tokens::space_sm); let _ = row.height(view::Live::Is(Some(comma_ui::tw(7.0))))
+    let _ = row.box(fn(tile : view::View) {
+      let side = comma_ui::tw(6.0)
+      let _ = tile.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_sm)).ground(view::Live::By(fn() { asc_mix(0.06, 0.08) })).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+      let _ = comma_ui::icon_node(tile, ic(icon), comma_ui::tw(3.5), fn() { comma_ui::colors().text_secondary })
+    })
+    let _ = words_node(row, fn() { device }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, max_lines=1).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    let _ = spring_node(row)
+    match pl.rank {
+      Some(r) => { let _ = words_node(row, fn() { "#" + r.to_string() }, comma_tokens::type_regular, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold, max_lines=1).words_tabular(view::Live::Is(Some(true))) }
+      None => { let _ = words_node(row, fn() { "—" }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1).says(view::Live::Is(Some(view::said(view::Role::Text, label=msg("asc_aso_not_ranked", args=[("limit", limit.to_string())]))))) }
+    }
+  })
+}
+fn aso_notice_card(p : view::View, text : String, action~ : Option[(String, () -> Unit)] = None) -> Unit {
+  asc_card(p, fn(c : view::View) {
+    let _ = c.box(fn(r : view::View) {
+      asc_row(r, comma_tokens::space_md); asc_pad(r, comma_tokens::space_lg, comma_tokens::space_md)
+      let _ = words_node(r, fn() { text }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      if action is Some((lbl, press)) { asc_text_action(r, lbl, press) }
+    })
+  })
+}
+fn aso_unanswered(r : comma_protocol::AscCustomerReview) -> Bool {
+  match r.response { Some(rp) => review_trim(rp.response_body) == ""; None => true }
+}
+
+#derive(Eq)
+struct AsoMetaDlg { ver_id : String; ver_str : String; locale : String; lang : String; name : String; sub : String; kws : String; focus_kw : Bool }
+#derive(Eq)
+struct AsoReplyDlg { rev_id : String; title : String; body : String }
+struct AsoUi {
+  part : signals::Signal[Int]; chosen_lang : signals::Signal[String]; all_reviews : signals::Signal[Bool]; toast_mkt : signals::Ref[String]
+  kw_field : ui::Field; ans_scope : signals::Ref[String]; ans_ids : signals::Ref[Array[String]]; fresh_ids : signals::Ref[Array[String]]
+  open_meta : (AsoMetaDlg) -> Unit; open_reply : (AsoReplyDlg) -> Unit; open_analytics : () -> Unit; close_all : () -> Unit
+}
+fn aso_can_meta(detail : Option[comma_protocol::AscDetail], vid : String) -> Bool {
+  if detail is Some(comma_protocol::AscDetail::Aso(aso)) && aso.metadata is Some(md) { for v in md.versions { if v.id == vid && v.editable { return true } } }
+  false
+}
+fn aso_can_reply(detail : Option[comma_protocol::AscDetail], rid : String) -> Bool {
+  if detail is Some(comma_protocol::AscDetail::Aso(aso)) && aso.reviews is Some(revs) { for r in revs { if r.id == rid { return aso_unanswered(r) } } }
+  false
+}
+fn aso_can_analytics(detail : Option[comma_protocol::AscDetail]) -> Bool {
+  match detail { Some(comma_protocol::AscDetail::Aso(aso)) => match aso.analytics { Some(an) => !an.ongoing_enabled; None => false }; _ => false }
+}
+
+fn asc_aso_ui(p : view::View, m : comma_app_state::AppModel, layer : comma_ui::Layer, current : () -> comma_protocol::AscSnapshot) -> AsoUi {
+  let meta_open = signals::signal(false); let reply_open = signals::signal(false); let an_open = signals::signal(false)
+  let meta_info = signals::signal(AsoMetaDlg::{ ver_id: "", ver_str: "", locale: "", lang: "", name: "", sub: "", kws: "", focus_kw: false })
+  let reply_info = signals::signal(AsoReplyDlg::{ rev_id: "", title: "", body: "" })
+  let f_name = ui::Field::new(); let f_sub = ui::Field::new(); let f_kws = ui::Field::new(); let f_reply = ui::Field::new()
+  let shut = fn(s : signals::Signal[Bool]) { comma_ui::cause(fn() { s.set(false) }) }
+  let close_all = fn() { comma_ui::cause(fn() { meta_open.set(false); reply_open.set(false); an_open.set(false) }) }
+  p.reacts(fn() { meta_open.get() && !aso_can_meta(current().detail, meta_info.get().ver_id) }, fn(b : Bool) { if b { shut(meta_open) } }, at_start=false)
+  p.reacts(fn() { reply_open.get() && !aso_can_reply(current().detail, reply_info.get().rev_id) }, fn(b : Bool) { if b { shut(reply_open) } }, at_start=false)
+  p.reacts(fn() { an_open.get() && !aso_can_analytics(current().detail) }, fn(b : Bool) { if b { shut(an_open) } }, at_start=false)
+  let meta_diff = fn() -> (Bool, Option[String]) {
+    let d = meta_info.get(); let fields : Array[(String, json::Json)] = []; let mut over = false
+    for x in [("name", review_trim(f_name.text()), d.name, 30), ("subtitle", review_trim(f_sub.text()), d.sub, 30), ("keywords", review_trim(f_kws.text()), d.kws, 100)] {
+      if aso_over(x.1, x.3, x.0 == "keywords") > 0 { over = true }
+      if x.1 != x.2 { fields.push((x.0, comma_protocol::jstr(x.1))) }
+    }
+    if over || fields.is_empty() { return (false, None) }
+    let body : Array[(String, json::Json)] = [("version_id", comma_protocol::jstr(d.ver_id)), ("locale", comma_protocol::jstr(d.locale))]
+    for f in fields { body.push(f) }
+    (true, Some(comma_protocol::encode(comma_protocol::jobj(body))))
+  }
+  let save_meta = fn() {
+    let d = signals::untracked(fn() { meta_info.get() })
+    if !aso_can_meta(signals::untracked(fn() { current().detail }), d.ver_id) || signals::untracked(fn() { current().acting }) != "" { shut(meta_open); return }
+    if signals::untracked(meta_diff).1 is Some(body) { shut(meta_open); asc_act(m, comma_app_state::SidebarAct::AscDo("aso-metadata", body)) }
+  }
+  let send_reply = fn() {
+    let d = signals::untracked(fn() { reply_info.get() }); let txt = review_trim(f_reply.text())
+    if !aso_can_reply(signals::untracked(fn() { current().detail }), d.rev_id) || signals::untracked(fn() { current().acting }) != "" { shut(reply_open); return }
+    if txt == "" || comma_protocol::asc_utf16_len(txt) > 5970 { return }
+    shut(reply_open); asc_act(m, comma_app_state::SidebarAct::AscDo("aso-reply", comma_protocol::encode(comma_protocol::jobj([("review_id", comma_protocol::jstr(d.rev_id)), ("response_body", comma_protocol::jstr(txt))]))))
+  }
+  let enable_an = fn() {
+    if !aso_can_analytics(signals::untracked(fn() { current().detail })) || signals::untracked(fn() { current().acting }) != "" { shut(an_open); return }
+    shut(an_open); asc_act(m, comma_app_state::SidebarAct::AscDo("aso-analytics", "{}"))
+  }
+  comma_ui::dialog_node(layer, meta_open, owner=p, fn() { msg("asc_aso_edit_title") }, description=fn() { msg("asc_aso_edit_desc") },
+    body=fn(b : view::View) {
+      b.switch_by(fn() { meta_info.get() }, fn(v : view::View, d : AsoMetaDlg) {
+        let _ = v.gap(view::Live::Is(comma_tokens::space_lg)); asc_confirm_subject(v, msg("asc_subject_version"), d.ver_str, d.lang)
+        for spec in [(msg("asc_aso_field_name"), f_name, 30, "", false), (msg("asc_aso_field_subtitle"), f_sub, 30, "", false), (msg("asc_aso_field_keywords"), f_kws, 100, msg("asc_aso_keywords_hint"), true)] {
+          let used = fn() { comma_protocol::asc_utf16_len(review_trim(spec.1.text())) }
+          let over = fn() { aso_over(review_trim(spec.1.text()), spec.2, spec.4) }
+          let _ = v.box(fn(g : view::View) {
+            let _ = g.gap(view::Live::Is(comma_tokens::space_xs))
+            let _ = g.box(fn(h : view::View) { asc_row(h, comma_tokens::space_md); asc_note(h, spec.0); let _ = spring_node(h); aso_count(h, used, spec.2, over=over) })
+            let _ = comma_ui::input_node(g, spec.1, label=spec.0, size=comma_ui::ControlSize::ControlSm, invalid=fn() { over() > 0 })
+            if spec.3 != "" { asc_note(g, spec.3, wrap=true) }
+            g.show(fn() { over() > 0 }, at_once=true, fn(er : view::View) {
+              let _ = words_node(er, fn() { let s = review_trim(spec.1.text()); let u = comma_protocol::asc_utf16_len(s); if spec.4 && u <= spec.2 { "UTF-8 " + s.to_bytes().length().to_string() + "/" + spec.2.to_string() + " B" } else { msg("asc_aso_too_long", args=[("count", (u - spec.2).to_string())]) } }, comma_tokens::type_mini, fn() { comma_ui::colors().utility_error_700 }, wrap=true)
+            })
+          })
+        }
+        if d.focus_kw { let _ = ui::after(v, 0.0, fn() { if signals::untracked(fn() { meta_open.get() }) { let end = comma_protocol::asc_utf16_len(f_kws.text()); f_kws.focus(); f_kws.set_selection(end, end) } }) }
+      })
+    },
+    actions=fn(a : view::View) {
+      let _ = comma_ui::dialog_action_node(a, fn() { msg("asc_cancel") }, fn() { shut(meta_open) }, keycap=false)
+      review_primary_btn(a, fn() { msg("asc_save") }, save_meta, disabled=fn() { current().acting != "" || !meta_diff().0 }, size=comma_ui::Size::Normal)
+    })
+  comma_ui::dialog_node(layer, reply_open, owner=p, fn() { msg("asc_aso_reply_title") }, description=fn() { msg("asc_aso_reply_desc") },
+    body=fn(b : view::View) {
+      b.switch_by(fn() { reply_info.get() }, fn(v : view::View, d : AsoReplyDlg) {
+        let _ = v.gap(view::Live::Is(comma_tokens::space_lg)); asc_confirm_subject(v, msg("asc_subject_review"), d.title, d.body)
+        asc_field_wrap(v, msg("asc_aso_reply"), fn(g : view::View) { let _ = comma_ui::input_node(g, f_reply, label=msg("asc_aso_reply"), size=comma_ui::ControlSize::ControlMd, lines=4, min_height=comma_ui::tw(24.0)) })
+      })
+    },
+    actions=fn(a : view::View) {
+      let _ = comma_ui::dialog_action_node(a, fn() { msg("asc_cancel") }, fn() { shut(reply_open) }, keycap=false)
+      review_primary_btn(a, fn() { msg("asc_aso_reply_send") }, send_reply, disabled=fn() { current().acting != "" || review_trim(f_reply.text()) == "" || comma_protocol::asc_utf16_len(review_trim(f_reply.text())) > 5970 }, size=comma_ui::Size::Normal)
+    })
+  comma_ui::dialog_node(layer, an_open, owner=p, fn() { msg("asc_aso_analytics_enable") }, description=fn() { msg("asc_aso_analytics_enable_desc") },
+    actions=fn(a : view::View) {
+      let _ = comma_ui::dialog_action_node(a, fn() { msg("asc_cancel") }, fn() { shut(an_open) }, keycap=false)
+      review_primary_btn(a, fn() { msg("asc_aso_analytics_enable") }, enable_an, disabled=fn() { current().acting != "" }, size=comma_ui::Size::Normal)
+    })
+  AsoUi::{
+    part: signals::signal(0), chosen_lang: signals::signal(""), all_reviews: signals::signal(false), toast_mkt: signals::ref_new(""),
+    kw_field: ui::Field::new(), ans_scope: signals::ref_new(""), ans_ids: signals::ref_new([]), fresh_ids: signals::ref_new([]),
+    open_meta: fn(d : AsoMetaDlg) { f_name.set(d.name); f_sub.set(d.sub); f_kws.set(d.kws, caret=comma_protocol::asc_utf16_len(d.kws)); comma_ui::cause(fn() { meta_info.set(d); meta_open.set(true) }) },
+    open_reply: fn(d : AsoReplyDlg) { f_reply.set(""); comma_ui::cause(fn() { reply_info.set(d); reply_open.set(true) }) },
+    open_analytics: fn() { comma_ui::cause(fn() { an_open.set(true) }) }, close_all,
+  }
+}
+
+fn asc_aso(p : view::View, m : comma_app_state::AppModel, layer : comma_ui::Layer, current : () -> comma_protocol::AscSnapshot, aso : comma_protocol::AscAso, u : AsoUi) -> Unit {
+  let ws = current().workspace
+  let app_name = match current().status { Some(s) => match s.app() { Some(a) => a.name; None => "" }; None => "" }
+  let pm = fn() { current().aso_pending_country }
+  let switching = fn() { let x = pm(); x != "" && x != aso.country }
+  let busy = fn() { current().acting != "" || switching() }
+  let rev_scope = ws + "\u{0}" + m.user_id() + "\u{0}" + aso.app_id + "\u{0}" + aso.country
+  let all_revs = aso.reviews.unwrap_or([])
+  if u.ans_scope.v != rev_scope {
+    u.ans_scope.v = rev_scope; let ids : Array[String] = []
+    for r in all_revs { if !aso_unanswered(r) { ids.push(r.id) } }
+    u.ans_ids.v = ids; u.fresh_ids.v = []
+  }
+  for r in all_revs { if r.response is Some(rp) && rp.id == "pending" && !u.fresh_ids.v.contains(r.id) { u.fresh_ids.v.push(r.id) } }
+  let ver = aso_version_of(aso); let langs = aso_languages(aso, ver)
+  let mkt_lang = { let mut hit = ""; for l in aso_market_locales(aso.country) { if hit == "" && langs.contains(l) { hit = l } }; if hit != "" { hit } else if !langs.is_empty() { langs[0] } else { "en-US" } }
+  let eff_lang = fn() { let c = u.chosen_lang.get(); if c != "" && langs.contains(c) { c } else { mkt_lang } }
+  let editable = match ver { Some(mv) => mv.editable; None => false }
+  let open_meta_at = fn(lang : String, focus_kw : Bool) { if ver is Some(mv) && mv.editable { let (dn, ds, dk) = aso_draft_for(aso, ver, lang); u.open_meta(AsoMetaDlg::{ ver_id: mv.id, ver_str: mv.version_string, locale: lang, lang: asc_lang_name(lang), name: dn, sub: ds, kws: dk, focus_kw }) } }
+  let mkt_items : Array[(String, String)] = []
+  for code in comma_protocol::asc_markets { mkt_items.push((code, asc_region(comma_protocol::ascii_upper(code)))) }
+  let checked = match aso.keyword_ranks { Some(k) => k.checked_at; None => match aso.category_rankings { Some(c) => c.checked_at; None => "" } }
+  let rating = match aso.store_listing { Some(sl) => sl.average_user_rating; None => None }
+  let rating_count = match aso.store_listing { Some(sl) => sl.user_rating_count.unwrap_or(0); None => 0 }
+  let cat = aso_genre_category(match aso.category_rankings { Some(cr) if cr.primary_genre != "" => cr.primary_genre; _ => match aso.store_listing { Some(sl) => sl.primary_genre; None => "" } })
+  asc_card(p, fn(c : view::View) {
+    let _ = c.box(fn(top : view::View) {
+      asc_row(top, comma_tokens::space_md); asc_pad(top, comma_tokens::space_lg, comma_tokens::space_sm); let _ = top.min_height(view::Live::Is(Some(comma_ui::tw(11.0))))
+      aso_picker(top, layer, msg("asc_aso_market"), mkt_items, fn() { let x = pm(); if x != "" { x } else { aso.country } }, fn(code : String) {
+        u.toast_mkt.v = if code == aso.country { "" } else { code }
+        asc_act(m, comma_app_state::SidebarAct::AscDo("aso-country", code))
+      }, disabled=fn() { current().acting != "" })
+      let _ = spring_node(top)
+      if checked != "" { let _ = words_node(top, fn() { msg("asc_aso_checked", args=[("time", review_when(checked))]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, max_lines=1).words_tabular(view::Live::Is(Some(true))) }
+    })
+    if rating.is_some() || aso.category_rankings.is_some() {
+      asc_divider(c, 0.0)
+      let _ = c.box(fn(mid : view::View) {
+        let _ = mid.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_lg)).alpha(view::Live::By(fn() { if switching() { 0.55 } else { 1.0 } }))
+        asc_pad(mid, comma_tokens::space_lg, comma_tokens::space_lg)
+        if rating is Some(rv) {
+          let _ = mid.box(fn(col : view::View) {
+            let _ = col.shrink(view::Live::Is(0.0)).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_xs))
+            let _ = words_node(col, fn() { aso_rating_fmt(rv) }, comma_tokens::type_scale_display_sm, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold, max_lines=1).words_tabular(view::Live::Is(Some(true)))
+            aso_stars(col, rv, md=true)
+            let _ = words_node(col, fn() { msg("asc_aso_ratings", args=[("count", browser_import_format_count(rating_count))]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1).words_tabular(view::Live::Is(Some(true)))
+          })
+        }
+        if rating.is_some() && aso.category_rankings.is_some() { let _ = mid.box(fn(sep : view::View) { let _ = sep.width(view::Live::Is(Some(comma_tokens::border_width_0_5))).fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { asc_mix(0.07, 0.07) })) }) }
+        if aso.category_rankings is Some(cr) {
+          let _ = mid.box(fn(col : view::View) {
+            let _ = col.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_xs))
+            let _ = words_node(col, fn() { if cat != "" { msg("asc_aso_chart", args=[("category", cat)]) } else { msg("asc_aso_chart_any") } }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium, max_lines=1)
+            aso_placement(col, "iPhone", "PhoneDynamicIslandIcon", cr.iphone, cr.limit); aso_placement(col, "iPad", "TabletIcon", cr.ipad, cr.limit)
+          })
+        }
+      })
+    }
+  }, hero=true)
+  let _ = p.box(fn(body : view::View) {
+    let _ = body.box(fn(inner : view::View) {
+      let _ = inner.gap(view::Live::Is(comma_tokens::space_xl)).alpha(view::Live::By(fn() { if switching() { 0.55 } else { 1.0 } })).presses(view::Live::By(fn() { !switching() }))
+      let tabs = if ver.is_some() { [msg("asc_aso_tab_keywords"), msg("asc_aso_tab_reviews"), msg("asc_aso_tab_listing")] } else { [msg("asc_aso_tab_keywords"), msg("asc_aso_tab_reviews")] }
+      let seg = comma_ui::segmented_button_group_node(inner, tabs, u.part, label=msg("asc_aso_sections"))
+      if seg.indicator.parent() is Some(track) {
+        let _ = track.grow(view::Live::Is(1.0)).fills_across(view::Live::Is(true)).ground(view::Live::By(asc_well_bg))
+        if track.parent() is Some(outer) { let _ = outer.fills_across(view::Live::Is(true)) }
+      }
+      for it in seg.items { let _ = it.1.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))) }
+      inner.reacts(fn() { ver.is_none() && u.part.get() > 1 }, fn(b : Bool) { if b { comma_ui::cause(fn() { u.part.set(0) }) } }, at_start=true)
+      inner.switch_by(fn() { let t = u.part.get(); if ver.is_none() && t > 1 { 0 } else { t } }, fn(slot : view::View, tab : Int) {
+        let _ = slot.gap(view::Live::Is(comma_tokens::space_xl))
+        if tab == 0 {
+          let submit_kw = fn() {
+            let kws = aso_parse_keywords(u.kw_field.text())
+            if !aso_kw_ok(kws) || signals::untracked(busy) || signals::untracked(fn() { current().reading }) { return }
+            let arr : Array[json::Json] = []; for k in kws { arr.push(comma_protocol::jstr(k)) }
+            asc_act(m, comma_app_state::SidebarAct::AscDo("aso-keywords", comma_protocol::encode(comma_protocol::jobj([("country", comma_protocol::jstr(aso.country)), ("keywords", json::Json::Array(arr))]))))
+          }
+          let _ = slot.box(fn(sec : view::View) {
+            let _ = sec.gap(view::Live::Is(comma_tokens::space_md))
+            aso_head(sec, msg("asc_aso_keywords"), if editable { Some((msg("asc_aso_edit_keywords"), fn() { open_meta_at(signals::untracked(eff_lang), true) }, busy)) } else { None })
+            asc_card(sec, fn(c : view::View) {
+              let _ = c.box(fn(q : view::View) {
+                asc_row(q, comma_tokens::space_sm); asc_pad(q, comma_tokens::space_lg, comma_tokens::space_sm)
+                let _ = q.box(fn(f : view::View) { let _ = f.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))); let _ = comma_ui::input_node(f, u.kw_field, placeholder=msg("asc_aso_keywords_hint"), label=msg("asc_aso_keywords"), size=comma_ui::ControlSize::ControlSm, submitted=fn(_s : String) { submit_kw() }) })
+                let _ = comma_ui::button_node(q, fn() { msg("asc_refresh") }, submit_kw, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small, disabled=fn() { busy() || current().reading || !aso_kw_ok(aso_parse_keywords(u.kw_field.text())) })
+              })
+              if aso.keyword_ranks is Some(kr) && !kr.rankings.is_empty() {
+                asc_divider(c, 0.0); let sorted = aso_sort_ranks(kr.rankings); let counts = [0, 0, 0, 0]
+                for r in sorted { let t = aso_tier_of(r.rank); counts[t] = counts[t] + 1 }
+                let tlabels = [msg("asc_aso_tier_top10"), msg("asc_aso_tier_top50"), msg("asc_aso_tier_top200", args=[("limit", kr.limit.to_string())]), msg("asc_aso_not_ranked", args=[("limit", kr.limit.to_string())])]
+                let _ = c.box(fn(sum : view::View) {
+                  asc_pad(sum, comma_tokens::space_lg, comma_tokens::space_lg); let _ = sum.gap(view::Live::Is(comma_tokens::space_md))
+                  let _ = words_node(sum, fn() { msg("asc_aso_tiers_summary", args=[("ranked", (sorted.length() - counts[3]).to_string()), ("total", sorted.length().to_string()), ("limit", kr.limit.to_string())]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true).words_tabular(view::Live::Is(Some(true)))
+                  let _ = sum.box(fn(bar : view::View) { asc_row(bar, comma_tokens::space_xxs); let _ = bar.height(view::Live::Is(Some(comma_ui::tw(1.5)))); for ti in 0..<4 { if counts[ti] > 0 { let _ = bar.box(fn(sb : view::View) { let _ = sb.grow(view::Live::Is(counts[ti].to_double())).height(view::Live::Is(Some(comma_ui::tw(1.5)))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { aso_tier_bg(ti) })) }) } } })
+                  let _ = sum.box(fn(leg : view::View) {
+                    asc_row(leg, comma_tokens::space_lg); let _ = leg.wraps(view::Live::Is(Some(comma_tokens::space_xs)))
+                    for ti in 0..<4 { let _ = leg.box(fn(li : view::View) { asc_row(li, comma_tokens::space_xs); aso_dot(li, ti); asc_note(li, tlabels[ti]); let _ = words_node(li, fn() { counts[ti].to_string() }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium, max_lines=1).words_tabular(view::Live::Is(Some(true))) }) }
+                  })
+                })
+                for r in sorted {
+                  let tier = aso_tier_of(r.rank); asc_divider(c, comma_tokens::space_lg)
+                  let _ = c.box(fn(row : view::View) {
+                    asc_row(row, comma_tokens::space_md); asc_pad(row, comma_tokens::space_lg, comma_tokens::space_md); let _ = row.min_height(view::Live::Is(Some(comma_ui::tw(11.0))))
+                    aso_dot(row, tier, shrink=true)
+                    let _ = words_node(row, fn() { r.keyword }, comma_tokens::type_small, fn() { if tier == 3 { comma_ui::colors().text_tertiary } else { comma_ui::colors().text_primary } }, max_lines=1).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                    match r.rank {
+                      Some(n) => { let _ = row.box(fn(tag : view::View) { asc_row(tag, 0.0); asc_pad(tag, comma_tokens::space_sm, 0.0); let _ = tag.height(view::Live::Is(Some(comma_ui::tw(5.0)))).min_width(view::Live::Is(Some(comma_ui::tw(10.0)))).lies_along(view::Live::Is(view::Lies::Middle)).radius(view::Live::Is(comma_tokens::radius_sm)).ground(view::Live::By(fn() { asc_mix(0.06, 0.08) })); let _ = words_node(tag, fn() { "#" + n.to_string() }, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold, max_lines=1).words_tabular(view::Live::Is(Some(true))) }) }
+                      None => asc_tag(row, msg("asc_aso_not_ranked", args=[("limit", kr.limit.to_string())]))
+                    }
+                  })
+                }
+              } else { asc_divider(c, 0.0); let _ = c.box(fn(n : view::View) { asc_pad(n, comma_tokens::space_lg, comma_tokens::space_md); asc_note(n, msg(if aso_draft_for(aso, ver, signals::untracked(eff_lang)).2 != "" { "asc_aso_keywords_failed" } else { "asc_aso_keywords_empty" }), wrap=true) }) }
+            })
+          })
+        } else if tab == 1 {
+          let sorted = aso_sort_reviews(all_revs, u.ans_ids.v); let mut waiting = 0
+          for r in all_revs { if aso_unanswered(r) { waiting += 1 } }
+          let host = comma_app_state::sidebar_host(m.route.untracked())
+          let title = if waiting > 0 { msg("asc_aso_reviews_waiting", args=[("count", waiting.to_string())]) } else { msg("asc_aso_reviews") }
+          let _ = slot.box(fn(sec : view::View) {
+            let _ = sec.gap(view::Live::Is(comma_tokens::space_md))
+            aso_head(sec, title, if waiting > 0 && !host.starts_with("place:") && host != "" { Some((msg("asc_aso_reply_with_agent"), fn() { asc_act(m, comma_app_state::SidebarAct::AscDraft(msg("asc_agent_prompt", args=[("app", app_name), ("view", msg("asc_view_aso")), ("issue", title)]))); m.say(msg("asc_agent_drafted")) }, fn() { false })) } else { None })
+            if sorted.is_empty() { aso_notice_card(sec, msg(if aso.reviews.is_some() { "asc_aso_no_reviews" } else { "asc_aso_reviews_failed" })); return }
+            sec.switch_by(fn() { u.all_reviews.get() }, fn(cs : view::View, show_all : Bool) {
+              let end = if show_all || sorted.length() <= 5 { sorted.length() } else { 5 }
+              asc_card(cs, fn(c : view::View) {
+                for i in 0..<end {
+                  let r = sorted[i]; if i > 0 { asc_divider(c, comma_tokens::space_lg) }
+                  let _ = c.box(fn(box : view::View) {
+                    asc_pad(box, comma_tokens::space_lg, comma_tokens::space_lg); let _ = box.gap(view::Live::Is(comma_tokens::space_xs))
+                    let _ = box.box(fn(hdr : view::View) { asc_row(hdr, comma_tokens::space_sm); aso_stars(hdr, r.rating.to_double()); let _ = words_node(hdr, fn() { r.title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))); let ws_d = review_when(r.created_date); if ws_d != "" { let _ = words_node(hdr, fn() { ws_d }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, max_lines=1).words_tabular(view::Live::Is(Some(true))) } })
+                    if r.body != "" { let _ = words_node(box, fn() { r.body }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true) }
+                    let _ = box.box(fn(foot : view::View) {
+                      asc_row(foot, comma_tokens::space_md)
+                      let _ = foot.box(fn(who : view::View) { asc_row(who, comma_tokens::space_sm); let _ = who.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))); asc_note(who, r.reviewer_nickname); if ["USA", "CHN", "JPN", "GBR", "DEU", "FRA", "KOR", "CAN", "AUS"].contains(r.territory) { asc_tag(who, asc_region(r.territory)) } })
+                      if aso_unanswered(r) { let subj = if r.reviewer_nickname != "" && r.title != "" { r.reviewer_nickname + ": " + r.title } else if r.title != "" { r.title } else { r.reviewer_nickname }; asc_text_action(foot, msg("asc_aso_reply"), fn() { u.open_reply(AsoReplyDlg::{ rev_id: r.id, title: subj, body: r.body }) }, disabled=busy) }
+                    })
+                    if r.response is Some(rp) && review_trim(rp.response_body) != "" {
+                      let fresh = u.fresh_ids.v.contains(r.id)
+                      let _ = box.box(fn(well : view::View) {
+                        let _ = well.radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(asc_well_bg)).gap(view::Live::Is(comma_tokens::space_xxs)); asc_pad(well, comma_tokens::space_md, comma_tokens::space_sm)
+                        if fresh { let rv = comma_ui::opening(well, fn() { true }, comma_tokens::ms_state_change, comma_tokens::ms_state_change); let _ = well.alpha(view::Live::By(fn() { rv.shown(well) })) }
+                        let _ = well.box(fn(rh : view::View) { asc_row(rh, comma_tokens::space_sm); asc_note(rh, msg("asc_aso_replied")); if rp.state == "PENDING_PUBLISH" { let _ = words_node(rh, fn() { msg("asc_aso_reply_pending") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, max_lines=1) } })
+                        let _ = words_node(well, fn() { rp.response_body }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+                      })
+                    }
+                  })
+                }
+                if !show_all && sorted.length() > 5 {
+                  asc_divider(c, 0.0)
+                  let _ = comma_ui::plain_button_node(c, fn() { msg("asc_aso_reviews_all", args=[("count", sorted.length().to_string())]) }, fn() { comma_ui::cause(fn() { u.all_reviews.set(true) }) }, fn(b : view::View) { asc_row(b, 0.0); asc_pad(b, comma_tokens::space_lg, comma_tokens::space_sm); let _ = b.min_height(view::Live::Is(Some(comma_ui::tw(11.0)))); let _ = words_node(b, fn() { msg("asc_aso_reviews_all", args=[("count", sorted.length().to_string())]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, max_lines=1) }, radius=fn() { 0.0 }, hover_fill=fn() { asc_mix(0.03, 0.04) })
+                }
+              })
+            })
+          })
+        } else if ver is Some(mv) {
+          let lang_items : Array[(String, String)] = []; for code in langs { lang_items.push((code, asc_lang_name(code))) }
+          slot.switch_by(eff_lang, fn(ls : view::View, lang : String) {
+            let (d_name, d_sub, d_kws) = aso_draft_for(aso, ver, lang)
+            asc_plain_section(ls, msg("asc_aso_metadata"), fn(s : view::View) {
+              asc_card(s, fn(c : view::View) {
+                let _ = c.box(fn(top : view::View) {
+                  asc_row(top, comma_tokens::space_md); asc_pad(top, comma_tokens::space_lg, comma_tokens::space_sm); let _ = top.min_height(view::Live::Is(Some(comma_ui::tw(11.0))))
+                  if langs.length() > 1 { aso_picker(top, layer, msg("asc_aso_language"), lang_items, fn() { lang }, fn(code : String) { comma_ui::cause(fn() { u.chosen_lang.set(code) }) }) } else { asc_medium(top, asc_lang_name(lang)) }
+                  let _ = spring_node(top); let _ = words_node(top, fn() { mv.version_string }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1).words_tabular(view::Live::Is(Some(true)))
+                  asc_badge(top, mv.app_store_state); if editable { asc_text_action(top, msg("asc_aso_edit"), fn() { open_meta_at(lang, false) }, disabled=busy) }
+                })
+                for f in [(msg("asc_aso_field_name"), d_name, 30, false), (msg("asc_aso_field_subtitle"), d_sub, 30, false), (msg("asc_aso_field_keywords"), d_kws, 100, true)] {
+                  asc_divider(c, comma_tokens::space_lg)
+                  let _ = c.box(fn(row : view::View) {
+                    asc_pad(row, comma_tokens::space_lg, comma_tokens::space_md); let _ = row.gap(view::Live::Is(comma_tokens::space_xxs))
+                    let _ = row.box(fn(h : view::View) { asc_row(h, comma_tokens::space_lg); asc_note(h, f.0); let _ = spring_node(h); aso_count(h, fn() { comma_protocol::asc_utf16_len(f.1) }, f.2, over=fn() { aso_over(f.1, f.2, f.3) }) })
+                    let _ = words_node(row, fn() { if f.1 == "" { "—" } else { f.1.replace(",", ",\u{200b}") } }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true)
+                  })
+                }
+              })
+              if !editable { let _ = s.box(fn(fn_b : view::View) { asc_pad(fn_b, comma_tokens::space_lg, 0.0); asc_note(fn_b, msg("asc_aso_locked"), wrap=true) }) }
+            })
+          })
+          let url = "https://appstoreconnect.apple.com/apps/" + comma_protocol::enc(aso.app_id) + "/distribution"
+          asc_plain_section(slot, msg("asc_shots_title"), fn(s : view::View) { aso_notice_card(s, msg(if editable { "asc_info_edit_in_asc" } else { "asc_shots_locked" }), action=Some((msg("asc_review_open_asc"), fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(url))) }))) })
+          if aso.analytics is Some(an) {
+            if !an.ongoing_enabled { aso_notice_card(slot, msg("asc_aso_analytics_off_hint"), action=Some((msg("asc_aso_analytics_turn_on"), u.open_analytics))) }
+            else if an.status == "generating" { aso_notice_card(slot, msg("asc_aso_analytics_generating")) }
+          }
+        }
+      })
+    })
+    body.show(switching, at_once=true, fn(ov : view::View) {
+      let _ = ov.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).points(view::Live::Is(false))
+      loading_indicator_node(ov, fn() { msg("asc_aso_market_loading", args=[("market", asc_region(comma_protocol::ascii_upper(pm())))]) })
+    })
+  })
+}

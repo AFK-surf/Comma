@@ -103,7 +103,6 @@ defmodule CommaWeb.StationMcp do
     im_api.internal.task.update
     im_api.internal.task.list
     im_api.slack.reply_message
-    im_api.slack.post_message
     im_api.slack.add_reaction
     im_api.feishu.reply_text
     im_api.feishu.send_text
@@ -524,6 +523,7 @@ defmodule CommaWeb.StationMcp do
     arguments = if is_map(params["arguments"]), do: params["arguments"], else: %{}
     {source_message_ids, truncated?} = call_source_ids_with_truncation(ctx, params)
     ctx = if truncated?, do: Map.put(ctx, :source_message_ids_truncated, true), else: ctx
+    mark_sources_seen(ctx, source_message_ids)
 
     case call_tool(requested_name, arguments, source_message_ids, ctx) do
       {:unknown, _name} ->
@@ -703,6 +703,23 @@ defmodule CommaWeb.StationMcp do
 
   defp call_source_ids_with_truncation(_ctx, params),
     do: extract_source_message_ids_with_truncation(params)
+
+  defp mark_sources_seen(%{swarm_request: %{}}, _ids), do: :ok
+  defp mark_sources_seen(_ctx, []), do: :ok
+
+  defp mark_sources_seen(%{agent_id: agent_id, session_id: session_id}, ids)
+       when is_binary(agent_id) and is_binary(session_id) and is_list(ids) do
+    _ =
+      SalixAgent.AgentActor.mark_external_sources_seen(agent_id, session_id, ids, timeout: 1_000)
+
+    :ok
+  rescue
+    _ -> :ok
+  catch
+    _, _ -> :ok
+  end
+
+  defp mark_sources_seen(_ctx, _ids), do: :ok
 
   @doc false
   # Like a round's context, but with the bound ids and their origins only,
@@ -1350,25 +1367,28 @@ defmodule CommaWeb.StationMcp do
           nested_meta["source_message_id"]
         ]
 
-    unique = normalize_source_ids(candidates)
-    truncated? = length(unique) > @max_source_ids or meta["source_message_ids_truncated"] == true
-    {Enum.take(unique, @max_source_ids), truncated?}
+    {ids, truncated?} = normalize_source_ids(candidates)
+    {ids, truncated? or meta["source_message_ids_truncated"] == true}
   end
 
-  defp normalize_source_ids(candidates) do
-    candidates
-    |> List.wrap()
-    |> Enum.flat_map(fn
-      id when is_binary(id) ->
-        case String.trim(id) do
-          "" -> []
-          trimmed -> [trimmed]
-        end
+  @doc false
+  def normalize_source_ids(candidates) when is_list(candidates) do
+    unique =
+      candidates
+      |> Enum.flat_map(fn
+        id when is_binary(id) ->
+          case String.trim(id) do
+            "" -> []
+            trimmed -> [trimmed]
+          end
 
-      _ ->
-        []
-    end)
-    |> Enum.uniq()
+        _ ->
+          []
+      end)
+      |> Enum.uniq()
+
+    {ids, rest} = Enum.split(unique, @max_source_ids)
+    {ids, rest != []}
   end
 
   defp format_tool_result({:ok, %{"is_error" => true, "content" => content, "status" => _}})

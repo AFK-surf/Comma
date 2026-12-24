@@ -65,9 +65,10 @@ pub enum MiniAppCmd {
 // What a Mini Apps request's answer is for.
 enum MiniReq {
   List(String, Int, Bool)
-  // (workspace, app)
-  Detail(String, String)
-  LinkRead(String, String)
+  // (workspace, app, detail_seq, read_seq)
+  Detail(String, String, Int, Int)
+  // (workspace, app, detail_seq, link_seq)
+  LinkRead(String, String, Int, Int)
   // (session key)
   Open(String)
   // (session key, digest)
@@ -156,6 +157,10 @@ pub enum MiniAppLinkStatus {
 
 struct MiniAppsState {
   mut mutation_seq : Int
+  mut detail_seq : Int
+  detail_read_seq : Map[String, Int]
+  detail_inflight : Map[String, Int]
+  link_seq : Map[String, Int]
   mut workspace : String
   mut open : Bool
   mut apps : Array[comma_protocol::MiniApp]
@@ -197,6 +202,10 @@ struct MiniAppsState {
 fn new_mini_apps() -> MiniAppsState {
   MiniAppsState::{
     mutation_seq: 0,
+    detail_seq: 0,
+    detail_read_seq: Map::new(),
+    detail_inflight: Map::new(),
+    link_seq: Map::new(),
     workspace: "",
     open: false,
     apps: [],
@@ -448,6 +457,7 @@ fn Core::forget_mini_apps(self : Core) -> Unit {
 fn Core::close_mini_apps(self : Core) -> Unit {
   self.mini.loading = false
   self.mini.busy.clear()
+  self.mini.detail_inflight.clear()
   self.bump_mini()
 }
 
@@ -571,8 +581,8 @@ fn Core::on_mini_http(self : Core, gen : Int, req : MiniReq, r : HttpResult, tim
         let _ = self.set_timer(Timer::MiniListRetry(gen, seq), 1000L)
       }
     }
-    MiniReq::Detail(ws, app) => self.on_mini_detail(ws, app, json_of(got))
-    MiniReq::LinkRead(ws, app) => self.on_mini_link_read(ws, app, json_of(got))
+    MiniReq::Detail(ws, app, seq, rseq) => self.on_mini_detail(ws, app, seq, rseq, json_of(got))
+    MiniReq::LinkRead(ws, app, seq, lseq) => self.on_mini_link_read(ws, app, seq, lseq, json_of(got))
     MiniReq::Open(key) => self.on_mini_open(key, json_of(got))
     MiniReq::Bundle(key, digest) => self.on_mini_bundle(key, digest, got)
     MiniReq::Invoke(key, call, op) => self.on_mini_invoke(key, call, op, got)
@@ -733,6 +743,10 @@ fn Core::mini_workspace(self : Core) -> Unit {
   if ws != self.mini.workspace {
     let s = self.mini
     s.mutation_seq += 1
+    s.detail_seq += 1
+    s.detail_read_seq.clear()
+    s.detail_inflight.clear()
+    s.link_seq.clear()
     s.workspace = ws
     s.apps = []
     s.loaded = false
@@ -760,12 +774,36 @@ fn Core::request_mini_list(self : Core) -> Unit {
     self.mini_json("GET", comma_protocol::mini_apps_path(s.workspace), None, MiniReq::List(s.workspace, s.mutation_seq, false))
 }
 
+fn Core::cancel_mini_detail(self : Core, ws : String, app : String) -> Unit {
+  for id in self.pending.keys() {
+    if self.pending.get(id) is Some(Pending::Mini(_, MiniReq::Detail(w, a, _, _))) && w == ws && a == app {
+      self.cancel_request(id)
+    }
+  }
+}
+
 fn Core::request_mini_detail(self : Core, app : String) -> Unit {
   let ws = self.mini.workspace
   if ws == "" || app == "" {
     return
   }
-  if self.mini_json("GET", comma_protocol::mini_app_path(ws, app), None, MiniReq::Detail(ws, app)) {
+  if self.mini.details.get(app) is None {
+    let key = snapshot_key(ws, "app_detail", app)
+    if self.snapshot(key) is Some(v) {
+      match comma_protocol::decode_mini_app_detail(v, "$") {
+        Ok((a, versions)) if a.workspace_id == ws && a.id == app =>
+          self.mini.details.set(app, MiniAppDetail::{ status: "ready", app: Some(a), versions, link: None, error: None })
+        _ => self.save_snapshot(key, None)
+      }
+    }
+  }
+  if self.lease().is_some() {
+    self.cancel_mini_detail(ws, app)
+  }
+  let rseq = self.mini.detail_read_seq.get(app).unwrap_or(0) + 1
+  if self.mini_json("GET", comma_protocol::mini_app_path(ws, app), None, MiniReq::Detail(ws, app, self.mini.detail_seq, rseq)) {
+    self.mini.detail_read_seq.set(app, rseq)
+    self.mini.detail_inflight.set(app, rseq)
     match self.mini.details.get(app) {
       Some(_) => ()
       None => self.mini.details.set(app, MiniAppDetail::{ status: "loading", app: None, versions: [], link: None, error: None })
@@ -815,6 +853,11 @@ fn Core::on_mini_list(self : Core, ws : String, r : Result[json::Json, comma_pro
     Err(e) => {
       if access_lost(e) {
         self.save_snapshot(snapshot_key(ws, "apps", ""), None)
+        self.drop_snapshots_prefix(ws, "app_detail")
+        s.detail_seq += 1
+        s.detail_read_seq.clear()
+        s.detail_inflight.clear()
+        s.link_seq.clear()
         s.apps = []
         s.details.clear()
         s.loaded = false
@@ -824,14 +867,21 @@ fn Core::on_mini_list(self : Core, ws : String, r : Result[json::Json, comma_pro
   }
 }
 
-fn Core::on_mini_detail(self : Core, ws : String, app : String, r : Result[json::Json, comma_protocol::ApiError]) -> Unit {
-  if ws != self.mini.workspace {
+fn Core::on_mini_detail(self : Core, ws : String, app : String, seq : Int, rseq : Int, r : Result[json::Json, comma_protocol::ApiError]) -> Unit {
+  if ws != self.mini.workspace || seq != self.mini.detail_seq || rseq != self.mini.detail_read_seq.get(app).unwrap_or(0) {
     return
   }
+  self.mini.detail_inflight.remove(app)
   match r {
     Ok(v) =>
     match comma_protocol::decode_mini_app_detail(v, "$") {
       Ok((a, versions)) => {
+        if a.workspace_id == ws && a.id == app {
+          self.keep_app_detail(ws, a, versions)
+        } else {
+          self.save_snapshot(snapshot_key(ws, "app_detail", app), None)
+          self.bump_app_link_seq(app)
+        }
         let link = match self.mini.details.get(app) {
           Some(d) => d.link
           None => None
@@ -839,24 +889,33 @@ fn Core::on_mini_detail(self : Core, ws : String, app : String, r : Result[json:
         self.mini.details.set(app, MiniAppDetail::{ status: "ready", app: Some(a), versions, link, error: None })
         // (only the owner's Workspace sees the link)
         if a.workspace_id == ws {
-          let _ = self.mini_json("GET", comma_protocol::mini_app_path(ws, app) + "/link", None, MiniReq::LinkRead(ws, app))
+          let lseq = self.mini.link_seq.get(app).unwrap_or(0) + 1
+          if self.mini_json("GET", comma_protocol::mini_app_path(ws, app) + "/link", None, MiniReq::LinkRead(ws, app, seq, lseq)) {
+            self.mini.link_seq.set(app, lseq)
+          }
         }
       }
       Err(e) => self.mini.details.set(app, MiniAppDetail::{ status: "failed", app: None, versions: [], link: None, error: Some(e.to_string()) })
     }
-    Err(e) =>
-    self.mini.details.set(app, MiniAppDetail::{
-      status: if e.status == Some(404) { "missing" } else { "failed" },
-      app: None,
-      versions: [],
-      link: None,
-      error: Some(e.code),
-    })
+    Err(e) => {
+      if access_lost(e) {
+        self.save_snapshot(snapshot_key(ws, "app_detail", app), None)
+        self.mini.detail_read_seq.set(app, rseq + 1)
+        self.bump_app_link_seq(app)
+      }
+      self.mini.details.set(app, MiniAppDetail::{
+        status: if e.status == Some(404) { "missing" } else { "failed" },
+        app: None,
+        versions: [],
+        link: None,
+        error: Some(e.code),
+      })
+    }
   }
 }
 
-fn Core::on_mini_link_read(self : Core, ws : String, app : String, r : Result[json::Json, comma_protocol::ApiError]) -> Unit {
-  if ws != self.mini.workspace {
+fn Core::on_mini_link_read(self : Core, ws : String, app : String, seq : Int, lseq : Int, r : Result[json::Json, comma_protocol::ApiError]) -> Unit {
+  if ws != self.mini.workspace || seq != self.mini.detail_seq || lseq != self.mini.link_seq.get(app).unwrap_or(0) {
     return
   }
   // (any refusal here shows none)
@@ -913,10 +972,26 @@ fn Core::commit_app_list(self : Core, app_id : String, change : Option[comma_pro
   self.keep_app_list(s.workspace, apps)
 }
 
+fn Core::bump_app_link_seq(self : Core, app : String) -> Unit {
+  self.mini.link_seq.set(app, self.mini.link_seq.get(app).unwrap_or(0) + 1)
+}
+
+fn Core::bump_app_detail_seq(self : Core, ws : String, app : String, refetch~ : Bool = true) -> Unit {
+  self.save_snapshot(snapshot_key(ws, "app_detail", app), None)
+  self.mini.detail_read_seq.set(app, self.mini.detail_read_seq.get(app).unwrap_or(0) + 1)
+  let was_inflight = self.mini.detail_inflight.contains(app)
+  self.mini.detail_inflight.remove(app)
+  self.cancel_mini_detail(ws, app)
+  if refetch && ws == self.mini.workspace && was_inflight {
+    self.request_mini_detail(app)
+  }
+}
+
 // The app as the server answered it: every list and settings page of the Workspace shows it (`#applyApp`).
-fn Core::apply_mini_app(self : Core, ws : String, app : comma_protocol::MiniApp) -> Unit {
+fn Core::apply_mini_app(self : Core, ws : String, app : comma_protocol::MiniApp, refetch~ : Bool = true) -> Unit {
   let s = self.mini
   if ws != s.workspace { return }
+  self.bump_app_detail_seq(ws, app.id, refetch~)
   self.commit_app_list(app.id, Some(app))
   match s.details.get(app.id) {
     Some(d) => s.details.set(app.id, MiniAppDetail::{ ..d, status: "ready", app: Some(app) })
@@ -927,6 +1002,8 @@ fn Core::apply_mini_app(self : Core, ws : String, app : comma_protocol::MiniApp)
 // The app left the Workspace (deleted or removed): `#gone`.
 fn Core::mini_app_gone(self : Core, app : String) -> Unit {
   let s = self.mini
+  self.bump_app_detail_seq(s.workspace, app, refetch=false)
+  self.bump_app_link_seq(app)
   self.commit_app_list(app, None)
   match s.details.get(app) {
     Some(_) => s.details.set(app, MiniAppDetail::{ status: "missing", app: None, versions: [], link: None, error: None })
@@ -947,6 +1024,9 @@ fn Core::on_mini_change(self : Core, ws : String, app : String, kind : String, r
     s.busy.push(b)
   }
   if ws != s.workspace {
+    if r is Ok(_) && app != "" && (kind == "app" || kind == "versions" || kind == "grants" || kind == "gone" || kind == "secrets") {
+      self.save_snapshot(snapshot_key(ws, "app_detail", app), None)
+    }
     return
   }
   let (n, _) = s.settled.get(app).unwrap_or((0, None))
@@ -962,9 +1042,12 @@ fn Core::on_mini_change(self : Core, ws : String, app : String, kind : String, r
   if kind == "app" || kind == "versions" || kind == "grants" {
     match comma_protocol::decode_mini_app(v, "$") {
       Ok(a) => {
-        self.apply_mini_app(ws, a)
+        self.apply_mini_app(ws, a, refetch=(kind != "versions"))
         if kind == "versions" {
           // (a publish or rollback moves the live Version: the Versions are read again)
+          if s.details.get(a.id) is Some(d) {
+            s.details.set(a.id, MiniAppDetail::{ ..d, versions: [] })
+          }
           self.request_mini_detail(a.id)
         }
         if kind == "grants" {
@@ -986,14 +1069,17 @@ fn Core::on_mini_change(self : Core, ws : String, app : String, kind : String, r
     self.mini_app_gone(app)
   } else if kind == "link" {
     match comma_protocol::decode_mini_app_link(v, "$") {
-      Ok(l) =>
-      match s.details.get(app) {
-        Some(d) => s.details.set(app, MiniAppDetail::{ ..d, link: Some(l) })
-        None => ()
+      Ok(l) => {
+        self.bump_app_link_seq(app)
+        match s.details.get(app) {
+          Some(d) => s.details.set(app, MiniAppDetail::{ ..d, link: Some(l) })
+          None => ()
+        }
       }
       Err(_) => s.action_error = Some("bad_response")
     }
   } else if kind == "unlinked" {
+    self.bump_app_link_seq(app)
     match s.details.get(app) {
       Some(d) => s.details.set(app, MiniAppDetail::{ ..d, link: None })
       None => ()
@@ -1001,6 +1087,7 @@ fn Core::on_mini_change(self : Core, ws : String, app : String, kind : String, r
   } else if kind == "secrets" {
     match comma_protocol::decode_mini_app_secrets(v, "$") {
       Ok(secrets) => {
+        self.bump_app_detail_seq(ws, app)
         let next : Array[comma_protocol::MiniApp] = []
         for a in s.apps {
           next.push(if a.id == app { comma_protocol::MiniApp::{ ..a, secrets } } else { a })

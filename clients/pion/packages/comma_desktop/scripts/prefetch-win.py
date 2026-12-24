@@ -53,23 +53,19 @@ def fetch(part):
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
         creationflags=subprocess.BELOW_NORMAL_PRIORITY_CLASS,
     )
-    if result.returncode == 0 and part == "client-mesh":
-        dll = Path(result.stdout.strip().splitlines()[-1]) / "comma_mesh.dll"
-        dll.rename(ready / dll.name)
-    elif result.returncode == 0 and part == "launcher":
+    if result.returncode == 0 and part == "launcher":
         exe = Path(result.stdout.strip().splitlines()[-1]) / "comma-station.exe"
         exe.rename(ready / exe.name)
     elif result.returncode == 0 and part == "skydive":
         stage = work / "skydive-release"
-        if (stage / "SkydiveHost.exe").is_file() and (stage / "skydive_rtc.dll").is_file():
+        if (stage / "SkydiveHost.exe").is_file():
             stage.rename(ready / "skydive-release")
     print(f"prefetch {part} exit={result.returncode} {monotonic() - start:.2f}s", flush=True)
 
 
 def prepare_assets():
-    # Leave both fetches their head start. Only this daemon waits for them.
-    for worker in fetches:
-        worker.join()
+    # Leave the synch fetch its head start. Only this daemon waits for it.
+    synch.join()
     start = monotonic()
     result = subprocess.run(
         ["pwsh", "-NoProfile", "-File", Path(__file__).with_name("package-win-assets.ps1"), scratch, ready],
@@ -83,9 +79,8 @@ ready = Path(os.environ["RUNNER_TEMP"]) / "helpers"
 scratch = ready.with_suffix(".tmp")
 ready.mkdir(exist_ok=True)
 scratch.mkdir()
-fetches = [Thread(target=fetch, args=(part,), daemon=True) for part in ("synch", "client-mesh")]
-for worker in fetches:
-    worker.start()
+synch = Thread(target=fetch, args=("synch",), daemon=True)
+synch.start()
 # Prefetch the station launcher and Skydive independently without delaying prepare_assets.
 Thread(target=fetch, args=("launcher",), daemon=True).start()
 Thread(target=fetch, args=("skydive",), daemon=True).start()

@@ -269,7 +269,12 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
       parents =
         Map.new(read, fn {key, [first | _]} -> {key, String.slice(first["text"], 0, 1_200)} end)
 
-      c_names = channel_names(request, team, user, read_targets)
+      {own, c_names} =
+        if replies? or is_binary(since_ts) do
+          {own, channel_names(request, team, user, read_targets)}
+        else
+          {verify_portrait_channels(request, own), %{}}
+        end
 
       {:ok,
        Enum.map(own, fn message ->
@@ -290,7 +295,9 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
            "ts" => message["ts"],
            "permalink" => message["permalink"],
            "channel" => channel,
+           "source" => "slack",
            "direct" => direct?,
+           "public" => public_message?(message),
            "thread" => parents[key],
            "replies" => if(replies?, do: later(read[thread], message["ts"], user))
          }
@@ -525,6 +532,65 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
       false
     end
   end
+
+  # Search can return a channel name without visibility. Use the existing name
+  # lookup budget for missing metadata on the daily portrait read.
+  defp verify_portrait_channels(request, messages) do
+    info =
+      messages
+      |> Enum.map(&incomplete_channel_id/1)
+      |> Enum.reject(&is_nil/1)
+      |> Enum.uniq()
+      |> Enum.take(@named_most)
+      |> RecommendationMemberRead.map(
+        fn id ->
+          case channel_info(request, id) do
+            {:ok, %{"ok" => true, "channel" => %{"id" => ^id} = channel}} -> {id, channel}
+            _ -> nil
+          end
+        end,
+        3
+      )
+      |> Enum.reject(&is_nil/1)
+      |> Map.new()
+
+    Enum.map(messages, fn message ->
+      case info[incomplete_channel_id(message)] do
+        nil -> message
+        channel -> Map.put(message, "channel", channel)
+      end
+    end)
+  end
+
+  defp incomplete_channel_id(%{"channel" => %{"id" => "C" <> _ = id} = channel}) do
+    if not dm_or_mpim?(channel) and channel["is_group"] != true and
+         channel["is_private"] in [nil, false] and channel["is_channel"] in [nil, true] and
+         (is_nil(channel["is_private"]) or is_nil(channel["is_channel"]) or
+            not SlackLocalMirror.valid_channel_name?(id, channel["name"])),
+       do: id
+  end
+
+  defp incomplete_channel_id(_), do: nil
+
+  defp public_message?(%{"channel" => %{"id" => id} = channel, "ts" => ts} = message) do
+    with nil <- message["bot_id"],
+         false <- message["subtype"] == "bot_message",
+         {:ok, _, :public} <-
+           SlackLocalMirror.classify_channel_info(
+             id,
+             {:ok, %{"ok" => true, "channel" => channel}}
+           ),
+         {:ok, %{channel: ^id, message_ts: ^ts}} when is_binary(ts) <-
+           Comma.ProviderDisplay.parse_slack_permalink(message["permalink"],
+             require_slack_host: true
+           ) do
+      true
+    else
+      _ -> false
+    end
+  end
+
+  defp public_message?(_), do: false
 
   # The thread a message belongs to; with replies, also the one it starts.
   defp own_thread(message, false), do: slack_thread(message)
@@ -1039,14 +1105,15 @@ defmodule CommaWeb.RecommendationSlackMemberSource do
   end
 
   defp fetch_channel_info(request, channel_id) do
-    response =
-      request.(
-        "GET",
-        SlackWebAPI.url("conversations.info", %{"channel" => channel_id}),
-        max_bytes: 200_000
-      )
+    SlackLocalMirror.classify_channel_info(channel_id, channel_info(request, channel_id))
+  end
 
-    SlackLocalMirror.classify_channel_info(channel_id, response)
+  defp channel_info(request, channel_id) do
+    request.(
+      "GET",
+      SlackWebAPI.url("conversations.info", %{"channel" => channel_id}),
+      max_bytes: 200_000
+    )
   end
 
   defp match_channel_id_needing_lookup(item) do

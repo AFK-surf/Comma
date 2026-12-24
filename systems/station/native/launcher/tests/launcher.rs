@@ -798,15 +798,233 @@ fn real_station(name: &str) -> Station {
 }
 
 fn health(station: &Station, headers: &str) -> String {
+    http_raw(station, &format!("GET /healthz HTTP/1.1\r\n{headers}\r\n\r\n"))
+}
+
+fn http_raw(station: &Station, raw: &str) -> String {
     use std::io::Write;
     let ports: Value = serde_json::from_str(&station.file("ports.json").unwrap()).unwrap();
     let port = ports["admin"].as_u64().unwrap() as u16;
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream.set_read_timeout(Some(std::time::Duration::from_secs(4))).unwrap();
-    write!(stream, "GET /healthz HTTP/1.1\r\n{headers}\r\n\r\n").unwrap();
+    stream.write_all(raw.as_bytes()).unwrap();
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
     response
+}
+
+fn has_complete_431_response(bytes: &[u8]) -> bool {
+    let Some(sep) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let Ok(head) = std::str::from_utf8(&bytes[..sep]) else {
+        return false;
+    };
+    let Some(status_line) = head.lines().next() else {
+        return false;
+    };
+    if !status_line.starts_with("HTTP/1.1 431 ") {
+        return false;
+    }
+    let content_length = head.lines().skip(1).find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim().eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().ok())?
+    });
+    let Some(expected_len) = content_length else {
+        return false;
+    };
+    bytes.len() - (sep + 4) == expected_len
+}
+
+fn http_raw_431(station: &Station, raw: &str) -> String {
+    use std::io::Write;
+    let ports: Value = serde_json::from_str(&station.file("ports.json").unwrap()).unwrap();
+    let port = ports["admin"].as_u64().unwrap() as u16;
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(4))).unwrap();
+    let _ = stream.write_all(raw.as_bytes());
+    let mut buf = [0u8; 4096];
+    let mut response = Vec::new();
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => response.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset && has_complete_431_response(&response) => break,
+            Err(e) => panic!("http_raw_431 failed after {} bytes (complete={}): {e}", response.len(), has_complete_431_response(&response)),
+        }
+    }
+    assert!(
+        has_complete_431_response(&response),
+        "expected complete HTTP/1.1 431 response matching Content-Length, got {} bytes: {}",
+        response.len(),
+        String::from_utf8_lossy(&response)
+    );
+    String::from_utf8(response).unwrap()
+}
+
+#[test]
+fn complete_431_response_requires_exact_content_length() {
+    let ok = b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Type: application/json\r\nContent-Length: 36\r\n\r\n{\"error\":\"request header too large\"}";
+    assert!(has_complete_431_response(ok));
+    let wrong_len = b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 99\r\n\r\n{\"error\":\"request header too large\"}";
+    assert!(!has_complete_431_response(wrong_len));
+    let extra_byte = b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 35\r\n\r\n{\"error\":\"request header too large\"}";
+    assert!(!has_complete_431_response(extra_byte));
+    let truncated = b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 36\r\n\r\n{\"error\":";
+    assert!(!has_complete_431_response(truncated));
+    let missing_len = b"HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n{\"error\":\"request header too large\"}";
+    assert!(!has_complete_431_response(missing_len));
+    let bad_status = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 36\r\n\r\n{\"error\":\"request header too large\"}";
+    assert!(!has_complete_431_response(bad_status));
+}
+
+fn split_http(resp: &str) -> (&str, &str) {
+    resp.split_once("\r\n\r\n").expect("HTTP header/body separator")
+}
+
+#[test]
+#[ignore = "requires E1_BIN"]
+fn real_pion_routes() {
+    let mut station = real_station("real-routes");
+    let agent = station.data.join("agent");
+    std::fs::create_dir_all(agent.join("skills/proj-alpha")).unwrap();
+    std::fs::create_dir_all(agent.join("skills/zeta")).unwrap();
+    std::fs::create_dir_all(agent.join("skills/comma-jobs")).unwrap();
+    let expected_memory = "# Station Memory\nline 2 \"quoted\" 你好\n";
+    std::fs::write(agent.join("MEMORY.md"), expected_memory).unwrap();
+    std::fs::write(agent.join("skills/proj-alpha/SKILL.md"), "---\ndescription: 项目记忆：Alpha\n---\nalpha").unwrap();
+    std::fs::write(agent.join("skills/zeta/SKILL.md"), "---\r\ndescription: \"plain\"\r\n---\r\nz").unwrap();
+    std::fs::write(agent.join("skills/comma-jobs/SKILL.md"), "---\ndescription: builtin\n---\nb").unwrap();
+
+    // Symlinked skill directory must not be followed.
+    let secret_dir = station.dir.join("secret-skill");
+    std::fs::create_dir_all(&secret_dir).unwrap();
+    std::fs::write(secret_dir.join("SKILL.md"), "---\ndescription: secret\n---\nTOP-SECRET").unwrap();
+    std::os::unix::fs::symlink(&secret_dir, agent.join("skills/evil-link")).unwrap();
+
+    // 1. GET /host returns real machine info matching src/read/host.ts.
+    let host_resp = http_raw(&station, "GET /host HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let (host_head, host_body) = split_http(&host_resp);
+    let host_head_lc = host_head.to_ascii_lowercase();
+    assert!(host_head.starts_with("HTTP/1.1 200 OK"), "{host_head}");
+    assert!(host_head_lc.contains("content-type: application/json; charset=utf-8"), "{host_head}");
+    assert!(host_head_lc.contains("comma-station-idempotent: 1"), "{host_head}");
+    assert!(host_head_lc.contains("stillfail-idempotent: 1"), "{host_head}");
+    assert!(host_head_lc.contains("cache-control: no-store"), "{host_head}");
+    let host: Value = serde_json::from_str(host_body).unwrap();
+    assert!(!host["hostname"].as_str().unwrap().is_empty(), "{host}");
+    assert!(!host["os"].as_str().unwrap().is_empty(), "{host}");
+    #[cfg(target_os = "linux")]
+    assert!(host["os"].as_str().unwrap().starts_with("Linux"), "{host}");
+    assert!(matches!(host["arch"].as_str(), Some("x64" | "arm64" | "ia32" | "arm")), "{host}");
+    assert!(host["cpus"].as_u64().unwrap() >= 1, "{host}");
+    assert!(host["cpuModel"].is_string(), "{host}");
+    assert!(host["load"].as_f64().unwrap() >= 0.0, "{host}");
+    assert!(host["cpuBusy"].is_number(), "expected non-null cpuBusy after resample: {host}");
+    let busy = host["cpuBusy"].as_f64().unwrap();
+    assert!((0.0..=1.0).contains(&busy), "{host}");
+    assert!(host["uptimeSec"].is_u64(), "{host}");
+    let mem_total = host["memory"]["totalBytes"].as_u64().unwrap();
+    let mem_used = host["memory"]["usedBytes"].as_u64().unwrap();
+    assert!(mem_total > 0 && mem_used <= mem_total, "{host}");
+    assert!(host["memory"]["swapUsedBytes"].is_null() || host["memory"]["swapUsedBytes"].is_u64(), "{host}");
+    assert_eq!(host["disk"]["path"].as_str().unwrap(), station.data.to_str().unwrap());
+    let disk_total = host["disk"]["totalBytes"].as_u64().unwrap();
+    let disk_free = host["disk"]["freeBytes"].as_u64().unwrap();
+    assert!(disk_total > 0 && disk_free <= disk_total, "{host}");
+    assert!(host["emberRssBytes"].as_u64().unwrap() > 0, "{host}");
+    assert!(host["checkedAt"].as_u64().unwrap() > 1_700_000_000_000, "{host}");
+
+    // Second immediate /host hits the 10s cache.
+    let host_resp_2 = http_raw(&station, "GET /host HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let (_, host_body_2) = split_http(&host_resp_2);
+    let host_2: Value = serde_json::from_str(host_body_2).unwrap();
+    assert_eq!(host_2["checkedAt"], host["checkedAt"], "expected 10s /host cache hit");
+
+    // Foreign Host rejected on business routes too.
+    assert!(http_raw(&station, "GET /host HTTP/1.1\r\nHost: outside.invalid\r\n\r\n").starts_with("HTTP/1.1 403"));
+
+    // 2. GET /memory reads exact UTF-8 MEMORY.md and skills, sorted, skipping symlinks.
+    let mem_resp = http_raw(&station, "GET /memory HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let (mem_head, mem_body) = split_http(&mem_resp);
+    assert!(mem_head.starts_with("HTTP/1.1 200 OK"), "{mem_head}");
+    assert!(!mem_body.contains("TOP-SECRET"), "{mem_body}");
+    let mem: Value = serde_json::from_str(mem_body).unwrap();
+    assert_eq!(mem["global"]["text"], expected_memory);
+    assert_eq!(mem["global"]["path"], agent.join("MEMORY.md").to_str().unwrap());
+    let names: Vec<&str> = mem["skills"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect();
+    assert_eq!(names, vec!["proj-alpha", "zeta", "comma-jobs"]);
+    assert_eq!(mem["skills"][0]["project"], true);
+    assert_eq!(mem["skills"][1]["description"], "plain");
+    assert_eq!(mem["skills"][2]["builtin"], true);
+
+    // More than 512 skills must not be truncated.
+    for idx in 0..517 {
+        let dir = agent.join(format!("skills/extra-{idx:03}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), format!("---\ndescription: extra {idx}\n---\nok")).unwrap();
+    }
+    let mem_many_resp = http_raw(&station, "GET /memory HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let (mem_many_head, mem_many_body) = split_http(&mem_many_resp);
+    assert!(mem_many_head.starts_with("HTTP/1.1 200 OK"), "{mem_many_head}");
+    let mem_many: Value = serde_json::from_str(mem_many_body).unwrap();
+    let many_skills = mem_many["skills"].as_array().unwrap();
+    assert_eq!(many_skills.len(), 520, "expected all 520 skills without 512 cap");
+    assert!(many_skills.iter().any(|s| s["name"] == "extra-516"));
+
+    // Missing MEMORY.md returns empty string.
+    std::fs::remove_file(agent.join("MEMORY.md")).unwrap();
+    let mem_missing_resp = http_raw(&station, "GET /memory HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let (_, mem_missing_body) = split_http(&mem_missing_resp);
+    let mem_missing: Value = serde_json::from_str(mem_missing_body).unwrap();
+    assert_eq!(mem_missing["global"]["text"], "");
+
+    // Traversal in config.json agentHome is rejected with 403 and leaks nothing.
+    std::fs::write(station.dir.join("escape.txt"), "OUTSIDE-SECRET").unwrap();
+    std::fs::write(station.data.join("config.json"), r#"{"http":{"port":0},"engine":"pion","agentHome":"../escape"}"#).unwrap();
+    let trav_resp = http_raw(&station, "GET /memory HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let (trav_head, trav_body) = split_http(&trav_resp);
+    assert!(trav_head.starts_with("HTTP/1.1 403"), "{trav_head}");
+    assert!(!trav_body.contains("OUTSIDE-SECRET"), "{trav_body}");
+
+    // 3. GET /footprint matches usage.ts RETIRED contract.
+    let fp_resp = http_raw(&station, "GET /footprint HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let (fp_head, fp_body) = split_http(&fp_resp);
+    assert!(fp_head.starts_with("HTTP/1.1 200 OK"), "{fp_head}");
+    let fp: Value = serde_json::from_str(fp_body).unwrap();
+    assert_eq!(fp, serde_json::json!({
+        "checkedAt": null, "tookMs": null, "scanning": false, "manage": false,
+        "disk": { "totalBytes": 0, "freeBytes": 0 },
+        "parts": [], "elsewhere": [], "chats": [],
+        "unseen": { "count": 0, "bytes": 0 },
+        "memory": { "totalBytes": 0, "usedBytes": 0, "stationBytes": 0 },
+        "processes": []
+    }));
+
+    // 4. Unknown route returns 404 with exact error JSON and idempotent headers.
+    for (method, path) in [("GET", "/no-such-route"), ("POST", "/healthz")] {
+        let resp = http_raw(&station, &format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+        let (head, body) = split_http(&resp);
+        let head_lc = head.to_ascii_lowercase();
+        assert!(head.starts_with("HTTP/1.1 404 Not Found"), "{head}");
+        assert!(head_lc.contains("content-type: application/json; charset=utf-8"), "{head}");
+        assert!(head_lc.contains("comma-station-idempotent: 1"), "{head}");
+        assert!(head_lc.contains("stillfail-idempotent: 1"), "{head}");
+        assert_eq!(serde_json::from_str::<Value>(body).unwrap()["error"], format!("no route {method} {path}"));
+    }
+
+    // 5. Malformed request -> 400 and oversized header -> 431; server keeps serving.
+    let bad_resp = http_raw(&station, "BAD\r\n\r\n");
+    assert!(bad_resp.starts_with("HTTP/1.1 400"), "{bad_resp}");
+    let big_req = format!("GET /healthz HTTP/1.1\r\nHost: localhost\r\nX-Pad: {}\r\n\r\n", "a".repeat(9000));
+    let big_resp = http_raw_431(&station, &big_req);
+    let (big_head, big_body) = split_http(&big_resp);
+    assert!(big_head.starts_with("HTTP/1.1 431 "), "{big_head}");
+    assert_eq!(serde_json::from_str::<Value>(big_body).unwrap()["error"], "request header too large");
+    assert!(health(&station, "Host: localhost").starts_with("HTTP/1.1 200"));
+
+    station.stop();
+    assert!(station.file(BREAKER).is_none());
 }
 
 #[test]

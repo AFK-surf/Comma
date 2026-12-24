@@ -110,14 +110,14 @@ function makeZip(entries) {
 test("base URL defaults to monoid.garden public release and honors SKYDIVE_RELEASE_BASE_URL", () => {
   assert.equal(
     resolveSkydiveBaseUrl({}),
-    "https://monoid.garden/s3/afk-ai/skydive-releases/v0.2.1"
+    "https://monoid.garden/s3/afk-ai/skydive-releases/v0.2.3"
   );
   assert.equal(resolveSkydiveBaseUrl({}), SKYDIVE_RELEASE_BASE_URL);
   assert.equal(
     resolveSkydiveBaseUrl({
-      SKYDIVE_RELEASE_BASE_URL: "https://mirror.example.invalid/skydive/v0.2.1///",
+      SKYDIVE_RELEASE_BASE_URL: "https://mirror.example.invalid/skydive/v0.2.3///",
     }),
-    "https://mirror.example.invalid/skydive/v0.2.1"
+    "https://mirror.example.invalid/skydive/v0.2.3"
   );
   assert.equal(
     resolveSkydiveBaseUrl({ SKYDIVE_RELEASE_BASE_URL: "  " }),
@@ -137,8 +137,8 @@ test("rejects unsafe archive paths", () => {
     assert.throws(() => validateArchiveEntryPath(bad), /Unsafe Skydive archive entry/);
   }
   assert.equal(
-    validateArchiveEntryPath("skydive-v0.2.1-linux-x64/SkydiveHost"),
-    "skydive-v0.2.1-linux-x64/SkydiveHost"
+    validateArchiveEntryPath("skydive-v0.2.3-linux-x64/SkydiveHost"),
+    "skydive-v0.2.3-linux-x64/SkydiveHost"
   );
 });
 
@@ -172,7 +172,9 @@ test("rejects SHA-256 mismatch fail-closed and deletes corrupt cache file", asyn
 test("rejects missing required binary and path traversal inside tar.gz and zip", () => {
   const root = mkdtempSync(join(tmpdir(), "skydive-fetch-archive-"));
   try {
-    const missingTar = makeTarGz([{ name: "pkg/SkydiveHost", content: "host" }]);
+    const missingTar = makeTarGz([
+      { name: "pkg/THIRD_PARTY_NOTICES", content: "notices" },
+    ]);
     const missingTarPath = join(root, "missing.tar.gz");
     writeFileSync(missingTarPath, missingTar);
     assert.throws(
@@ -183,18 +185,15 @@ test("rejects missing required binary and path traversal inside tar.gz and zip",
             archive: "missing.tar.gz",
             sha256: sha256Buffer(missingTar),
             host: "SkydiveHost",
-            rtc: "libskydive_rtc.so",
+            notices: "THIRD_PARTY_NOTICES",
             format: "tar.gz",
           },
           join(root, "out1")
         ),
-      /missing required file libskydive_rtc\.so/
+      /missing required file SkydiveHost/
     );
 
-    const traversalTar = makeTarGz([
-      { name: "../SkydiveHost", content: "evil" },
-      { name: "libskydive_rtc.so", content: "rtc" },
-    ]);
+    const traversalTar = makeTarGz([{ name: "../SkydiveHost", content: "evil" }]);
     const traversalTarPath = join(root, "trav.tar.gz");
     writeFileSync(traversalTarPath, traversalTar);
     assert.throws(
@@ -205,7 +204,6 @@ test("rejects missing required binary and path traversal inside tar.gz and zip",
             archive: "trav.tar.gz",
             sha256: sha256Buffer(traversalTar),
             host: "SkydiveHost",
-            rtc: "libskydive_rtc.so",
             format: "tar.gz",
           },
           join(root, "out2")
@@ -213,10 +211,7 @@ test("rejects missing required binary and path traversal inside tar.gz and zip",
       /Unsafe Skydive archive entry/
     );
 
-    const symlinkTar = makeTarGz([
-      { name: "SkydiveHost", typeflag: "2" },
-      { name: "libskydive_rtc.so", content: "rtc" },
-    ]);
+    const symlinkTar = makeTarGz([{ name: "SkydiveHost", typeflag: "2" }]);
     const symlinkTarPath = join(root, "sym.tar.gz");
     writeFileSync(symlinkTarPath, symlinkTar);
     assert.throws(
@@ -227,7 +222,6 @@ test("rejects missing required binary and path traversal inside tar.gz and zip",
             archive: "sym.tar.gz",
             sha256: sha256Buffer(symlinkTar),
             host: "SkydiveHost",
-            rtc: "libskydive_rtc.so",
             format: "tar.gz",
           },
           join(root, "out3")
@@ -235,10 +229,7 @@ test("rejects missing required binary and path traversal inside tar.gz and zip",
       /Unsafe Skydive tar entry type/
     );
 
-    const traversalZip = makeZip([
-      { name: "../SkydiveHost.exe", content: "evil" },
-      { name: "skydive_rtc.dll", content: "rtc" },
-    ]);
+    const traversalZip = makeZip([{ name: "../SkydiveHost.exe", content: "evil" }]);
     const traversalZipPath = join(root, "trav.zip");
     writeFileSync(traversalZipPath, traversalZip);
     assert.throws(
@@ -249,7 +240,6 @@ test("rejects missing required binary and path traversal inside tar.gz and zip",
             archive: "trav.zip",
             sha256: sha256Buffer(traversalZip),
             host: "SkydiveHost.exe",
-            rtc: "skydive_rtc.dll",
             format: "zip",
           },
           join(root, "out4")
@@ -263,7 +253,6 @@ test("rejects missing required binary and path traversal inside tar.gz and zip",
         content: "target",
         externalAttr: (0o120777 << 16) >>> 0,
       },
-      { name: "skydive_rtc.dll", content: "rtc" },
     ]);
     const symlinkZipPath = join(root, "sym.zip");
     writeFileSync(symlinkZipPath, symlinkZip);
@@ -275,7 +264,6 @@ test("rejects missing required binary and path traversal inside tar.gz and zip",
             archive: "sym.zip",
             sha256: sha256Buffer(symlinkZip),
             host: "SkydiveHost.exe",
-            rtc: "skydive_rtc.dll",
             format: "zip",
           },
           join(root, "out5")
@@ -291,9 +279,7 @@ test("supports offline local overrides and verified cache reuse without network"
   const root = mkdtempSync(join(tmpdir(), "skydive-fetch-ok-"));
   try {
     const localHost = join(root, "local-host");
-    const localRtc = join(root, "local-rtc");
     writeFileSync(localHost, "host-bin");
-    writeFileSync(localRtc, "rtc-lib");
 
     const overrideOut = join(root, "override-out");
     const overrideResult = await fetchSkydiveRelease({
@@ -301,22 +287,20 @@ test("supports offline local overrides and verified cache reuse without network"
       arch: "x64",
       outDir: overrideOut,
       hostOverride: localHost,
-      rtcOverride: localRtc,
       allowNetwork: false,
     });
     assert.equal(overrideResult.source, "override");
     assert.equal(readFileSync(overrideResult.hostPath, "utf8"), "host-bin");
-    assert.equal(readFileSync(overrideResult.rtcPath, "utf8"), "rtc-lib");
 
     const tarBytes = makeTarGz([
-      { name: "skydive-v0.2.1-linux-x64/SkydiveHost", content: "cached-host" },
-      { name: "skydive-v0.2.1-linux-x64/libskydive_rtc.so", content: "cached-rtc" },
+      { name: "SkydiveHost", content: "cached-host" },
+      { name: "THIRD_PARTY_NOTICES", content: "notices-text" },
     ]);
     const spec = {
       archive: "fixture.tar.gz",
       sha256: sha256Buffer(tarBytes),
       host: "SkydiveHost",
-      rtc: "libskydive_rtc.so",
+      notices: "THIRD_PARTY_NOTICES",
       format: "tar.gz",
     };
     const cacheDir = join(root, "cache");
@@ -334,7 +318,7 @@ test("supports offline local overrides and verified cache reuse without network"
     });
     assert.equal(cacheResult.source, "cache");
     assert.equal(readFileSync(cacheResult.hostPath, "utf8"), "cached-host");
-    assert.equal(readFileSync(cacheResult.rtcPath, "utf8"), "cached-rtc");
+    assert.equal(readFileSync(cacheResult.noticesPath, "utf8"), "notices-text");
 
     // Verify anonymous download uses public base URL without Authorization header.
     const calls = [];

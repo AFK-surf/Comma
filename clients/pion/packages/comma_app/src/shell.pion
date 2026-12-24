@@ -448,6 +448,17 @@ fn account_menu_rows(m : comma_app_state::AppModel, creating : signals::Signal[B
 fn invitation_dialog(f : Frame, reviewing : signals::Signal[Option[comma_app_state::TeamInvitationRow]], open : signals::Signal[Bool]) -> Unit {
   let m = f.model
   let busy = fn() { match reviewing.get() { Some(r) => m.more.busy.get().contains("invite:" + r.binding_id); None => false } }
+  let deciding : signals::Signal[Option[Bool]] = signals::signal(None)
+  let deciding_id : signals::Ref[String] = signals::ref_new("")
+  f.layer.node().reacts(fn() {
+    let rid = match reviewing.get() { Some(r) => r.binding_id; None => "" }
+    (rid, busy())
+  }, fn(st : (String, Bool)) -> Unit {
+    if !st.1 || st.0 != deciding_id.v {
+      deciding.set(None)
+      deciding_id.v = ""
+    }
+  })
   f.layer.node().reacts(fn() {
     match reviewing.get() {
       Some(r) => {
@@ -473,19 +484,22 @@ fn invitation_dialog(f : Frame, reviewing : signals::Signal[Option[comma_app_sta
     match signals::untracked(fn() { reviewing.get() }) {
       Some(r) =>
         if !signals::untracked(busy) {
+          deciding_id.v = r.binding_id
+          deciding.set(Some(accept))
           m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(if accept { comma_app_state::MoreCmd::AcceptInvitation(r.binding_id, r.binding_version) } else { comma_app_state::MoreCmd::DeclineInvitation(r.binding_id, r.binding_version) })))
         }
       None => ()
     }
   }
+  let shown = comma_ui::latched(fn() { open.get() && reviewing.get().is_some() }, fn() { reviewing.get() })
   comma_ui::dialog_node(f.layer, open, fn() { msg("workspace_invitation_dialog_title") }, description=fn() {
-    match reviewing.get() {
+    match shown() {
       Some(r) => msg("workspace_invitation_body", args=[("orgName", r.org_name), ("email", r.comma_email)])
       None => ""
     }
   }, body=fn(b : view::View) {
     // (`text-sm text-tertiary`: who invited, `name (email)` where both are known)
-    b.switch_by(fn() { reviewing.get() }, fn(v : view::View, k : Option[comma_app_state::TeamInvitationRow]) -> Unit {
+    b.switch_by(shown, fn(v : view::View, k : Option[comma_app_state::TeamInvitationRow]) -> Unit {
       match k {
         Some(r) => {
           let inviter = if r.invited_by != "" && r.invited_by_email != "" && r.invited_by != r.invited_by_email { r.invited_by + " (" + r.invited_by_email + ")" } else { r.invited_by }
@@ -497,8 +511,8 @@ fn invitation_dialog(f : Frame, reviewing : signals::Signal[Option[comma_app_sta
       }
     })
   }, actions=fn(a : view::View) {
-    let _ = comma_ui::dialog_action_node(a, fn() { msg("workspace_invitation_decline") }, fn() { answer(false) }, disabled=busy)
-    let _ = comma_ui::dialog_action_node(a, fn() { msg("workspace_invitation_accept") }, fn() { answer(true) }, hierarchy=comma_ui::Hierarchy::Primary, disabled=busy)
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("workspace_invitation_decline") }, fn() { answer(false) }, disabled=busy, pending=fn() { busy() && deciding.get() == Some(false) })
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("workspace_invitation_accept") }, fn() { answer(true) }, hierarchy=comma_ui::Hierarchy::Primary, disabled=busy, pending=fn() { busy() && deciding.get() == Some(true) })
   }, dismiss_while=fn() { !busy() })
 }
 

@@ -1,0 +1,100 @@
+// P-419 protocol tests for `SalixMessage::reply_preview` and `decode_reply_preview_opt`.
+
+import "json"
+
+fn rp_msg(extra : String) -> SalixMessage {
+  let raw = "{\"message_id\":\"m2\",\"kind\":\"message\",\"actor_type\":\"agent\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]" + extra + "}"
+  let j = json::parse(raw).unwrap_or(json::Json::Null)
+  match decode_message(j, "$") {
+    Ok(m) => m
+    Err(e) => {
+      debug_assert(false, "decode_message failed: " + e.to_string())
+      panic("unreachable")
+    }
+  }
+}
+
+test "P-419: reply_preview decodes user, assistant, router, worker, and attachment excerpts" {
+  let m_user = rp_msg(",\"reply_preview\":{\"message_id\":\"m0\",\"role\":\"user\",\"actor_type\":\"user\",\"user_id\":\"u-lin\",\"author_name\":\"  Lin  \",\"text\":\"Original prompt\"}")
+  match m_user.reply_preview() {
+    Some(p) => {
+      debug_assert(p.message_id == "m0", "message_id")
+      debug_assert(p.role == "user" && p.actor_type == "user", "role/actor_type")
+      debug_assert(p.user_id == Some("u-lin"), "user_id")
+      debug_assert(p.author_name == Some("Lin"), "author_name trimmed")
+      debug_assert(p.text == "Original prompt", "text")
+      debug_assert(p.actor_role is None && p.attachment_name is None, "absent optionals")
+    }
+    None => debug_assert(false, "expected user reply_preview")
+  }
+
+  let m_worker = rp_msg(",\"reply_preview\":{\"message_id\":\"m1\",\"role\":\"assistant\",\"actor_type\":\"agent\",\"actor_role\":\"worker\",\"text\":\"Worker answer\"}")
+  match m_worker.reply_preview() {
+    Some(p) => {
+      debug_assert(p.role == "assistant" && p.actor_role == Some("worker"), "worker actor_role")
+      debug_assert(p.text == "Worker answer", "worker text")
+    }
+    None => debug_assert(false, "expected worker reply_preview")
+  }
+
+  let m_router = rp_msg(",\"reply_preview\":{\"message_id\":\"m3\",\"role\":\"assistant\",\"actor_type\":\"agent\",\"actor_role\":\"router\",\"text\":\"\",\"attachment_name\":\"  spec.pdf  \"}")
+  match m_router.reply_preview() {
+    Some(p) => {
+      debug_assert(p.actor_role == Some("router"), "router actor_role")
+      debug_assert(p.text == "", "empty text allowed with attachment")
+      debug_assert(p.attachment_name == Some("spec.pdf"), "attachment_name trimmed")
+    }
+    None => debug_assert(false, "expected attachment reply_preview")
+  }
+
+  let m_att_unnamed = rp_msg(",\"reply_preview\":{\"message_id\":\"m4\",\"role\":\"assistant\",\"actor_type\":\"system\",\"text\":\"\"}")
+  match m_att_unnamed.reply_preview() {
+    Some(p) => debug_assert(p.actor_type == "system" && p.text == "" && p.attachment_name is None, "unnamed attachment ok")
+    None => debug_assert(false, "expected unnamed attachment reply_preview")
+  }
+}
+
+test "P-419: reply_preview handles null, missing, malformed required fields, and bad optional fields fail-open" {
+  debug_assert(rp_msg("").reply_preview() is None, "missing")
+  debug_assert(rp_msg(",\"reply_preview\":null").reply_preview() is None, "null")
+  debug_assert(rp_msg(",\"reply_preview\":\"bad\"").reply_preview() is None, "non-object")
+  debug_assert(rp_msg(",\"reply_preview\":{\"message_id\":\"   \",\"role\":\"user\",\"actor_type\":\"user\",\"text\":\"x\"}").reply_preview() is None, "blank message_id")
+  debug_assert(rp_msg(",\"reply_preview\":{\"message_id\":\"m0\",\"role\":\"bot\",\"actor_type\":\"agent\",\"text\":\"x\"}").reply_preview() is None, "invalid role")
+  debug_assert(rp_msg(",\"reply_preview\":{\"message_id\":\"m0\",\"role\":\"assistant\",\"actor_type\":\"\",\"text\":\"x\"}").reply_preview() is None, "empty actor_type")
+  debug_assert(rp_msg(",\"reply_preview\":{\"message_id\":\"m0\",\"role\":\"assistant\",\"actor_type\":\"agent\",\"text\":123}").reply_preview() is None, "non-string text")
+
+  let m_bad_opts = rp_msg(",\"reply_preview\":{\"message_id\":\"m0\",\"role\":\"assistant\",\"actor_type\":\"agent\",\"actor_role\":\"admin\",\"user_id\":\"   \",\"author_name\":42,\"attachment_name\":\"  \",\"text\":\"Kept\"}")
+  match m_bad_opts.reply_preview() {
+    Some(p) => {
+      debug_assert(p.text == "Kept", "required fields preserved")
+      debug_assert(p.actor_role is None, "unknown actor_role dropped")
+      debug_assert(p.user_id is None, "blank user_id dropped")
+      debug_assert(p.author_name is None, "non-string author_name dropped")
+      debug_assert(p.attachment_name is None, "blank attachment_name dropped")
+    }
+    None => debug_assert(false, "bad optional fields must not reject reply_preview")
+  }
+}
+
+test "P-419: reply_preview respects existing protocol length budget without truncating message_id" {
+  let sb_id = StringBuilder::new()
+  for _ in 0..<512 { sb_id.write_string("a") }
+  let long_id = sb_id.to_string()
+  let m_long = rp_msg(",\"reply_preview\":{\"message_id\":\"  " + long_id + "  \",\"role\":\"user\",\"actor_type\":\"user\",\"text\":\"Kept\"}")
+  match m_long.reply_preview() {
+    Some(p) => debug_assert(p.message_id == long_id && p.message_id.length() == 512, "message_id trimmed without arbitrary truncation")
+    None => debug_assert(false, "512-char message_id must pass protocol budget")
+  }
+  let sb_over = StringBuilder::new()
+  for _ in 0..<1000001 { sb_over.write_string("x") }
+  let over = sb_over.to_string()
+  debug_assert(rp_msg(",\"reply_preview\":{\"message_id\":\"" + over + "\",\"role\":\"user\",\"actor_type\":\"user\",\"text\":\"x\"}").reply_preview() is None, "over-budget message_id rejected")
+  debug_assert(rp_msg(",\"reply_preview\":{\"message_id\":\"m0\",\"role\":\"user\",\"actor_type\":\"" + over + "\",\"text\":\"x\"}").reply_preview() is None, "over-budget actor_type rejected")
+  match rp_msg(",\"reply_preview\":{\"message_id\":\"m0\",\"role\":\"user\",\"actor_type\":\"user\",\"author_name\":\"" + over + "\",\"attachment_name\":\"" + over + "\",\"text\":\"Kept\"}").reply_preview() {
+    Some(p) => {
+      debug_assert(p.text == "Kept", "required fields preserved when optionals exceed budget")
+      debug_assert(p.author_name is None && p.attachment_name is None, "over-budget optionals degrade fail-open to None")
+    }
+    None => debug_assert(false, "over-budget optional fields must not reject reply_preview")
+  }
+}

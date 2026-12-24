@@ -24,6 +24,19 @@ export function screenFailureKind(failure: string | undefined): ScreenFailureKin
   return /App was not found/i.test(failure) ? "app-gone" : "other";
 }
 
+const NOT_REACHED = new Set([
+  "timeout",
+  "network",
+  // A Task's sandbox whose station is not connected yet, or lost its connection (`devices.openScreenView` of a `task`).
+  "sandbox_unreachable",
+  "sandbox_has_no_screen",
+]);
+
+/** The server or the computer was not reached, or did not answer in time: it may be there a moment later. */
+export const screenNotReached = (code: string | undefined) =>
+  code !== undefined &&
+  (NOT_REACHED.has(code) || screenFailureKind(code) === "unreachable");
+
 /** What a locked Mac says is frontmost: no app a person picked, and nothing to drive. */
 export const screenIsLocked = (apps: readonly string[] | undefined) =>
   apps?.includes("loginwindow") === true;

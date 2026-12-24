@@ -21,6 +21,7 @@ test "P2-364: Core subscribes with ?with=station_tasks, preserves host semantics
   debug_assert(comma_protocol::station_task_status("needs_review", None) == "escalated", "needs_review without asking maps to escalated")
   debug_assert(comma_protocol::station_task_status("needs_review", Some(false)) == "ready_for_review", "needs_review asking=false maps to ready_for_review")
   debug_assert(comma_protocol::station_task_status("needs_review", Some(true)) == "escalated", "needs_review asking=true maps to escalated")
+  debug_assert(comma_protocol::station_task_status("asking", None) == "active", "no word of a station's: at work, as any other (station-tasks.ts:62)")
 
   let h = signed_in_host()
   // Real SSE subscription URL MUST include `?with=station_tasks` (router.ex:6382).
@@ -233,5 +234,5 @@ test "P2-364: moving or accepting a Task its station hosts never asks Comma's se
       said = x.1
     }
   }
-  debug_assert(said == "unavailable", "accept says it is unavailable here: " + said)
+  debug_assert(said == "sending" && h.core.task_edit("station:mac-mini-1:42").refusal == "unsupported", "accept goes to its station; Comma is refused: " + said)
 }

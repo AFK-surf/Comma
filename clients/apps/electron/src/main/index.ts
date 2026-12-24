@@ -8,8 +8,9 @@ import { applicationMenuCommandEvent } from "@comma/native-bridge";
 import { shortcutAccelerator, OpenCommaShortcut } from "./open-comma-shortcut";
 import { loadScreenPointerAddon } from "../../native/macos/ScreenPointer";
 import {
-  computeAnchoredBounds,
+  createPickerExit,
   createPickerFocusGuard,
+  placePointToAskPanel,
   type PointToAskWindow,
 } from "./point-to-ask";
 import { sitePermissionMenuChangedEvent } from "@comma/native-bridge";
@@ -1438,6 +1439,7 @@ function startPointToAsk() {
 let pickerWindow: BrowserWindow | undefined;
 let cancelPicker: (() => void) | undefined;
 let pickerFocusGuard: ReturnType<typeof createPickerFocusGuard> | undefined;
+let pickerExit: ReturnType<typeof createPickerExit> | undefined;
 function ensurePickerWindow() {
   if (pickerWindow) return pickerWindow;
   const { surfaces, webContentsRegistry } = appContext!;
@@ -1471,13 +1473,15 @@ function ensurePickerWindow() {
   });
   pickerWindow = win;
   const focusGuard = (pickerFocusGuard = createPickerFocusGuard(win));
+  const exit = (pickerExit = createPickerExit(win, mainClock));
   const lock = () => cancelPicker?.();
   powerMonitor.on("lock-screen", lock);
   const dispose = () => {
     if (pickerWindow !== win) return;
     powerMonitor.removeListener("lock-screen", lock);
-    pickerWindow = pickerFocusGuard = undefined;
+    pickerWindow = pickerFocusGuard = pickerExit = undefined;
     focusGuard.end();
+    exit.cancel();
     cancelPicker?.();
     if (!win.isDestroyed()) win.destroy();
   };
@@ -1518,6 +1522,8 @@ function openPointToAskWindow(
   const cursor = screen.getCursorScreenPoint();
   let display = screen.getDisplayNearestPoint(cursor);
   cancelPicker = cancel;
+  const exit = pickerExit;
+  exit?.reopen();
   pickerFocusGuard?.begin(onBlur);
   win.setBounds(display.bounds);
   win.setIgnoreMouseEvents(false);
@@ -1525,6 +1531,7 @@ function openPointToAskWindow(
   const stop = mainClock.setTimer(15000, cancel);
   let escape = false;
   let anchored = false;
+  let panel = false;
   const focus = () => {
     win.focus();
     pickerFocusGuard?.markFocused();
@@ -1547,11 +1554,8 @@ function openPointToAskWindow(
       return { originX: origin.x, originY: origin.y };
     },
     anchor(target) {
-      // Reserve space for four lines plus the same shadow as the expanded panel.
-      const yOffset = target.y - origin.y < 40 ? 0 : 38;
-      const region = { ...target, y: target.y - yOffset, h: target.h + 38 };
-      const { x, y } = computeAnchoredBounds(region, display.workArea, 64 + 98 + 128);
-      return { x: x - origin.x, y: y - origin.y };
+      panel = true;
+      return placePointToAskPanel(target, display.workArea, origin);
     },
     show() {
       win.showInactive();
@@ -1568,10 +1572,8 @@ function openPointToAskWindow(
       releaseEscape();
       win.setIgnoreMouseEvents(!value, { forward: true });
     },
-    paint(height, target) {
+    paint() {
       stop();
-      if (target)
-        win.setBounds(computeAnchoredBounds(target, display.workArea, height));
       if (!win.isVisible()) win.show();
     },
     close() {
@@ -1579,7 +1581,9 @@ function openPointToAskWindow(
       pickerFocusGuard?.end();
       releaseEscape();
       stop();
-      if (!win.isDestroyed()) win.hide();
+      // A pick that never became a panel has nothing to show on its way out.
+      if (panel) exit?.leave();
+      else exit?.hide();
     },
   };
 }

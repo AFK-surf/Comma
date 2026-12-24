@@ -964,3 +964,42 @@ test "lane_f PR3: L0 offline direct show, 2-T0 ambiguity, empty input, media con
   match late_k.v { Some(cb) => cb(Some([Some(HotFileStat::{ inode_key: "1:1", mtime_ms: late_now, size_bytes: 10L })])); None => debug_assert(false, "expected verify_batch") }
   debug_assert(late_res.v is Some(LaneFDecision::Abstain("t1_off", false)), "119999+2ms past 120s does not hit L0")
 }
+
+test "lane_f P-452: non-ASCII, accented, decomposed, ligature, and fullwidth filename/context overlap" {
+  debug_assert(simple_token_overlap("send cafe\u{0301}_notes", "Café_notes.pdf") >= 3, "decomposed accent matches full precomposed filename stem")
+  debug_assert(simple_token_overlap("please check ÉTÉ_PLAN", "été_plan.docx") >= 3, "accented uppercase matches full lowercase filename stem")
+  debug_assert(simple_token_overlap("open ﬁnance_q4", "Finance_Q4.xlsx") >= 3, "ligature matches full filename stem")
+  debug_assert(simple_token_overlap("review Ｓｔａｔｕｓ_2026", "status_2026.pdf") >= 3, "fullwidth matches full filename stem")
+  debug_assert(context_token_overlap("check ﬁle123 résumé", Some("Preview: FILE123 [email]")) == 1, "context_token_overlap NFKC-folds ligature token to match")
+  debug_assert(context_token_overlap("check v²data", Some("Preview: v2data")) == 1, "context_token_overlap NFKC-folds superscript digit token to match")
+  debug_assert(context_token_overlap("review Ｓｔａｔｕｓ", Some("Preview: STATUS")) == 1, "context_token_overlap folds fullwidth uppercase to match")
+  debug_assert(context_token_overlap("email", Some("[ⓔmail]")) == 1, "non-ASCII [ⓔmail] is not stripped as [email] redaction tag")
+  debug_assert(context_token_overlap("email", Some("[EMAIL]")) == 0, "ASCII [EMAIL] redaction tag is stripped before NFKC")
+  // Verify T1 candidate ranking uses shared NFKC+lowercase where old ASCII logic scored 0
+  let mut now = 5_000_000L
+  let home = "/Users/lin"
+  let p = HotFilePool::new(fn() { now }, home)
+  let _ = p.admit(HotFileAdmission::new(home + "/Desktop/ÉÉÉ.pdf", HotFileSource::UserDirWrite))
+  now = now + 1000L
+  let _ = p.admit(HotFileAdmission::new(home + "/Desktop/other_notes.pdf", HotFileSource::UserDirWrite))
+  now = now + LANE_F_T0A_WINDOW_MS + 1000L
+  debug_assert(simple_token_overlap("send e\u{0301}e\u{0301}e\u{0301}", "ÉÉÉ.pdf") == 3, "decomposed accented query scores 3 on ÉÉÉ.pdf")
+  let stat_ok = fn(_p : String) -> Option[HotFileStat] { Some(HotFileStat::{ inode_key: "1:9", mtime_ms: now, size_bytes: 10L }) }
+  let dg = DecisionGuard::{ auth_epoch: 1, context_epoch: 1, window_id: Some(1L), input_text_hash: "u" }
+  let mut first_cand = ""
+  let eng = LaneFEngine::new(
+    fn() { now },
+    fn() { 1000L },
+    p,
+    home,
+    stat_ok,
+    file_decide=Some(sync_port(fn(req : FileDecideRequest) -> Option[FileDecideResponse] {
+      first_cand = if req.candidates.length() > 0 { req.candidates[0].name } else { "" }
+      Some(FileDecideResponse::{ need_bp: 8000, pick: "c0", top1_bp: 8500, margin_bp: 2500, skipped_reason: None })
+    })),
+  )
+  match decide_now(eng, LaneFInput::{ anchor: None, text: "send e\u{0301}e\u{0301}e\u{0301}", app_bundle_id: "com.tinyspeck.slackmacgap", place_labels: [], scope_key: "s-uni", settled_at_ms: now, settled_at_mono_ms: Some(1000L), decision_guard: dg, is_guard_current: fn(_) { true }, is_dismissed: fn(_) { false }, local_only: false, local_match_enabled: true, cloud_rank_enabled: true, may_call_cloud: None, aborted: None }) {
+    LaneFDecision::Show(LaneFVia::T1, c) => debug_assert(c.file.file_name == "ÉÉÉ.pdf" && first_cand == "ÉÉÉ.pdf", "T1 ranked ÉÉÉ.pdf ahead of newer distractor: " + first_cand)
+    _ => debug_assert(false, "expected T1 match for e+U+0301 x3")
+  }
+}

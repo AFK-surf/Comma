@@ -2422,9 +2422,13 @@ defmodule SalixIM.ConversationActor do
       |> Map.put("actor_type", "agent")
       |> Map.put("agent_id", agent_id)
 
-    {reply, state} = append_owned_message(state, attrs, agent_id)
-    {reply, state} = finish_owned_append(reply, state)
-    {:reply, reply, state}
+    with :ok <- check_brief_coverage(state, attrs) do
+      {reply, state} = append_owned_message(state, attrs, agent_id)
+      {reply, state} = finish_owned_append(reply, state)
+      {:reply, reply, state}
+    else
+      {:error, _} = error -> {:reply, error, state}
+    end
   end
 
   defp handle_command({:fail_desktop_meeting_delivery, message, reason}, _from, state) do
@@ -4019,25 +4023,181 @@ defmodule SalixIM.ConversationActor do
     end
   end
 
-  defp apply_mail_interaction(state, owner_id, agent_id, command) do
+  # A caller timeout does not remove its command from this mailbox. Both writers
+  # check the other writer's durable message here, before appending their own.
+  defp check_brief_coverage(state, %{
+         "metadata" => %{
+           "proactive_morning_brief" => true,
+           "proactive_owner" => owner,
+           "proactive_brief_date" => day,
+           "proactive_thread_versions" => [_ | _] = versions
+         }
+       })
+       when is_binary(day) and length(versions) <= 12 do
+    ids = for version <- versions, is_binary(version), do: "due:" <> day <> ":" <> version
+
+    requests =
+      for id <- ids,
+          prefix <- [
+            "client_request:proactive-direct:",
+            "idempotency:router-input:mail-interaction:"
+          ],
+          do: prefix <> id
+
+    scope = SalixIM.ConversationPGStore.new(state.group_id, state.conversation_id)
+
+    with {:ok, messages} <-
+           SalixIM.ConversationPGStore.messages_by_request_identities(scope, requests) do
+      covered =
+        for %{"metadata" => %{"proactive_owner" => ^owner, "proactive_due_thread" => id}} <-
+              messages,
+            id in ids,
+            do: String.replace_prefix(id, "due:" <> day <> ":", "")
+
+      if covered == [], do: :ok, else: {:error, {:brief_coverage_changed, covered}}
+    end
+  end
+
+  defp check_brief_coverage(_, _), do: :ok
+
+  defp check_due_coverage(
+         state,
+         owner,
+         %{
+           "action" => "present",
+           "automatic" => true,
+           "request_id" => id,
+           "message_id" => "due:" <> <<day::binary-size(10), ":", version::binary>> = id
+         } = command
+       ) do
+    case ConversationStore.message_by_request_identity(
+           state.store_pid,
+           "client_request:proactive-morning-brief:" <> day
+         ) do
+      {:ok,
+       %{
+         "metadata" => %{
+           "proactive_morning_brief" => true,
+           "proactive_owner" => ^owner,
+           "proactive_brief_date" => ^day,
+           "proactive_thread_versions" => versions
+         }
+       }}
+      when is_list(versions) ->
+        if version in versions, do: withdraw_covered_due(state, owner, command), else: :ok
+
+      {:error, :not_found} ->
+        :ok
+
+      {:error, _} = error ->
+        error
+
+      {:ok, _} ->
+        :ok
+    end
+  end
+
+  defp check_due_coverage(_, _, _), do: :ok
+
+  # The brief can also suppress the original job's retry. Check its reservation
+  # when the next due request arrives, without sending the old command.
+  defp check_prior_due(state, owner, %{"request_id" => "due:" <> _} = command, {:ok, conv}) do
+    case SalixIM.MailInteraction.raw_entry(conv, command["key"]) do
+      %{"owner_id" => ^owner, "pending" => %{"command" => prior}} when prior != command ->
+        case check_due_coverage(state, owner, prior) do
+          {:error, :withdrawn} -> :ok
+          result -> result
+        end
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp check_prior_due(_, _, _, _), do: :ok
+
+  # A brief can win after reservation but before the first append. Only release
+  # that exact reservation. A durable append still needs its normal replay.
+  defp withdraw_covered_due(state, owner, command) do
+    alias SalixIM.MailInteraction
+    key = command["key"]
+    id = command["request_id"]
+
+    prefix =
+      case command["direct_home"] do
+        %{} = direct ->
+          "client_request:" <> direct_string(direct["client_request_prefix"], "station-task:")
+
+        _ ->
+          "idempotency:router-input:mail-interaction:"
+      end
+
+    with {:error, :not_found} <-
+           ConversationStore.message_by_request_identity(state.store_pid, prefix <> id),
+         {:ok, updated} <-
+           ConversationStore.update(state.store_pid, fn conv ->
+             case MailInteraction.raw_entry(conv, key) do
+               %{"owner_id" => ^owner, "pending" => %{"command" => ^command}} = entry ->
+                 failed = entry |> Map.drop(~w(pending decision)) |> Map.put("state", "failed")
+                 MailInteraction.commit(conv, key, failed, next_updated_at(conv), now())
+
+               _ ->
+                 {:error, :withdrawn}
+             end
+           end) do
+      publish_conversation_status(state, updated)
+      {:error, :withdrawn}
+    else
+      {:ok, %{"metadata" => %{"proactive_owner" => ^owner, "proactive_due_thread" => ^id}}} -> :ok
+      {:error, _} = error -> error
+      _ -> {:error, :delivery_state_unknown}
+    end
+  end
+
+  defp due_metadata(meta, %{
+         "action" => "present",
+         "automatic" => true,
+         "request_id" => id,
+         "message_id" => "due:" <> _ = id
+       }),
+       do: Map.put(meta, "proactive_due_thread", id)
+
+  defp due_metadata(meta, _), do: meta
+
+  defp reserve_mail(current, owner, command, opts) do
+    at = now()
+    deadline = command["present_before_ms"]
+
+    replay? =
+      Map.has_key?(command, "present_before_ms") and
+        get_in(SalixIM.MailInteraction.raw_entry(current, command["key"]), ["request_id"]) ==
+          command["request_id"]
+
+    if command["action"] == "present" and command["automatic"] == true and
+         Map.has_key?(command, "present_before_ms") and replay? != true and
+         ((is_integer(deadline) and at >= deadline) or
+            is_map(SalixIM.MailInteraction.quiet_window(current, owner, at))) do
+      {:error, :withdrawn}
+    else
+      SalixIM.MailInteraction.reserve(current, owner, command, at, next_updated_at(current), opts)
+    end
+  end
+
+  defp apply_mail_interaction(state, owner_id, agent_id, command, opts \\ []) do
     alias SalixIM.MailInteraction
 
     with {:ok, group} <- SalixIM.GroupDirectory.get_group(state.group_id),
          {:ok, home} <- SalixIM.ConversationIds.group_router(group),
          true <- home == state.conversation_id,
          {:ok, state} <- ensure_participants_loaded(state),
+         :ok <- check_due_coverage(state, owner_id, command),
          :ok <- check_direct_home_preconditions(state, group, command),
-         eviction_opts = mail_eviction_opts(state.store_pid, agent_id, owner_id, command),
+         snapshot = ConversationStore.load_raw(state.store_pid),
+         :ok <- check_prior_due(state, owner_id, command, snapshot),
+         eviction_opts = mail_eviction_opts(snapshot, agent_id, owner_id, command),
          {:ok, _previous, reserved} <-
            ConversationStore.update_with_previous(state.store_pid, fn current ->
-             MailInteraction.reserve(
-               current,
-               owner_id,
-               command,
-               now(),
-               next_updated_at(current),
-               eviction_opts
-             )
+             reserve_mail(current, owner_id, command, opts ++ eviction_opts)
            end) do
       # `raw_entry/2`: a command a pre-split `proactive_root` row left pending
       # finishes too.
@@ -4061,7 +4221,18 @@ defmodule SalixIM.ConversationActor do
                   "kind" => "app_event",
                   "content" => [],
                   "idempotency_key" =>
-                    "mail-interaction:" <> command["key"] <> ":" <> command["request_id"],
+                    case command do
+                      %{
+                        "action" => "present",
+                        "automatic" => true,
+                        "request_id" => "due:" <> _ = id,
+                        "message_id" => id
+                      } ->
+                        "mail-interaction:" <> id
+
+                      _ ->
+                        "mail-interaction:" <> command["key"] <> ":" <> command["request_id"]
+                    end,
                   "metadata" =>
                     %{
                       "event_type" => "mail." <> command["action"],
@@ -4070,6 +4241,7 @@ defmodule SalixIM.ConversationActor do
                       "proactive_owner" => owner_id,
                       "proactive_automatic" => command["automatic"] == true
                     }
+                    |> due_metadata(command)
                     |> then(fn map ->
                       case command["pool"] do
                         pool when is_binary(pool) ->
@@ -4233,7 +4405,9 @@ defmodule SalixIM.ConversationActor do
             pending_cmd["action"] == "handled" and
             get_in(pending_cmd, ["resolution", "dismissed"]) == true and
               get_in(pending_cmd, ["resolution", "kind"]) == dismiss_kind ->
-            apply_mail_interaction(state, owner_id, group["router_agent_id"], pending_cmd)
+            apply_mail_interaction(state, owner_id, group["router_agent_id"], pending_cmd,
+              verified_card: true
+            )
 
           is_nil(entry["pending"]) and entry["state"] == "active" and
               entry["home_message_id"] == question_message_id ->
@@ -4252,7 +4426,9 @@ defmodule SalixIM.ConversationActor do
                 if is_map(resolved_scope), do: Map.put(cmd, "scope", resolved_scope), else: cmd
               end)
 
-            apply_mail_interaction(state, owner_id, group["router_agent_id"], command)
+            apply_mail_interaction(state, owner_id, group["router_agent_id"], command,
+              verified_card: true
+            )
 
           true ->
             {{:ok, :noop}, state}
@@ -4705,8 +4881,8 @@ defmodule SalixIM.ConversationActor do
     end
   end
 
-  defp mail_eviction_opts(store_pid, agent_id, owner_id, command) do
-    case ConversationStore.load_raw(store_pid) do
+  defp mail_eviction_opts(snapshot, agent_id, owner_id, command) do
+    case snapshot do
       {:ok, current} when is_map(current) ->
         if SalixIM.MailInteraction.near_capacity?(current, command),
           do: [protected_keys: SalixIM.MailInteraction.active_watched_keys(agent_id, owner_id)],
@@ -4734,6 +4910,7 @@ defmodule SalixIM.ConversationActor do
         |> Map.put("mail_source", command["key"])
         |> Map.put("proactive_owner", owner_id)
         |> Map.put("proactive_automatic", command["automatic"] == true)
+        |> due_metadata(command)
 
       client_request_prefix = direct_string(direct["client_request_prefix"], "station-task:")
 

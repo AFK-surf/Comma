@@ -21,7 +21,7 @@ const (
 	claudeGrove4xxBackoff    = 10 * time.Minute
 	claudeGroveCacheMax      = 4096
 	// Aligned with systems/runtime-images/runtime-dependencies.lock.json.
-	defaultClaudeClientVersion = "2.1.308"
+	defaultClaudeClientVersion = "2.1.358"
 )
 
 type claudeGroveOutcome uint8

@@ -60,6 +60,8 @@ pub enum TaskWorkCmd {
   StoreFile(String, String, String, Int)
   // A link's preview (its address, the source it comes from, read again though kept).
   ReadLink(String, String, Bool)
+  // Release a link preview surface (stop in-flight read and allow expired cache eviction).
+  StopLink(String, String)
   // A proactive message the person used (the message, `copied` or `link_opened`: verification_codes.pion).
   ProactiveUsed(String, String)
 }
@@ -89,10 +91,11 @@ enum WorkReq {
   Preview(Int)
   // (workspace)
   Memberships(String, Int)
-  Left(String)
+  // (workspace, id)
+  Left(String, String)
   Stored(String)
-  // (its key)
-  Link(String)
+  // (workspace, ticket, key)
+  Link(String, Int, String)
 }
 
 ///|
@@ -238,6 +241,7 @@ struct TaskWorkState {
   mut preview : Option[ChangePreview]
   mut previews : Int
   mut joined : Option[Array[comma_protocol::Membership]]
+  mut joined_live : Bool
   mut joined_reading : Bool
   mut joined_gen : Int
   member_routes : Map[Int, String]
@@ -246,7 +250,9 @@ struct TaskWorkState {
   // The conversations opened before the memberships were known: (group, conversation).
   mut held : Array[(String, String)]
   links : Map[String, LinkTabState]
-  links_reading : Map[String, Bool]
+  links_expires : Map[String, Int64]
+  links_reading : Map[String, Int]
+  links_live : Map[String, (String, String)]
   mut links_kept : Array[String]
   mut done : Array[WorkDone]
   mut serial : Int
@@ -271,13 +277,16 @@ fn new_task_work() -> TaskWorkState {
     preview: None,
     previews: 0,
     joined: None,
+    joined_live: false,
     joined_reading: false,
     joined_gen: 0,
     member_routes: Map::new(),
     changed: Map::new(),
     held: [],
     links: Map::new(),
+    links_expires: Map::new(),
     links_reading: Map::new(),
+    links_live: Map::new(),
     links_kept: [],
     done: [],
     serial: 0,
@@ -290,6 +299,10 @@ let WORK_TASKS_KEPT : Int = 16
 let WORK_FOLDERS_KEPT : Int = 4
 
 let WORK_LINKS_KEPT : Int = 64
+
+let LINK_PREVIEW_KEEP_MS : Int64 = 300000L
+
+let LINK_MISSING_KEEP_MS : Int64 = 60000L
 
 let WORK_DONE_KEPT : Int = 32
 
@@ -308,23 +321,38 @@ fn Core::bump_work(self : Core) -> Unit {
 fn Core::forget_task_work(self : Core) -> Unit {
   let ver = self.work.ver
   let serial = self.work.serial
-  // (tickets keep counting: an answer to a read made for the account or workspace before never matches a new one's)
+  // (tickets and joined_gen keep counting: an answer to a read made for the account or workspace before never matches a new one's)
   let tickets = self.work.tickets
+  let joined_gen = self.work.joined_gen + 1
   self.work = new_task_work()
   self.work.ver = ver + 1
   self.work.serial = serial
   self.work.tickets = tickets
+  self.work.joined_gen = joined_gen
 }
 
 // (another account or workspace: nothing of the one before is kept)
 fn Core::work_follow(self : Core) -> Unit {
   let ws = self.current_workspace.unwrap_or("")
-  if self.work.account != self.account_key || self.work.workspace != ws {
-    let held = self.work.held
+  let prev_ws = self.work.workspace
+  let prev_acct = self.work.account
+  if prev_acct != self.account_key || prev_ws != ws {
+    let held = if prev_ws == "" && prev_acct == self.account_key { self.work.held } else { [] }
     self.forget_task_work()
     self.work.account = self.account_key
     self.work.workspace = ws
     self.work.held = held
+    if ws != "" {
+      let key = snapshot_key(ws, "memberships", "")
+      match self.snapshot(key) {
+        Some(v) =>
+          match comma_protocol::decode_memberships(v, "$") {
+            Ok(ms) => self.work.joined = Some(ms)
+            Err(_) => self.save_snapshot(key, None)
+          }
+        None => ()
+      }
+    }
   }
 }
 
@@ -367,10 +395,110 @@ pub fn Core::coding_work(self : Core, task : String) -> CodingWork {
   if w.history_earlier == earlier { w } else { CodingWork::{ ..w, history_earlier: earlier } }
 }
 
+fn touch_kept(keys : Array[String], key : String) -> Array[String] {
+  let out : Array[String] = []
+  for k in keys {
+    if k != key {
+      out.push(k)
+    }
+  }
+  out.push(key)
+  out
+}
+
+fn remove_kept(keys : Array[String], key : String) -> Array[String] {
+  let out : Array[String] = []
+  for k in keys {
+    if k != key {
+      out.push(k)
+    }
+  }
+  out
+}
+
+// Drop the least recently shown links past 64, skipping any still displayed (`links_live`).
+fn Core::evict_links(self : Core) -> Unit {
+  if self.work.links_kept.length() <= WORK_LINKS_KEPT {
+    return
+  }
+  let mut drop_count = self.work.links_kept.length() - WORK_LINKS_KEPT
+  let left : Array[String] = []
+  for k in self.work.links_kept {
+    if drop_count > 0 && !self.work.links_live.contains(k) {
+      self.work.links.remove(k)
+      self.work.links_expires.remove(k)
+      self.work.links_reading.remove(k)
+      drop_count = drop_count - 1
+    } else {
+      left.push(k)
+    }
+  }
+  self.work.links_kept = left
+}
+
+fn Core::start_link_read(self : Core, ws : String, key : String, href : String, source : String) -> Unit {
+  let fresh_ready = match self.work.links.get(key) {
+    Some(LinkTabState::LinkReady(_)) => self.work.links_expires.get(key).unwrap_or(0L) > self.now
+    _ => false
+  }
+  self.work.links_kept = touch_kept(self.work.links_kept, key)
+  let ticket = self.work_ticket()
+  if self.work_request("GET", comma_protocol::link_preview_path(ws, href.trim(" \n\t").to_string(), source), None, WorkReq::Link(ws, ticket, key)) {
+    self.work.links_reading.set(key, ticket)
+    if !fresh_ready {
+      self.work.links.set(key, LinkTabState::LinkReading)
+      self.work.links_expires.remove(key)
+    }
+  } else if !fresh_ready {
+    self.work.links.set(key, LinkTabState::LinkMissing)
+    self.work.links_expires.set(key, self.now)
+  }
+  self.evict_links()
+  self.bump_work()
+}
+
 // (the lease or the workspace changed: what reads under the one before showed is shown again; a workspace's work is
 // let go now, not at its next command)
 fn Core::work_lease_changed(self : Core) -> Unit {
+  self.work.joined_live = false
+  self.work.joined_reading = false
+  self.work.links_reading.clear()
+  let snap_user = match self.snapshot.phase {
+    comma_protocol::SessionPhase::SignedIn(p, _) => p.user_id
+    _ => ""
+  }
+  // `on_lease_changed` runs before `self.account_key` updates, so never re-read A's live links under B's lease.
+  let switched = snap_user != "" && (snap_user != self.work.account || self.account_key != self.work.account)
+  if switched {
+    self.work.links_live.clear()
+  }
   self.work_follow()
+  let ws = self.work.workspace
+  if ws != "" && !switched {
+    if self.lease().is_some() && snap_user != "" {
+      let live : Array[(String, (String, String))] = []
+      for k in self.work.links_live.keys() {
+        match self.work.links_live.get(k) {
+          Some(v) => live.push((k, v))
+          None => ()
+        }
+      }
+      for entry in live {
+        self.start_link_read(ws, entry.0, entry.1.0, entry.1.1)
+      }
+    } else if self.lease().is_none() {
+      let stalled : Array[String] = []
+      for k in self.work.links.keys() {
+        if self.work.links.get(k) == Some(LinkTabState::LinkReading) {
+          stalled.push(k)
+        }
+      }
+      for k in stalled {
+        self.work.links.set(k, LinkTabState::LinkMissing)
+        self.work.links_expires.set(k, self.now)
+      }
+    }
+  }
   self.bump_work()
 }
 
@@ -381,9 +509,24 @@ pub fn Core::coding_work_tasks(self : Core) -> Array[String] {
 }
 
 ///|
+/// Whether the current account and workspace have received a live memberships response (false for a cold-start snapshot).
+pub fn Core::memberships_live(self : Core) -> Bool {
+  let ws = self.current_workspace.unwrap_or("")
+  self.work.account == self.account_key && self.work.workspace == ws && self.work.joined_live
+}
+
+///|
 /// The Tasks together the account joined in the workspace (None not read yet).
 pub fn Core::memberships(self : Core) -> Option[Array[comma_protocol::Membership]] {
-  if self.work.workspace == self.current_workspace.unwrap_or("") { self.work.joined } else { None }
+  let ws = self.current_workspace.unwrap_or("")
+  if self.work.account == self.account_key && self.work.workspace == ws {
+    return self.work.joined
+  }
+  if ws != "" && self.snapshot(snapshot_key(ws, "memberships", ""), touch=false) is Some(v) &&
+    comma_protocol::decode_memberships(v, "$") is Ok(ms) {
+    return Some(ms)
+  }
+  None
 }
 
 ///|
@@ -490,9 +633,18 @@ pub fn Core::change_preview(self : Core) -> Option[ChangePreview] {
 }
 
 ///|
-/// A link's preview (None never asked).
+/// A link's preview: kept visible past TTL while live (`links_live`), and hidden once closed and expired.
 pub fn Core::link_tab(self : Core, href : String, source : String) -> Option[LinkTabState] {
-  self.work.links.get(link_key(href, source))
+  let key = link_key(href, source)
+  match self.work.links.get(key) {
+    Some(LinkTabState::LinkReady(p)) =>
+      if self.work.links_live.contains(key) || self.work.links_expires.get(key).unwrap_or(0L) > self.now {
+        Some(LinkTabState::LinkReady(p))
+      } else {
+        None
+      }
+    other => other
+  }
 }
 
 ///|
@@ -798,6 +950,33 @@ pub fn Core::joined_task(self : Core, group : String, conv : String) -> Bool {
   }
 }
 
+// Whether (group, conv) is a Task in an external host group that the account joined as a member
+// (neither one of the account's own workspace groups nor one of its listed tasks).
+fn Core::is_host_group_task(self : Core, group : String, conv : String) -> Bool {
+  if group == "" || self.own_group(group) || self.listed_task(conv).is_some() {
+    return false
+  }
+  if self.joined_task(group, conv) {
+    return true
+  }
+  match self.memberships() {
+    Some(ms) => {
+      for m in ms {
+        if m.status == "active" && m.group == group {
+          return true
+        }
+      }
+      false
+    }
+    None => false
+  }
+}
+
+fn Core::refuse_host_group_surfaces(self : Core) -> Unit {
+  self.refuse_host_group_feeds()
+  self.refuse_host_group_suggestions()
+}
+
 ///|
 /// Whether conversation `conv` is open (followed), or waits to be.
 pub fn Core::chat_open(self : Core, conv : String) -> Bool {
@@ -833,7 +1012,11 @@ fn Core::hold_open(self : Core, group : String, conv : String) -> Bool {
     return false
   }
   self.work_follow()
-  if self.work.joined.is_some() || self.work.workspace == "" {
+  if self.work.workspace == "" || self.work.joined_live {
+    return false
+  }
+  if self.joined_task(group, conv) {
+    self.read_memberships()
     return false
   }
   self.read_memberships()
@@ -867,6 +1050,26 @@ fn Core::read_task(self : Core, task : String) -> Unit {
 
 fn Core::on_task_work_cmd(self : Core, cmd : TaskWorkCmd) -> Unit {
   self.work_follow()
+  match cmd {
+    TaskWorkCmd::StopLink(href, source) => {
+      let key = link_key(href, source)
+      self.work.links_live.remove(key)
+      self.work.links_reading.remove(key)
+      let mut changed = false
+      if self.work.links.contains(key) && self.work.links_expires.get(key).unwrap_or(0L) <= self.now {
+        self.work.links.remove(key)
+        self.work.links_expires.remove(key)
+        self.work.links_kept = remove_kept(self.work.links_kept, key)
+        changed = true
+      }
+      self.evict_links()
+      if changed {
+        self.bump_work()
+      }
+      return
+    }
+    _ => ()
+  }
   let ws = self.work.workspace
   if ws == "" {
     return
@@ -874,7 +1077,7 @@ fn Core::on_task_work_cmd(self : Core, cmd : TaskWorkCmd) -> Unit {
   match cmd {
     TaskWorkCmd::ReadTask(task) => {
       self.read_task(task)
-      if self.work.joined is None {
+      if !self.work.joined_live {
         self.read_memberships()
       }
     }
@@ -970,7 +1173,7 @@ fn Core::on_task_work_cmd(self : Core, cmd : TaskWorkCmd) -> Unit {
     TaskWorkCmd::ReadMemberships => self.read_memberships()
     TaskWorkCmd::LeaveTask(id) =>
       match comma_protocol::collaboration_answer_path(id, "leave") {
-        Some(p) => { let _ = self.work_request("POST", p, Some(comma_protocol::jobj([])), WorkReq::Left(id)) }
+        Some(p) => { let _ = self.work_request("POST", p, Some(comma_protocol::jobj([])), WorkReq::Left(ws, id)) }
         None => ()
       }
     TaskWorkCmd::StoreFile(key, task, message, index) => {
@@ -986,19 +1189,20 @@ fn Core::on_task_work_cmd(self : Core, cmd : TaskWorkCmd) -> Unit {
     TaskWorkCmd::ProactiveUsed(message, action) => self.record_proactive(message, action)
     TaskWorkCmd::ReadLink(href, source, again) => {
       let key = link_key(href, source)
-      if self.work.links_reading.contains(key) || (!again && (match self.work.links.get(key) { Some(LinkTabState::LinkReady(_)) => true; _ => false })) {
+      self.work.links_live.set(key, (href, source))
+      if self.work.links_reading.contains(key) {
         return
       }
-      if self.work_request("GET", comma_protocol::link_preview_path(ws, href.trim(" \n\t").to_string(), source), None, WorkReq::Link(key)) {
-        self.work.links_reading.set(key, true)
-        self.work.links_kept = kept_keys(self.work.links_kept, key, WORK_LINKS_KEPT, fn(k) { self.work.links.remove(k) })
-        match self.work.links.get(key) {
-          Some(LinkTabState::LinkReady(_)) => ()
-          _ => self.work.links.set(key, LinkTabState::LinkReading)
-        }
-        self.bump_work()
+      if !again && (match self.work.links.get(key) {
+        Some(LinkTabState::LinkMissing) => self.work.links_expires.get(key).unwrap_or(0L) > self.now
+        _ => false
+      }) {
+        self.work.links_kept = touch_kept(self.work.links_kept, key)
+        return
       }
+      self.start_link_read(ws, key, href, source)
     }
+    TaskWorkCmd::StopLink(_, _) => ()
   }
 }
 
@@ -1307,16 +1511,27 @@ fn Core::on_work_http(self : Core, gen : Int, req : WorkReq, r : HttpResult, tim
       self.bump_work()
     }
     WorkReq::Memberships(ws, gen) => {
-      if ws != self.work.workspace || gen != self.work.joined_gen {
+      if ws != self.work.workspace || gen != self.work.joined_gen || ws != self.current_workspace.unwrap_or("") {
         return
       }
       self.work.joined_reading = false
       done(fn(v : json::Json) {
         match comma_protocol::decode_memberships(v, "$") {
-          Ok(ms) => self.work.joined = Some(ms)
+          Ok(ms) => {
+            self.work.joined = Some(ms)
+            self.work.joined_live = true
+            self.save_snapshot(snapshot_key(ws, "memberships", ""), Some(v))
+            self.refuse_host_group_surfaces()
+          }
           Err(_) => ()
         }
-      }, fn(_e : comma_protocol::ApiError) { () })
+      }, fn(e : comma_protocol::ApiError) {
+        if access_lost(e) {
+          self.save_snapshot(snapshot_key(ws, "memberships", ""), None)
+          self.work.joined = None
+          self.work.joined_live = false
+        }
+      })
       // (what waited on it opens now, by the route they say; a failed read opens it by its Group's)
       let held = self.work.held
       self.work.held = []
@@ -1325,25 +1540,53 @@ fn Core::on_work_http(self : Core, gen : Int, req : WorkReq, r : HttpResult, tim
       }
       self.bump_work()
     }
-    WorkReq::Left(id) => {
-      let task = match self.work.joined {
-        Some(ms) => {
-          let mut t = ""
-          for m in ms {
-            if m.id == id {
-              t = m.task
+    WorkReq::Left(ws, id) => {
+      let same_ws = ws == self.work.workspace && ws == self.current_workspace.unwrap_or("")
+      let task = if same_ws {
+        match self.work.joined {
+          Some(ms) => {
+            let mut t = ""
+            for m in ms {
+              if m.id == id {
+                t = m.task
+              }
             }
+            t
           }
-          t
+          None => ""
         }
-        None => ""
+      } else {
+        ""
       }
+      let mut left_ok = false
       done(fn(_v : json::Json) {
-        // (left: its member route is no longer the account's, its conversation let go now)
-        self.let_go_chat(task)
-        self.work_done("leave", task, id, true)
-      }, fn(e : comma_protocol::ApiError) { refused("leave", task, id, e) })
-      self.read_memberships()
+        left_ok = true
+        self.save_snapshot(snapshot_key(ws, "memberships", ""), None)
+        if same_ws {
+          self.work.joined_gen = self.work.joined_gen + 1
+          self.work.joined_reading = false
+          match self.work.joined {
+            Some(ms) => {
+              let kept : Array[comma_protocol::Membership] = []
+              for m in ms {
+                if m.id != id {
+                  kept.push(m)
+                }
+              }
+              self.work.joined = Some(kept)
+            }
+            None => ()
+          }
+          self.work.joined_live = false
+          // (left: its member route is no longer the account's, its conversation let go now)
+          self.let_go_chat(task)
+          self.work_done("leave", task, id, true)
+          self.bump_work()
+        }
+      }, fn(e : comma_protocol::ApiError) { if same_ws { refused("leave", task, id, e) } })
+      if same_ws {
+        self.read_memberships(force=left_ok)
+      }
     }
     WorkReq::Stored(key) => {
       let fail = fn(e : comma_protocol::ApiError) { refused("store_file", "", key, e) }
@@ -1354,15 +1597,30 @@ fn Core::on_work_http(self : Core, gen : Int, req : WorkReq, r : HttpResult, tim
         }
       }, fail)
     }
-    WorkReq::Link(key) => {
+    WorkReq::Link(ws, ticket, key) => {
+      if ws != self.work.workspace || self.work.links_reading.get(key) != Some(ticket) {
+        return
+      }
       self.work.links_reading.remove(key)
+      let acct_open = self.account_open
+      let put = fn(st : LinkTabState, ttl : Int64) {
+        if acct_open != self.account_open || ws != self.work.workspace || self.work.account != self.account_key {
+          return
+        }
+        self.work.links.set(key, st)
+        self.work.links_expires.set(key, self.now + ttl)
+        self.work.links_kept = touch_kept(self.work.links_kept, key)
+        self.evict_links()
+        self.bump_work()
+      }
       done(fn(v : json::Json) {
-        self.work.links.set(key, match comma_protocol::decode_link_tab(v, "$") {
-          Ok(Some(p)) => LinkTabState::LinkReady(p)
-          _ => LinkTabState::LinkMissing
-        })
-      }, fn(_e : comma_protocol::ApiError) { self.work.links.set(key, LinkTabState::LinkMissing) })
-      self.bump_work()
+        match comma_protocol::decode_link_tab(v, "$") {
+          Ok(Some(p)) => put(LinkTabState::LinkReady(p), LINK_PREVIEW_KEEP_MS)
+          _ => put(LinkTabState::LinkMissing, 0L)
+        }
+      }, fn(e : comma_protocol::ApiError) {
+        put(LinkTabState::LinkMissing, if e.status == Some(404) { LINK_MISSING_KEEP_MS } else { 0L })
+      })
     }
   }
 }

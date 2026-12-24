@@ -21,3 +21,23 @@ test "Skydive tells every helper the unrestricted switch before its first comman
   debug_assert(cfg.secret_key == COMMA_SKYDIVE_SECRET_KEY && cfg.secret_key == "skydive_chatgpt_oauth", "launch config preserves legacy oauth key")
   debug_assert(cfg.signaling_url == "", "launch config omits signaling_url so SkydiveHost uses default")
 }
+
+test "signed-out recovery follows the platform and ends with the listening" {
+  let mac = skydive_signed_out(DesktopOs::MacOS)
+  let win = skydive_signed_out(DesktopOs::Windows)
+  debug_assert(mac.actions.length() == 2 && mac.actions[1].id == "switch_live_control", "Mac can switch back")
+  debug_assert(win.actions.length() == 1 && win.actions[0].id == "open_debug_settings" && win.actions[0].primary, "Windows can connect")
+  debug_assert(mac.steps[0].said != win.steps[0].said, "only Mac offers an alternative")
+  let worker : ui::Worker[SkydiveCmd, skydive_client::SkydiveEv] = ui::Worker::inline(fn(_, _) { () })
+  let sh = SkydiveHost::new(true, bh_signed_in_bridge([bh_ws("w_1", "Personal", "personal")], platform=comma_app_state::Platform::MacOS), worker)
+  sh.auth_loaded = true
+  sh.auth = comma_app_state::SkydiveAuthState::{ status: "signed_out", email: "", error: "" }
+  sh.start(false)
+  debug_assert(sh.overlay.get().actions.length() > 0 && sh.close_due_at == -1L, "waits for a choice")
+  sh.stop()
+  debug_assert(sh.overlay.get().actions.length() == 0, "clears on stop")
+  sh.auth_loaded = false
+  sh.start(false)
+  debug_assert(sh.overlay.get().actions.length() == 0, "no stale choice on restart")
+  sh.stop()
+}

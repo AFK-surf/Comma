@@ -11,10 +11,11 @@ defmodule SalixVerifiedKernel.Session.LoopHost do
     Presentation,
     Replies,
     Request,
+    Scope,
     Settlement
   }
 
-  alias SalixVerifiedKernel.Session.Query.Round
+  alias SalixVerifiedKernel.Session.Query.{Compaction, Round}
 
   @terminal_statuses ["completed", "success", "error", "failed", "cancelled", "canceled"]
   @task_create "im_api.internal.task.create"
@@ -1010,6 +1011,110 @@ defmodule SalixVerifiedKernel.Session.LoopHost do
     %{"ceiling_ms" => secs * 1000}
   end
 
+  defp static_router_prompt(
+         %{
+           agent_id: id,
+           billing_context: billing,
+           last_ack_message_id: ack,
+           compacted_through: through
+         } = state,
+         %{
+           "mode" => mode,
+           "role" => "router",
+           "canonical_router" => true,
+           "restricted" => false,
+           static_router_prompt: prompt
+         }
+       )
+       when is_binary(id) and id != "" and is_binary(prompt) and mode in ["stream", "complete"] and
+              is_integer(ack) and is_integer(through) and through <= ack do
+    if im_router_context?(billing, id) and im_router_activation?(state.messages, ack, id),
+      do: prompt
+  end
+
+  defp static_router_prompt(_, _), do: nil
+
+  # Billing outlives a wake. Only calls issued after a verified IM input in
+  # this activation can carry its eligibility into a tool continuation.
+  defp im_router_activation?(messages, ack, id) do
+    result =
+      Enum.reduce_while(messages, {MapSet.new(), MapSet.new()}, fn message,
+                                                                   {sources, calls} = acc ->
+        message_id = Round.atom_first(message, "id")
+
+        cond do
+          not is_integer(message_id) ->
+            {:halt, false}
+
+          message_id <= ack ->
+            {:cont, acc}
+
+          Scope.pending_input?(message) ->
+            im_router_input(message, id, sources, calls)
+
+          message[:role] == "assistant" and MapSet.size(sources) > 0 ->
+            {:cont, {sources, Enum.into(Compaction.assistant_tool_call_ids(message), calls)}}
+
+          true ->
+            {:cont, acc}
+        end
+      end)
+
+    case result do
+      {sources, _} -> MapSet.size(sources) > 0
+      false -> false
+    end
+  end
+
+  defp im_router_input(
+         %{
+           role: "user",
+           source_message_id: source,
+           accepted_input:
+             {_, "user_message", _,
+              %{"source_message_id" => source, "billing_context" => billing}}
+         },
+         id,
+         sources,
+         calls
+       )
+       when is_binary(source) and source != "" do
+    if im_router_context?(billing, id),
+      do: {:cont, {MapSet.put(sources, source), calls}},
+      else: {:halt, false}
+  end
+
+  defp im_router_input(
+         %{
+           role: "runtime",
+           type: type,
+           source_tool_call_id: call,
+           accepted_input:
+             {_, "runtime_message", _, %{"type" => type, "source_tool_call_id" => call}}
+         } = message,
+         _id,
+         sources,
+         calls
+       )
+       when type in ["tool_call_completed", "tool_call_failed"] and is_binary(call) do
+    inherited = Map.get(message, :trusted_origin_source_message_ids, [])
+
+    if MapSet.member?(calls, call) and is_list(inherited) and
+         Enum.all?(inherited, &MapSet.member?(sources, &1)),
+       do: {:cont, {sources, MapSet.delete(calls, call)}},
+       else: {:halt, false}
+  end
+
+  defp im_router_input(_, _, _, _), do: {:halt, false}
+
+  defp im_router_context?(
+         %{"surface" => "comma", "entrypoint" => "im_router", "router_agent_id" => id},
+         id
+       ),
+       do: true
+
+  defp im_router_context?(_, _), do: false
+
   def round_request(state, config) do
     if Round.guard_disposition_pending?(state) do
       facts =
@@ -1033,7 +1138,8 @@ defmodule SalixVerifiedKernel.Session.LoopHost do
                 or_else(Round.text_key(config, "tools"), []),
                 or_else(Round.text_key(config, "mode"), "complete")
               },
-              prefetched
+              prefetched,
+              static_router_prompt(state, config)
             )
 
           phase = or_else(Map.get(view, "phase"), :clean)

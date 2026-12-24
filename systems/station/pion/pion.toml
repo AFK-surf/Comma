@@ -5,3 +5,5 @@ default-members = ["host_runtime", "host_main"]
 [workspace.dependencies]
 net = { std = true }
 http = { std = true }
+json = { std = true }
+fs = { std = true }

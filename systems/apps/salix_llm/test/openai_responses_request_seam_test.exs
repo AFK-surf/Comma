@@ -158,6 +158,36 @@ defmodule SalixLlm.OpenAIResponsesRequestSeamTest do
     assert Enum.at(third["input"], 3)["role"] == "user"
   end
 
+  test "Codex sends the same developer prefix and cache key for blocking and streaming", %{
+    server: server,
+    base_url: base_url
+  } do
+    MockServer.set_response(server, MockServer.success_response("ok"))
+    {:ok, route} = SalixAgent.AccountPool.route("codex")
+
+    opts =
+      Map.merge(route, %{
+        "model" => "gpt-6.2-sol",
+        "prompt_cache_key" => "session-key",
+        "transport" => fn url, opts -> Req.post(base_url <> URI.parse(url).path, opts) end
+      })
+
+    messages = [
+      %{role: "system", content: "Static", static_attention: true},
+      %{role: "user", content: "Owner"},
+      %{role: "user", content: "Batch"}
+    ]
+
+    assert {:final, "ok"} = Provider.complete(messages, [], opts)
+    assert {:final, "ok"} = Provider.complete_stream(messages, [], fn _ -> :ok end, opts)
+    [blocking, streaming] = Enum.map(MockServer.raw_bodies(server), &Jason.decode!/1)
+    assert streaming == Map.put(blocking, "stream", true)
+    assert blocking["prompt_cache_key"] == "session-key"
+
+    assert [%{"role" => "developer"}, %{"role" => "user"}, %{"role" => "user"}] =
+             blocking["input"]
+  end
+
   test "blocking and streaming preserve reported usage and actual model", %{
     server: server,
     base_url: base_url

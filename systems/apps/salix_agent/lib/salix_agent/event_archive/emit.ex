@@ -87,6 +87,12 @@ defmodule SalixAgent.EventArchive.Emit do
           {:encoded_provider_request, protocol, body} ->
             %{"protocol" => protocol, "request_body" => body}
 
+          [%{role: "summary", static_router_instructions: _} = head | rest] ->
+            %{"messages" => [Map.delete(head, :static_router_instructions) | rest]}
+
+          [%{role: "system", static_attention: _} = system | rest] ->
+            %{"messages" => [Map.delete(system, :static_attention) | rest]}
+
           messages ->
             %{"messages" => messages}
         end

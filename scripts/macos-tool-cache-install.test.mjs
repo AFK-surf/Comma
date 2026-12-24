@@ -223,9 +223,7 @@ test("a guest restores main's install and installs only what its lockfile change
   }
 });
 
-test("Computer Use installs the E2E dependencies for its permission probes", (t) => {
-  const root = mkdtempSync(join(tmpdir(), "computer-use-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+test("Computer Use runs native checks without installing E2E dependencies", (t) => {
   const workflow = fileURLToPath(
     new URL("../.github/workflows/client-checks.yml", import.meta.url),
   );
@@ -236,25 +234,96 @@ test("Computer Use installs the E2E dependencies for its permission probes", (t)
      print steps.find { |s| s["id"] == "native-checks" }.fetch("run")`,
     workflow,
   ]);
-  const stub = (path, body = "exit 0") => {
-    mkdirSync(join(root, path, ".."), { recursive: true });
-    writeFileSync(join(root, path), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  const runChecks = (extraEnv, seed) => {
+    const root = mkdtempSync(join(tmpdir(), "computer-use-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const stub = (path, body = "exit 0") => {
+      mkdirSync(join(root, path, ".."), { recursive: true });
+      writeFileSync(join(root, path), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    };
+    stub("bin/swift", 'echo "$*" >> "$RUNNER_TEMP/swift.log"');
+    stub("bin/python3");
+    stub(".github/actions/host-snapshot/computer-use.sh");
+    stub(
+      "systems/station/computer-use/scripts/package-computer-use-helper.sh",
+      'echo "$*" > "$RUNNER_TEMP/package.log"',
+    );
+    stub(
+      ".github/actions/setup-macos-cache/install-node-modules.sh",
+      'echo "$COMMA_NODE_MODULES_SCOPE $*" > "$RUNNER_TEMP/install.log"',
+    );
+    mkdirSync(join(root, "clients"));
+    seed?.(root);
+    execFileSync("bash", ["-e", "-o", "pipefail"], {
+      cwd: join(root, "clients"),
+      input: step,
+      env: {
+        PATH: join(root, "bin") + ":" + process.env.PATH,
+        RUNNER_TEMP: root,
+        ...extraEnv,
+      },
+    });
+    return {
+      installed: existsSync(join(root, "install.log")),
+      packageArgs: readFileSync(join(root, "package.log"), "utf8"),
+      swiftCalls: readFileSync(join(root, "swift.log"), "utf8"),
+    };
   };
-  stub("swift");
-  stub("python3");
-  stub(".github/actions/host-snapshot/computer-use.sh");
-  stub("systems/station/computer-use/scripts/package-computer-use-helper.sh");
-  stub(
-    ".github/actions/setup-macos-cache/install-node-modules.sh",
-    'echo "$COMMA_NODE_MODULES_SCOPE $*" > "$RUNNER_TEMP/install"',
-  );
-  mkdirSync(join(root, "clients"));
-  execFileSync("bash", ["-e", "-o", "pipefail"], {
-    cwd: join(root, "clients"),
-    input: step,
-    env: { PATH: root + ":" + process.env.PATH, RUNNER_TEMP: root },
+
+  const miss = runChecks({
+    CU_HELPER_CACHE_HIT: "false",
+    CU_MAC_APPS_CACHE_HIT: "false",
   });
-  assert.equal(readFileSync(join(root, "install"), "utf8"), "e2e --ignore-scripts\n");
+  assert.equal(miss.installed, false);
+  assert.doesNotMatch(miss.packageArgs, /--package-only/);
+  assert.match(miss.swiftCalls, /build .*--build-tests/);
+  assert.doesNotMatch(miss.swiftCalls, /--skip-build/);
+
+  const hit = runChecks(
+    { CU_HELPER_CACHE_HIT: "true", CU_MAC_APPS_CACHE_HIT: "true" },
+    (root) => {
+      const cuBin = join(
+        root,
+        "systems/station/computer-use/native/macos/ComputerUseHost/.build/arm64-apple-macosx/debug",
+      );
+      mkdirSync(join(cuBin, "ComputerUseHost_CommaComputerUseDaemon.bundle"), {
+        recursive: true,
+      });
+      mkdirSync(join(cuBin, "ComputerUseHost_CUShared.bundle"), {
+        recursive: true,
+      });
+      mkdirSync(join(cuBin, "CUTests.xctest/Contents/MacOS"), {
+        recursive: true,
+      });
+      writeFileSync(join(cuBin, "CommaComputerUseDaemon"), "", { mode: 0o755 });
+      writeFileSync(join(cuBin, "CUTests.xctest/Contents/MacOS/CUTests"), "", {
+        mode: 0o755,
+      });
+      const maBin = join(
+        root,
+        "clients/apps/electron/native/macos/MacAppsHost/.build/arm64-apple-macosx/debug",
+      );
+      mkdirSync(join(maBin, "MacAppsTests.xctest/Contents/MacOS"), {
+        recursive: true,
+      });
+      writeFileSync(
+        join(maBin, "MacAppsTests.xctest/Contents/MacOS/MacAppsTests"),
+        "",
+        { mode: 0o755 },
+      );
+    },
+  );
+  assert.equal(hit.installed, false);
+  assert.match(hit.packageArgs, /--package-only/);
+  assert.match(hit.packageArgs, /--bin-dir/);
+  assert.doesNotMatch(hit.swiftCalls, /build .*--build-tests/);
+  assert.equal(
+    hit.swiftCalls
+      .trim()
+      .split("\n")
+      .every((line) => line.includes("--skip-build")),
+    true,
+  );
 });
 
 test("E2E restores only exact filtered trees and updates only full installs", (t) => {

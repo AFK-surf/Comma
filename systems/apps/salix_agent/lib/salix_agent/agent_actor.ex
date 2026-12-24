@@ -316,6 +316,55 @@ defmodule SalixAgent.AgentActor do
   def external_tool_step_local(agent_id, session_id, call, _opts \\ []),
     do: SessionCommand.external_tool_step(agent_id, session_id, call)
 
+  @doc "Marks sources listed in an external tool call `_meta` as seen on the agent owner."
+  def mark_external_sources_seen(agent_id, session_id, source_ids, opts \\ [])
+      when is_binary(agent_id) and is_binary(session_id) and is_list(source_ids) do
+    route_to_owner(agent_id, :mark_external_sources_seen_local, [
+      agent_id,
+      session_id,
+      source_ids,
+      opts
+    ])
+  end
+
+  @doc false
+  def mark_external_sources_seen_local(agent_id, session_id, source_ids, _opts \\ []),
+    do: SalixAgent.ExternalTurnSources.seen(agent_id, session_id, source_ids)
+
+  @doc "Settles owed external turn sources on the agent owner after a tool outcome."
+  def settle_external_sources(
+        agent_id,
+        session_id,
+        outcome_events,
+        requester_source_ids,
+        opts \\ []
+      )
+      when is_binary(agent_id) and is_binary(session_id) and is_list(outcome_events) and
+             is_list(requester_source_ids) do
+    route_to_owner(agent_id, :settle_external_sources_local, [
+      agent_id,
+      session_id,
+      outcome_events,
+      requester_source_ids,
+      opts
+    ])
+  end
+
+  @doc false
+  def settle_external_sources_local(
+        agent_id,
+        session_id,
+        outcome_events,
+        requester_source_ids,
+        _opts \\ []
+      ) do
+    Enum.each(outcome_events, fn event ->
+      SalixAgent.ExternalTurnSources.settle(agent_id, session_id, event, requester_source_ids)
+    end)
+
+    :ok
+  end
+
   @spec complete_async_tool_call(String.t(), String.t(), String.t(), map(), map(), keyword()) ::
           {:ok, map()} | {:error, term()}
   def complete_async_tool_call(agent_id, session_id, tool_call_id, result, meta, opts \\ [])

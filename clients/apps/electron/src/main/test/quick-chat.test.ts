@@ -2473,7 +2473,7 @@ describe("QuickChatService", () => {
       openWindow: () => ({
         originX: 0,
         originY: 0,
-        anchor: () => ({ x: 0, y: 0 }),
+        anchor: () => ({ x: 0, y: 0, up: false, top: 0, bottom: 0 }),
         setInteractive: vi.fn(),
         paint: vi.fn(),
         show: vi.fn(),

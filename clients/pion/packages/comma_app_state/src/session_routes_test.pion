@@ -110,7 +110,7 @@ test "sign-out session isolation: clears all previous account state across model
   debug_assert(m.apps.get().length() == 0 && m.apps_query.get() == "" && m.app_running.get().is_none(), "apps cleared")
   debug_assert(m.person_open.get().is_none(), "person cleared")
   debug_assert(m.ui.attachments.get().length() == 0 && m.ui.transfers.get().length() == 0 && !m.ui.transfers_open.get(), "attachments and transfers cleared")
-  debug_assert(m.ui.review_done.get().length() == 0 && m.ui.review_snoozed.get().length() == 0 && m.ui.recent.get().length() == 0, "review and recent cleared")
+  debug_assert(m.ui.review_done.get().length() == 0 && m.ui.review_snoozed.get().length() == 0, "review cleared")
   debug_assert(m.ui.draft.get() == (0, "") && m.ui.workspaces.get().length() == 0 && m.ui.workspace_id.get() == "", "draft and workspaces cleared")
   debug_assert(m.ui.browser_tabs.get().length() == 0 && m.ui.browser_at.get() == 0 && m.ui.notice.get().is_none() && m.ui.voice.get() == VoiceState::VoiceIdle, "browser, notice, voice cleared")
   debug_assert(!m.can_back() && !m.can_forward(), "history cleared")
@@ -130,23 +130,6 @@ test "history, recent tasks cap, and defaultHomeView landing vs explicit navigat
   debug_assert(!m.can_forward() && m.can_back(), "forward stack cleared")
   let _ = m.dispatch(AppAction::Back)
   debug_assert(m.route.get() == Route::Place(Nav::Inbox), "back returns to Inbox")
-
-  // Recent tasks: newest-first, deduplicated, capped at recent_tasks_kept (8).
-  let tasks : Array[TaskItem] = []
-  for i in 0..<10 {
-    let id = "t-" + i.to_string()
-    tasks.push(TaskItem::{ id, title: "Task " + i.to_string(), state: TaskState::InProgress, assignee: "", priority: 0, updated_ms: i.to_int64(), report: "" })
-  }
-  let r = AppModel::new(route=Route::Home, tasks=tasks)
-  for i in 0..<10 {
-    let _ = r.dispatch(AppAction::Navigate(Route::Tasks(TasksView::Board, None, Some("t-" + i.to_string()))))
-  }
-  let rec = r.recent_tasks()
-  debug_assert(rec.length() == recent_tasks_kept && rec[0].id == "t-9" && rec[7].id == "t-2", "capped at 8 newest-first")
-  // Re-opening t-3 promotes it to index 0 without duplicating.
-  let _ = r.dispatch(AppAction::Navigate(Route::Tasks(TasksView::Board, None, Some("t-3"))))
-  let rec2 = r.recent_tasks()
-  debug_assert(rec2.length() == recent_tasks_kept && rec2[0].id == "t-3" && rec2[1].id == "t-9", "promoted without duplicate")
 
   // defaultHomeView landing (index.test.tsx): applied once while still landing, skipped after explicit navigation.
   // Under D10 (floating layout on by default), saved "inbox" resolves to Home while "tasks" lands on Tasks.

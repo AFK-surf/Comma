@@ -221,6 +221,13 @@ test "search: a Task's matching Messages in the server's order, stepped through;
   debug_assert(omo(h.core.conversation_search("t1"), -9, fn(x : ConversationSearch) { x.at }) == 2, "back wraps to the last")
   h.cmd(mx(ChatMoreCmd::SearchStep("t1", 1)))
   debug_assert(omo(h.core.conversation_search("t1"), -9, fn(x : ConversationSearch) { x.at }) == 0, "and forward again")
+  // (from at=-1, Up lands on the last hit and Down lands on the first)
+  h.core.chatx.searches.set("t1", ConversationSearch::{ query: "猫", status: SearchStatus::SearchReady, ids: ["m2", "m7", "m9"], at: -1 })
+  h.cmd(mx(ChatMoreCmd::SearchStep("t1", -1)))
+  debug_assert(omo(h.core.conversation_search("t1"), -9, fn(x : ConversationSearch) { x.at }) == 2, "Up from -1 wraps to last")
+  h.core.chatx.searches.set("t1", ConversationSearch::{ query: "猫", status: SearchStatus::SearchReady, ids: ["m2", "m7", "m9"], at: -1 })
+  h.cmd(mx(ChatMoreCmd::SearchStep("t1", 1)))
+  debug_assert(omo(h.core.conversation_search("t1"), -9, fn(x : ConversationSearch) { x.at }) == 0, "Down from -1 lands on first")
   // (a newer query takes the answer; the older's is dropped)
   h.cmd(mx(ChatMoreCmd::Search("g_1", "t1", "a")))
   h.cmd(mx(ChatMoreCmd::Search("g_1", "t1", "ab")))
@@ -250,6 +257,161 @@ test "skills: read once for every surface, again only after 5 minutes; a failed 
   debug_assert(comma_protocol::derive_mentioned_skills("please /review and /STANDUP twice /standup", skills) == ["/skills/review", "/skills/standup"], "each skill once")
 }
 
+let SKC_A : String = "/v1/comma/workspaces/ws_1/skills"
+let SKC_B : String = "/v1/comma/workspaces/ws_t/skills"
+
+fn skc_open(h : FakeHost, ws : String) -> Unit {
+  h.cmd(mx(ChatMoreCmd::OpenSkills(ws)))
+}
+
+fn skc_answer(h : FakeHost, path : String, id : String) -> Bool {
+  respond_exact(h, "GET", path, 200, "{\"data\":[{\"skill_id\":\"" + id + "\",\"name\":\"" + id + "\",\"location\":\"/skills/" + id + "\"}],\"has_more\":false,\"next_cursor\":null}")
+}
+
+// (what the view shows: its workspace, its skills' ids ("none" where not read), whether it reads and whether it failed)
+fn skc_seen(h : FakeHost) -> String {
+  let v = h.core.skills()
+  let ids = match v.skills {
+    Some(ss) => {
+      let out : Array[String] = []
+      for s in ss { out.push(s.skill_id) }
+      out.join(",")
+    }
+    None => "none"
+  }
+  v.workspace + ":" + ids + (if v.loading { " loading" } else { "" }) + (if v.error { " error" } else { "" })
+}
+
+test "skills cache: back to a workspace read under 5 minutes ago shows its skills with no request; at 5 minutes it is read again; a refresh always reads" {
+  let h = team_host()
+  skc_open(h, "ws_1")
+  debug_assert(skc_seen(h) == "ws_1:none loading" && skc_answer(h, SKC_A, "a1"), "A read")
+  h.advance(60000L)
+  skc_open(h, "ws_t")
+  debug_assert(skc_seen(h) == "ws_t:none loading" && skc_answer(h, SKC_B, "b1"), "B read")
+  skc_open(h, "ws_1")
+  debug_assert(count_exact(h, "GET", SKC_A) == 1 && skc_seen(h) == "ws_1:a1", "A kept: " + skc_seen(h))
+  // (A was read at 0, B at 60 s: each has its own five minutes)
+  h.advance(239999L)
+  skc_open(h, "ws_t")
+  skc_open(h, "ws_1")
+  debug_assert(count_exact(h, "GET", SKC_A) == 1 && count_exact(h, "GET", SKC_B) == 1, "1 ms short of A's 5 minutes")
+  h.advance(1L)
+  skc_open(h, "ws_t")
+  skc_open(h, "ws_1")
+  debug_assert(count_exact(h, "GET", SKC_A) == 2 && count_exact(h, "GET", SKC_B) == 1, "A at 5 minutes read again, B not")
+  debug_assert(skc_seen(h) == "ws_1:a1 loading", "the old ones shown meanwhile")
+  debug_assert(skc_answer(h, SKC_A, "a2") && skc_seen(h) == "ws_1:a2", "A's new skills")
+  // Refresh: read though fresh, and what it brought (with its time) is what coming back shows.
+  h.advance(240000L)
+  h.cmd(mx(ChatMoreCmd::RefreshSkills))
+  debug_assert(count_exact(h, "GET", SKC_A) == 3 && skc_answer(h, SKC_A, "a3"), "a refresh reads")
+  h.advance(240000L)
+  skc_open(h, "ws_t")
+  skc_open(h, "ws_1")
+  debug_assert(count_exact(h, "GET", SKC_A) == 3 && skc_seen(h) == "ws_1:a3", "fresh from the refresh: " + skc_seen(h))
+  // A refresh that fails says so and keeps what is shown; coming back shows the good read again.
+  h.cmd(mx(ChatMoreCmd::RefreshSkills))
+  debug_assert(respond_exact(h, "GET", SKC_A, 500, "{}") && skc_seen(h) == "ws_1:a3 error", "failed: " + skc_seen(h))
+  skc_open(h, "ws_t")
+  skc_open(h, "ws_1")
+  debug_assert(count_exact(h, "GET", SKC_A) == 4 && skc_seen(h) == "ws_1:a3", "still within its 5 minutes")
+  // The same where it is opened again in place; and the failure moved no time: read again 5 minutes after the good read.
+  h.cmd(mx(ChatMoreCmd::RefreshSkills))
+  debug_assert(respond_exact(h, "GET", SKC_A, 500, "{}") && skc_seen(h) == "ws_1:a3 error", "failed again")
+  skc_open(h, "ws_1")
+  debug_assert(count_exact(h, "GET", SKC_A) == 5 && skc_seen(h) == "ws_1:a3", "opened in place: " + skc_seen(h))
+  h.advance(59999L)
+  skc_open(h, "ws_1")
+  debug_assert(count_exact(h, "GET", SKC_A) == 5, "1 ms short of the good read's 5 minutes")
+  h.advance(1L)
+  skc_open(h, "ws_1")
+  debug_assert(count_exact(h, "GET", SKC_A) == 6 && skc_seen(h) == "ws_1:a3 loading", "at them, read again: " + skc_seen(h))
+}
+
+test "skills cache: a read at time 0 is kept as any other" {
+  let h = team_host()
+  h.now = 0L
+  skc_open(h, "ws_1")
+  debug_assert(skc_answer(h, SKC_A, "a1") && h.core.now == 0L, "A read at 0")
+  skc_open(h, "ws_1")
+  h.advance(1L)
+  skc_open(h, "ws_t")
+  skc_open(h, "ws_1")
+  debug_assert(count_exact(h, "GET", SKC_A) == 1 && skc_seen(h) == "ws_1:a1", "kept: " + skc_seen(h))
+}
+
+test "skills cache: a read under way when its workspace is left neither holds the other's nor is asked twice, and its answer changes only its own" {
+  let h = team_host()
+  skc_open(h, "ws_1")
+  skc_open(h, "ws_t")
+  debug_assert(count_exact(h, "GET", SKC_B) == 1 && skc_seen(h) == "ws_t:none loading", "B read while A's is under way")
+  skc_open(h, "ws_1")
+  debug_assert(count_exact(h, "GET", SKC_A) == 1 && skc_seen(h) == "ws_1:none loading", "back at once: A's one read is still it")
+  // B's late answer while A is shown; then A's while B is.
+  debug_assert(skc_answer(h, SKC_B, "b1") && skc_seen(h) == "ws_1:none loading", "B's answer leaves A's view: " + skc_seen(h))
+  skc_open(h, "ws_t")
+  debug_assert(skc_seen(h) == "ws_t:b1", "B kept, not loading")
+  debug_assert(skc_answer(h, SKC_A, "a1") && skc_seen(h) == "ws_t:b1", "A's answer leaves B's view")
+  skc_open(h, "ws_1")
+  debug_assert(skc_seen(h) == "ws_1:a1" && count_exact(h, "GET", SKC_A) == 1 && count_exact(h, "GET", SKC_B) == 1, "both kept, one read each")
+  // One that failed out of sight keeps nothing: the other's view says no error, and coming back reads again.
+  h.advance(300000L)
+  skc_open(h, "ws_1")
+  skc_open(h, "ws_t")
+  debug_assert(respond_exact(h, "GET", SKC_A, 500, "{}") && skc_seen(h) == "ws_t:b1 loading", "A failed out of sight: " + skc_seen(h))
+  skc_open(h, "ws_1")
+  debug_assert(count_exact(h, "GET", SKC_A) == 3 && skc_seen(h) == "ws_1:a1 loading", "A read again")
+}
+
+test "skills cache: nothing outlives its session: a 409 session swap, another account and a sign-out each read again, late answers dropped" {
+  // The same account's new session, with A kept and B under way.
+  let h = team_host()
+  skc_open(h, "ws_1")
+  debug_assert(skc_answer(h, SKC_A, "a1"), "A read")
+  skc_open(h, "ws_t")
+  let late = fn(h : FakeHost, path : String) -> Int {
+    for r in h.waiting() { if r.req.method == "GET" && r.req.path == path { return r.id } }
+    -1
+  }
+  let old_b = late(h, SKC_B)
+  debug_assert(old_b > 0, "B's read under way")
+  c409_change(h, "u_1", "s_2")
+  debug_assert(!h.core.skills().loading, "B's read ended with its session")
+  skc_open(h, "ws_t")
+  debug_assert(count_exact(h, "GET", SKC_B) == 2, "B asked under the new session")
+  h.answer_id(old_b, 200, [], "{\"data\":[{\"skill_id\":\"old\",\"name\":\"old\",\"location\":\"/skills/old\"}],\"has_more\":false,\"next_cursor\":null}".to_bytes())
+  debug_assert(skc_seen(h) == "ws_t:none loading", "the old session's answer dropped: " + skc_seen(h))
+  debug_assert(skc_answer(h, SKC_B, "b2") && skc_seen(h) == "ws_t:b2", "B read: " + skc_seen(h))
+  skc_open(h, "ws_1")
+  debug_assert(count_exact(h, "GET", SKC_A) == 2 && skc_answer(h, SKC_A, "a2"), "A, kept under the old session, read again")
+  skc_open(h, "ws_t")
+  debug_assert(skc_seen(h) == "ws_t:b2" && count_exact(h, "GET", SKC_B) == 2, "B kept under the new one: " + skc_seen(h))
+  skc_open(h, "ws_1")
+  // The workspace shown when the session is swapped is read again too.
+  c409_change(h, "u_1", "s_3")
+  skc_open(h, "ws_1")
+  debug_assert(count_exact(h, "GET", SKC_A) == 3 && skc_answer(h, SKC_A, "a3"), "the shown one read again")
+  // Another account: nothing of the first's shown.
+  c409_change(h, "u_2", "s_4")
+  debug_assert(h.core.skills().skills.is_none(), "nothing of u_1's")
+  skc_open(h, "ws_1")
+  debug_assert(count_exact(h, "GET", SKC_A) == 4 && skc_seen(h) == "ws_1:none loading", "u_2 reads its own: " + skc_seen(h))
+  // Signed out and in again as the same person.
+  let h2 = team_host()
+  skc_open(h2, "ws_1")
+  debug_assert(skc_answer(h2, SKC_A, "a1"), "A read")
+  h2.cmd(CoreCmd::SignOut)
+  let _ = h2.respond("POST", "/v1/comma/auth/logout", 204, "")
+  debug_assert(h2.core.skills().skills.is_none(), "signed out: none")
+  h2.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h2.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_2\"}"), "login")
+  h2.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h2.respond("POST", "/v1/comma/auth/email/verify", 200, sa_session_json("s_9", "bearer-9", "u_1", "lin@example.com")), "verify")
+  skc_open(h2, "ws_1")
+  debug_assert(count_exact(h2, "GET", SKC_A) == 2 && skc_seen(h2) == "ws_1:none loading", "read again: " + skc_seen(h2))
+}
+
 test "mentions: a Group's Tasks newest first, kept a minute; a failed read shows none and asks again; the @ menu of Drive's files" {
   let h = wx_host()
   h.cmd(mx(ChatMoreCmd::MentionTasks("g_1")))
@@ -273,12 +435,88 @@ test "mentions: a Group's Tasks newest first, kept a minute; a failed read shows
   debug_assert(omo(h.core.mention_tasks("g_1"), 9, fn(x : Array[comma_protocol::MentionTask]) { x.length() }) == 0, "none shown")
   h.cmd(mx(ChatMoreCmd::MentionTasks("g_1")))
   debug_assert(count_exact(h, "GET", "/v1/comma/groups/g_1/conversations") == 3, "asked again at once")
-  // Drive's `@` menu: hosted files by name prefix, then contained, then by folder.
+  // Drive's `@` menu: equal mtime orders by space_id asc then path asc (`notes/my-plan.txt`, `plan-b/readme.md`, `plans/roadmap.md`).
   h.cmd(CoreCmd::OpenDrive)
   debug_assert(h.respond("GET", "/v1/comma/groups/g_1/drive/tree", 200, "{\"entries\":[{\"path\":\"plans/roadmap.md\",\"name\":\"roadmap.md\",\"kind\":\"file\",\"size\":10,\"modified_at\":1},{\"path\":\"notes/my-plan.txt\",\"name\":\"my-plan.txt\",\"kind\":\"file\",\"size\":5,\"modified_at\":1},{\"path\":\"plan-b/readme.md\",\"name\":\"readme.md\",\"kind\":\"file\",\"size\":5,\"modified_at\":1}]}"), "tree")
   let (menu, more) = h.core.drive_mentions("PLAN", 2)
   debug_assert(menu.length() == 2 && more, "two shown, more match")
-  debug_assert(menu[0].name == "my-plan.txt", "contained in the name before the folder's")
+  debug_assert(menu[0].name == "my-plan.txt" && menu[1].name == "readme.md", "path ascending on equal mtime")
+}
+
+test "drive_mentions (P-447): Unicode case, space name, cross-segment paths, mtime desc, missing ts last, collation tie-break, cache, exclude, limit/more, ES ws" {
+  let h = wx_host()
+  h.cmd(CoreCmd::OpenDrive)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/drive/tree", 200, "{\"entries\":[" +
+    "{\"path\":\"plans/plan-old.md\",\"name\":\"plan-old.md\",\"kind\":\"file\",\"size\":10,\"modified_at\":100}," +
+    "{\"path\":\"misc/Café Notes.md\",\"name\":\"Café Notes.md\",\"kind\":\"file\",\"size\":10,\"modified_at\":500}," +
+    "{\"path\":\"beta/Z.txt\",\"name\":\"Z.txt\",\"kind\":\"file\",\"size\":10,\"modified_at\":300}," +
+    "{\"path\":\"beta/a.txt\",\"name\":\"a.txt\",\"kind\":\"file\",\"size\":10,\"modified_at\":300}," +
+    "{\"path\":\"alpha/tie-a.md\",\"name\":\"tie-a.md\",\"kind\":\"file\",\"size\":10,\"modified_at\":300}," +
+    "{\"path\":\"alpha/same-ts.md\",\"name\":\"same-ts.md\",\"kind\":\"file\",\"size\":10,\"modified_at\":400}," +
+    "{\"path\":\"gamma/no-ts.md\",\"name\":\"no-ts.md\",\"kind\":\"file\",\"size\":10}," +
+    "{\"path\":\"docs/q4/plan-new.md\",\"name\":\"plan-new.md\",\"kind\":\"file\",\"size\":10,\"modified_at\":900}" +
+    "]}"), "tree")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/task-files?limit=200", 200, "{\"data\":[{\"conversation_id\":\"c1\",\"task_title\":\"Design\",\"message_id\":\"m1\",\"seq\":1,\"index\":0,\"type\":\"file\",\"file_name\":\"über-spec.pdf\",\"mime_type\":null,\"size\":42,\"created_at\":400000}],\"next_cursor\":null}"), "task-files")
+
+  let (plans, plans_more) = h.core.drive_mentions("PLAN", 5)
+  debug_assert(!plans_more && plans.length() == 2 && plans[0].name == "plan-new.md" && plans[1].name == "plan-old.md", "newer match beats older name prefix")
+
+  let (cafe, _) = h.core.drive_mentions("\u{3000}CAFÉ\u{3000}", 5)
+  debug_assert(cafe.length() == 1 && cafe[0].name == "Café Notes.md", "Unicode CAFÉ matched")
+  let (uber, _) = h.core.drive_mentions("ÜBER", 5)
+  debug_assert(uber.length() == 1 && uber[0].name == "über-spec.pdf", "Unicode ÜBER matched")
+  let (by_task_space, _) = h.core.drive_mentions("task files", 5)
+  debug_assert(by_task_space.length() == 1 && by_task_space[0].name == "über-spec.pdf", "Task Files space name matched")
+  let (by_slash, _) = h.core.drive_mentions("docs/q4/plan", 5)
+  debug_assert(by_slash.length() == 1 && by_slash[0].name == "plan-new.md", "cross-segment folder/file matched")
+  let (by_spaced, _) = h.core.drive_mentions("docs / q4 / plan", 5)
+  debug_assert(by_spaced.length() == 1 && by_spaced[0].name == "plan-new.md", "cross-segment folder / file matched")
+  let (by_space_path, _) = h.core.drive_mentions("drive / docs / q4", 5)
+  debug_assert(by_space_path.length() == 1 && by_space_path[0].name == "plan-new.md", "space / folder / folder matched")
+
+  let (all, all_more) = h.core.drive_mentions("\u{3000} \t\n", 20)
+  debug_assert(!all_more && all.length() == 9, "pure ES whitespace matches all 9: \{all.length()}")
+  let names : Array[String] = []
+  for f in all {
+    names.push(f.name)
+  }
+  debug_assert(names == [
+    "plan-new.md",
+    "Café Notes.md",
+    "same-ts.md",
+    "über-spec.pdf",
+    "tie-a.md",
+    "a.txt",
+    "Z.txt",
+    "plan-old.md",
+    "no-ts.md",
+  ], "mtime desc, space_id asc, collated path asc (a.txt before Z.txt), missing ts last: " + names.join(","))
+
+  debug_assert(h.core.drive_mentions("", 9).1 == false, "limit == count => more=false")
+  debug_assert(h.core.drive_mentions("", 8).1 == true && h.core.drive_mentions("", 8).0.length() == 8, "limit < count => more=true")
+  debug_assert(h.core.drive_mentions("", 0).1 == true && h.core.drive_mentions("", 0).0.length() == 0, "limit 0 => empty, more=true")
+
+  // Cache invalidates cleanly when Drive refreshes.
+  h.cmd(CoreCmd::OpenDrive)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/drive/tree", 200, "{\"entries\":[{\"path\":\"fresh/after.md\",\"name\":\"after.md\",\"kind\":\"file\",\"size\":1,\"modified_at\":10}]}"), "refreshed tree")
+  let (after, after_more) = h.core.drive_mentions("after", 5)
+  debug_assert(!after_more && after.length() == 1 && after[0].name == "after.md", "cache invalidated on refresh")
+
+  // Exclude applies before truncation so item #1002 is never lost behind 1001 excluded rows.
+  let big = StringBuilder::new()
+  let ex : Map[String, Bool] = Map::new()
+  big.write_string("{\"entries\":[")
+  for i in 0..<1001 {
+    if i > 0 { big.write_string(",") }
+    let p = "dup/f-\{i}.md"
+    ex.set("synch:comma-drive:" + p, true)
+    big.write_string("{\"path\":\"" + p + "\",\"name\":\"f-\{i}.md\",\"kind\":\"file\",\"size\":1,\"modified_at\":" + (2000 - i).to_string() + "}")
+  }
+  big.write_string(",{\"path\":\"dup/unique-1002.md\",\"name\":\"unique-1002.md\",\"kind\":\"file\",\"size\":1,\"modified_at\":500}]}")
+  h.cmd(CoreCmd::OpenDrive)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/drive/tree", 200, big.to_string()), "big tree")
+  let (kept, kept_more) = h.core.drive_mentions("dup", 1001, exclude=Some(ex))
+  debug_assert(!kept_more && kept.length() == 1 && kept[0].name == "unique-1002.md", "1002nd unique hosted file kept after exclude")
 }
 
 test "tasks together: people added (1 to 20), one removed and the roster read again, an invite resent, an invitation answered" {

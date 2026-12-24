@@ -1,5 +1,5 @@
 import { expect, it, vi } from "vitest";
-import type { PointToAskView } from "@comma/native-bridge";
+import { pointToAskCloseMs, type PointToAskView } from "@comma/native-bridge";
 import type {
   ScreenPointerFillResult,
   ScreenPointerHit,
@@ -8,8 +8,9 @@ import type {
 import { ManualMainClock } from "../test-clock";
 import { OpenCommaShortcut } from "../open-comma-shortcut";
 import {
-  computeAnchoredBounds,
+  createPickerExit,
   createPickerFocusGuard,
+  placePointToAskPanel,
   PointToAskController,
   type PointToAskDeps,
 } from "../point-to-ask";
@@ -68,7 +69,7 @@ function setup(
     moveToPoint: vi.fn((x: number, _y: number) =>
       x >= 0 ? { originX: 0, originY: 0 } : { originX: -1440, originY: 0 }
     ),
-    anchor: vi.fn(() => ({ x: 828, y: 166 })),
+    anchor: vi.fn(() => ({ x: 828, y: 166, up: false, top: 33, bottom: 892 })),
     setInteractive: vi.fn(),
     close: vi.fn(),
     show: vi.fn(),
@@ -217,8 +218,8 @@ it("uses a dedicated shortcut, draws at the display origin and closes with its s
   expect(t.register).toHaveBeenCalledWith("Alt+Super+Space", expect.any(Function));
   await t.start();
   expect(t.state).toMatchObject({ bounds, originX: -1440, mode: "picking" });
-  await t.act({ action: "paint", mode: "picking", height: 900 });
-  expect(t.win.paint).toHaveBeenCalledWith(900, undefined);
+  await t.act({ action: "paint" });
+  expect(t.win.paint).toHaveBeenCalledOnce();
   await t.act(select);
   expect(t.state.mode).toBe("panel");
   expect(t.prepareScreenshotRef).toHaveBeenCalledOnce();
@@ -230,29 +231,30 @@ it("uses a dedicated shortcut, draws at the display origin and closes with its s
   await t.start();
   expect(t.deps.openMain).toHaveBeenCalledOnce();
   expect(t.deps.openWindow).toHaveBeenCalledOnce();
-  expect(
-    computeAnchoredBounds(
-      { ...bounds, y: 820 },
-      { x: -1440, y: 25, width: 1440, height: 875 },
-      400
-    )
-  ).toEqual({ x: -612, y: 500, width: 612, height: 400 });
 });
 
-it("keeps the shadow inside the work area and the visible panel eight points from the target", () => {
-  const area = { x: 0, y: 25, width: 800, height: 600 };
-  const target = { x: 100, y: 110, w: 250, h: 32 };
-  expect(computeAnchoredBounds(target, area, 300)).toEqual({
-    x: 4,
-    y: 86,
-    width: 612,
-    height: 300,
+const area = { x: 0, y: 25, width: 1440, height: 875 };
+const at = (t: Partial<typeof bounds>, a = area, origin = { x: 0, y: 0 }) =>
+  placePointToAskPanel({ x: 100, y: 110, w: 250, h: 32, ...t }, a, origin);
+
+it("stands the panel once, on the side where a full card has room", () => {
+  expect(at({})).toEqual({ x: 100, y: 150, up: false, top: 33, bottom: 892 });
+  // A low target: the composer opens above it, where the card can grow.
+  expect(at({ y: 700 })).toMatchObject({ y: 692, up: true });
+  // Only the composer has room beside a tall target. The card then grows into the limit.
+  expect(at({ y: 60, h: 600 })).toMatchObject({ y: 668, up: false, bottom: 892 });
+  // A whole window has no side.
+  expect(at({ x: 0, y: 25, w: 1440, h: 875 })).toMatchObject({
+    x: 8,
+    y: 772,
+    up: true,
   });
-  expect(computeAnchoredBounds({ ...target, y: 480 }, area, 400).y).toBe(200);
-  expect(computeAnchoredBounds({ ...target, x: 0, y: -5 }, area, 300)).toMatchObject({
-    x: 0,
-    y: 25,
-  });
+  // The panel stays on the screen, in the coordinates of its window.
+  expect(at({ x: 1400 }).x).toBe(1012);
+  expect(at({ x: -20, y: -60 })).toMatchObject({ x: 8, y: 33 });
+  expect(
+    at({ x: -900, y: -500 }, { ...area, x: -1440, y: -600 }, { x: -1440, y: -625 })
+  ).toEqual({ x: 540, y: 165, up: false, top: 33, bottom: 892 });
 });
 
 it("blocks protected or changed targets and uploads safe windowOnly focus crops without fill-back", async () => {
@@ -415,25 +417,21 @@ it("drops a previous selection during asynchronous attachment preparation", asyn
   expect(t.state.mode).toBe("picking");
 });
 
-it("passes through outside the locked composer only until the first send", async () => {
+it("keeps the panel's place and passes clicks through around it for the whole session", async () => {
   const t = setup();
   await t.start();
   await t.act(select);
-  expect(t.state.anchor).toEqual({ x: 828, y: 166 });
+  const place = { x: 828, y: 166, up: false, top: 33, bottom: 892 };
+  expect(t.state.anchor).toEqual(place);
   expect(t.win.setInteractive).toHaveBeenLastCalledWith(false);
-  const paint = { action: "paint", mode: "panel", height: 240 } as const;
-  await t.act(paint);
-  expect(t.win.paint).not.toHaveBeenCalled();
-  await t.act({ action: "interactive", value: true });
-  expect(t.win.setInteractive).toHaveBeenLastCalledWith(true);
-  await t.act({ action: "interactive", value: false });
-  expect(t.win.setInteractive).toHaveBeenLastCalledWith(false);
-  await t.act(submit);
-  expect(t.state.anchor).toBeUndefined();
-  await t.act({ action: "interactive", value: false });
-  expect(t.win.setInteractive).toHaveBeenLastCalledWith(true);
-  await t.act(paint);
-  expect(t.win.paint).toHaveBeenCalledWith(240, bounds);
+  for (const ask of [undefined, submit]) {
+    if (ask) await t.act(ask);
+    expect(t.state.anchor).toEqual(place);
+    await t.act({ action: "interactive", value: true });
+    expect(t.win.setInteractive).toHaveBeenLastCalledWith(true);
+    await t.act({ action: "interactive", value: false });
+    expect(t.win.setInteractive).toHaveBeenLastCalledWith(false);
+  }
 });
 
 it("opens the composer and subscribes on click, but gates early Enter on the snapshot", async () => {
@@ -494,7 +492,7 @@ it("waits for a blank renderer before it shows the previous window immediately",
   expect(t.state).toBeNull();
   await t.start();
   expect(t.win.show).toHaveBeenCalledOnce();
-  await t.act({ action: "paint", mode: "picking", height: 600 });
+  await t.act({ action: "paint" });
   expect(t.win.paint).toHaveBeenCalledOnce();
 });
 
@@ -672,7 +670,6 @@ it("dismisses an unsubmitted anchored selection on blur, but keeps the panel ope
   await t.start();
   await t.act(select);
   await t.act(submit);
-  expect(t.state.anchor).toBeUndefined();
   t.blur();
   expect(t.win.close).toHaveBeenCalledTimes(3);
   expect(t.state).not.toBeNull();
@@ -1967,4 +1964,38 @@ it("skips routerThreadMessages subscription when routerThreadsEnabled is false o
   );
   t.controller.cancel();
   expect(stopThread).toHaveBeenCalledTimes(1);
+});
+
+it("keeps a closed panel in sight without keys or clicks, then hides it", async () => {
+  const clock = new ManualMainClock(0);
+  let visible = true;
+  const win = {
+    isDestroyed: () => false,
+    isVisible: () => visible,
+    setIgnoreMouseEvents: vi.fn(),
+    blur: vi.fn(),
+    hide: vi.fn(() => void (visible = false)),
+  };
+  const exit = createPickerExit(win, clock);
+  exit.leave();
+  expect(win.setIgnoreMouseEvents).toHaveBeenCalledWith(true);
+  expect(win.blur).toHaveBeenCalledOnce();
+  await clock.advanceTo(pointToAskCloseMs);
+  expect(win.hide).not.toHaveBeenCalled();
+  await clock.advanceTo(pointToAskCloseMs + 100);
+  expect(win.hide).toHaveBeenCalledOnce();
+
+  // Opened again on the way out: the next session finds a hidden window, so it is shown with the
+  // keys like any other, and the hide of the last panel does not take it away.
+  visible = true;
+  exit.leave();
+  exit.reopen();
+  expect(visible).toBe(false);
+  visible = true;
+  await clock.advanceTo(5000);
+  expect(visible).toBe(true);
+
+  // Nothing is on its way out: a window in sight is left alone.
+  exit.reopen();
+  expect(visible).toBe(true);
 });

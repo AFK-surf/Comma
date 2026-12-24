@@ -200,7 +200,6 @@ function helperFixture(root: string, binary: string) {
 }
 
 const skydive = "darwin/arm64/SkydiveHost";
-const rtc = "darwin/arm64/libskydive_rtc.dylib";
 
 it.skipIf(
   process.platform === "win32" ||
@@ -254,7 +253,7 @@ it.skipIf(
         `helper-root=${stage}\nhelper-key=${plain.key}\n`
       );
       expect(() => installHelpers(stage, dist, full)).toThrow();
-      for (const file of [skydive, rtc, "darwin/arm64/unknown"]) {
+      for (const file of [skydive, "darwin/arm64/unknown"]) {
         copyFileSync(binary, join(native, file));
         expect(() => helperDigest(native, plain)).toThrow();
         rmSync(join(native, file));
@@ -271,23 +270,17 @@ it.skipIf(
       expect(existsSync(dist)).toBe(false);
       installHelpers(stage, dist, plain);
       expect(existsSync(join(dist, skydive))).toBe(false);
-      expect(existsSync(join(dist, rtc))).toBe(false);
       expect(existsSync(join(dist, menu))).toBe(true);
 
       const release = join(root, "release");
       expect(() => stageHelpers(cold, release, full, output)).toThrow("SkydiveHost");
-      copyFileSync(binary, join(cold, skydive));
-      expect(() => stageHelpers(cold, release, full, output)).toThrow(
-        "libskydive_rtc.dylib"
-      );
       expect(existsSync(join(release, "digest"))).toBe(false);
-      writeFileSync(join(cold, rtc), "dylib");
+      copyFileSync(binary, join(cold, skydive));
       stageHelpers(cold, release, full, output);
       const installed = join(root, "installed");
       expect(() => installHelpers(release, installed, plain)).toThrow();
       installHelpers(release, installed, full);
       expect(statSync(join(installed, skydive)).mode & 0o111).toBeTruthy();
-      expect(readFileSync(join(installed, rtc), "utf8")).toBe("dylib");
     } finally {
       vi.unstubAllEnvs();
     }
@@ -305,7 +298,6 @@ it.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
     });
     const { cold, menu } = helperFixture(root, binary);
     copyFileSync(binary, join(cold, skydive));
-    writeFileSync(join(cold, rtc), "dylib");
     const snapshot = { key: "key", includeSkydive: true };
     const output = join(root, "output");
     const stage = join(root, "stage");

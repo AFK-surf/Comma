@@ -32,6 +32,9 @@ for pair in \
   NPM_BRACE_EXPANSION_INTEGRITY=npmSecurityPatches.braceExpansion.integrity \
   NPM_UNDICI_VERSION=npmSecurityPatches.undici.version NPM_UNDICI_TARBALL=npmSecurityPatches.undici.tarball \
   NPM_UNDICI_INTEGRITY=npmSecurityPatches.undici.integrity \
+  NPM_HTTP_CACHE_SEMANTICS_VERSION=npmSecurityPatches.httpCacheSemantics.version \
+  NPM_HTTP_CACHE_SEMANTICS_TARBALL=npmSecurityPatches.httpCacheSemantics.tarball \
+  NPM_HTTP_CACHE_SEMANTICS_INTEGRITY=npmSecurityPatches.httpCacheSemantics.integrity \
   NPM_IP_ADDRESS_VERSION=npmSecurityPatches.ipAddress.version NPM_IP_ADDRESS_TARBALL=npmSecurityPatches.ipAddress.tarball \
   NPM_IP_ADDRESS_INTEGRITY=npmSecurityPatches.ipAddress.integrity \
   NPM_TAR_VERSION=npmSecurityPatches.tar.version NPM_TAR_TARBALL=npmSecurityPatches.tar.tarball \

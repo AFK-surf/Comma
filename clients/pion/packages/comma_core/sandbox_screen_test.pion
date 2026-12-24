@@ -74,3 +74,194 @@ fn sb_asks(h : FakeHost, ask : String) -> Int {
   }
   n
 }
+
+test "screen view of a Task's sandbox: parallel device error waits for sandbox answer; sandbox success surfaces device error" {
+  let h = signed_in_host()
+  // Device lookup fails first, sandbox fails second -> sandbox error wins.
+  dx_open(h, "p1", "dev_1", "display")
+  h.cmd(CoreCmd::KeepSandboxScreen("p1", "t_1"))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev_1", 500, "{}"), "device fails first")
+  debug_assert(dx_view(h, "p1").phase == DuplexPhase::Resolving, "waits for sandbox ask")
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/coding/sessions/t_1/screen", 503, "{\"error\":{\"code\":\"sandbox_unreachable\",\"message\":\"gone\"}}"), "sandbox fails second")
+  debug_assert(dx_view(h, "p1").phase == DuplexPhase::Failed && dx_view(h, "p1").error == "sandbox_unreachable", "sandbox error wins")
+  // Device has no station first, sandbox fails second -> sandbox error wins.
+  dx_open(h, "p2", "dev_1", "display")
+  h.cmd(CoreCmd::KeepSandboxScreen("p2", "t_2"))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev_1", 200, "{\"station_id\":\"\"}"), "no station first")
+  debug_assert(dx_view(h, "p2").phase == DuplexPhase::Resolving, "waits for sandbox ask on empty station")
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/coding/sessions/t_2/screen", 404, "{\"error\":{\"code\":\"sandbox_has_no_screen\",\"message\":\"none\"}}"), "sandbox fails")
+  debug_assert(dx_view(h, "p2").phase == DuplexPhase::Failed && dx_view(h, "p2").error == "sandbox_has_no_screen", "sandbox error wins over empty station")
+  // Device lookup fails first, sandbox succeeds second -> deferred device error surfaces.
+  dx_open(h, "p3", "dev_1", "display")
+  h.cmd(CoreCmd::KeepSandboxScreen("p3", "t_3"))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev_1", 500, "{}"), "device fails")
+  debug_assert(dx_view(h, "p3").phase == DuplexPhase::Resolving, "still resolving")
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/coding/sessions/t_3/screen", 200, "{\"device_id\":\"dev_1\"}"), "sandbox ok")
+  debug_assert(dx_view(h, "p3").phase == DuplexPhase::Failed && dx_view(h, "p3").error == "http_500", "deferred device error surfaced")
+}
+
+test "screen view: lost connection delays station hold release by 10s; normal close, refusal, and SignOut release promptly" {
+  let h = signed_in_host()
+  let id1 = dx_asked(h, "v1")
+  debug_assert(h.core.computer_hold_count("ws_1", "mac-1") == 1, "held after listing")
+  h.mesh_head(id1, 200, [])
+  h.mesh_done(id1, MeshResult::MeshFailed("unreachable", "lost"))
+  h.cmd(CoreCmd::DuplexClose("v1"))
+  debug_assert(h.core.computer_hold_count("ws_1", "mac-1") == 1, "lost view delays release across close")
+  h.advance(9999L)
+  debug_assert(h.core.computer_hold_count("ws_1", "mac-1") == 1, "still held before 10s")
+  // Reopening within 10s overlaps with the delayed hold.
+  let id2 = dx_asked(h, "v2")
+  debug_assert(h.core.computer_hold_count("ws_1", "mac-1") == 2, "reopened view adds its hold")
+  h.advance(1L)
+  debug_assert(h.core.computer_hold_count("ws_1", "mac-1") == 1, "first delayed release drops only its own hold")
+  // Station refusal (403 -> forbidden) releases immediately.
+  h.mesh_head(id2, 403, [])
+  h.mesh_done(id2, MeshResult::MeshAnswered(403, [], Bytes::new(0)))
+  debug_assert(dx_view(h, "v2").error == "forbidden", "refusal failed as forbidden")
+  h.cmd(CoreCmd::DuplexClose("v2"))
+  debug_assert(h.core.computer_hold_count("ws_1", "mac-1") == 0, "refusal releases immediately")
+  // unavailable and timeout both delay release by 10s.
+  let id3 = dx_asked(h, "v3")
+  h.mesh_head(id3, 200, [])
+  h.mesh_done(id3, MeshResult::MeshFailed("unavailable", "down"))
+  h.cmd(CoreCmd::DuplexClose("v3"))
+  debug_assert(h.core.computer_hold_count("ws_1", "mac-1") == 1, "unavailable delayed")
+  h.advance(10000L)
+  debug_assert(h.core.computer_hold_count("ws_1", "mac-1") == 0, "unavailable released at 10s")
+  let id4 = dx_asked(h, "v4")
+  h.mesh_head(id4, 200, [])
+  h.mesh_done(id4, MeshResult::MeshFailed("timeout", "slow"))
+  h.cmd(CoreCmd::DuplexClose("v4"))
+  debug_assert(h.core.computer_hold_count("ws_1", "mac-1") == 1, "timeout delayed")
+  h.advance(10000L)
+  debug_assert(h.core.computer_hold_count("ws_1", "mac-1") == 0, "timeout released at 10s")
+  // Clean end and normal close release immediately.
+  let id5 = dx_asked(h, "v5")
+  h.mesh_head(id5, 200, [])
+  h.mesh_done(id5, MeshResult::MeshAnswered(200, [], Bytes::new(0)))
+  debug_assert(h.core.computer_hold_count("ws_1", "mac-1") == 0, "clean end releases immediately")
+  let _ = dx_asked(h, "v6")
+  h.cmd(CoreCmd::DuplexClose("v6"))
+  debug_assert(h.core.computer_hold_count("ws_1", "mac-1") == 0, "normal close releases immediately")
+  // SignOut cancels pending 10s hold timer without leaking.
+  let id7 = dx_asked(h, "v7")
+  h.mesh_head(id7, 200, [])
+  h.mesh_done(id7, MeshResult::MeshFailed("unavailable", "down"))
+  h.cmd(CoreCmd::DuplexClose("v7"))
+  debug_assert(h.core.computer_hold_count("ws_1", "mac-1") == 1, "pending timer before sign-out")
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(h.core.computer_hold_count("ws_1", "mac-1") == 0, "sign-out clears holds")
+  h.advance(20000L)
+  debug_assert(h.core.computer_hold_count("ws_1", "mac-1") == 0, "cancelled timer never fires")
+}
+
+test "screen view: unlisted sandbox hold emits MeshHold, reconnects on disconnect, drops at 10s, and cancels on SignOut" {
+  let h = signed_in_host()
+  let sb_list = "{\"screens\":[{\"id\":\"display\"}]}"
+  // Open a screen view on a sandbox station NOT listed in station_activity.
+  dx_open(h, "sb1", "dev_sb", "display")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev_sb", 200, "{\"id\":\"dev_sb\",\"station_id\":\"sb-9\"}"), "sandbox device station")
+  debug_assert(h.respond("GET", "/v1/comma/stations/me", 200, DX_ME), "me")
+  h.mesh_opened(h.mesh_opens[0].0, Ok(("ep_1", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/station-credential", 200, "{\"credential\":\"cred_sb\",\"expires_at\":9999999999}"), "cred")
+  let link = comma_protocol::station_link("ws_1", "sb-9")
+  debug_assert(h.mesh_holds.length() == 1 && h.mesh_holds[0].0 == link && h.mesh_holds[0].1 == "sb-9", "0->1 emits real MeshHold for unlisted sandbox")
+  debug_assert(h.mesh_drops.length() == 0, "no drop yet")
+  let (list_id, _) = dx_last(h)
+  h.mesh_done(list_id, MeshResult::MeshAnswered(200, [], sb_list.to_bytes()))
+  let sid1 = h.mesh_duplexes[h.mesh_duplexes.length() - 1].0
+  h.mesh_head(sid1, 200, [])
+  // `disconnected` delays release by 10s and schedules reconnect at 1s without emitting MeshDrop.
+  h.mesh_done(sid1, MeshResult::MeshFailed("disconnected", "link reset"))
+  h.cmd(CoreCmd::DuplexClose("sb1"))
+  debug_assert(h.core.computer_hold_count("ws_1", "sb-9") == 1 && h.mesh_drops.length() == 0, "disconnected keeps hold and does not drop")
+  h.advance(1000L)
+  debug_assert(h.mesh_holds.length() == 2 && h.mesh_holds[1].0 == link, "reconnect re-emits MeshHold at 1s")
+  // Reopening within 10s reuses the held connection (no drop, refcount goes 1->2).
+  dx_open(h, "sb2", "dev_sb", "display")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev_sb", 200, "{\"id\":\"dev_sb\",\"station_id\":\"sb-9\"}"), "reopen device")
+  debug_assert(h.core.computer_hold_count("ws_1", "sb-9") == 2 && h.mesh_drops.length() == 0, "reopen overlaps without dropping")
+  h.advance(9000L)
+  debug_assert(h.core.computer_hold_count("ws_1", "sb-9") == 1 && h.mesh_drops.length() == 0, "first timer expires leaving reopened hold active")
+  // Normal close after reopen hits 1->0 and emits real MeshDrop.
+  h.cmd(CoreCmd::DuplexClose("sb2"))
+  debug_assert(h.core.computer_hold_count("ws_1", "sb-9") == 0 && h.mesh_drops.length() == 1 && h.mesh_drops[0] == link, "1->0 emits real MeshDrop")
+  // After another disconnect, waiting full 10s without reopen emits real MeshDrop.
+  dx_open(h, "sb3", "dev_sb", "display")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev_sb", 200, "{\"id\":\"dev_sb\",\"station_id\":\"sb-9\"}"), "sb3 device")
+  let (list3, _) = dx_last(h)
+  h.mesh_done(list3, MeshResult::MeshAnswered(200, [], sb_list.to_bytes()))
+  let sid3 = h.mesh_duplexes[h.mesh_duplexes.length() - 1].0
+  h.mesh_head(sid3, 200, [])
+  h.mesh_done(sid3, MeshResult::MeshFailed("unreachable", "lost"))
+  h.cmd(CoreCmd::DuplexClose("sb3"))
+  h.advance(9999L)
+  debug_assert(h.mesh_drops.length() == 1, "not dropped before 10s")
+  h.advance(1L)
+  debug_assert(h.mesh_drops.length() == 2 && h.mesh_drops[1] == link, "dropped at 10s")
+  // SignOut cancels delayed release and reconnect timers cleanly without emitting extra drops or holds.
+  dx_open(h, "sb4", "dev_sb", "display")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev_sb", 200, "{\"id\":\"dev_sb\",\"station_id\":\"sb-9\"}"), "sb4 device")
+  let (list4, _) = dx_last(h)
+  h.mesh_done(list4, MeshResult::MeshAnswered(200, [], sb_list.to_bytes()))
+  let sid4 = h.mesh_duplexes[h.mesh_duplexes.length() - 1].0
+  h.mesh_head(sid4, 200, [])
+  h.mesh_done(sid4, MeshResult::MeshFailed("disconnected", "gone"))
+  h.cmd(CoreCmd::DuplexClose("sb4"))
+  let holds_before_out = h.mesh_holds.length()
+  let drops_before_out = h.mesh_drops.length()
+  h.cmd(CoreCmd::SignOut)
+  h.advance(20000L)
+  debug_assert(h.core.computer_hold_count("ws_1", "sb-9") == 0 && h.mesh_holds.length() == holds_before_out && h.mesh_drops.length() == drops_before_out, "SignOut cancels timers without leaking holds or drops")
+}
+
+test "screen view: follow + screen hold release symmetrically; pure-hold failures reconnect and renew credential" {
+  // (a) Follow -> open screen -> close screen (still followed: no drop) -> stop follow -> symmetric MeshDrop.
+  let h = sa_host(SA_ONLINE)
+  let link = comma_protocol::station_link("ws_1", "st_a")
+  dx_open(h, "sf1", "dev_st", "display")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev_st", 200, "{\"id\":\"dev_st\",\"station_id\":\"st_a\"}"), "device on followed station")
+  debug_assert(h.mesh_holds.length() == 1 && h.mesh_holds[0].0 == link, "MeshHold emitted while followed")
+  h.cmd(CoreCmd::DuplexClose("sf1"))
+  debug_assert(h.core.computer_hold_count("ws_1", "st_a") == 0 && h.mesh_drops.length() == 0, "no MeshDrop while follow still active")
+  h.cmd(CoreCmd::CloseChat(SA_CHAT))
+  debug_assert(h.mesh_drops.length() == 1 && h.mesh_drops[0] == link, "symmetric MeshDrop once follow also ends")
+  // (b) Stopping a station that was only followed (never screen-held) emits no spurious MeshDrop.
+  let h_only = sa_host(SA_ONLINE)
+  h_only.cmd(CoreCmd::CloseChat(SA_CHAT))
+  debug_assert(h_only.mesh_drops.length() == 0, "follow-only stop emits no spurious MeshDrop")
+  // (c) Pure-hold MeshHoldFailed: unreachable -> 1s reconnect; credential_expired -> refresh cred + MeshHold; Refused -> retry once then stop.
+  let h2 = signed_in_host()
+  dx_open(h2, "ph1", "dev_sb", "display")
+  debug_assert(h2.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev_sb", 200, "{\"id\":\"dev_sb\",\"station_id\":\"sb-7\"}"), "sb device")
+  debug_assert(h2.respond("GET", "/v1/comma/stations/me", 200, DX_ME), "me")
+  h2.mesh_opened(h2.mesh_opens[0].0, Ok(("ep_1", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")))
+  debug_assert(h2.respond("POST", "/v1/comma/workspaces/ws_1/station-credential", 200, "{\"credential\":\"cred_1\",\"expires_at\":9999999999}"), "cred 1")
+  let sb_link = comma_protocol::station_link("ws_1", "sb-7")
+  debug_assert(h2.mesh_holds.length() == 1 && h2.mesh_holds[0].4 == "cred_1", "initial hold")
+  // Unreachable schedules ComputerReconnect at 1s.
+  h2.mesh_hold_failed(sb_link, false, "unreachable", "dial failed")
+  h2.advance(999L)
+  debug_assert(h2.mesh_holds.length() == 1, "not reconnected before 1s")
+  h2.advance(1L)
+  debug_assert(h2.mesh_holds.length() == 2, "reconnected at 1s after pure-hold unreachable")
+  // Handshake timeout on held link triggers backoff reconnect (2s on second consecutive failure).
+  h2.mesh_hold_failed(sb_link, false, "timeout", "The station handshake timed out.")
+  h2.advance(1999L)
+  debug_assert(h2.mesh_holds.length() == 2, "not reconnected before 2s after handshake timeout")
+  h2.advance(1L)
+  debug_assert(h2.mesh_holds.length() == 3, "re-dialed at 2s after handshake timeout")
+  // credential_expired drops stale credential, fetches a fresh one, and re-emits MeshHold.
+  h2.mesh_hold_failed(sb_link, false, "credential_expired", "expired")
+  debug_assert(h2.respond("POST", "/v1/comma/workspaces/ws_1/station-credential", 200, "{\"credential\":\"cred_2\",\"expires_at\":9999999999}"), "cred 2")
+  debug_assert(h2.mesh_holds.length() == 4 && h2.mesh_holds[3].4 == "cred_2", "re-held with refreshed credential")
+  // Once link becomes live (via != ""), hold_retried resets; first Refused retries cred once, second Refused stops.
+  h2.mesh_via(sb_link, "direct")
+  h2.mesh_hold_failed(sb_link, true, "forbidden", "denied 1")
+  debug_assert(h2.respond("POST", "/v1/comma/workspaces/ws_1/station-credential", 200, "{\"credential\":\"cred_3\",\"expires_at\":9999999999}"), "cred 3")
+  debug_assert(h2.mesh_holds.length() == 5 && h2.mesh_holds[4].4 == "cred_3", "first refusal retries with fresh credential")
+  h2.mesh_hold_failed(sb_link, true, "forbidden", "denied 2")
+  h2.advance(20000L)
+  debug_assert(h2.mesh_holds.length() == 5, "terminal refusal does not loop retries")
+}

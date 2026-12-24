@@ -70,6 +70,117 @@ func TestCodexEmptyToolArgumentsReachUpstreamAsJSON(t *testing.T) {
 	}
 }
 
+func TestCodexPreservesDeveloperPrefixAndCacheKey(t *testing.T) {
+	const key = "attention-session"
+	const instructions = "Follow the developer instructions in the input."
+	input := []map[string]any{
+		{"role": "developer", "content": []any{map[string]any{"type": "input_text", "text": "Stable instructions\n"}}},
+		{"role": "user", "content": "Owner"},
+		{"role": "user", "content": "Candidate"},
+	}
+	call, _ := fixture(t, "codex", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Instructions string           `json:"instructions"`
+			Input        []map[string]any `json:"input"`
+			CacheKey     string           `json:"prompt_cache_key"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			return
+		}
+		if body.Instructions != instructions || !reflect.DeepEqual(body.Input, input) {
+			t.Errorf("changed developer prefix or user messages: %+v", body)
+		}
+		if session := r.Header.Get("Session-Id"); session != key || body.CacheKey != key {
+			t.Errorf("session %q, cache key %q", session, body.CacheKey)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"object\":\"response\",\"status\":\"completed\",\"output\":[]}}\n\n")
+	}))
+	for _, stream := range []bool{false, true} {
+		payload, err := json.Marshal(map[string]any{
+			"model": "gpt-6.3-astra", "instructions": instructions, "input": input, "prompt_cache_key": key, "stream": stream,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result := call("/v1/responses", string(payload)); result.Code != 200 {
+			t.Fatalf("stream=%v: %d %s", stream, result.Code, result.ErrorCode)
+		}
+	}
+}
+
+func TestCodexRouterToolHistory(t *testing.T) {
+	input := []any{
+		map[string]any{"role": "developer", "content": []any{map[string]any{"type": "input_text", "text": "Fixed"}}},
+		map[string]any{"role": "user", "content": "Question"},
+		map[string]any{"type": "function_call", "name": "read", "call_id": "a", "arguments": "{}"},
+		map[string]any{"type": "function_call", "name": "read", "call_id": "b", "arguments": "{}"},
+		map[string]any{"type": "function_call_output", "call_id": "b", "output": "second"},
+		map[string]any{"type": "function_call_output", "call_id": "a", "output": "first"},
+		map[string]any{"type": "function_call", "name": "read", "call_id": "c", "arguments": "{}"},
+		map[string]any{"type": "function_call_output", "call_id": "c", "output": "third"},
+	}
+	tool := map[string]any{"type": "function", "name": "read", "parameters": map[string]any{"type": "object"}}
+	const instructions = "Follow the developer instructions in the input."
+	type request struct {
+		Input        []any
+		Instructions string
+		Tools        []any
+		CacheKey     string `json:"prompt_cache_key"`
+	}
+	received := make(chan request, 1)
+	call, _ := fixture(t, "codex", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body request
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			return
+		}
+		received <- body
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"object\":\"response\",\"status\":\"completed\",\"output\":[]}}\n\n")
+	}))
+	send := func(model string, stream bool, history []any, header string) []any {
+		t.Helper()
+		payload, err := json.Marshal(map[string]any{
+			"model": model, "stream": stream, "tools": []any{tool},
+			"instructions": header, "input": history, "prompt_cache_key": "router",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result := call("/v1/responses", string(payload)); result.Code != 200 {
+			t.Fatalf("%d %s", result.Code, result.ErrorCode)
+		}
+		select {
+		case body := <-received:
+			if !reflect.DeepEqual(body.Input, history) || body.Instructions != header || body.CacheKey != "router" {
+				t.Errorf("%s stream=%v: changed request: %+v", model, stream, body)
+			}
+			return body.Tools
+		default:
+			t.Fatal("no upstream request")
+			return nil
+		}
+	}
+	for _, model := range []string{"gpt-6.2-sol", "gpt-6.3-astra"} {
+		for _, stream := range []bool{false, true} {
+			// This Codex account and model append one hosted image tool.
+			before := send(model, stream, input[1:], "Fixed")
+			after := send(model, stream, input, instructions)
+			if len(before) != 2 || !reflect.DeepEqual(before[0], tool) {
+				t.Fatalf("expected read and the SDK image tool, got %v", before)
+			}
+			if image, ok := before[1].(map[string]any); !ok || image["type"] != "image_generation" {
+				t.Fatalf("expected image_generation last, got %v", before[1])
+			}
+			if !reflect.DeepEqual(before, after) {
+				t.Fatalf("tools changed: %v -> %v", before, after)
+			}
+		}
+	}
+}
+
 func TestCodexPreservesTrailingDeveloperReminderOrder(t *testing.T) {
 	history := []map[string]any{{"role": "user", "content": "Stable question"}}
 	for round := 0; round < 3; round++ {

@@ -25,7 +25,13 @@ if #available(macOS 14.0, *) {
             promptProactivityAccessibility()
         } else if CommandLine.arguments.contains("--permissions-status") {
             do {
-                let response = CommaComputerUseResponse.success(permissions: commaPermissionInfo())
+                var permissions = commaPermissionInfo(PermissionStatusProbe.report())
+                let trusted = permissions.accessibility
+                permissions.accessibility = PermissionGuideVariant.current.hasFullAccessibility(
+                    trusted: trusted, postsEvents: CGPreflightPostEventAccess()
+                )
+                if trusted, !permissions.accessibility { permissions.chosenAppsOnly = true }
+                let response = CommaComputerUseResponse.success(permissions: permissions)
                 let data = try JSONEncoder().encode(response)
                 FileHandle.standardOutput.write(data)
                 FileHandle.standardOutput.write(Data([0x0A]))
@@ -131,7 +137,7 @@ private final class CommaComputerUseDaemonAppDelegate: NSObject, NSApplicationDe
     private func handle(_ request: CommaComputerUseRequest) async -> CommaComputerUseResponse {
         switch request.kind {
         case let .control(control):
-            return handleControl(control)
+            return await handleControl(control)
         case let .action(action):
             return await handleAction(
                 action,
@@ -142,17 +148,18 @@ private final class CommaComputerUseDaemonAppDelegate: NSObject, NSApplicationDe
         }
     }
 
-    private func handleControl(_ control: String) -> CommaComputerUseResponse {
+    private func handleControl(_ control: String) async -> CommaComputerUseResponse {
         switch control.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "hello":
             return .success(message: "comma-computer-use-daemon")
 
         case "open-permission-flow":
             let message = SessionRegistry.shared.openPermissionFlow()
-            return .success(message: message, permissions: commaPermissionInfo())
+            return await .success(message: message, permissions: commaPermissionInfo(permissionReport()))
 
         case "permissions-status":
-            return .success(text: permissionStatusText(), permissions: commaPermissionInfo())
+            let report = await permissionReport()
+            return .success(text: report.pretty(), permissions: commaPermissionInfo(report))
 
         case "shutdown":
             return .success()
@@ -200,13 +207,14 @@ private final class CommaComputerUseDaemonAppDelegate: NSObject, NSApplicationDe
             )
 
         case "status":
-            return .success(
+            return await .success(
                 text: SessionRegistry.shared.sessionStatusJSON(for: effectiveSessionID),
-                permissions: commaPermissionInfo()
+                permissions: commaPermissionInfo(permissionReport())
             )
 
         case "permissions_status":
-            return .success(text: permissionStatusText(), permissions: commaPermissionInfo())
+            let report = await permissionReport()
+            return .success(text: report.pretty(), permissions: commaPermissionInfo(report))
 
         case "mode_help":
             if let help = SessionRegistry.shared.helpText(for: .background) {
@@ -229,8 +237,9 @@ private final class CommaComputerUseDaemonAppDelegate: NSObject, NSApplicationDe
         }
     }
 
-    private func permissionStatusText() -> String {
-        PermissionStatusProbe.report().pretty()
+    /// Starts a process from macOS 27.3. Only for a request that asks for the permissions, never for each action.
+    private func permissionReport() async -> PermissionStatusReport {
+        await PermissionStatusProbe.report(freshProbe: PermissionAuthViewModel.systemFreshProbe)
     }
 
     fileprivate func shutdown() {
@@ -267,8 +276,7 @@ private func commaComputerUseAuthToken(environment: [String: String]) -> String 
     environment["COMMA_COMPUTER_USE_AUTH_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 }
 
-private func commaPermissionInfo() -> CommaComputerUsePermissionInfo {
-    let report = PermissionStatusProbe.report()
+private func commaPermissionInfo(_ report: PermissionStatusReport) -> CommaComputerUsePermissionInfo {
     var accessibility = false
     var screenRecording = false
     for status in report.statuses {

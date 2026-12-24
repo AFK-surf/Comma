@@ -64,3 +64,21 @@ test "settings import: the first settings applied, and the theme, rail and intro
   debug_assert(signals::untracked(fn() { m.pref(comma_app::rail_order_pref, "") }) == "nav_tasks,nav_home", "the rail's order")
   debug_assert(signals::untracked(fn() { comma_app::onboarding_completed(m) }), "the introduction done: not shown again")
 }
+
+test "Quick Control loads the migrated engine and restores a later switch to Live Control" {
+  let first = ls_app("", [])
+  first.app.host.store.set(comma_core::LEGACY_SETTINGS_DONE_KEY, "true")
+  first.app.host.store.set(comma_core::PREFS_KEY, "[[\"quickControlComputerEngine\",\"live_control\"]]")
+  first.app.start()
+  ls_sign_in(first)
+  debug_assert(signals::untracked(fn() { first.b.model.quick_cua_engine() }) == "skydive", "first model sees migration")
+  first.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(
+    comma_app_state::SettingsCmd::SetPref(comma_app_state::quick_cua_engine_pref, "live_control"))))
+  let next = ls_app("", [])
+  for k in [comma_core::LEGACY_SETTINGS_DONE_KEY, comma_core::PREFS_KEY] {
+    next.app.host.store.set(k, first.app.host.store.get(k).unwrap_or(""))
+  }
+  next.app.start()
+  ls_sign_in(next)
+  debug_assert(signals::untracked(fn() { next.b.model.quick_cua_engine() }) == "live_control", "next model sees choice")
+}

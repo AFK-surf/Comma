@@ -480,6 +480,8 @@ defmodule SalixAgent.InternalSession do
   def valid_activation_scope?(scope), do: stateless(:valid_activation_scope?, scope)
   def scopes_equivalent?(left, right), do: stateless(:scopes_equivalent?, {left, right})
   def normalize_obligation(raw), do: stateless(:normalize_obligation, raw)
+  def source_entry(origin, source), do: stateless(:source_entry, {origin, source})
+  def egress_answers?(entry, egress), do: stateless(:egress_answers?, {entry, egress})
 
   @doc """
   The egress fact of a send the provider confirmed (kernel

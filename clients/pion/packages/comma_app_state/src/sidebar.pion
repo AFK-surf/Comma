@@ -747,9 +747,12 @@ fn AppModel::sidebar_acted(self : AppModel, a : SidebarAct) -> Array[Effect] {
           "review-withdrawn" => self.say("", said="asc_review_withdrawn_done", tone=NoticeTone::NoticeDone)
           "review-removed" => self.say("", said="asc_review_removed_done", tone=NoticeTone::NoticeDone)
           "review-saved" => self.say("", said="asc_review_info_saved", tone=NoticeTone::NoticeDone)
+          "aso-saved" => self.say("", said="asc_done_saved", tone=NoticeTone::NoticeDone)
+          "aso-replied" => self.say("", said="asc_aso_reply_sent", tone=NoticeTone::NoticeDone)
+          "aso-analytics-enabled" => self.say("", said="asc_aso_analytics_enabled_done", tone=NoticeTone::NoticeDone)
           _ => ()
         }
-        if value.failed_action == "xc-builds" || value.failed_action == "clip-edit" || value.failed_action == "review-act" {
+        if ["xc-builds", "clip-edit", "review-act", "aso-metadata", "aso-reply", "aso-analytics", "aso-keywords"].contains(value.failed_action) {
           self.say("", said="asc_action_reverted", tone=NoticeTone::NoticeFailed)
         }
       }
@@ -905,6 +908,12 @@ pub fn AppModel::side_task(self : AppModel) -> String {
 
 // (words sent into `thread`, wherever it is shown: what `Send` does for the route's)
 fn AppModel::send_into(self : AppModel, thread : String, words : String) -> Array[Effect] {
+  if signals::untracked(fn() { self.chat_error_for(thread) }) == "cannot-open" {
+    return []
+  }
+  if self.blocked_by_failed_attachment(thread) {
+    return []
+  }
   let w = words.trim(" ").to_string()
   if w == "" && signals::untracked(fn() { self.attachments_for(thread) }).length() == 0 {
     return []

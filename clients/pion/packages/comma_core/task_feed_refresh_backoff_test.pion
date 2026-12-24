@@ -1,0 +1,733 @@
+// Regression tests for P-439 (Task Feed multi-page refresh, deep-page partial prefix retention,
+// dedup, truncation, concurrent LoadMore alignment) and P-440 (visible non-streamed non-404
+// backoff retry 1/2/4/8/15 s and lifecycle cancellation).
+
+fn tf2_host_two_ws() -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "login")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(
+    h.respond(
+      "POST",
+      "/v1/comma/auth/email/verify",
+      200,
+      "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"bearer-1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}",
+    ),
+    "verify",
+  )
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile")
+  debug_assert(
+    h.respond(
+      "GET",
+      "/v1/comma/workspaces",
+      200,
+      "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"One\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Two\",\"status\":\"ready\"}]}",
+    ),
+    "workspaces",
+  )
+  debug_assert(
+    h.respond(
+      "POST",
+      "/v1/comma/me/bootstrap",
+      200,
+      "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"One\"}}",
+    ),
+    "bootstrap",
+  )
+  debug_assert(
+    h.respond(
+      "GET",
+      "/v1/comma/groups/g_1/conversations?archive=include",
+      200,
+      "{\"data\":[" + tf_task("t1", "needs_review", "1719999990123") + "],\"has_more\":false}",
+    ),
+    "list",
+  )
+  h
+}
+
+fn tf2_entry(group : String, id : String, conv : String, status : String, at : Int, outcome~ : String = "") -> String {
+  let more = if outcome == "" { "" } else { ",\"outcome_text\":\"" + outcome + "\"" }
+  "{\"id\":\"" + id + "\",\"conversation_id\":\"" + conv + "\",\"group_id\":\"" + group + "\",\"cluster_key\":\"k_" + id + "\",\"trigger_kind\":\"run\",\"task_title\":\"T " + conv + "\",\"task_status\":\"" + status + "\",\"task_updated_at\":" + at.to_string() + ",\"occurred_at\":" + at.to_string() + ",\"milestones\":[],\"milestone_count\":0,\"media\":[],\"files\":[]" + more + "}"
+}
+
+fn tf2_page(entries : Array[String], has_more : Bool, cursor : String) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("{\"entries\":[")
+  for i, e in entries {
+    if i > 0 { sb.write_string(",") }
+    sb.write_string(e)
+  }
+  sb.write_string("],\"has_more\":")
+  sb.write_string(if has_more { "true" } else { "false" })
+  if cursor != "" {
+    sb.write_string(",\"next_cursor\":\"")
+    sb.write_string(cursor)
+    sb.write_string("\"")
+  }
+  sb.write_string("}")
+  sb.to_string()
+}
+
+fn tf2_find_exact(h : FakeHost, path : String) -> Option[SentRequest] {
+  for r in h.waiting() {
+    if r.req.method == "GET" && r.req.path == path {
+      return Some(r)
+    }
+  }
+  None
+}
+
+fn tf2_answer_exact(h : FakeHost, path : String, status : Int, body : String) -> Bool {
+  match tf2_find_exact(h, path) {
+    Some(r) => {
+      h.answer_id(r.id, status, [], body.to_bytes())
+      true
+    }
+    None => false
+  }
+}
+
+fn tf2_count_feed_gets(h : FakeHost, prefix : String) -> Int {
+  let mut n = 0
+  for r in h.sent {
+    if r.req.method == "GET" && r.req.path.starts_with(prefix) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+test "P-439: multi-page refresh re-reads deep pages even with unchanged cursor, dedupes, truncates on shorter tail, and caps at 10 pages" {
+  let h = tf_host()
+  let base = "/v1/comma/groups/g_1/task-feed?limit=25"
+  let p2_path = base + "&cursor=c2"
+  let p3_path = base + "&cursor=c3"
+
+  // Load 3 pages.
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf2_answer_exact(h, base, 200, tf2_page([tf2_entry("g_1", "e1", "t1", "active", 300)], true, "c2")), "init p1")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::LoadMore))
+  debug_assert(tf2_answer_exact(h, p2_path, 200, tf2_page([tf2_entry("g_1", "e2", "t2", "active", 200, outcome="old2")], true, "c3")), "init p2")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::LoadMore))
+  debug_assert(tf2_answer_exact(h, p3_path, 200, tf2_page([tf2_entry("g_1", "e3", "t3", "active", 100)], false, "")), "init p3")
+  debug_assert(tf_feed(h).entries.length() == 3, "3 pages loaded")
+
+  // Refresh: page 0 keeps cursor c2, yet page 1 MUST be re-read and updated; duplicate conv across pages deduped and archived dropped.
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  debug_assert(tf2_answer_exact(h, base, 200, tf2_page([tf2_entry("g_1", "e1_new", "t1", "needs_review", 301)], true, "c2")), "refresh p1 same cursor")
+  debug_assert(tf2_find_exact(h, p2_path).is_some(), "page 2 MUST be re-read even though c2 did not change")
+  debug_assert(
+    tf2_answer_exact(
+      h,
+      p2_path,
+      200,
+      tf2_page([
+        tf2_entry("g_1", "e2_new", "t2", "completed", 201, outcome="fresh2"),
+        tf2_entry("g_1", "e1_dup", "t1", "active", 190),
+        tf2_entry("g_1", "e_arch", "t_arch", "archived", 180),
+      ], true, "c3"),
+    ),
+    "refresh p2",
+  )
+  debug_assert(tf2_find_exact(h, p3_path).is_some(), "page 3 re-read")
+  debug_assert(tf2_answer_exact(h, p3_path, 200, tf2_page([tf2_entry("g_1", "e3_new", "t3", "completed", 101)], false, "")), "refresh p3")
+  let v1 = tf_feed(h)
+  debug_assert(v1.entries.length() == 3 && v1.error == "" && !v1.has_more, "refreshed 3 entries deduped: \{v1.entries.length()}")
+  debug_assert(v1.entries[0].id == "e1_new" && v1.entries[1].id == "e2_new" && v1.entries[1].outcome_text == "fresh2" && v1.entries[2].id == "e3_new", "deep page updated")
+
+  // Shorter tail truncation: page 1 now returns has_more=false -> stops before page 3 and truncates.
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  debug_assert(tf2_answer_exact(h, base, 200, tf2_page([tf2_entry("g_1", "e1_s", "t1", "active", 400)], true, "c2")), "short p1")
+  debug_assert(tf2_answer_exact(h, p2_path, 200, tf2_page([tf2_entry("g_1", "e2_s", "t2", "completed", 399)], false, "")), "short p2")
+  debug_assert(tf2_find_exact(h, p3_path).is_none(), "page 3 not requested after has_more=false")
+  let v2 = tf_feed(h)
+  debug_assert(v2.entries.length() == 2 && !v2.has_more, "truncated to 2 pages")
+
+  // Repeated cursor stops early without looping and clears has_more so LoadMore cannot loop.
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  debug_assert(tf2_answer_exact(h, base, 200, tf2_page([tf2_entry("g_1", "e1_l", "t1", "active", 410)], true, "c2")), "loop p1")
+  debug_assert(tf2_answer_exact(h, p2_path, 200, tf2_page([tf2_entry("g_1", "e2_l", "t2", "active", 409)], true, "c2")), "loop p2 same cursor")
+  debug_assert(tf2_find_exact(h, p2_path).is_none(), "same cursor stops refresh")
+  debug_assert(!tf_feed(h).has_more, "stalled refresh tail clears has_more")
+  let before_stalled_more = tf2_count_feed_gets(h, "/v1/comma/groups/g_1/task-feed")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::LoadMore))
+  debug_assert(tf2_count_feed_gets(h, "/v1/comma/groups/g_1/task-feed") == before_stalled_more, "LoadMore cannot re-issue stalled refresh cursor")
+
+  // LoadMore receiving stalled cursor (has_more=true, next_cursor==cursor) fails and never appends looping pages.
+  let hlm = tf_host()
+  hlm.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf2_answer_exact(hlm, base, 200, tf2_page([tf2_entry("g_1", "lm1", "t1", "active", 100)], true, "c2")), "lm init p1")
+  hlm.cmd(CoreCmd::TaskFeed(TaskFeedCmd::LoadMore))
+  debug_assert(tf2_answer_exact(hlm, p2_path, 200, tf2_page([tf2_entry("g_1", "lm_dup", "t2", "active", 90)], true, "c2")), "lm stalled p2")
+  debug_assert(tf_feed(hlm).more_failed && tf_feed(hlm).entries.length() == 1 && !tf_feed(hlm).more_loading, "stalled LoadMore rejected without appending")
+  hlm.cmd(CoreCmd::TaskFeed(TaskFeedCmd::LoadMore))
+  debug_assert(tf2_answer_exact(hlm, p2_path, 200, tf2_page([], true, "c2")), "lm stalled empty p2")
+  debug_assert(tf_feed(hlm).more_failed && tf_feed(hlm).entries.length() == 1 && hlm.core.feed.pages.length() == 1, "repeated stalled LoadMore never appends empty pages")
+
+  // Dedup also drops entries sharing id across different conversation_id.
+  let hid = tf_host()
+  hid.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf2_answer_exact(hid, base, 200, tf2_page([tf2_entry("g_1", "same_id", "conv_a", "active", 200)], true, "c2")), "id dedup p1")
+  hid.cmd(CoreCmd::TaskFeed(TaskFeedCmd::LoadMore))
+  debug_assert(tf2_answer_exact(hid, p2_path, 200, tf2_page([tf2_entry("g_1", "same_id", "conv_b", "active", 190), tf2_entry("g_1", "uniq_id", "conv_c", "active", 180)], false, "")), "id dedup p2")
+  let vid = tf_feed(hid)
+  debug_assert(vid.entries.length() == 2 && vid.entries[0].conversation_id == "conv_a" && vid.entries[1].id == "uniq_id", "same id with different conversation_id deduped")
+
+  // >10 pages cap: load 12 pages, then Refresh issues exactly 10 GETs and preserves truthful has_more.
+  let h10 = tf_host()
+  h10.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf2_answer_exact(h10, base, 200, tf2_page([tf2_entry("g_1", "p0", "c0", "active", 1000)], true, "k1")), "cap init 0")
+  let mut k = 1
+  while k < 12 {
+    h10.cmd(CoreCmd::TaskFeed(TaskFeedCmd::LoadMore))
+    let cur = base + "&cursor=k" + k.to_string()
+    let has_next = k < 11
+    let next_cur = if has_next { "k" + (k + 1).to_string() } else { "" }
+    debug_assert(tf2_answer_exact(h10, cur, 200, tf2_page([tf2_entry("g_1", "p" + k.to_string(), "c" + k.to_string(), "active", 1000 - k)], has_next, next_cur)), "cap load \{k}")
+    k = k + 1
+  }
+  debug_assert(tf_feed(h10).entries.length() == 12 && !tf_feed(h10).has_more, "12 pages loaded")
+  let before_refresh = tf2_count_feed_gets(h10, "/v1/comma/groups/g_1/task-feed")
+  h10.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  debug_assert(tf2_answer_exact(h10, base, 200, tf2_page([tf2_entry("g_1", "r0", "c0", "completed", 2000)], true, "k1")), "cap ref 0")
+  let mut j = 1
+  while j < 10 {
+    let cur = base + "&cursor=k" + j.to_string()
+    debug_assert(tf2_answer_exact(h10, cur, 200, tf2_page([tf2_entry("g_1", "r" + j.to_string(), "c" + j.to_string(), "completed", 2000 - j)], true, "k" + (j + 1).to_string())), "cap ref \{j}")
+    j = j + 1
+  }
+  debug_assert(tf2_find_exact(h10, base + "&cursor=k10").is_none(), "page 11 NOT requested during refresh")
+  let after_refresh = tf2_count_feed_gets(h10, "/v1/comma/groups/g_1/task-feed")
+  debug_assert(after_refresh - before_refresh == 10, "expected exactly 10 GETs on refresh, got \{after_refresh - before_refresh}")
+  let vc = tf_feed(h10)
+  debug_assert(vc.entries.length() == 10 && vc.has_more && vc.entries[0].id == "r0" && vc.entries[9].id == "r9", "capped to newest 10 with truthful has_more")
+  h10.cmd(CoreCmd::TaskFeed(TaskFeedCmd::LoadMore))
+  debug_assert(tf2_find_exact(h10, base + "&cursor=k10").is_some(), "LoadMore resumes from k10")
+}
+
+test "P-439: deep-page 500 keeps fresh prefix; deep-page protocol_mismatch keeps prior pages; concurrent LoadMore alignment" {
+  let h = tf_host()
+  let base = "/v1/comma/groups/g_1/task-feed?limit=25"
+  let p2_path = base + "&cursor=c2"
+  let p3_path = base + "&cursor=c3"
+
+  // Load 2 pages.
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf2_answer_exact(h, base, 200, tf2_page([tf2_entry("g_1", "old1", "t1", "active", 100)], true, "c2")), "init p1")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::LoadMore))
+  debug_assert(tf2_answer_exact(h, p2_path, 200, tf2_page([tf2_entry("g_1", "old2", "t2", "active", 90)], true, "c3")), "init p2")
+
+  // Concurrent LoadMore arrives while refresh is in flight; refresh keeps aligned tail cursor c3 -> preserves p3.
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::LoadMore))
+  debug_assert(tf2_answer_exact(h, p3_path, 200, tf2_page([tf2_entry("g_1", "extra3", "t3", "active", 80)], false, "")), "concurrent p3")
+  debug_assert(tf2_answer_exact(h, base, 200, tf2_page([tf2_entry("g_1", "fresh1", "t1", "completed", 110)], true, "c2")), "refresh p1")
+  debug_assert(tf2_answer_exact(h, p2_path, 200, tf2_page([tf2_entry("g_1", "fresh2", "t2", "completed", 105)], true, "c3")), "refresh p2 aligned")
+  let va = tf_feed(h)
+  debug_assert(va.entries.length() == 3 && va.entries[0].id == "fresh1" && va.entries[1].id == "fresh2" && va.entries[2].id == "extra3" && !va.has_more, "aligned concurrent LoadMore preserved")
+
+  // Deep-page partial failure: page 0 succeeds (200), page 1 fails (500) -> keeps fresh page 0 prefix only, no error, no retry.
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  debug_assert(tf2_answer_exact(h, base, 200, tf2_page([tf2_entry("g_1", "pfx1", "t1", "needs_review", 200)], true, "c2")), "partial p1 200")
+  debug_assert(tf2_answer_exact(h, p2_path, 500, "{\"error\":\"boom\"}"), "partial p2 500")
+  let vp = tf_feed(h)
+  debug_assert(vp.loaded && vp.error == "" && vp.has_more && vp.entries.length() == 1 && vp.entries[0].id == "pfx1", "fresh prefix kept without error")
+  let gets_before = tf2_count_feed_gets(h, "/v1/comma/groups/g_1/task-feed")
+  h.advance(20000L)
+  debug_assert(tf2_count_feed_gets(h, "/v1/comma/groups/g_1/task-feed") == gets_before, "partial failure schedules no retry")
+
+  // Re-load page 2, then test deep-page protocol_mismatch (has_more=true without next_cursor) -> keeps prior pages and reports error.
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::LoadMore))
+  debug_assert(tf2_answer_exact(h, p2_path, 200, tf2_page([tf2_entry("g_1", "pfx2", "t2", "active", 190)], false, "")), "reload p2")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  debug_assert(tf2_answer_exact(h, base, 200, tf2_page([tf2_entry("g_1", "new1", "t1", "active", 210)], true, "c2")), "bad p1")
+  debug_assert(tf2_answer_exact(h, p2_path, 200, tf2_page([tf2_entry("g_1", "new2", "t2", "active", 205)], true, "")), "bad p2 missing cursor")
+  let vb = tf_feed(h)
+  debug_assert(vb.error == "protocol_mismatch" && vb.entries.length() == 2 && vb.entries[0].id == "pfx1" && vb.entries[1].id == "pfx2", "bad deep page keeps prior pages and sets protocol_mismatch")
+}
+
+test "P-439: misaligned concurrent LoadMore is dropped cleanly" {
+  let h = tf_host()
+  let base = "/v1/comma/groups/g_1/task-feed?limit=25"
+  let p2_path = base + "&cursor=c2"
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf2_answer_exact(h, base, 200, tf2_page([tf2_entry("g_1", "e1", "t1", "active", 100)], true, "c2")), "init p1")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::LoadMore))
+  debug_assert(tf2_answer_exact(h, base, 200, tf2_page([tf2_entry("g_1", "e1_new", "t1", "completed", 120)], true, "c2_new")), "refresh shifted cursor")
+  debug_assert(tf2_answer_exact(h, p2_path, 200, tf2_page([tf2_entry("g_1", "stale_more", "t2", "active", 90)], false, "")), "late LoadMore answered")
+  let v = tf_feed(h)
+  debug_assert(v.entries.length() == 1 && v.entries[0].id == "e1_new" && v.has_more && !v.more_loading, "misaligned LoadMore dropped")
+}
+
+test "P-440: visible non-streamed non-404 failure retries with 1/2/4/8/15/15 s backoff and resets on success or manual Refresh" {
+  let h = tf_host()
+  let base = "/v1/comma/groups/g_1/task-feed?limit=25"
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+
+  let delays : Array[Int64] = [1000L, 2000L, 4000L, 8000L, 15000L, 15000L]
+  for i, d in delays {
+    debug_assert(tf2_answer_exact(h, base, 503, "{\"error\":\"unavailable\"}"), "503 #\{i}")
+    debug_assert(tf_feed(h).loaded && tf_feed(h).error != "", "error shown #\{i}")
+    h.advance(d - 1L)
+    debug_assert(tf2_find_exact(h, base).is_none(), "no retry before \{d} ms (#\{i})")
+    h.advance(1L)
+    debug_assert(tf2_find_exact(h, base).is_some(), "retry fired at \{d} ms (#\{i})")
+  }
+
+  // Success clears error and resets backoff to 1000 ms (verified without calling manual Refresh or Show).
+  debug_assert(tf2_answer_exact(h, base, 200, tf2_page([tf2_entry("g_1", "ok1", "t1", "completed", 500, outcome="")], false, "")), "recover 200")
+  debug_assert(tf_feed(h).error == "" && tf_feed(h).entries.length() == 1 && h.core.feed.retry == 0, "recovered and retry reset")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Accept("g_1", "t1", 7L)))
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/conversations/t1/accept", 200, tf_task("t1", "completed", "1720000001000")), "accept triggers non-streamed feed_read")
+  debug_assert(tf2_answer_exact(h, base, 503, "{\"error\":\"unavailable\"}"), "fail after success via accept")
+  h.advance(999L)
+  debug_assert(tf2_find_exact(h, base).is_none(), "success reset: no retry before 1000 ms")
+  h.advance(1L)
+  debug_assert(tf2_find_exact(h, base).is_some(), "success reset: retry at 1000 ms")
+
+  // Manual Refresh cancels pending 2000 ms timer and resets backoff to 1000 ms.
+  let hm = tf_host()
+  hm.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf2_answer_exact(hm, base, 503, "{\"error\":\"unavailable\"}"), "hm fail 1")
+  hm.advance(1000L)
+  debug_assert(tf2_answer_exact(hm, base, 503, "{\"error\":\"unavailable\"}"), "hm fail 2 arms 2000 ms")
+  hm.advance(500L)
+  hm.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  debug_assert(tf2_answer_exact(hm, base, 503, "{\"error\":\"unavailable\"}"), "manual refresh fails")
+  hm.advance(999L)
+  debug_assert(tf2_find_exact(hm, base).is_none(), "manual refresh reset before 1000 ms")
+  hm.advance(1L)
+  debug_assert(tf2_find_exact(hm, base).is_some(), "manual refresh reset at 1000 ms")
+}
+
+test "P-440: 404 and streamed tasks-change failure do not retry; Hide, workspace switch, attention switch, and SignOut cancel retry" {
+  let base = "/v1/comma/groups/g_1/task-feed?limit=25"
+
+  // 404 does not retry.
+  let h404 = tf_host()
+  h404.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf2_answer_exact(h404, base, 404, "{\"error\":\"not_found\"}"), "404")
+  let c404 = tf2_count_feed_gets(h404, base)
+  h404.advance(20000L)
+  debug_assert(tf2_count_feed_gets(h404, base) == c404, "404 must not retry")
+
+  // Streamed (tasks_seen change) failure does not retry.
+  let hs = tf_host()
+  hs.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf2_answer_exact(hs, base, 200, tf2_page([tf2_entry("g_1", "s1", "t1", "needs_review", 100)], false, "")), "init ok")
+  hs.cmd(CoreCmd::RefreshTasks)
+  debug_assert(hs.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[" + tf_task("t1", "completed", "1720000005000") + "],\"has_more\":false}"), "tasks changed")
+  debug_assert(tf2_answer_exact(hs, base, 503, "{\"error\":\"unavailable\"}"), "streamed reread 503")
+  debug_assert(tf_feed(hs).error != "", "streamed reread 503 records error")
+  let cs = tf2_count_feed_gets(hs, base)
+  hs.advance(20000L)
+  debug_assert(tf2_count_feed_gets(hs, base) == cs, "streamed reread failure must not retry")
+
+  // Deep-page partial failure after concurrent LoadMore keeps only fresh prefix (drops old page 2 and extra page 3).
+  let hpf = tf_host()
+  hpf.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf2_answer_exact(hpf, base, 200, tf2_page([tf2_entry("g_1", "pf1", "t1", "active", 100)], true, "c2")), "pf init p1")
+  hpf.cmd(CoreCmd::TaskFeed(TaskFeedCmd::LoadMore))
+  debug_assert(tf2_answer_exact(hpf, base + "&cursor=c2", 200, tf2_page([tf2_entry("g_1", "pf2", "t2", "active", 90)], true, "c3")), "pf init p2")
+  hpf.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  hpf.cmd(CoreCmd::TaskFeed(TaskFeedCmd::LoadMore))
+  debug_assert(tf2_answer_exact(hpf, base + "&cursor=c3", 200, tf2_page([tf2_entry("g_1", "pf3", "t3", "active", 80)], false, "")), "pf concurrent p3")
+  debug_assert(tf2_answer_exact(hpf, base, 200, tf2_page([tf2_entry("g_1", "pf1_new", "t1", "completed", 110)], true, "c2")), "pf refresh p1")
+  debug_assert(tf2_answer_exact(hpf, base + "&cursor=c2", 500, "{\"error\":\"boom\"}"), "pf refresh p2 500")
+  let vpf = tf_feed(hpf)
+  debug_assert(vpf.entries.length() == 1 && vpf.entries[0].id == "pf1_new" && vpf.has_more && vpf.error == "", "partial failure keeps fresh prefix only")
+
+  // Partial failure must NOT commit prefix on session_product_lease_unavailable (401): both prior pages stay intact.
+  let h401 = tf_host()
+  h401.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf2_answer_exact(h401, base, 200, tf2_page([tf2_entry("g_1", "u1", "t1", "active", 100)], true, "c2")), "401 init p1")
+  h401.cmd(CoreCmd::TaskFeed(TaskFeedCmd::LoadMore))
+  debug_assert(tf2_answer_exact(h401, base + "&cursor=c2", 200, tf2_page([tf2_entry("g_1", "u2", "t2", "active", 90)], false, "")), "401 init p2")
+  h401.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  debug_assert(tf2_answer_exact(h401, base, 200, tf2_page([tf2_entry("g_1", "u1_new", "t1", "completed", 110)], true, "c2")), "401 refresh p1")
+  let c401_direct = tf2_count_feed_gets(h401, base)
+  h401.core.on_feed_refresh_fail(1, false, comma_protocol::ApiError::{ code: "session_product_lease_unavailable", message: "", status: Some(401) })
+  let v401_direct = tf_feed(h401)
+  debug_assert(v401_direct.error == "session_product_lease_unavailable" && v401_direct.entries.length() == 2 && v401_direct.entries[0].id == "u1" && v401_direct.entries[1].id == "u2", "direct 401 keeps both prior pages intact")
+  h401.advance(20000L)
+  debug_assert(tf2_count_feed_gets(h401, base) == c401_direct, "direct 401 schedules no retry")
+
+  // End-to-end HTTP 401 on page 2 closes the session/lease without committing u1_new or scheduling a retry.
+  let h401_http = tf_host()
+  h401_http.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf2_answer_exact(h401_http, base, 200, tf2_page([tf2_entry("g_1", "u1", "t1", "active", 100)], true, "c2")), "401h init p1")
+  h401_http.cmd(CoreCmd::TaskFeed(TaskFeedCmd::LoadMore))
+  debug_assert(tf2_answer_exact(h401_http, base + "&cursor=c2", 200, tf2_page([tf2_entry("g_1", "u2", "t2", "active", 90)], false, "")), "401h init p2")
+  h401_http.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  debug_assert(tf2_answer_exact(h401_http, base, 200, tf2_page([tf2_entry("g_1", "u1_new", "t1", "completed", 110)], true, "c2")), "401h refresh p1")
+  let c401_before = tf2_count_feed_gets(h401_http, base)
+  debug_assert(tf2_answer_exact(h401_http, base + "&cursor=c2", 401, "{\"error\":\"unauthorized\"}"), "401h refresh p2")
+  h401_http.advance(20000L)
+  debug_assert(tf2_count_feed_gets(h401_http, base) == c401_before, "HTTP 401 on page 2 schedules no retry")
+  debug_assert(tf_feed(h401_http).entries.length() == 0, "HTTP 401 on page 2 clears session feed without committing u1_new")
+
+  // Hide cancels retry and reopening with Show issues a fresh read.
+  let hh = tf_host()
+  hh.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf2_answer_exact(hh, base, 503, "{\"error\":\"unavailable\"}"), "hide 503")
+  hh.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Hide))
+  let ch = tf2_count_feed_gets(hh, base)
+  hh.advance(20000L)
+  debug_assert(tf2_count_feed_gets(hh, base) == ch, "Hide cancels retry")
+  hh.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf2_count_feed_gets(hh, base) == ch + 1, "reopen after Hide issues a fresh read")
+  debug_assert(tf2_answer_exact(hh, base, 200, tf2_page([tf2_entry("g_1", "reopen1", "t1", "completed", 300)], false, "")), "reopen 200")
+  debug_assert(tf_feed(hh).entries.length() == 1 && tf_feed(hh).entries[0].id == "reopen1" && tf_feed(hh).error == "", "reopen loads cleanly")
+
+  // Workspace switch cancels retry.
+  let hw = tf2_host_two_ws()
+  hw.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf2_answer_exact(hw, base, 503, "{\"error\":\"unavailable\"}"), "ws1 503")
+  hw.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(tf2_answer_exact(hw, "/v1/comma/groups/g_2/task-feed?limit=25", 200, tf2_page([], false, "")), "ws2 200")
+  let cw = tf2_count_feed_gets(hw, "/v1/comma/groups/g_1/task-feed")
+  hw.advance(20000L)
+  debug_assert(tf2_count_feed_gets(hw, "/v1/comma/groups/g_1/task-feed") == cw, "workspace switch cancels g_1 retry")
+
+  // Attention switch cancels retry.
+  let ha = tf_host()
+  ha.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf2_answer_exact(ha, base, 503, "{\"error\":\"unavailable\"}"), "all 503")
+  ha.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(true)))
+  debug_assert(tf2_answer_exact(ha, base + "&attention=1", 200, tf2_page([], false, "")), "attention 200")
+  let ca = tf2_count_feed_gets(ha, base)
+  ha.advance(20000L)
+  debug_assert(tf2_count_feed_gets(ha, base) == ca, "attention switch cancels prior retry")
+
+  // SignOut cancels retry.
+  let ho = tf_host()
+  ho.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf2_answer_exact(ho, base, 503, "{\"error\":\"unavailable\"}"), "signout 503")
+  ho.cmd(CoreCmd::SignOut)
+  let co = tf2_count_feed_gets(ho, base)
+  ho.advance(20000L)
+  debug_assert(tf2_count_feed_gets(ho, base) == co, "SignOut cancels retry")
+}
+
+test "P-439/P-440: late page-2 response after workspace switch, attention switch, or Hide is dropped" {
+  let base1 = "/v1/comma/groups/g_1/task-feed?limit=25"
+  let p2_1 = base1 + "&cursor=c2"
+  let base2 = "/v1/comma/groups/g_2/task-feed?limit=25"
+
+  // Workspace switch while page 2 is in flight (including ws_1 -> ws_2 and ws_1 -> ws_2 -> ws_1).
+  let h = tf2_host_two_ws()
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf2_answer_exact(h, base1, 200, tf2_page([tf2_entry("g_1", "a1", "t1", "active", 100)], true, "c2")), "ws1 init p1")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::LoadMore))
+  debug_assert(tf2_answer_exact(h, p2_1, 200, tf2_page([tf2_entry("g_1", "a2", "t2", "active", 90)], false, "")), "ws1 init p2")
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  debug_assert(tf2_answer_exact(h, base1, 200, tf2_page([tf2_entry("g_1", "a1_new", "t1", "completed", 110)], true, "c2")), "ws1 ref p1")
+  let stale_req = match tf2_find_exact(h, p2_1) {
+    Some(r) => r
+    None => { debug_assert(false, "ws1 ref p2 in flight"); abort("unreachable") }
+  }
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(tf2_answer_exact(h, base2, 200, tf2_page([tf2_entry("g_2", "b1", "tb1", "active", 200)], false, "")), "ws2 p1")
+  h.answer_id(stale_req.id, 200, [], tf2_page([tf2_entry("g_1", "stale2", "t2", "completed", 105)], false, "").to_bytes())
+  let v_ws2 = tf_feed(h)
+  debug_assert(v_ws2.workspace == "ws_2" && v_ws2.entries.length() == 1 && v_ws2.entries[0].id == "b1", "stale g_1 page 2 ignored on ws_2")
+
+  // Attention switch while page 2 is in flight.
+  let ha = tf_host()
+  ha.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf2_answer_exact(ha, base1, 200, tf2_page([tf2_entry("g_1", "a1", "t1", "active", 100)], true, "c2")), "att init p1")
+  ha.cmd(CoreCmd::TaskFeed(TaskFeedCmd::LoadMore))
+  debug_assert(tf2_answer_exact(ha, p2_1, 200, tf2_page([tf2_entry("g_1", "a2", "t2", "active", 90)], false, "")), "att init p2")
+  ha.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  debug_assert(tf2_answer_exact(ha, base1, 200, tf2_page([tf2_entry("g_1", "a1_new", "t1", "active", 110)], true, "c2")), "att ref p1")
+  let stale_att = match tf2_find_exact(ha, p2_1) {
+    Some(r) => r
+    None => { debug_assert(false, "att ref p2 in flight"); abort("unreachable") }
+  }
+  ha.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(true)))
+  debug_assert(tf2_answer_exact(ha, base1 + "&attention=1", 200, tf2_page([tf2_entry("g_1", "att1", "ta1", "needs_review", 300)], false, "")), "att=1 p1")
+  ha.answer_id(stale_att.id, 200, [], tf2_page([tf2_entry("g_1", "stale_att2", "t2", "completed", 105)], false, "").to_bytes())
+  let v_att = tf_feed(ha)
+  debug_assert(v_att.entries.length() == 1 && v_att.entries[0].id == "att1", "stale all page 2 ignored on attention=1")
+
+  // Workspace switch A -> B -> A while old A page 2 is still in flight: stale A page 2 dropped.
+  let hba = tf2_host_two_ws()
+  hba.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf2_answer_exact(hba, base1, 200, tf2_page([tf2_entry("g_1", "a1", "t1", "active", 100)], true, "c2")), "aba init p1")
+  hba.cmd(CoreCmd::TaskFeed(TaskFeedCmd::LoadMore))
+  debug_assert(tf2_answer_exact(hba, p2_1, 200, tf2_page([tf2_entry("g_1", "a2", "t2", "active", 90)], false, "")), "aba init p2")
+  hba.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  debug_assert(tf2_answer_exact(hba, base1, 200, tf2_page([tf2_entry("g_1", "a1_old", "t1", "completed", 110)], true, "c2")), "aba ref p1")
+  let stale_aba = match tf2_find_exact(hba, p2_1) {
+    Some(r) => r
+    None => { debug_assert(false, "aba ref p2 in flight"); abort("unreachable") }
+  }
+  hba.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  hba.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  debug_assert(tf2_answer_exact(hba, base1, 200, tf2_page([tf2_entry("g_1", "a1_fresh", "t1", "needs_review", 220)], false, "")), "aba fresh p1")
+  hba.answer_id(stale_aba.id, 200, [], tf2_page([tf2_entry("g_1", "a2_stale", "t2", "completed", 105)], false, "").to_bytes())
+  let v_aba = tf_feed(hba)
+  debug_assert(v_aba.entries.length() == 1 && v_aba.entries[0].id == "a1_fresh", "stale A page 2 ignored after A->B->A")
+
+  // Hide while page 2 is in flight -> late page 2 dropped and no retry on reopen.
+  let hh = tf_host()
+  hh.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf2_answer_exact(hh, base1, 200, tf2_page([tf2_entry("g_1", "h1", "t1", "active", 100)], true, "c2")), "hide init p1")
+  hh.cmd(CoreCmd::TaskFeed(TaskFeedCmd::LoadMore))
+  debug_assert(tf2_answer_exact(hh, p2_1, 200, tf2_page([tf2_entry("g_1", "h2", "t2", "active", 90)], false, "")), "hide init p2")
+  hh.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  debug_assert(tf2_answer_exact(hh, base1, 200, tf2_page([tf2_entry("g_1", "h1_new", "t1", "active", 110)], true, "c2")), "hide ref p1")
+  let stale_hide = match tf2_find_exact(hh, p2_1) {
+    Some(r) => r
+    None => { debug_assert(false, "hide ref p2 in flight"); abort("unreachable") }
+  }
+  hh.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Hide))
+  hh.answer_id(stale_hide.id, 200, [], tf2_page([tf2_entry("g_1", "stale_h2", "t2", "completed", 105)], false, "").to_bytes())
+  let vh = tf_feed(hh)
+  debug_assert(vh.entries.length() == 2 && vh.entries[0].id == "h1" && vh.entries[1].id == "h2", "late page 2 after Hide dropped")
+}
+
+test "P-439 R2 [P1 #1]: concurrent LoadMore raw entries survive dedup identically in both More-first and Refresh-first orders" {
+  let base = "/v1/comma/groups/g_1/task-feed?limit=25"
+  let pc = base + "&cursor=c"
+  let old_p0 = tf2_page([tf2_entry("g_1", "id_x", "conv_x", "active", 100)], true, "c")
+  let new_p0 = tf2_page([tf2_entry("g_1", "id_y", "conv_y", "completed", 200)], true, "c")
+  let more_p1 = tf2_page([tf2_entry("g_1", "id_x", "conv_x", "active", 100)], false, "")
+
+  // Order A: More(c) returns before Refresh p0.
+  let ha = tf_host()
+  ha.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf2_answer_exact(ha, base, 200, old_p0), "A init")
+  ha.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  ha.cmd(CoreCmd::TaskFeed(TaskFeedCmd::LoadMore))
+  debug_assert(tf2_answer_exact(ha, pc, 200, more_p1), "A more first")
+  debug_assert(tf2_answer_exact(ha, base, 200, new_p0), "A refresh second")
+  let va = tf_feed(ha)
+  debug_assert(va.entries.length() == 2 && va.entries[0].id == "id_y" && va.entries[1].id == "id_x" && !va.has_more, "A yields [Y, X] has_more=false")
+
+  // Order B: Refresh p0 returns before More(c).
+  let hb = tf_host()
+  hb.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf2_answer_exact(hb, base, 200, old_p0), "B init")
+  hb.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  hb.cmd(CoreCmd::TaskFeed(TaskFeedCmd::LoadMore))
+  debug_assert(tf2_answer_exact(hb, base, 200, new_p0), "B refresh first")
+  debug_assert(tf2_answer_exact(hb, pc, 200, more_p1), "B more second")
+  let vb = tf_feed(hb)
+  debug_assert(vb.entries.length() == 2 && vb.entries[0].id == "id_y" && vb.entries[1].id == "id_x" && !vb.has_more, "B yields [Y, X] has_more=false")
+  debug_assert(va.entries == vb.entries && va.has_more == vb.has_more, "More-first and Refresh-first produce identical state")
+}
+
+test "P-440 R2 [P1 #2]: queued refresh and retry timer stay decoupled across 503/404, slow read, streamed read, and mixed again" {
+  let base = "/v1/comma/groups/g_1/task-feed?limit=25"
+  let convs = "/v1/comma/groups/g_1/conversations?archive=include"
+
+  // (a) Show A in flight -> manual Refresh B queued -> A 503 -> B 404 within 1 s -> no C.
+  let ha = tf_host()
+  ha.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  ha.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  debug_assert(tf2_answer_exact(ha, base, 503, "{\"error\":\"unavailable\"}"), "a: A 503")
+  let ca = tf2_count_feed_gets(ha, base)
+  debug_assert(tf2_find_exact(ha, base).is_some(), "a: B dispatched")
+  debug_assert(tf2_answer_exact(ha, base, 404, "{\"error\":\"not_found\"}"), "a: B 404")
+  ha.advance(20000L)
+  debug_assert(tf2_count_feed_gets(ha, base) == ca, "a: no C after queued B returns 404")
+
+  // (b) A 503 arms 1 s timer -> slow streamed B stays in flight past 1 s -> B 200 -> no C.
+  let hb = tf_host()
+  hb.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf2_answer_exact(hb, base, 200, tf2_page([tf2_entry("g_1", "b0", "t1", "needs_review", 100)], false, "")), "b: init")
+  hb.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  debug_assert(tf2_answer_exact(hb, base, 503, "{\"error\":\"unavailable\"}"), "b: A 503 arms 1s")
+  hb.advance(200L)
+  hb.cmd(CoreCmd::RefreshTasks)
+  debug_assert(hb.respond("GET", convs, 200, "{\"data\":[" + tf_task("t1", "active", "1720000001000") + "],\"has_more\":false}"), "b: streamed B starts")
+  let cb = tf2_count_feed_gets(hb, base)
+  hb.advance(1200L)
+  debug_assert(tf2_count_feed_gets(hb, base) == cb, "b: timer does not queue extra C while B is in flight")
+  debug_assert(tf2_answer_exact(hb, base, 200, tf2_page([tf2_entry("g_1", "b1", "t1", "active", 200)], false, "")), "b: B 200")
+  hb.advance(20000L)
+  debug_assert(tf2_count_feed_gets(hb, base) == cb, "b: no C after slow B succeeds")
+
+  // (c) Timer fires while streamed B is in flight -> B 503 restores backoff retry at 2000 ms (no immediate C).
+  let hc = tf_host()
+  hc.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf2_answer_exact(hc, base, 200, tf2_page([tf2_entry("g_1", "c0", "t1", "needs_review", 100)], false, "")), "c: init")
+  hc.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  debug_assert(tf2_answer_exact(hc, base, 503, "{\"error\":\"unavailable\"}"), "c: A 503 arms 1s")
+  hc.advance(200L)
+  hc.cmd(CoreCmd::RefreshTasks)
+  debug_assert(hc.respond("GET", convs, 200, "{\"data\":[" + tf_task("t1", "completed", "1720000002000") + "],\"has_more\":false}"), "c: streamed B starts")
+  let cc = tf2_count_feed_gets(hc, base)
+  hc.advance(1000L)
+  debug_assert(tf2_answer_exact(hc, base, 503, "{\"error\":\"unavailable\"}"), "c: B 503")
+  debug_assert(tf2_count_feed_gets(hc, base) == cc, "c: no immediate extra C")
+  hc.advance(1999L)
+  debug_assert(tf2_count_feed_gets(hc, base) == cc, "c: backoff holds until 2000 ms")
+  hc.advance(1L)
+  debug_assert(tf2_count_feed_gets(hc, base) == cc + 1, "c: retry resumes at 2000 ms")
+
+  // Mixed again: streamed queued + manual Refresh queued -> manual takes ownership, A 503 arms no stray timer.
+  let hm = tf_host()
+  hm.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf2_answer_exact(hm, base, 200, tf2_page([tf2_entry("g_1", "m0", "t1", "needs_review", 100)], false, "")), "m: init")
+  hm.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  hm.cmd(CoreCmd::RefreshTasks)
+  debug_assert(hm.respond("GET", convs, 200, "{\"data\":[" + tf_task("t1", "active", "1720000003000") + "],\"has_more\":false}"), "m: streamed queued")
+  hm.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  debug_assert(tf2_answer_exact(hm, base, 503, "{\"error\":\"unavailable\"}"), "m: A 503")
+  let cm = tf2_count_feed_gets(hm, base)
+  debug_assert(tf2_answer_exact(hm, base, 404, "{\"error\":\"not_found\"}"), "m: queued manual B 404")
+  hm.advance(20000L)
+  debug_assert(tf2_count_feed_gets(hm, base) == cm, "m: manual Refresh overrode streamed again and 404 leaves no retry")
+
+  // Reverse mixed again: manual Refresh queued first + streamed queued second -> non-streamed still wins.
+  let hr = tf_host()
+  hr.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf2_answer_exact(hr, base, 200, tf2_page([tf2_entry("g_1", "r0", "t1", "needs_review", 100)], false, "")), "r: init")
+  hr.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  hr.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  hr.cmd(CoreCmd::RefreshTasks)
+  debug_assert(hr.respond("GET", convs, 200, "{\"data\":[" + tf_task("t1", "active", "1720000004000") + "],\"has_more\":false}"), "r: streamed queued after manual")
+  debug_assert(tf2_answer_exact(hr, base, 503, "{\"error\":\"unavailable\"}"), "r: A 503")
+  let cr = tf2_count_feed_gets(hr, base)
+  debug_assert(tf2_answer_exact(hr, base, 404, "{\"error\":\"not_found\"}"), "r: queued manual B 404")
+  hr.advance(20000L)
+  debug_assert(tf2_count_feed_gets(hr, base) == cr, "r: streamed did not downgrade queued manual again")
+
+  // Non-streamed A 503 while streamed B is queued -> B 200 leaves no retry; B 503 arms retry.
+  let hs = tf_host()
+  hs.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf2_answer_exact(hs, base, 200, tf2_page([tf2_entry("g_1", "s0", "t1", "needs_review", 100)], false, "")), "s: init")
+  hs.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  hs.cmd(CoreCmd::RefreshTasks)
+  debug_assert(hs.respond("GET", convs, 200, "{\"data\":[" + tf_task("t1", "completed", "1720000005000") + "],\"has_more\":false}"), "s: streamed queued")
+  debug_assert(tf2_answer_exact(hs, base, 503, "{\"error\":\"unavailable\"}"), "s: non-streamed A 503")
+  let cs = tf2_count_feed_gets(hs, base)
+  debug_assert(tf2_answer_exact(hs, base, 200, tf2_page([tf2_entry("g_1", "s1", "t1", "completed", 200)], false, "")), "s: streamed B 200")
+  hs.advance(20000L)
+  debug_assert(tf2_count_feed_gets(hs, base) == cs, "s: no retry after queued streamed B succeeds")
+
+  // Non-streamed A 503 while streamed B is queued -> B 503 arms 1000 ms retry.
+  let hs2 = tf_host()
+  hs2.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf2_answer_exact(hs2, base, 200, tf2_page([tf2_entry("g_1", "s2_0", "t1", "needs_review", 100)], false, "")), "s2: init")
+  hs2.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  hs2.cmd(CoreCmd::RefreshTasks)
+  debug_assert(hs2.respond("GET", convs, 200, "{\"data\":[" + tf_task("t1", "completed", "1720000006000") + "],\"has_more\":false}"), "s2: streamed queued")
+  debug_assert(tf2_answer_exact(hs2, base, 503, "{\"error\":\"unavailable\"}"), "s2: non-streamed A 503")
+  let cs2 = tf2_count_feed_gets(hs2, base)
+  debug_assert(tf2_answer_exact(hs2, base, 503, "{\"error\":\"unavailable\"}"), "s2: streamed B 503")
+  hs2.advance(999L)
+  debug_assert(tf2_count_feed_gets(hs2, base) == cs2, "s2: no retry before 1000 ms")
+  hs2.advance(1L)
+  debug_assert(tf2_count_feed_gets(hs2, base) == cs2 + 1, "s2: retry fires at 1000 ms")
+}
+
+test "P-439 R2 [P2 #1]: has_more=false ignores non-empty cursor, tail shift unblocks LoadMore, more_seq blocks c->d->c ABA, lease change drops stale MorePage" {
+  let base = "/v1/comma/groups/g_1/task-feed?limit=25"
+  let pc = base + "&cursor=c"
+  let pd = base + "&cursor=d"
+
+  // has_more=false with non-empty cursor c neither merges old More(c) nor sets more_failed when More(c) fails.
+  let h1 = tf_host()
+  h1.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf2_answer_exact(h1, base, 200, tf2_page([tf2_entry("g_1", "e1", "t1", "active", 100)], true, "c")), "h1 init")
+  h1.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  h1.cmd(CoreCmd::TaskFeed(TaskFeedCmd::LoadMore))
+  let stale_c = match tf2_find_exact(h1, pc) {
+    Some(r) => r
+    None => { debug_assert(false, "h1 More(c) in flight"); abort("unreachable") }
+  }
+  h1.answer_id(stale_c.id, 200, [], tf2_page([tf2_entry("g_1", "old_more", "t2", "active", 90)], false, "").to_bytes())
+  debug_assert(tf2_answer_exact(h1, base, 200, tf2_page([tf2_entry("g_1", "e1_end", "t1", "completed", 200)], false, "c")), "h1 refresh has_more=false with non-empty c")
+  let v1 = tf_feed(h1)
+  debug_assert(v1.entries.length() == 1 && v1.entries[0].id == "e1_end" && !v1.has_more && !v1.more_loading, "has_more=false with non-empty cursor does not merge old page")
+
+  let h1e = tf_host()
+  h1e.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf2_answer_exact(h1e, base, 200, tf2_page([tf2_entry("g_1", "e1", "t1", "active", 100)], true, "c")), "h1e init")
+  h1e.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  h1e.cmd(CoreCmd::TaskFeed(TaskFeedCmd::LoadMore))
+  let stale_ce = match tf2_find_exact(h1e, pc) {
+    Some(r) => r
+    None => { debug_assert(false, "h1e More(c) in flight"); abort("unreachable") }
+  }
+  h1e.answer_id(stale_ce.id, 500, [], "{\"error\":\"boom\"}".to_bytes())
+  debug_assert(tf_feed(h1e).more_failed && !tf_feed(h1e).more_loading, "h1e More(c) fails before Refresh commits")
+  debug_assert(tf2_answer_exact(h1e, base, 200, tf2_page([tf2_entry("g_1", "e1_end", "t1", "completed", 200)], false, "c")), "h1e refresh ends with non-empty c")
+  let v1e = tf_feed(h1e)
+  debug_assert(!v1e.more_failed && !v1e.more_loading && !v1e.has_more, "More(c) 500 before Refresh has_more=false clears more_failed")
+
+  // More(c) 500 before Refresh shifts tail c -> d: clears more_failed and subsequent LoadMore sends cursor=d.
+  let h1d = tf_host()
+  h1d.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf2_answer_exact(h1d, base, 200, tf2_page([tf2_entry("g_1", "e1", "t1", "active", 100)], true, "c")), "h1d init")
+  h1d.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  h1d.cmd(CoreCmd::TaskFeed(TaskFeedCmd::LoadMore))
+  debug_assert(tf2_answer_exact(h1d, pc, 500, "{\"error\":\"boom\"}"), "h1d More(c) 500 first")
+  debug_assert(tf_feed(h1d).more_failed, "h1d more_failed set")
+  debug_assert(tf2_answer_exact(h1d, base, 200, tf2_page([tf2_entry("g_1", "e1_d", "t1", "completed", 200)], true, "d")), "h1d refresh shifts c->d")
+  debug_assert(!tf_feed(h1d).more_failed && tf_feed(h1d).has_more, "c->d clears stale more_failed")
+  h1d.cmd(CoreCmd::TaskFeed(TaskFeedCmd::LoadMore))
+  debug_assert(tf2_find_exact(h1d, pd).is_some(), "LoadMore after c->d requests cursor=d")
+
+  // More(c) 500 before Refresh keeps tail c (has_more=true): preserves more_failed for the same tail cursor.
+  let h1same = tf_host()
+  h1same.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf2_answer_exact(h1same, base, 200, tf2_page([tf2_entry("g_1", "e1", "t1", "active", 100)], true, "c")), "h1same init")
+  h1same.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  h1same.cmd(CoreCmd::TaskFeed(TaskFeedCmd::LoadMore))
+  debug_assert(tf2_answer_exact(h1same, pc, 500, "{\"error\":\"boom\"}"), "h1same More(c) 500 first")
+  debug_assert(tf_feed(h1same).more_failed, "h1same more_failed set")
+  debug_assert(tf2_answer_exact(h1same, base, 200, tf2_page([tf2_entry("g_1", "e1_new", "t1", "completed", 200)], true, "c")), "h1same refresh keeps c")
+  debug_assert(tf_feed(h1same).more_failed && tf_feed(h1same).has_more && !tf_feed(h1same).more_loading, "unchanged tail cursor preserves more_failed")
+
+  // Refresh shifting cursor c -> d immediately clears more_cursor so LoadMore(d) runs; c -> d -> c blocks old More(c) via more_seq (even with tail literally back at "c").
+  let h2 = tf_host()
+  h2.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf2_answer_exact(h2, base, 200, tf2_page([tf2_entry("g_1", "e1", "t1", "active", 100)], true, "c")), "h2 init c")
+  h2.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  h2.cmd(CoreCmd::TaskFeed(TaskFeedCmd::LoadMore))
+  let aba_c = match tf2_find_exact(h2, pc) {
+    Some(r) => r
+    None => { debug_assert(false, "h2 More(c) in flight"); abort("unreachable") }
+  }
+  debug_assert(tf2_answer_exact(h2, base, 200, tf2_page([tf2_entry("g_1", "e1_d", "t1", "active", 110)], true, "d")), "h2 refresh shifts to d")
+  debug_assert(!tf_feed(h2).more_loading, "more_loading cleared immediately on tail shift")
+  h2.cmd(CoreCmd::TaskFeed(TaskFeedCmd::LoadMore))
+  debug_assert(tf2_find_exact(h2, pd).is_some(), "LoadMore(d) dispatches immediately without waiting for stale More(c)")
+  debug_assert(tf2_answer_exact(h2, pd, 200, tf2_page([tf2_entry("g_1", "e2_d", "t2", "active", 105)], false, "")), "h2 LoadMore(d) 200")
+  h2.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  debug_assert(tf2_answer_exact(h2, base, 200, tf2_page([tf2_entry("g_1", "e1_c2", "t1", "completed", 120)], true, "c2")), "h2 refresh p1 c2")
+  debug_assert(tf2_answer_exact(h2, base + "&cursor=c2", 200, tf2_page([tf2_entry("g_1", "e2_c2", "t2", "completed", 115)], true, "c")), "h2 refresh p2 tail back at c")
+  debug_assert(tf_feed(h2).has_more && h2.core.feed.pages[1].next_cursor == "c", "tail is literally back at c")
+  h2.answer_id(aba_c.id, 200, [], tf2_page([tf2_entry("g_1", "aba_stale", "t9", "active", 1)], false, "").to_bytes())
+  let v2 = tf_feed(h2)
+  debug_assert(v2.entries.length() == 2 && v2.entries[0].id == "e1_c2" && v2.entries[1].id == "e2_c2", "more_seq blocks stale More(c) across c->d->c ABA")
+
+  // Same-account lease change drops late old MorePage.
+  let hl = FakeHost::new(test_host_info())
+  hl.store.set("acct:u_1:workspaces", "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\",\"status\":\"ready\"}]}")
+  hl.store.set("acct:u_1:current_ws", "ws_1")
+  hl.seed_credential("bearer-0", "s_0", "u_1", "lin@example.com")
+  hl.start()
+  hl.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(tf2_answer_exact(hl, base, 200, tf2_page([tf2_entry("g_1", "l1", "t1", "active", 100)], true, "c")), "hl init")
+  hl.cmd(CoreCmd::TaskFeed(TaskFeedCmd::LoadMore))
+  let stale_more = match tf2_find_exact(hl, pc) {
+    Some(r) => r
+    None => { debug_assert(false, "hl More(c) in flight"); abort("unreachable") }
+  }
+  let _ = hl.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_9\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}")
+  debug_assert(!tf_feed(hl).more_loading, "lease change clears in-flight more_cursor")
+  hl.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Refresh))
+  debug_assert(tf2_answer_exact(hl, base, 200, tf2_page([tf2_entry("g_1", "l1_new", "t1", "completed", 200)], true, "c")), "hl new session refresh")
+  hl.answer_id(stale_more.id, 200, [], tf2_page([tf2_entry("g_1", "l2_stale", "t2", "active", 50)], false, "").to_bytes())
+  let vl = tf_feed(hl)
+  debug_assert(vl.entries.length() == 1 && vl.entries[0].id == "l1_new", "same-account lease change drops late MorePage")
+}

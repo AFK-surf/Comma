@@ -687,7 +687,9 @@ defmodule CommaWeb.ProactiveReplayTest do
 
     older_statements =
       for i <- 1..40 do
-        %{"text" => "关于你 · 进行中: 旧进行中事项 #{i} · 2026-11-2#{rem(i, 9) + 1}"}
+        %{
+          "text" => "关于你 · 进行中: 旧进行中事项 #{i} · 2026-11-2#{rem(i, 9) + 1} · watch: term:Project#{i}"
+        }
       end
 
     input =
@@ -711,6 +713,7 @@ defmodule CommaWeb.ProactiveReplayTest do
         do: %{
           "kind" => "ongoing",
           "text" => "旧进行中事项 #{i}",
+          "watch" => ["term:Project#{i}"],
           "evidence" => ["previous"]
         }
       ) ++

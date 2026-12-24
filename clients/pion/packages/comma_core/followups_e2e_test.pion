@@ -545,10 +545,12 @@ test "tasks e2e: the first page read again keeps the pages loaded after it" {
 
 test "task previews e2e: late response after workspace switch is dropped; concurrent refetches deduplicate while preserving Ready" {
   let h = fu_host_two_ws()
-  // 1) Late WS A preview arriving after switching to WS B must never enter WS B's previews or pages.
+  // 1) Late WS A preview arriving after switching to WS B is cancelled in-flight and dropped if it still arrives.
   h.cmd(CoreCmd::LoadTaskPreview("g_1", "t_1"))
+  let old_id = match h.find("GET", "/v1/comma/groups/g_1/conversations/t_1/messages") { Some(r) => r.id; None => { debug_assert(false, "sent"); -1 } }
   h.cmd(CoreCmd::SelectWorkspace("ws_2"))
-  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t_1/messages", 200, fu_page([fu_msg("m1", 1, "agent", "")])), "late reply")
+  debug_assert(!h.has_request("GET", "/v1/comma/groups/g_1/conversations/t_1/messages"), "cancelled on switch")
+  h.answer_id(old_id, 200, [], fu_page([fu_msg("m1", 1, "agent", "")]).to_bytes())
   debug_assert(tp_status(h, "t_1") == None && h.core.task_preview_messages("t_1").length() == 0, "WS B must not receive WS A preview or messages")
   // 2) Concurrent refetches while already Ready deduplicate to 1 in-flight GET.
   h.cmd(CoreCmd::SelectWorkspace("ws_1"))

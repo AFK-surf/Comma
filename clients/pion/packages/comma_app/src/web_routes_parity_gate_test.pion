@@ -180,3 +180,186 @@ test "P2-077 share: a picture's media key names its share, message and index; an
   debug_assert(public_share_media_address("pub::1:1") is None, "no token")
   debug_assert(public_share_media_address("pub:" + wr_token + ":1:2:3") is None, "too many parts")
 }
+
+fn wr_inside(a : (Double, Double, Double, Double), b : (Double, Double, Double, Double)) -> Bool {
+  a.0 >= b.0 - 0.5 && a.1 >= b.1 - 0.5 && a.0 + a.2 <= b.0 + b.2 + 0.5 && a.1 + a.3 <= b.1 + b.3 + 0.5
+}
+
+fn wr_has_surface(t : ui::Tester, ground : Int64, min_w : Double, min_h : Double) -> Bool {
+  for d in t.drawn() {
+    if d.alpha > 0.5 && d.ground == ground && d.w >= min_w && d.h >= min_h {
+      return true
+    }
+  }
+  false
+}
+
+fn wr_panel_rect(t : ui::Tester, w : Double, h : Double) -> (Double, Double, Double, Double) {
+  let panel_bg = comma_ui::colors().main_panel_bg
+  let mut best = (-1.0, -1.0, 0.0, 0.0)
+  for d in t.drawn() {
+    if d.alpha > 0.5 && d.ground == panel_bg && d.w > w * 0.5 && d.h > h * 0.5 && d.radius >= 11.5 {
+      best = (d.x, d.y, d.w, d.h)
+    }
+  }
+  best
+}
+
+fn wr_share_direct(w : Double, h : Double, fx : Array[comma_app_state::MoreCmd], signed_in~ : Bool = false, dark~ : Bool = false) -> (comma_app_state::AppModel, ui::Tester) {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(dark))
+  ui::set_pointing(None)
+  let m = comma_app_state::AppModel::new(w~, h~, tasks=[], threads=[])
+  m.on_effect(fn(e : comma_app_state::Effect) { match e { comma_app_state::Effect::More(c) => fx.push(c); _ => () } })
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OpenRoute("/s/" + wr_token)))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    public_share_page(root, m, wr_token, signed_in~)
+  }, w~, h~, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(250.0)
+  (m, t)
+}
+
+test "P-416 share frame: cardless 32px loading logo without text and responsive ShareFrame padding" {
+  let c = comma_ui::colors()
+  // Breakpoints: < 640px uses space_xs (4px), >= 640px uses space_md (8px).
+  for bp in [(480.0, 4.0), (639.0, 4.0), (640.0, 8.0), (1440.0, 8.0)] {
+    let w = bp.0
+    let expected_pad = bp.1
+    let fx : Array[comma_app_state::MoreCmd] = []
+    let (m, t) = wr_share(w, 800.0, fx)
+    let frame = t.get(view::Role::Group, label="public-share").rect
+    let head = t.get(view::Role::Group, label="share-frame-header").rect
+    debug_assert((head.3 - 40.0).abs() <= 0.5, "ShareFrame header h-10 at \{w}: \{wr_r(head)}")
+    debug_assert((head.0 - (frame.0 + expected_pad)).abs() <= 0.5, "ShareFrame header x pad at \{w}: \{wr_r(head)}")
+    debug_assert(wr_has_surface(t, c.bg_window, w - 1.0, 799.0), "bg_window shell ground at \{w}")
+    let panel = wr_panel_rect(t, w, 800.0)
+    debug_assert(panel.0 >= 0.0, "rounded main_panel_bg content panel drawn at \{w}")
+    debug_assert((panel.0 - expected_pad).abs() <= 0.5 && (panel.2 - (w - 2.0 * expected_pad)).abs() <= 0.5, "panel horizontal pad at \{w}: \{wr_r(panel)}")
+    debug_assert((panel.1 - 40.0).abs() <= 0.5 && (panel.3 - (800.0 - 40.0 - expected_pad)).abs() <= 0.5, "panel vertical bounds at \{w}: \{wr_r(panel)}")
+    // Header brand icon (20x20 rounded-sm) + "Comma", and no Close button when signed out.
+    let mut saw_icon = false
+    for d in t.drawn() {
+      match d.image {
+        Some((s, _, _)) if s.starts_with("mem:comma-app-icon/") && (d.w - 20.0).abs() <= 0.5 && (d.h - 20.0).abs() <= 0.5 && (d.radius - comma_tokens::radius_sm).abs() <= 0.5 => saw_icon = true
+        _ => ()
+      }
+    }
+    debug_assert(saw_icon, "20px rounded-sm Comma app icon in ShareFrame header at \{w}")
+    debug_assert(wr_words(t, "Comma").0 >= 0.0, "Comma label in ShareFrame header at \{w}")
+    debug_assert(t.all(view::Role::Button, label=msg("common_close")).is_empty(), "no Close button when signed out at \{w}")
+    // Cardless loading across PublicShareLoading, loading document, and initial empty loading task.
+    for st in [
+      comma_app_state::PublicShareState::PublicShareLoading,
+      comma_app_state::PublicShareState::PublicShareDocument("spec.md", 12L, 0L, Bytes::new(0), "text/markdown", true),
+      comma_app_state::PublicShareState::PublicShareTask("Draft", 0L, 0, [], None, true, [], false),
+    ] {
+      wr_feed(m, st)
+      t.run_for(250.0)
+      debug_assert(t.query(view::Role::Status, label=msg("share_view_loading")) is Some(_), "loading status a11y label at \{w}")
+      let logo = t.get(view::Role::Image, label="Animated Comma logo").rect
+      debug_assert((logo.2 - 32.0).abs() <= 0.5 && (logo.3 - 32.0).abs() <= 0.5, "32px animated logo at \{w}: \{wr_r(logo)}")
+      debug_assert(wr_words(t, msg("share_view_loading")).0 < 0.0, "no visible Loading text at \{w}")
+      debug_assert(!wr_has_surface(t, c.bg_secondary, 120.0, 80.0), "no bg_secondary card in loading state at \{w}")
+    }
+    t.dispose()
+  }
+}
+
+test "P-416 share failed: cardless not_found and SecondaryGray Medium Retry with single Close when signed in" {
+  let fx : Array[comma_app_state::MoreCmd] = []
+  let (m, t) = wr_share(1440.0, 900.0, fx)
+  let c = comma_ui::colors()
+  // not_found: title + body, no card, no Retry, no Close, no extra logo.
+  wr_feed(m, comma_app_state::PublicShareState::PublicShareFailed("not_found"))
+  t.run_for(250.0)
+  let failure = t.get(view::Role::Group, label="share-view-failure").rect
+  debug_assert(t.query(view::Role::Heading, label=msg("share_view_not_found_title")) is Some(_), "not_found heading")
+  debug_assert(wr_words(t, msg("share_view_not_found_body")).0 >= 0.0, "not_found body")
+  debug_assert(!wr_has_surface(t, c.bg_secondary, 120.0, 80.0), "no card on not_found")
+  debug_assert(t.all(view::Role::Button, label=msg("share_view_retry")).is_empty(), "no Retry on not_found")
+  debug_assert(t.all(view::Role::Button, label=msg("common_close")).is_empty(), "no Close signed out on not_found")
+  debug_assert(failure.2 > 0.0 && failure.3 > 0.0, "failure container laid out")
+  // rate_limited: SecondaryGray Medium Retry (28px, not Primary).
+  wr_feed(m, comma_app_state::PublicShareState::PublicShareFailed("rate_limited"))
+  t.run_for(250.0)
+  debug_assert(t.query(view::Role::Heading, label=msg("share_view_rate_limited")) is Some(_), "rate_limited heading")
+  let retry_btn = t.get(view::Role::Button, label=msg("share_view_retry")).rect
+  debug_assert((retry_btn.3 - 28.0).abs() <= 0.5, "Retry height is Size::Medium (28px): \{wr_r(retry_btn)}")
+  let mut retry_sec = false
+  let mut retry_pri = false
+  for d in t.drawn() {
+    if d.alpha > 0.5 && (d.x - retry_btn.0).abs() <= 1.0 && (d.y - retry_btn.1).abs() <= 1.0 && (d.w - retry_btn.2).abs() <= 1.0 && (d.h - retry_btn.3).abs() <= 1.0 {
+      if d.ground == c.button_secondary_bg { retry_sec = true }
+      if d.ground == c.button_primary_bg { retry_pri = true }
+    }
+  }
+  debug_assert(retry_sec && !retry_pri, "Retry uses SecondaryGray, not Primary")
+  // unavailable -> Retry -> Loading -> PublicShareTask clean transition.
+  wr_feed(m, comma_app_state::PublicShareState::PublicShareFailed("unavailable"))
+  t.run_for(250.0)
+  debug_assert(t.query(view::Role::Heading, label=msg("share_view_unavailable")) is Some(_), "unavailable heading")
+  t.click(view::Role::Button, label=msg("share_view_retry"))
+  t.run_for(250.0)
+  debug_assert(fx.contains(comma_app_state::MoreCmd::LoadPublicShare(wr_token)), "Retry dispatches LoadPublicShare")
+  debug_assert(t.query(view::Role::Status, label=msg("share_view_loading")) is Some(_), "Retry returns to loading")
+  wr_feed(m, wr_task())
+  t.run_for(250.0)
+  debug_assert(t.query(view::Role::Group, label="share-view-failure") is None, "failure cleared on Task ready")
+  debug_assert(t.query(view::Role::Status, label=msg("share_view_loading")) is None, "loading cleared on Task ready")
+  debug_assert(t.query(view::Role::Group, label="share-view-header") is Some(_), "Task header shown")
+  t.dispose()
+
+  // Direct signed-out mount (without login_page's occluded mark behind the overlay) has zero Comma vector marks.
+  let fx_out : Array[comma_app_state::MoreCmd] = []
+  let (m_out, t_out) = wr_share_direct(1440.0, 900.0, fx_out, signed_in=false)
+  wr_feed(m_out, comma_app_state::PublicShareState::PublicShareFailed("not_found"))
+  t_out.run_for(250.0)
+  debug_assert(t_out.all(view::Role::Image, label="Comma").is_empty(), "no Comma mark in signed-out failure body")
+  debug_assert(t_out.all(view::Role::Button, label=msg("common_close")).is_empty(), "no Close button signed out")
+  t_out.dispose()
+
+  // Signed-in: exactly one Close button (in ShareFrame header only) across failed, task, and document; no duplicate mark.
+  let fx_in : Array[comma_app_state::MoreCmd] = []
+  let (m_in, t_in) = wr_share_direct(1440.0, 900.0, fx_in, signed_in=true)
+  let head_in = t_in.get(view::Role::Group, label="share-frame-header").rect
+  for st in [
+    comma_app_state::PublicShareState::PublicShareLoading,
+    comma_app_state::PublicShareState::PublicShareFailed("unavailable"),
+    wr_task(),
+    comma_app_state::PublicShareState::PublicShareDocument("spec.md", 18L, 1720000000000L, "# Spec\nBody".to_bytes(), "text/markdown", false),
+  ] {
+    wr_feed(m_in, st)
+    t_in.run_for(250.0)
+    let closes = t_in.all(view::Role::Button, label=msg("common_close"))
+    debug_assert(closes.length() == 1, "exactly one Close button when signed in: \{closes.length()}")
+    debug_assert(wr_inside(closes[0].rect, head_in), "Close button lives in ShareFrame header: \{wr_r(closes[0].rect)} in \{wr_r(head_in)}")
+    debug_assert(t_in.all(view::Role::Image, label="Comma").is_empty(), "no duplicate Comma vector mark inside content header or body")
+  }
+  t_in.click(view::Role::Button, label=msg("common_close"))
+  t_in.run_for(200.0)
+  debug_assert(m_in.more.route.get() is None, "Close button clears route")
+  t_in.dispose()
+}
+
+test "P-416 share theme & locale: dark surface tokens and Zh catalog labels" {
+  let fx : Array[comma_app_state::MoreCmd] = []
+  let (m, t) = wr_share_direct(480.0, 800.0, fx, signed_in=true, dark=true)
+  let dc = comma_ui::colors()
+  debug_assert(wr_has_surface(t, dc.bg_window, 479.0, 799.0), "dark bg_window")
+  debug_assert(wr_panel_rect(t, 480.0, 800.0).0 == 4.0, "dark narrow 4px pad")
+  set_locale(comma_i18n::Locale::ZhCn)
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Status, label=msg("share_view_loading")) is Some(_), "Zh loading status")
+  debug_assert(wr_words(t, msg("share_view_loading")).0 < 0.0, "Zh loading has no visible text")
+  wr_feed(m, comma_app_state::PublicShareState::PublicShareFailed("not_found"))
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Heading, label=msg("share_view_not_found_title")) is Some(_), "Zh not_found heading")
+  debug_assert(wr_words(t, msg("share_view_not_found_body")).0 >= 0.0, "Zh not_found body")
+  wr_feed(m, comma_app_state::PublicShareState::PublicShareFailed("unavailable"))
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Button, label=msg("share_view_retry")) is Some(_), "Zh Retry button")
+  debug_assert(t.all(view::Role::Button, label=msg("common_close")).length() == 1, "Zh single Close button")
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  t.dispose()
+}

@@ -86,13 +86,27 @@ final class RouterLayerController: UIViewController, UINavigationControllerDeleg
         stack.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         view.addSubview(stack.view)
         stack.didMove(toParent: self)
-        stack.setViewControllers([parking], animated: false)
         stack.delegate = self
-        moveContent(to: parking)
+        if startsOpen {
+            // Place `page` on top before the first frame renders so launching directly into chat never
+            // flashes the underlying Home tab skeleton through the transparent `parking` controller.
+            startsOpen = false
+            openingGeneration += 1
+            moveContent(to: page)
+            configureTransition()
+            stack.setViewControllers([parking, page], animated: false)
+        } else {
+            stack.setViewControllers([parking], animated: false)
+            moveContent(to: parking)
+        }
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        if stack.topViewController === page {
+            _ = navigation.routerTabBar?.zoomSource(in: parking.view, viewport: view)
+            hideRouterBadge(animated: false)
+        }
         synchronize()
     }
 

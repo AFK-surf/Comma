@@ -379,49 +379,85 @@ pub enum VeloOutcome {
 /// the SDK, checked again with its updater, the ledger written (design v5 §4.1, §4.2, §4.8). `progress` is told the
 /// version and whole percents of the download. A failed check leaves a candidate already ready where it was.
 pub fn velo_check(w : World, c : VeloCtx, progress : (String, Int) -> Unit) -> VeloOutcome {
-  match velo_check_once(w, c, progress) {
+  velo_check_feed(w, c, fn() { velo_feed_text(w, c.feed) }, progress)
+}
+
+fn velo_check_feed(w : World, c : VeloCtx, feed_fn : () -> Result[String, String], progress : (String, Int) -> Unit) -> VeloOutcome {
+  velo_check_with(
+    fn() { read_ledger(w, c) },
+    feed_fn,
+    c.install.id,
+    c.install.version,
+    fn() { still_ready(w, c) },
+    fn(old : Option[VeloLedger], a : VeloAsset) { velo_check_asset(w, c, old, a, progress) },
+  )
+}
+
+fn velo_check_with(
+  read_fn : () -> LedgerRead,
+  feed_fn : () -> Result[String, String],
+  id : String,
+  current : String,
+  ready_fn : () -> Option[String],
+  install_fn : (Option[VeloLedger], VeloAsset) -> VeloOutcome,
+) -> VeloOutcome {
+  // (a hand-over not yet judged, or a record that cannot be read: no replacement prepared, nothing offered or changed,
+  // until a start has judged it or the record reads again)
+  let once = match check_gate(read_fn()) {
+    Err(stop) => stop
+    Ok(old) =>
+      match feed_fn() {
+        Err(e) => VeloOutcome::VeloError(e)
+        Ok(text) =>
+          match velo_pick(text, id, current) {
+            Err(e) => VeloOutcome::VeloError(e)
+            Ok(None) => VeloOutcome::VeloNothing
+            Ok(Some(a)) =>
+              match old {
+                Some(l) if l.sha256 == a.sha256 && l.state == VeloState::VeloFailed =>
+                  VeloOutcome::VeloFailedBefore(a.version, velo_may_apply(l, "button"))
+                _ => install_fn(old, a)
+              }
+          }
+      }
+  }
+  match once {
     VeloOutcome::VeloError(e) =>
-    match still_ready(w, c) {
-      Some(v) => VeloOutcome::VeloReadyAt(v)
-      None => VeloOutcome::VeloError(e)
-    }
+      match ready_fn() {
+        Some(v) => VeloOutcome::VeloReadyAt(v)
+        None => VeloOutcome::VeloError(e)
+      }
+    VeloOutcome::VeloNothing =>
+      match ready_fn() {
+        Some(v) => VeloOutcome::VeloReadyAt(v)
+        None => VeloOutcome::VeloNothing
+      }
+    VeloOutcome::VeloFailedBefore(v, true) =>
+      match ready_fn() {
+        Some(_) => VeloOutcome::VeloFailedBefore(v, true)
+        None => VeloOutcome::VeloFailedBefore(v, false)
+      }
     o => o
   }
 }
 
-// (the candidate already ready, when it still checks out completely: its version)
+// (the candidate already ready, when it still passes the apply gate and checks out completely: its version)
 fn still_ready(w : World, c : VeloCtx) -> Option[String] {
   match read_ledger(w, c) {
-    LedgerRead::LedgerAt(l) if l.state == VeloState::VeloReady =>
-    match full_check(w, c, l.file, asset_of(l)) {
-      FileCheck::FileOk(_) => Some(l.version)
-      _ => None
+    LedgerRead::LedgerAt(l) =>
+    match velo_gate(l, "button", c.install, c.feed) {
+      Ok(_) =>
+      match full_check(w, c, l.file, asset_of(l)) {
+        FileCheck::FileOk(_) => Some(l.version)
+        _ => None
+      }
+      Err(_) => None
     }
     _ => None
   }
 }
 
-fn velo_check_once(w : World, c : VeloCtx, progress : (String, Int) -> Unit) -> VeloOutcome {
-  // (a hand-over not yet judged, or a record that cannot be read: no replacement prepared, nothing offered or changed,
-  // until a start has judged it or the record reads again)
-  let old = match check_gate(read_ledger(w, c)) {
-    Ok(o) => o
-    Err(stop) => return stop
-  }
-  let text = match velo_feed_text(w, c.feed) {
-    Ok(t) => t
-    Err(e) => return VeloOutcome::VeloError(e)
-  }
-  let a = match velo_pick(text, c.install.id, c.install.version) {
-    Ok(Some(a)) => a
-    Ok(None) => return VeloOutcome::VeloNothing
-    Err(e) => return VeloOutcome::VeloError(e)
-  }
-  match old {
-    Some(l) if l.sha256 == a.sha256 && l.state == VeloState::VeloFailed =>
-      return VeloOutcome::VeloFailedBefore(a.version, velo_may_apply(l, "button"))
-    _ => ()
-  }
+fn velo_check_asset(w : World, c : VeloCtx, old : Option[VeloLedger], a : VeloAsset, progress : (String, Int) -> Unit) -> VeloOutcome {
   let packages = velo_packages(c)
   let final_path = packages + sep() + a.file
   // (a package already there: ours only when our ledger names it and it checks out, its updater in the root;

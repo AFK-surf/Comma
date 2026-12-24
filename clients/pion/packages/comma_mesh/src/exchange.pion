@@ -72,9 +72,7 @@ pub struct Exchange {
   mut writing : Bool
   mut out_closed : Bool
   mut out_over : Bool
-  // The request's own frame still first in `out`; what the write under way carries of what was given, and what the
-  // writes done carried since the last `take_wrote`.
-  mut payload_first : Bool
+  // What the write under way carries, and what the writes done carried since the last `take_wrote`.
   mut writing_given : Int
   mut wrote : Int
   // Paced (`window` > 0): its body handed on and not yet taken up, and whether a read waits for that to shrink.
@@ -102,7 +100,7 @@ pub fn Exchange::new(conn : Int64, request : MeshRequest, body : Bytes, max_byte
     Ok(f) => (f.concat(body), None)
     Err(e) => (Bytes::new(0), Some(Err(e)))
   }
-  Exchange::{ conn, payload, max_bytes, stream: -1L, reader: MeshFrameReader::new(), status: 0, headers: [], body: Bytes::new(0), finished: false, ended: false, streaming: stream || duplex, told: false, pieces: [], duplex, out: [], writing: false, out_closed: false, out_over: false, payload_first: false, writing_given: 0, wrote: 0, window: 0, unacked: 0, read_held: false, result: failed }
+  Exchange::{ conn, payload, max_bytes, stream: -1L, reader: MeshFrameReader::new(), status: 0, headers: [], body: Bytes::new(0), finished: false, ended: false, streaming: stream || duplex, told: false, pieces: [], duplex, out: [], writing: false, out_closed: false, out_over: false, writing_given: 0, wrote: 0, window: 0, unacked: 0, read_held: false, result: failed }
 }
 
 ///|
@@ -170,12 +168,14 @@ pub fn Exchange::done(self : Exchange) -> Bool {
 }
 
 ///|
-/// The first operation: the request's stream.
+/// The first operation: the request's stream, opened with all that goes on it so far (a request that is no two-way
+/// stream: with all of it, and its end), so that nothing waits for the stream's handle.
 pub fn Exchange::begin(self : Exchange) -> Array[ExAsk] {
   if self.done() {
     return []
   }
-  [ExAsk::{ slot: ExSlot::Open, op: "mesh.openBi", args: ex_id(self.conn), bytes: None }]
+  let args = json::Json::obj([("id", json::Json::Int(self.conn)), ("finish", json::Json::Bool(!self.duplex))])
+  [ExAsk::{ slot: ExSlot::Open, op: "mesh.openBi", args, bytes: Some(self.payload) }]
 }
 
 /// Done with `r`: the stream reset unless it was read to its end and finished.
@@ -219,21 +219,15 @@ pub fn Exchange::on(self : Exchange, slot : ExSlot, a : MeshAnswer) -> Array[ExA
         Some(json::Json::Int(n)) => n
         _ => return self.settle(Err(MeshError::new("protocol", "The mesh opened no stream.")))
       }
-      if self.duplex {
-        // (the request first, then what was given before the stream opened)
-        self.out.insert(0, self.payload)
-        self.payload_first = true
-        let asks = [ex_ask(ExSlot::Read, "mesh.read", self.stream, None)]
-        for q in self.pump_out() {
-          asks.push(q)
-        }
-        return asks
+      let asks = [ex_ask(ExSlot::Read, "mesh.read", self.stream, None)]
+      // (what was given before the stream opened)
+      for q in self.pump_out() {
+        asks.push(q)
       }
-      [ex_ask(ExSlot::Write, "mesh.write", self.stream, Some(self.payload)), ex_ask(ExSlot::Read, "mesh.read", self.stream, None)]
+      asks
     }
     // A write the station stopped reading fails; the answer is read on, and decides.
-    ExSlot::Write =>
-    if self.duplex {
+    ExSlot::Write => {
       self.writing = false
       if a.error != "" {
         self.out_over = true
@@ -243,10 +237,6 @@ pub fn Exchange::on(self : Exchange, slot : ExSlot, a : MeshAnswer) -> Array[ExA
       self.wrote = self.wrote + self.writing_given
       self.writing_given = 0
       self.pump_out()
-    } else if a.error == "" {
-      [ex_ask(ExSlot::Finish, "mesh.finish", self.stream, None)]
-    } else {
-      []
     }
     ExSlot::Finish => {
       self.finished = a.error == ""
@@ -335,8 +325,7 @@ fn Exchange::pump_out(self : Exchange) -> Array[ExAsk] {
     for r in rest {
       self.out.push(r)
     }
-    self.writing_given = if self.payload_first { total - self.payload.length() } else { total }
-    self.payload_first = false
+    self.writing_given = total
     self.writing = true
     return [ex_ask(ExSlot::Write, "mesh.write", self.stream, Some(b))]
   }

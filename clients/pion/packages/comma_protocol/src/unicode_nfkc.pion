@@ -1,0 +1,539 @@
+// ECMAScript String.prototype.trim() and full Unicode NFKC normalization (UAX #15).
+// Generated from Node v24.22.1 (Unicode 17.0) and verified across all 0x0000..0x10FFFF scalars (0 diffs).
+// Tables use base-86 VLQ over printable ASCII 0x23..0x5B + 0x5D..0x79 (no quotes, backslashes, braces, or whitespace),
+// chunked with starting keys so every lookup is binary search plus a short linear scan (<= ~240 bytes) with no globals.
+
+import "ecma_string"
+
+let NFKC_MAX_DECOMP_CP : Int = 195101
+let NFKC_MIN_CCC_CP : Int = 768
+let NFKC_MAX_CCC_CP : Int = 125258
+let NFKC_MIN_COMP_B : Int = 768
+let NFKC_MAX_COMP_B : Int = 93543
+
+let NFKC_POOL : String =
+  "On?uHv(Om#%pFtF$Ok+pF;Zi#Zi$P1rJ,uD'O6u#OCOl&GpBn9pF7P8n'mGmJP@?OHmMpAOl;Ok///Oi65Oh2Oh5id4]jMYsMO8Ol0Ro9RnAO8oGZl0ZeHZaCQD`kBnR)1[_8Zk@GU.Gf,T/Ol&w#O(lBOk%PC)t>n*UW/Vt;O4=%v@;x/Oj)-Ok5%E9q)s'Ok59;1C93OhEYo,Zj-T5vA5'+'p@" +
+  "rH;9iq/P]]?Pyq(P'-mIO0S<u>'Oi0O&qCRy#UcIO6?%O$mMQdKVx2%TMP'MOxX#PYm7v<7O$7lF3UU;f8RN15O<;[`D;%uKZc)A)M[c;5G7O$m?QtARmIRO.E/P-[bJq9rFPIOP,Ou(Vp&OF'Pl[IPyNHq5RK'O6R3)P_9ARiKf8RO.+Obt$gr4P^T/?Cq;Y.9M9]+R/SB)%%S:Ok4ZEt:?+R/V" +
+  "kM)O2OxX=PXjMO8a1S>U&qEa3a9OTB%'%%'/%%R'VhLP9+E-K=)OaxAs5Y*dU)nQE%Q6%Pyu@P;PK1AO8iA%5TGQ@/O,/]'EQ$7%A++'%3RG%-S4'r@`2T%3EXKSD3T)-X-Z-%'WO#O@)))OJ-''I=+O$VQ$T'Ok6Sa<Rn2yPEh0k?cu/Q`#P^RG'IT/O8VIX+OL'S6S(RA=+)+5+'/+)+5+'5O4" +
+  "%R=%A%T%'E+P1+%O*%%'''+'%')%%'3PG%TC9j,%%--%/)+%)S(%=AO*PK%-A1/XG%O0O(%PCP7SJCRIO&S.CT1QHO.Q:3EO.S2'7---O&'O0'7---S@5]7AP;;PgE''''+OJ''%)Oo&''PE''P+-)O('O&1')-K)%=%)%)%%%-%)%7%C/%'1%%%PY(Od51'''''''''')''O8'I/+'O@O(%%5%%" +
+  "9VO6)R+P;Q@%O2C5j<'^,OJR?IV=S*k-Q*g+iCO>qAU.rDQ(rJV9O6X-O6+OU+WBT/ONJg7OW#;l8CP^&5Px*ODO`#oS.3PxL'7T9%g3O*P#'1-OH)Y47)Y@%x.-OUy7O*%%"
+
+let NFKC_CCC : FixedArray[(Int, String)] = [
+  (768, "7O*##O+#&O%##O+##O##'O%#$L#&O%#$L#-O%#'##&O%#%O*%#O*%#O.##O*#%O%#%O*#$O%$%O*#&O%##O*##O+#$O%##O*##O,#$O-##O,#$O-##O,#/O*T4'O*T*#O%#&O*##O%#%O*##O&##O%#(O*#(O%#$O*##O%#$O*##O&##O)##O*##(##)##*##+##,##-##.##/##0#$1##2##3##4$#5$#6##7$#O*##O%"),
+  (1479, "#0O@*O*##<##=##>O(#9##:##;##<##=##>##?##@#$O*#$O%#'O*##O%#$O*##O%3#AP2)O*%&O*##O%##O*%$O*$#O%#$O*##O%F#BA#O*##O%#$O*##O%#$O*#%O%##O*#$O%##O*##O%#%O*##O%##O*##O%##O*##O%##O*##O%#$O*QB)O*##O%##O*,#O%;&O*$+O*$%O*$'O*O#%O%O3$O*#%O%#&O*M'O*#'O%"),
+  (2260, "0O*$#O%#$O*##O%#$O*##O%#%O*#%O%##9##:##;#%O*##O%#$O*#$O%#'O*O4#%3#'&#O*##O%#$O*P4#%3#'O(#O*O5#%3#'P;#%3#'P;#%3#'PL#'P;#%3#'*#C##DP2#%3#'P:$'3#'PI#'P:$E##'0&FP9$G##'0&HOD$O%>#O%$#O%$#O#O/#I##J$#K(&J%#J$$O*##'$$O*O6#O%P=#%$$'OJ#O%_B%O*e%$'A#'"),
+  (6098, "#'-#O*RB#O)Q1#O&##O*##O%S'#O*##O%O?#'7*O*%#O%O('O*#(O%#$O*##O%$$O%#$O*#$O%#'O*##O%#4O*##O%%(O*##O%#&O*##O-O@#%2#'I#O*##O%#)O*O.$'O2#%.$'O;#%Q:%O*$###'O%#$O*#&O%##O*$)#'#O%)#O*&$O*R=$O*##O%#)O*##O%#$O*##O-##M##O%##L#GO*##O+#$O)##O%##O$##O*"),
+  (7676, "#O,##O%##O*##O%_C$O*#$##&O*#%##$O*'#O*&$###O*##O%##O*#$##&O%##O*Ok4%O*Q/#'P-BO*ZI#O$##O)##O+##O&#$O'P6$&_[8#O*',O*C$O*OH$O*T5#'H#'Q9#'>4O*O1%O%H#'P,#%/#'S;#O*$$O*##O%%$O*($O*$#O*O,#'SB#'Xx6#8`I)O*#)O%#$O*e>#O%S.#O%Q7'O*v(#O%$#O*K#O*#####O%"),
+  (68159, "#'QG#O*##O%[1&O*O9'O*U3$O*OE$O%$%O%O>$O%#%O*##O%##O*#&O%O)#O*##O%##O*##O%R7#'L#'1#'O1#'##%O=%O*O($'O6#%OD#',#%P7#'##%R)#%##'OH$%3#';)O*&'O*P&%'P>#'&#%:#O*P0#'##%SG#'##%PK#'PC#'##%P@#'T.#'##%T#$''#%Q>#'OK#'5#'OI#'WE#'T##%$$'OI#'WI$'WS7#'"),
+  (92912, "'#O3)O*k($$Xi7##Pt@$O##%#&#O(#'O#+*O%%'O*#$O%A&O*Q6%O*OuC)O*$3O*%)O*$$O*$'O*P1#O*QB)O*VB#O*O5&O*YF$O+##O%##O*SJ#O*##O%S?#O*%#O**$O*(#O*Y$)O%P:(O*##%"),
+]
+
+let NFKC_RUNS : FixedArray[(Int, String)] = [
+  (178, "#SK^*#PLR&#P,Qd.#VN2$)VN2(#VN2%#UbJ%#UyM$#UbB*#PH$#UyK'$UR=##UQF%#VN8##US$$#UR-O1$Uf.*%Uf.$#UeC$#Ue;$#Ue=$$Ue9_('VvM&#VwL$+VwB&#VxA*%Vv#$#VuHPI$WQ23#WRI%#WRK&%Uh*0#WR9##WR3F#WUH1#WU(WJ#Qg.U+*XNFOE;XR&#;XQEOg1#Wm.SB#Vv/%#Vn7#$Vv5#'Vn9$$VvC"),
+  (12613, "+VvE#6Vs*$#VwD##Vo:+#VwJ$#VwF%&Vw<(#VnG#$Vv'##Vt)$#Vs@RL#WX1#$WX/$#WX+#&WX)P3#hC1'h#'&g:%'g4#%g2jh@#rk-RE#OgvH#$Ogv<P##OgrDC#OgqK]9#O]P;##OjZ:%#O]OH?#Oj]L%#O]Q:##O]QF##O]R+##O]R3#%O]R/7#Oj_>%#O]S,%#Oj_J)#Oj`;F#OhpA%#OhpG##OhpI%#Ohq$%#Ohq*"),
+  (65184, "#Ohq0%#Ohq6%#Ohq<##Ohq>##Ohq@##OhqB##OhqD%#OhqJ%#Ohr%%#Ohr+%#Ohr1%#Ohr7%#Ohr=%#OhrC)#OhrC%#OhrI%#Ohs$%#Ohs*%#Ohs0%#Ohs6%#Ohs<##Ohs>##Ohs@2P)OjgD##O_W0$#O]`B4#O]Y.1'O]X9'&O]X%%'O]WJ%#O][L$#OfQ1%#Oeu9#$OfQ7#'Oeu;$$OfQE$+OfQG&'OfN2%'OfN6%'OfN:"),
+  (65498, "$OfN>&#Ojl)*%Oag7OP(#OlV$+#Ol]*/#OlXJ+#Ol[E&#Ol[A,#OlZ:$$Olf)jZ9;Pxf(#+Pxh(xF;QNe5#;QNe)#;QNgG#(QNg;$3QNg;#;QNj.#;QNiM%#QNl@(#QNl@%%QNl@$)QNl@#%QNl4&(QNl4$,QNl4#;QNo'#;QNnF##QNq9$%QNq9%)QNq9$(QNq9$;QNq-##QNsK$%QNsK$&QNsK((QNsK$;QNs?#;QNv2"),
+  (120198, ";QNv&#;QNxD#;QNx8#;QOO+#;QONJ#;QOQ=#;QOQ1#;QOT$#;QOSC#;QOV6#;QOV*'2QN]=$(QN]=$:QN]1*2QN`0$(QN`0$:QN`$*2QNc#$(QNc#$:QNbB*2QNeA$(QNeA$:QNe5*2QNh4$(QNh4$:QNh(*#QNg=%+QOh9#+QOhM#+QOi6#+QOiJ#+QOj3OSC*QPqA#$QPq?#,QPq=$#QPq7**QPs-##QPs+##QPs'"),
+  (122975, "'QPs###QPrLOtL#QTQD+%QTPK*#QTR=6%QTR5*#QTT'O-#QTU4*#QTW&,#QTWB%#QTV5($QTVI*#QTX;7$QTX3*#QTZ%]B;QVhLOc4+QYhCqv3#R^d@P##RZh7P?#RVtMOF#RSr&QC#Qx[;"),
+]
+
+let NFKC_SINGLES : FixedArray[(Int, String)] = [
+  (160, "C,Q$-vL&y*#PIR;+U&8#fB#f=#3#g)#'#/#g.#'JeE#f3#1#-#h*P+SHO(R*,l?+SDO@r8#/#H%O:#.<.&O;#O2&FOeJQTFY9d>Ol:RhA#T+#T(&^6,]F#dB#d?#'%-#7%UvI#UvF%f4%f)$+#'#X1#X,#e;%e8%Uw6#U_?#f7#Uw:(Ux(#5'v42SDEeF#f##f*#_<#_K#f1#f8#'#+&Ud9#UaI#P,#Ud=#Ub.#P(#$'3%W9"),
+  (7608, "RO0%UvJ&u=YH%O(vG3PL####################)Vs/5Vr=->O'#3C#P?+PH#W_@#W^F%P/-Q'#W_@#W^F&O@#+#7#5#e3#f''3P4P&'^8%[E#O5#####O8#VI#X0###)#O8$O3)+##)3$v4$v3$@'O,&O'#O<'.%vD#<#O7#=#Va7'W^6=-&=''%:%%#O0&=''%:%%c1PFOP%PA#JS=Zc1U%`Z.OK]^$/ehG#OH#?#5#O,"),
+  (12037, "Xt7#1#K#O,#m##OD#/#O&#K#M#P7#M#9#U,#R3#O0#-#O4#5#O.#=#O*#P5#G#O.#r*#Q2#d4#O&#3#9#G#Q:#e+#P-#S<#O&#I#O$#P9#)#_G#7#;#=#S4#3#-#S6#7#=#3#PG#E#G#QB#j$#P)#M#q5#-#QH#C#=#M#OF#-#Z5#O(#O8#OR.#Q&#O&#PA#O(#5#1#P5#-#O8#OU+#cE#;#-#+#3#G#'#QD#X%#-#^D#7"),
+  (12130, "_W(#1#5#3#R-#1#X=#1#P/#E#P+#Y$#1#E#^,#SH#/#V7#R%#P)#`<#T+#iA#O.#P?#P3#Q*#9#/#O:#Q:#7#_'#1#5#5#C#A#+#Q@#+#/#OP>#O4#dF#;#O&#[*#=#Q0#P)#i3#A#A#O>#OB#W.#;#Q(#Y:#O6#WB#M#-#X-#V;#SF#/#-#ON6#5#U.#U*#)#P+#RI#=#+#1#R;#O<#/#?#UD#P3#+#V9#)#I#YB#P-#1"),
+  (12222, "dc?#7#)#7#O4#a3#a=#7#OD#O$#3#7#+#OH#+#E#-#=#O.#A#3#PC#A#+MOOU)O-[YI$WnKSFaTL#UE.O(&1BPK'S$#'#-#+#'#VD#VM#'%VH%1#'(5#+#7#1#-*PE%;#7#)&_mG#T9#T&#Pb$#PaL#O>#O;#Xs+#Xo:#PL#O'#QQG#f7#P]BQFOr3#Pf.#OwH#TR1;ldD(5<_tJ#T9#T&#Pb$#PZ:#pJ#w>#w;#s2#O^-"),
+  (12938, "]Y4#PhD#OU*#O`&#YqL#_XH#RQJ#j$#[5#SOE#XZF#Va-#UX6#S]3#Xm0#Xs%#OZ'#Ul<#^W5#`e%#j&#UP.#Yw2#cV>#m)#UT&#VS5#O>#O;#R_E#Po6#V:#P[:#P.#Ui0#YOH#`R:#^v$#OhGBYVK#'#'#'%-#'#'#'#'#'#'#'#'#'#'#)#'#')7#)#)#)(5#'_N:Z^)#'RIOPU7PMOQYC#B#)#9&WJ#P'c)OPv9#OS3"),
+  (43870, "]4#OQp(,OQn9XnJuSL#X]6#YO1#fI#VZD#WO4#OgH#cx:###bbL#^jC#_lG#OOA#P`2#Sk8#Pe7#Ot'#`>#]E#PR3#Xl##sI#OO;#rL#ReK#QjI#P^:#cu*#O^K#Te9#Ox5#SfM#Tj&#`w=#ST:#TP;#yC#Xl?#VhF#OnC#Yb(#PZG#Oo0#Of1#VY&#aQ/#i'#[B#Rx(#Ol)#PN+#O]>#Pe3#Ok@#R##PR+#Pg/#OU7#m/"),
+  (63803, "_l@#Y0#OT*#Om2#RW2#QUA#Sb&#[rJ#Om*#VS<#OT$#QuM#Op/#SeD#Pr:#`V?#y)#Qq$#OOM#]3#Qv+#Z/#TkA#al3#Zk5#ZvG#B#YU##ON.#OmF#SS7#QO6#YY8#OyB#WSC#_r;#QpI#OT>#S_@#eC#WdL#Xd*#Y`L#R`8#Rt?#Ve'#PO-#TfD#Yb<#OYG#VcE#Ql)#OoL#Vg2#Wx+#Wn<#Pj;#VrH#Vk0#Rv<#XmL#o9"),
+  (63865, "Y[J#TZ9#SjI#OeH#P[H#Ow,#``2#^8#OaF#Oe*#Ou:#PrB#Pf,#Uu8#O[5#OTB#P;#dR/#Sh)#OZH#Ww@#[f<#t$#S,#mM#Pv6#h<#uA#Ob;#OT<#l:#RQ,#Pr?#QR6#t:#aP0#T9#h$#UoJ#Tj8#eA#ZT6#[L#xL#PY>#Rh,#Pa<#XS3#PX-#O^A#dB#k3#Sa,#V9#QR.#V##Rx8#O[?#QF#W@#cQG#YkB#Tk%#O_B#]v%"),
+  (63930, "Xt8#jB#QPJ#QD#Ph2#OW9#PTG#OX$#RQ2#QUK#RU4#^pJ#[V2#an5#Sq4#S<#Oc*#_)#Od=#^>#s;#OZ0#Ug(#bj@#Rj8#]c=#bc%#QgL#Rk-#WVJ#[V##c9#Ou.#QU+#WlA#avM#e=#P[.#Pl.#]?#_'#OU7#OxI#e)#Pk+#Ph*#G#Pc+#O`;#an1#Ui,#U^H#VW>#p(#RqM#Ri3#OgJ#j*#^X-#OmH#Sg8#Ox@#QL#`,"),
+  (63994, "^u*#h=#U`7#_p7#]e?#[g-#P2#Qd/#OTB#UVB#WW@#Rt:#Op2#YW;#Ov:#QtC#QeI#Yr>#Qo=#OX<%mM$QuJ%Sm'#WW7#ON*#l(#O<#1#OL#VX;#U^>#r@$Oo4$O^1%Ob9#W*&PV=#=#P%#OY)#QfF#Oi>#bkE#];#RC#`@#O.#S&#j2#RI#R;#dL#RG#OO7#7#OT4#WH#OD#R?#w%#TG#V)#f.#O^I#U<#Z/#j2#VE#f4"),
+  (64075, "_lE#V%#9#$#3#/#1%X;#Q$#]G#i-#M#P=#]+#TG#eA#T9###e-#O[-#T-#_I#P=#b&#P7#nJ#T%#Os4#[,#PE#^b&#QRhE#PuZ.%]_8#y3#Q;#e@#d&#PC#^,#P3#n4#Q1#Q*#Q4#l4#R)#TC#C#Z;#W,#ON>#1#TA#Q*#[J#S8#Q-#T-#P(#TE#Q&#a=#R'#P9#Z'#[0#U<#+#PC#OT.#Q$#a+#b&#B#R%#YB#^>#On'"),
+  (64158, "^qK#S@#SB#^,#TK#P7#X9#'#UL#E#O*#R##6#a5#e;#Z=#VA#X5#U(#^2#W.#v0#U0#y)#d,#Q,#C#[F#P?#P&#P9#(#D#Q:#QD#`D#i%#]=#[B#X/#ORJ#RE#S2#T+#O@#;#P-#pF#OY%#Pen>#.#QVB#QXiA#OX2#O:#Q`p6#Pv2#W`M#QQq(#Q8O>yfC#F(O(#'#Oh4IOnA###7#######)#######'#######.######"),
+  (64354, "u@#######.#######P########'#######O;#######$#######)####%%#####/###$###'###.###C###0###O(#######/#######+#######&#######5%%####%/#######(#######K##FOA#######O,###$###'##$)###.###+###1#######T.##5T'######Z/OrH'8#O4=Vr$#$#Vp7##%O0#'1O;#'''##"),
+  (65103, "P,#P2#[X:#[X5$=#$#-#O3#Vs5%Vo,#'%R*#)%1#A#'#$$O6%O/7Oj#//%%##''##%%##%%##%%##%%##--##%%##%%##%%##%%##%%##%%##%%#####1####%%##%%##%%##%%##%%##%%##))####P9YfC%$#Y>#4#QC#'#'#'#'#PA#'#'#O?#P?#R*#'#'#'%-#'#'#'#'#'#'#'#'#'#'#)#'#')7#)#)#)(5#')5#+"),
+  (65440, "P`6%Q6#UE.O(&1O%RfK$.#$#Vt,$OVD'U2#P#OP(XW/#c-#Q-$QB#OQn6#OQn1#$%Ub=#Uf(#/#Q8#Q+#&#&#PC#`/#`2#P6#O2%O'#QPxE#PNX:#OPn(#QPxC#QPw-#QPw0#QQ_*%T.#g-#QPx1%QPx$#OH#&#OQn2#OQn/#O5#Yi$$Yh@%5&QPw$#Kk^CQQhE(/;O6Q,O%V(X9#Z+6_5*Va3<,#V_D#)#'#;#,#$4OG"),
+  (120571, "Rm<<,#V_D#)#'#;#,#$4OG*Va3<,#V_D#)#'#;#,#$4OG*Va3<,#V_D#)#'#;#,#$4OG*Va3<,#V_D#)#'#;#,#$OU:T7%OOvF#OOp+#T&#'#TC#P@#O80T<+QB#PB#$#7#Q:#OOoC#OOo6OtG`>#)$O*#O##,#7#I'O%#/#3#:#=#D#)%.#'#/#'#'#P5#Q:#O)#P0$Q/#+$O.%O+$O2'O%#/#3#:#=$>%.$3$+)>'%$O2"),
+  (126539, "t0$'#H#/$*#=$>%.$3$+$SL$Q7$Q/#+$O.%O+#7#I#0&B#/#3#:#=$>%.$3#'#'#P5$P3&S5#)%)#,#7#I'O%#/#3#:#=#D#)%.#'#/#'#'(F#+#)$O*#O##,#7#I'O%#/#3#:#=#D#)%.#'#/#'#']8Ok##ARL[`)0[n5#OvD#PQE$Ob8#Pv@#[dI#[d*#Pv-#Td>#QP$#QV/#S]C#QkB#Qt>#SgD#Sa%#YwB#PXH#Te/"),
+  (127524, "Z[8#O[(#UaD#QbD#VK#SuM#5#a]I#[wM#R^+#OhC#RU:#YnM#Yw1#Ta##Y<#XjC#U]*#PPH#$#QvA#WiE#uI#_d:7[oI#QWDsWJOgE#,#5#Pqa'#PqRB#Q>#=#Q0#S<#O6#Q>#O'#Uq?#Pyw##Pqy6#1#C#I#Pqj,#Pyh5#Uw8#OD#Pqk3#PqjI#=#pG#q-#5#Qmf3#Qmc3#?#VPL#VS<#9#P%#-#VSG#VW<#'#O.#O$%O2"),
+  (194604, "YeG#3#5#O*#7#'#####Prc0#Pjb@#Uw'#M#Prm0#PrlB#/#M#U&#RB#C#O8#PA#QJ#O,#Q(#C#O:###M#G#3#A#^F#Z>#ZA#W+#O>#OW@#Ov+#[3#OD#O*#T$#UD#$#SB#PtN0#Psw$#-#A#K#3#PM#PtZH#Q&#PtW8#P+#;#Q?#T=#Wr0#?#Wy,#P9###PtjK#PtdB#M#A#;#Ptr)#Ptq;#1#v0#tM#XT(#XW$#?#QF#P2"),
+  (194683, "OoO)#PuWE#PuWJ#PuUI#(#E%X](#Xc)#P##M#P%#XeD#QTb%#QT`F#XgI#)#)#K#Qnr2#QnoJ#PvW1###Ple5#Wk+###Xi@#QYR-#[P,#Q[bC#5#XkD#XmM#P3#7#O<#T1#Xt?#O3#XvL#PvpC#Pvn2#T##+#'#&#P)#K#O@#>#9#P+#K#+#O,#9#Q&#QJ#O>#SD#PwV5#PwW/#Q##S$#O.#R9#PwZ+#PwW/#R0#O/#YcI"),
+  (194755, "[uE#M#O6#OC#Yj<#Yt?#O2#PwyC#Pwt+#ZI#V(#Yx,#ZO<#ZP2#O?#TZ%#)#Sw$#R>#UW3#_s.#Wo>#+#/#PG#8#Pxd5#QXlD#Z_)#S5#W:#P3#Px^'#Px]?#S)#Y4#Zh1#Zj8#R9#Q0#VG#Px^M#Px[<#ZwD#[O%#Pxq2#PxnL#[NI#[P0#P'%PyV'#VU1#VZ5#PyS##PyhL#Pyc@#?#RB#V)#OH#P?#P8#OH#A#=#Py_%"),
+  (194823, "^S)#Y@#PK#[j*#[n9#*#Pyd0#PymH#`2#Pyc'#P-#Pya,#S2#O-#(#[y9#]OB#P3#.#P9#PiN##PhrJ#Pyq)#Pym&#QNP2#PyuF#=#O.#QNe(#QNbH#M#QNoJ#X3#QNo=#E#]j9#]kC#]k*###]rB#M#M#K#Q,#]t+#]x4#QOb$#QO`E#QOe'#QObC#Pog3#Po_J#QPSC#O&#T9#Q`Z,#;#^VL#QPXH#$#OF#O,%QPYF#P#"),
+  (194889, "Vu2#^[A#^[&#QB#QaUI#QPo5#PI#PM#^cA#Qak:#QQO3#QQTE#P##QQT(#R/#^m9#^q8#7#-#QQl:#[J###QQs$#^oC#QbtJ#QQu&#)#^x,#QcQ'#QQr9#_RJ#_SL#,#O2#QRi4#QRdD#_U)#_YF#PC#Q(#_^/#Qd]K#O6#Qd]>#Qdd6#QRs7#QRx+#QRvJ#RA#9#QSXI#Q4#QSX$#QS_-#QS^7#PqaC#QVW2#_sA#QD#_tK"),
+  (194949, "`u6#XkF#Q_^9#?#]aB#5#PqPJ#)#QoL#cr3#`W##.#G#[Y8#[Z6#'#7#OJ#QTW=#QTW>#P=#Q.#Q6#T4#U*#OL#S,#Z&#S:#'#C#QTWE#]3#TL#Qfo>#`k2#'#O>#QUy5#QUuD#QTiF#Qg^*#+#Qgd+#[6#Qgq)#`xA#;#9#'#PM#O9#T-#P$#U$#QC#Q(#O.#aV&#aZ1#O8#aZ,#a_?#)#QUq-#QUkF#1#abA#ad$#f]'"),
+  (195019, "POh?#V;#Qiq9#5#apH#Q<#U0#W6#QVaB#QV]A#O$#R+#R/#QVr1#oyJ#Pan7#@#P5#PavJ#Pal/#R?#QXU7#O.#QWr9#R1#O8#QXO?#QXO*#[.%Q*#`B#O0#QXeH#QXS6#dO6#dQ9#QXd)#QncH#dZ,#^q7#^uL#QYT9#WJ#QoiC#3#daD#QYmA#QpQ?#QpX+#QYr+###O4#QZR,#QYu<#ddL#dh/#SH#O.#PE#djL#Qqo<"),
+  (195082, "dc,#]%#VE#eVB#O6#eZ-#Q[mI#Qry<#QsP*#Z1#T'#Q[s$#ef)#ei%#-#1#7#1#OB#Q]jM"),
+]
+
+let NFKC_MULTIS : FixedArray[(Int, String)] = [
+  (168, "#8,)#84'#8$&#8O,&$+ODO(#$+OD9#$BODO($#C(##C$##C3##CE##C,##CQ%$#P4O,##O*(##O*$##O*3##O*,##H(##H$##H3##H,$#P6E##I(##I$##I3##IE##I,%#J(##J$##J3##J,##PM$%#;(##;$##;3##;E##;,##;Q%$#OGO,##O+(##O+$##O+3##O+,##D(##D$##D3##D,$#OAE##?(##?$##?3##?E"),
+  (246, "#?,%#M(##M$##M3##M,##PA$$#PA,##C4##;4##C@##;@##CP9##;P9##P4$##OG$##P43##OG3##P4:##OG:##P4>##OG>##P*>##OH>%#O*4##O+4##O*@##O+@##O*:##O+:##O*P9##O+P9##O*>##O+>##P?3##P-3##P?@##P-@##P?:##P-:##P?O,##P-O,##P%3##PF3%#HE##DE##H4##D4##H@##D@##HP9"),
+  (303, "#DP9##H:$#HR###DQ:##R#3##Q:3##PLO,##O@O,$#P5$##O2$##P5O,##O2O,##P5>##O2>##P5T$##O2T$%#P6$##OA$##P6O,##OAO,##P6>##OA>##U@OA%#I4##?4##I@##?@##IQG##?QG%#P7$##P.$##P7O,##P.O,##P7>##P.>##P&$##O3$##P&3##O33##P&O,##O3O,##P&>##O3>##P8O,##P@O,##P8>"),
+  (357, "#P@>%#JE##ME##J4##M4##J@##M@##JQ%##MQ%##JQG##MQG##JP9##MP9##P,3##Q<3##PM3##PA3##PM,##Q#$##P/$##Q#:##P/:##Q#>##P/>D#IO6##?O60#JO6##MO66$P*Q#>#$P*P/>#$OHP/>##P5R###P5Q:##O2Q:##P6R###P6Q:##OAQ:##C>##;>##H>##D>##I>##?>##J>##M>#$J,4#$M,4#$J,$"),
+  (472, "$M,$#$J,>#$M,>#$J,(#$M,($$C,4#$;,4#$C:4#$;:4##T%4##T&4%#P?>##P->##PL>##O@>##IP9##?P9#$IP94#$?P94##U>>##U?>##Q:>##P*Q###P*P/##OHP/##P?$##P-$%#P6(##OA(#$CQ%$#$;Q%$##T%$##T&$##U<$##U=$##CP2##;P2##CPB##;PB##O*P2##O+P2##O*PB##O+PB##HP2##DP2##HPB"),
+  (523, "#DPB##IP2##?P2##IPB##?PB##P7P2##P.P2##P7PB##P.PB##JP2##MP2##JPB##MPB##P&R?##O3R?##P8R?##P@R?%#P%>##PF>)#C:##;:##O*O,##O+O,#$I,4#$?,4#$IE4#$?E4##I:##?:#$I:4#$?:4##PM4##PA4QF#8@##8:##8Q%##8P9##8E##8QGP3#,$O-#80,#8$#$8,$##O<$$#Q.$##OB$##P3$"),
+  (908, "#Q/$$#PD$##O=$#$OI,$<#P3,##PD,##O.$##Q0$##O7$##OI$#$OJ,$<#OI,##OJ,##Q1$##OJ$##O8$'#PD$##PD,O##S*(##S*,$#UE$&#UD,'#UG$##R@(##RA@-#R@@B#RB@9#S+(##S+,$#UL$&#V(,'#V#$##RB(##RC@:#V)P2##V*P2OA#T,@##T.@0#T+@##T-@##T+,##T-,%#S*@##S+@%#V+,##V,,##T,,"),
+  (1245, "#T.,##UF,##UM,%#R@4##RB4##R@,##RB,##UH,##V$,%#V-,##V.,##UK,##V',##RA4##RC4##RA,##RC,##RAQG##RCQG##UI,##V%,%#UJ,##V&,Q/#T/V2Q<#O&R/##O&6##Q36##O&R0##%6OF#O&R1##Q3R1##RJR1##%R1O?#R36$#VG63#R26[I#W$PI*#W'PI%#W(PIF#VIPI##VJPI##VKPI##VLPI##VMPI"),
+  (2397, "#W#PI##W%PI##W&PIP8#T?W,##T?W-2#W)S/##W*S/$#W+S/OK#W2R'%#W3R'E#W.R'##W/R'##W0R'%#W1R'S5#S0W7%#S0W6##S0W82#W4T@##W5T@O.#W9TCO-#TBTA##W:TA##TBTCPH#W;W<PD#W=S1)#RKS1##RKW>$#RKTD#$RKTDS1PK#TFTE##W?TE##TFW@Q/#RLTG$#RLTH#$RLTHTG##RLWAOL#WCWB"),
+  (3763, "#WGWFK#TIWD##TIWEP2#WIQ&,#WJQ&'#WKQ&'#WLQ&'#WMQ&/#WHTL,#R4X#$#R4X$##TJR5#$TJR4R5##TKR5#$TKR4R5*#R4R54#X&Q&,#X'Q&'#X(Q&'#X)Q&'#X*Q&/#X%TLP9#X+X,OdB#X1PJ$#X2PJ$#X3PJ$#X4PJ$#X5PJ&#X6PJK#X7PJ$#X8PJ%#X9PJ##X:PJ$#X;PJ_/#CT(##;T(##Q-:##QE:##Q-5"),
+  (7685, "#QE5##Q-P'##QEP'#$P4O,$#$OGO,$##P*:##OH:##P*5##OH5##P*P'##OHP'##P*O,##OHO,##P*PC##OHPC#$O*4(#$O+4(#$O*4$#$O+4$##O*PC##O+PC##O*R$##O+R$#$O*O,@#$O+O,@##QC:##PE:##P?4##P-4##P%:##PF:##P%5##PF5##P%,##PF,##P%O,##PFO,##P%T)##PFT)##HR$##DR$#$H,$"),
+  (7727, "$D,$##PL$##O@$##PL5##O@5##PLP'##O@P'##P55##O25#$P554#$O254##P5P'##O2P'##P5PC##O2PC##OK$##A$##OK:##A:##OK5##A5##P6:##OA:##P65##OA5##P6P'##OAP'##P6PC##OAPC#$IE$#$?E$#$IE,#$?E,#$I4(#$?4(#$I4$#$?4$##P+$##Q$$##P+:##Q$:##P7:##P.:##P75##P.5#$P754"),
+  (7773, "$P.54##P7P'##P.P'##P&:##O3:##P&5##O35#$P&$:#$O3$:#$P&>:#$O3>:#$P&5:#$O35:##P8:##P@:##P85##P@5##P8P'##P@P'##P8PC##P@PC##JT'##MT'##JR$##MR$##JPC##MPC#$JE$#$ME$#$J4,#$M4,##OFE##Q;E##OF5##Q;5##P,(##Q<(##P,$##Q<$##P,,##Q<,##P,:##Q<:##P,5##Q<5"),
+  (7818, "#QD:##QF:##QD,##QF,##PM:##PA:##Q#3##P/3##Q#5##P/5##Q#P'##P/P'##PFP'##P@,##Q<Q%##PAQ%##;UA##O3:'#C5##;5##CO5##;O5#$C3$#$;3$#$C3(#$;3(#$C3O5#$;3O5#$C3E#$;3E#$C53#$;53#$C@$#$;@$#$C@(#$;@(#$C@O5#$;@O5#$C@E#$;@E#$C5@#$;5@##O*5##O+5##O*O5##O+O5"),
+  (7868, "#O*E##O+E#$O*3$#$O+3$#$O*3(#$O+3(#$O*3O5#$O+3O5#$O*3E#$O+3E#$O*53#$O+53##HO5##DO5##H5##D5##I5##?5##IO5##?O5#$I3$#$?3$#$I3(#$?3(#$I3O5#$?3O5#$I3E#$?3E#$I53#$?53#$IO6$#$?O6$#$IO6(#$?O6(#$IO6O5#$?O6O5#$IO6E#$?O6E#$IO65#$?O65##J5##M5##JO5##MO5"),
+  (7912, "$JO6$#$MO6$#$JO6(#$MO6(#$JO6O5#$MO6O5#$JO6E#$MO6E#$JO65#$MO65##PM(##PA(##PM5##PA5##PMO5##PAO5##PME##PAE)#O./##O.-#$O./(#$O.-(#$O./$#$O.-$#$O./=#$O.-=##O</##O<-#$O</(#$O<-(#$O</$#$O<-$#$O</=#$O<-=##Q0/##Q0-#$Q0/(#$Q0-(#$Q0/$#$Q0-$%#Q./##Q.-"),
+  (7962, "$Q./(#$Q.-(#$Q./$#$Q.-$%#O7/##O7-#$O7/(#$O7-(#$O7/$#$O7-$#$O7/=#$O7-=##OB/##OB-#$OB/(#$OB-(#$OB/$#$OB-$#$OB/=#$OB-=##OI/##OI-#$OI/(#$OI-(#$OI/$#$OI-$#$OI/=#$OI-=##P3/##P3-#$P3/(#$P3-(#$P3/$#$P3-$#$P3/=#$P3-=##Q1/##Q1-#$Q1/(#$Q1-(#$Q1/$"),
+  (8005, "$Q1-$%#Q//##Q/-#$Q//(#$Q/-(#$Q//$#$Q/-$%#OJ/##OJ-#$OJ/(#$OJ-(#$OJ/$#$OJ-$#$OJ/=#$OJ-=$#PD-$$PD-($$PD-$$$PD-=##O8/##O8-#$O8/(#$O8-(#$O8/$#$O8-$#$O8/=#$O8-=##O=/##O=-#$O=/(#$O=-(#$O=/$#$O=-$#$O=/=#$O=-=##O.(##O.$##Q0(##Q0$##O7(##O7$##OI(##OI$"),
+  (8056, "#Q1(##Q1$##OJ(##OJ$##O8(##O8$%$O./0#$O.-0#%O./(0#%O.-(0#%O./$0#%O.-$0#%O./=0#%O.-=0#$O</0#$O<-0#%O</(0#%O<-(0#%O</$0#%O<-$0#%O</=0#%O<-=0#$O7/0#$O7-0#%O7/(0#%O7-(0#%O7/$0#%O7-$0#%O7/=0#%O7-=0#$OB/0#$OB-0#%OB/(0#%OB-(0#%OB/$0#%OB-$0#%OB/=0"),
+  (8095, "%OB-=0#$O8/0#$O8-0#%O8/(0#%O8-(0#%O8/$0#%O8-$0#%O8/=0#%O8-=0#$O=/0#$O=-0#%O=/(0#%O=-(0#%O=/$0#%O=-$0#%O=/=0#%O=-=0##O.@##O.4#$O.(0##O.0#$O.$0$#O.=#$O.=0##O<@##O<4##O<(##O<$##O<0##8/$#8/##8=#$8,=#$O7(0##O70#$O7$0$#O7=#$O7=0##Q.(##Q.$##OB("),
+  (8139, "#OB$##OB0#$8/(#$8/$#$8/=##OI@##OI4#$OI,(#$OI,$%#OI=#$OI,=##P3@##P34##P3(##P3$$$8-(#$8-$#$8-=##OJ@##OJ4#$OJ,(#$OJ,$##T*/##T*-##OJ=#$OJ,=##PD@##PD4##PD(##PD$##UC-#$8,(#$8,$&$O8(0##O80#$O8$0$#O8=#$O8=0##Q/(##Q/$##O=(##O=$##O=0##8$##8-;#8UB0#FF"),
+  (8230, "$FFF/#Q4Q4#$Q4Q4Q4$#R6R6#$R6R6R6'#R<R<$#8R-+#R>R>##R>R<##R<R>0%Q4Q4Q4Q4OH#P7O3P$$;R=OG#$;R=O3$#T#P4$$OGR=?#$OGR=M%#T#QC/#P6?,#P&OK#$P8O*P5##P8OK+#CQ%2$QCCQD7$+ODP$#$+ODP)#%+OD+O?#$+ODB#$9ODB#$+ODO;#$9ODO;#$BODO;#$O(ODO;#$+ODP##$O;ODP#"),
+  (8539, "$+ODOE#$BODOE#$O;ODOE#$P$ODOE##+OD$#HH#$HHH##HOF$#OFH#$OFHH#%OFHHH##HQD$#QDH#$QDHH(#DD#$DDD##DQ;$#Q;D#$Q;DD#%Q;DDD##DQF$#QFD#$QFDD0$O?ODB3#X<<##X=<5#X><A#X?<##XA<##X@<O,#XB<'#XC<%#XD<:#XE<$#XF<(#Q5Q5#$Q5Q5Q5$#R7R7#$R7R7R73#XG<%#XH<%#XI<"),
+  (8777, "#XJ<9#QB<$#XL<-#XK<##U9<##U:<##XM<##Y#<%#Y$<##Y%<%#Y&<##Y'<)#Y(<##Y)<%#Y,<##Y-<%#Y.<##Y/<E#Y2<##Y3<##Y4<##Y5<O(#Y*<##Y+<##Y0<##Y1<)#Y6<##Y7<##Y8<##Y9<VF#+O?##++##+9##+B##+O(##+O;##+P###+P$##+OE##+P)##9O?#$&+'#$&9'#$&B'#$&O('#$&O;'#$&P#'"),
+  (9338, "$&P$'#$&OE'#$&P)'#%&+O?'#%&++'#%&+9'#%&+B'#%&+O('#%&+O;'#%&+P#'#%&+P$'#%&+OE'#%&+P)'#%&9O?'##+F##9F##BF##O(F##O;F##P#F##P$F##OEF##P)F#$+O?F#$++F#$+9F#$+BF#$+O(F#$+O;F#$+P#F#$+P$F#$+OEF#$+P)F#$9O?F#$&;'#$&QE'#$&OG'#$&OH'#$&O+'#$&PE'#$&P-'"),
+  (9379, "$&PF'#$&D'#$&Q:'#$&O@'#$&O2'#$&A'#$&OA'#$&?'#$&Q$'#$&SM'#$&P.'#$&O3'#$&P@'#$&M'#$&Q;'#$&Q<'#$&QF'#$&PA'#$&P/'nD%Q5Q5Q5Q5P4$SLSLQB##QBQB#$QBQBQBP2#Y:<o2#TM.$#Y<.$#Y=.$#Y>.$#Y?.$#Y@.$#YA.$#YB.$#YC.$#YD.$#YE.$#YF.%#YG.$#YH.$#YI.)#U#.##U#O/"),
+  (12403, "#U$.##U$O/$#U%.##U%O/$#U&.##U&O/$#S<.##S<O/9#Y;.)#8.##8O/$#YL.##YJYK/#Q).$#Q7.$#P1.$#S=.$#QK.$#S>.$#R).$#QL.$#R8.$#U+.$#R9.$#S&.%#S'.$#S?.$#O4.)#Q8.##Q8O/$#Q?.##Q?O/$#Q@.##Q@O/$#Q*.##Q*O/$#Q9.##Q9O/9#U(.%#SC.##Z).##Z*.##Z+.&#Z,.##QKO4"),
+  (12800, "$&RM'#$&S2'#$&S3'#$&S4'#$&S5'#$&S6'#$&S7'#$&QH'#$&R('#$&S#'#$&S8'#$&S9'#$&S:'#$&S$'#%&RMO)'#%&S2O)'#%&S3O)'#%&S4O)'#%&S5O)'#%&S6O)'#%&S7O)'#%&QHO)'#%&R(O)'#%&S#O)'#%&S8O)'#%&S9O)'#%&S:O)'#%&S$O)'#%&R(S%'#(&QHS;R(X-X/'#'&QHS;S$S%'$$&Z-'"),
+  (12833, "$&U0'#$&U/'#$&Z>'#$&Z0'#$&Z7'#$&Z.'#$&Z6'#$&Z/'#$&Z:'#$&P='#$&[%'#$&[#'#$&ZK'#$&[/'#$&Z?'#$&O$'#$&U2'#$&ZJ'#$&U3'#$&Z<'#$&[&'#$&[-'#$&[)'#$&Z8'#$&Z1'#$&Z='#$&ZA'#$&[('#$&Z3'#$&[.'#$&Z;'#$&[*'#$&Z4'#$&[+'#$&[,'/$P+P8O*##9+##99##9B##9O(##9O;"),
+  (12886, "#9P###9P$##9OE##9P)##BO?##B+##B9##BB##BO(##BO;1#RMO)##S2O)##S3O)##S4O)##S5O)##S6O)##S7O)##QHO)##R(O)##S#O)##S8O)##S9O)##S:O)##S$O)#&S#O)X0RMS;#%R(S%QHX.##QHS%O*#BP###BP$##BOE##BP)##O(O?##O(+##O(9##O(B##O(O(##O(O;##O(P###O(P$##O(OE##O(P)"),
+  (12991, "#O;O?##+P=##9P=##BP=##O(P=##O;P=##P#P=##P$P=##OEP=##P)P=#$+O?P=#$++P=#$+9P=##P%P-#$O+P.P-##O+OF#$P5P8P*O'#Z2U1#&QJQ8O/O%O4#%QJO0Q@U'#&QJO-Q*O/QJ#$QJO%O0#&Q6S@O-P1.#$Q6O-S&#$U(Z$O-#'U)QLP1O%O4.#%U)O%Q)O%#$U*O-QL#$U*O%R+#$Q)Q6QA#%Q)QMQ>O4"),
+  (13069, "%Q)Q+QAO%#%Q).Q+O-#%Q).O-R*#%Q7.Q).#%Q7.S@O%#%Q7Z&QAO%#'Q7.O0R9.O%##Q7Q+#'Q7Q+P1.QMR+#'Q7Q+S(O%O4O0#&Q7Q+SCQ>O4#%P1.QMR+#'P1.QMR+O4O-#'P1O0R8.Q6Q+#%P1Q+O%Z%#$S=O%QL#$QKO0U,#%QKO%Q9O/#%S>Q6P1O0#&S>O-S&O%R+#&R)QAO-P1.#$R8O-S&#$R8O-O4#%R9.O%QL"),
+  (13093, "$S?.R)#$O4.O0##O4O-##U,U-#$U-Q>O4#$Q8Q6S'#'Q8O/O%R8O-O4#%Q8O/O%S'#&Q8.O%SBO0#'Q?O/QJQLO4O0#%Q?O/P1O0#$Q?O/QK#$Q?.O0#'Q@U'QMQ>O4.#%Q@YMO%O4#'Q@.Q>R)Z#O0#$Q@QMO-#&Q*P1R9O%O0#$Q*O/U+#%Q*O/S@Q?#$Q*O0S'#%Q*O/O-QL#&Q*O/O%R).#%Q*.O%R9#&Q9O/Q6O-O4"),
+  (13118, "%Q9.O0O4##Q9O-#&Q9O/O-O4.#$Q9O%O0#$Q9O%O-#%R*Q6P1Q+#$R*Q6O0#$R*Q>Q8#$R*O0P1#&R*O-R)Z(O-#%SAP1Q+O-##SAQA#'SAQAQ8.O%O0#$S(Q).#&S(Q).O4O-#%S(O%O4O0#%U.O%O4.#$U.O%O0#$Z'QJO-#%QAQ>O4O0##QAQM#%O0Q?O/O%#&O0O%Q@.O0##SBR+#'SBO-O4S=.O-#$SCQ>O4##O?O1"),
+  (13145, "#+O1##9O1##BO1##O(O1##O;O1##P#O1##P$O1##OEO1##P)O1#$+O?O1#$++O1#$+9O1#$+BO1#$+O(O1#$+O;O1#$+P#O1#$+P$O1#$+OEO1#$+P)O1#$9O?O1#$9+O1#$99O1#$9BO1#$9O(O1#$PFP+;##OH;##CJ#$QE;P.##?OF##Q$OG##OHA#$OHA9#$OHAB##HJ##ZCZE##ZIU1##Z@ZM##ZH[$#%U2ZDZ5U3"),
+  (13184, "#Q$C##OAC##Q=C##AC##O@C##PLQ-##OKQ-##P?Q-#$OG;O2#%O@OG;O2##Q$QC##OAQC##Q=QC##Q=P-##AP-##O@P-##P%P/#$O@P%P/#$OKP%P/#$P?P%P/#$P8P%P/##Q=O2##AO2##OHO2##O@O2##PEA##OAA##Q=A##AA##OGA##O@A#$AA9#$OGA9##A9#$O@A9#$AAB#$OGAB##AB#$O@AB#$AQIO3#%AQIO39"),
+  (13225, "#P+;#$O@P+;#$OKP+;#$P?P+;#$P.;OH#&P.;OHQIO3#'P.;OHQIO39##Q$O3##OAO3##Q=O3##AO3##Q$OF##OAOF##Q=OF##AOF##O@OF##OKOF##Q$P,##OAP,##Q=P,##AP,##O@P,##OKP,##O@O=##OKO=#%;FAF##Q-SM##OGOG##OGOH#%P4QIO@P-#$P4?F##OHQ-##P?PA##PF;##P%P+##DOA##PLPL##PLOK"),
+  (13263, "#O@P@##O2A##O2OA#$O2?P-##O2QF##AQE#$ADO2#$A?O2##P+P%#%Q$FAF#$P+P+OK##P+P7##O3P.##P&Q;##P,QE#$OFQIA#$CQIA##+O$##9O$##BO$##O(O$##O;O$##P#O$##P$O$##OEO$##P)O$#$+O?O$#$++O$#$+9O$#$+BO$#$+O(O$#$+O;O$#$+P#O$#$+P$O$#$+OEO$#$+P)O$#$9O?O$#$9+O$"),
+  (13301, "$99O$#$9BO$#$9O(O$#$9O;O$#$9P#O$#$9P$O$#$9OEO$#$9P)O$#$BO?O$#$B+O$#$P-;O2jfC#PEPE##PED##PEO2#$PEPED#$PEPEO2##O3P@##O3P@/#RDT0##RDT/##RDV/##V1T0##RDV0(#T6V3$#VDT1-#R.T2##R.T3#$R.O9T2#$R.O9T3##RET1##REV4##REO9##T4O9##V6O9##V7O9##V8O9##T5O9"),
+  (64310, "#V9O9$#V:O9##T6O9##V;O9##T7O9##T8O9$#V<O9$#V=O9##V>O9$#V?O9##T9O9$#V@O9##VAO9##VBO9##R.O9##VCO9##T5V5##T4S,##T7S,##T9S,##RET8OL#R36##R36-#R26##R26O##RJR1/$%6O&#$%6O&#$%6R3#$%6R3#$%6Q3#$%6Q3#$%6RJ#$%6RJ#$%6T=#$%6T=#$%6T>#$%6T>#$%6S.#$%6S."),
+  (64504, "$%6S.#$%61#$%61#$%61'$%6*#$%6)#$%6##$%61#$%6%##O>*##O>)##O>7##O>###O>1##O>%##K*##K)##K7##K###K1##K%##P:*##P:###P:1##P:%##*)##*###)*##)###7*##7)##7###L*##L)##L7##L###OC)##OC###OM*##OM)##OM7##OM###P;)##P;###S-###P(*##P(###PG*##PG###P0*##P0)"),
+  (64559, "#P07##P0###P01##P0%##P<)##P<###P<1##P<%##O:O&##O:*##O:)##O:7##O:2##O:###O:1##O:%##2*##2)##27##2###21##2%###*###)###7#######1###%##G*##G)##G7##G###G1##G%##O'*##O'###O'1##O'%##%*##%)##%7##%###%1##%%##VFR&##OLR&##1R&#$8T:PH#$8T;PH#$8RGPH"),
+  (64609, "$8RHPH#$8RIPH#$8PHR&#$%6OL#$%6R%#$%6##$%6G#$%61#$%6%##O>OL##O>R%##O>###O>G##O>1##O>%##KOL##KR%##K###KG##K1##K%##P:OL##P:R%##P:###P:G##P:1##P:%##P01##P0%##P<1##P<%##O:O&##O:2##O:###O:1##O:%##2###21##2%###O&######GOL##GR%##G###GG##G1##G%##1R&"),
+  (64657, "#%OL##%R%##%###%G##%1##%%#$%6*#$%6)#$%67#$%6##$%6O'##O>*##O>)##O>7##O>###O>O'##K*##K)##K7##K###KO'##P:###*)##*###)*##)###7*##7###L*##L)##L7##L###OC)##OC7##OC###OM*##OM)##OM7##OM###P;)##S-###P(*##P(###PG*##PG###P0*##P0)##P07##P0###P<)##P<#"),
+  (64708, "#O:*##O:)##O:7##O:2##O:###2*##2)##27##2###2O'###*###)###7######G*##G)##G7##G###GO'##O'*##O'###O'R&##%*##%)##%7##%###%O'#$%6##$%6O'##O>###O>O'##K###KO'##P:###P:O'##L###LO'##O####O#O'##O:2##O:###2###G###GO'##%###%O'#$Q2RGPH#$Q2RHPH#$Q2RIPH"),
+  (64757, "#P;1##P;%##P(1##P(%##PG1##PG%##L1##L%##O#1##O#%##)1##)%##*1##*%##71##7%##OC1##OC%##OM1##OM%##O#*##O#)##O#7##O####O#OL##LOL##OCOL##OMOL##P;1##P;%##P(1##P(%##PG1##PG%##L1##L%##O#1##O#%##)1##)%##*1##*%##71##7%##OC1##OC%##OM1##OM%##O#*##O#)"),
+  (64807, "#O#7##O####O#OL##LOL##OCOL##OMOL##O#*##O#)##O#7##O####LO'##O#O'##P;###L*##L)##L7##O#*##O#)##O#7##P;###S-###O&RF##O&RF5$K*##$K)*#$K)*#$K)##$K7##$K#*#$K#)#$K#7#$*#)#$*#)#$)#%#$)#1#$L)*#$L*)#$L*1#$L#)#$L#)#$L#*#$L###$L###$OC))#$OC))#$OC##"),
+  (64871, "$O#)##$O#)##$O#*%#$O##7#$O##7#$O####$O####$OM)1#$OM7##$OM7##$P;#)#$P;#)#$P;###$P;#%#$P(*##$P(###$P(###$P(#1#$PG###$PG#%#$PG#1#$P07##$P07##$P<#)#$P<###$2)##$2)%#$2)1#$2**#$2**#$27##$27##$2#)#$2#)#$#)*#$#)##$#)%#$#*)#$#*##$#7*#$#7#%$#*7#$O'#*"),
+  (64916, "$O'###$G)##$G)1#$G*##$G*##$G*1#$G#%#$G#1#$%###$%###$O>7%#$K*%#$K*1#$K7%#$K71#$K#%#$K#1#$*#%#$*)1#$*#1#$L71#$OC)%#$O#)%#$OM)%#$2*%#$2#%#$%)%#$%*%#$%#%#$##%#$P<#%#$G)%#$P<#)#$2)##$P(#%#$O:#%#$G*)#$#7%#$2*##$O:###$2*##$G*)#$*)%#$)*%#$#*%#$P0#%"),
+  (64962, "$O>)%#$O:###$P(*##$OC###$L7%#$G*%K$OC2R2#$P<2R2#%O&22O'#%O&O:O>OL#%#)#VE#%OC2P(##%OLLQ32#%P(2%O'#%Q3L2##$OC21#3OC218O&22O'8P(2%O'8Q3L2##)*28*2O&2O'#%OLVHO&2?$FFF9#FF;#8R-##8R-##8R-##8R-F#8RF##Q2RF##8T:$#8T;$#8RG##Q2RG##8RH##Q2RH##8RI##Q2RI"),
+  (65148, "#8PH##Q2PH##8T<##Q2T<$#O&R/##O&R/##O&6##O&6##Q36##Q36##O&R0##O&R0##%6##%6##%6##%6P5$2O&R/#$2O&R/#$2O&6#$2O&6#$2O&R0#$2O&R0##2O&##2O&S2#84r'#[0:=#[1:OcC#[2SD$#[3SD1#[4SDQ$#[5U4##[6U4Z:#U5[7##U5[8O.#[9SE$#[:[>+#[;R:%#[<SEO+#R:R:$#R:[=##R:SE"),
+  (70843, "#SF[@##SF[?$#SF[ASG#[BU6##[CU6cC#[E[DWx'#Q,Q,##Q,SG##Q,S)##SGS)##Q,U7#$Q,Q,S)#$Q,SGS)#$Q,Q,U7OlJ#R;R;##U8R;#$U8R;R;[s%#[FP>##R,P>#$R,P>SH#$R,P>SI#$R,P>[G#$R,P>[H#$R,P>[IP##SJP>##SKP>#$SJP>SH#$SKP>SH#$SJP>SI#$SKP>SIR]$#O?F##O?PK##+PK##9PK"),
+  (127236, "#BPK##O(PK##O;PK##P#PK##P$PK##OEPK##P)PK($&C'#$&Q-'#$&P4'#$&P*'#$&O*'#$&QC'#$&P?'#$&P%'#$&H'#$&R#'#$&PL'#$&P5'#$&OK'#$&P6'#$&I'#$&P+'#$&U;'#$&P7'#$&P&'#$&P8'#$&J'#$&OF'#$&P,'#$&QD'#$&PM'#$&Q#'#$Q'P&Q(%#P4P*##P,Q#>#P%OF##OKOF##P&P*##P&P&"),
+  (127310, "$P+P+OF##P,P4=#OKP4##OKP*##OKP7F#P*R#P<#S<TM##QKQK4#S?.O$$Q'ZLQ(#$Q'U/Q(#$Q'U0Q(#$Q'ZBQ(#$Q'O1Q(#$Q'ZFQ(#$Q'['Q(#$Q'Z9Q(#$Q'ZGQ("),
+]
+
+let NFKC_COMP : FixedArray[(Int, String)] = [
+  (768, "OLO9VK'3'+([L$[?)1%VW&%S0+V]$'3'+(Z9$Z,)1%VU>%S0O'Y>=^++O,-G+VNH)UxI+O,-G+VNH)Uy.$%2U/$%O1PC$%OKT7$%1=$%Y+W>'?%'%C)O4)>'C+T4''%'%')')'''$R#$COBUmM&=@Q(&=Qm6U_.$%*1$%*1$%*1$%*1$%*1$%*1$%*1$%*1$%*1$%*1$%+3*1$%*1$%P#R;O7C"),
+  (769, "PBO9VM%Q,%PF%[J%[A%VSJ$VNH$VO:$VO%$S+$VU0%VO/$/%SK%VW(%VVL$U.*U%%OD%O3%Z7%Z.%VR7$VNH$VO:$VO%$QC$VSH%VO/$/%R8%VU@%VU9$SFO&g1=UdK&Uw/$'$UoL&V7(T@(U:$T(&Us#'OE)UxM&Uw/$'$UoL&V7(T@(U:$T(&Us#'OE)Uy2$%2U'$%O1PC$%>OB$%O/R9$%1=$%Y+Uh&''%%%%)')''%+O2'%%%%%)O2)%'%$PH$O8*O>O9P-*5<Q0*5Qm4U_4$%*1$%*1$%*1$%*1$%*1$%*1$%*1$%*1$%*1$%*1$%+3*1$%*1$%P#R9O7C"),
+  (770, "CO9W$%Q.%PH%QF$3$QM$RC(R6'T1%SM%U(%'$VP9*VW3%OF%O5%P3$3$P:$Q0(Q#'RI%R:%S@%'$VP9RU8O.$%:O*$%6E$%$?O9W&'VZI'VV*(R$$+)TG$VP-&SD+V]*'VY6'VV*(P<$+)S4$VP-&SDOAQ?+O,-G1OM+O,-G1O=$%Q?P#$%1=$%"),
+  (772, "O$O9YJ'G%VOL%VNF)O<)O4'W0+]*'G%VOL%VNF)O<)O4'W0OCQK%+2Q6$&)QK+7%+2Q6$&)QKS:O$$%O3<$%*Q@$%V-VU>+O8/C/P<+O8/COKUc5.;88.;Qh8UN&$%FO>$%%CO9Z#'G%7%?)O<)O4/RH'G%7%?)O<)O4X(Uw:$%V3b(+O8/C/P<+O8/COCUd,(/$L%UE.80W&(/$L%T2.OBQjLUZ@$%"),
+  (775, "O(O9h<$UmB$VNJ$VO0$VNB$VO@$VO+$VO4$VN>'VP%$+$Up4$Uq.%'$3$7&O0$+$+$VP**V#$UmB$VNJ$VO0$VNB$VO@$VO+$VO4(O4$+$Up4$Uq.%'$3$7&O0$+$+$VP*S,VN+$%(%$%AP5QyMP2$%oOGOdPM+O."),
+  (776, "O.O9W('1&VS:$VS1)1)/%VW($3$VP,+TH'1&VR'$VQI)1(VVE$VV8%VU@$3$VUIP)VRMC%PBP#$%ZMUa//%7O6/%05O,P3-W6(WA$X+$'$/)'(7'+'+%:&O)(T$$T9$'$/)'(7'+'+%:,TLQ$T'$%2A$%$;O9VcC'O('?)/)O('C+QG'O('?)/)O('COAQ?+O,-G1OM+O,-G1O=$%Q?P#$%1=$%$)O9W*7UH/T27T5%VQ,%%"),
+  (779, ")OG^>)O8=O5)O8dJxBC%$HO9d6%VL$'$;%W8$P=$Q?%O*$UK%7$T5&S=$3$+$S*(QM*QD%VL$'$;%W8$P=$Q?$O8$0$UK%7$T5&S=$3$+$S*(QMP/R-C%R2KS'%&1O9fF'+'+)+&+&+/H'+'+)+&+&+fEk1$%%/O9fJ'+'+)+&+&+/H'+'+)+&+&+%1d-Vh8'C%C%C)C-O8+RF'C%C%C)C%U>'TH'C"),
+  (788, "3d-Vh:'C%C%C)C%U<'TF'C+RF'C%C%C)C%U>'TH'C*'OGb2)A=>)A+MO9Vc?$U-%3$V#&TH$UB%U%$+$;$+$T-&S/$3$7$S<$RB$7%S$$R:*A$U-%3$V#&TH$UB%U%$+$;$+$T-&S/$3$7$S<$RB$7%S$$R:TGQ@$%1=$%$%OMVa9C%$%O9V[,C%$'OKgK$'B$$'"),
+  (807, "9O;W.$VRA$Un.%Z*$VO<&VN>$-%7'E$3$+2SA$VQ.$Un.%Z*$VO<&VN>$-%7'E$3$+$-O9Z''K'O$)VC)S;/S%'K'O$)VC)S;(/O<V]%$/*O@%?)OD$/2R<$/*O@%?)OD$/$%O@V^*C%%)O=V]5'G/Q23R('G/Q2$4O:V[8%3*OD$/%?'O$%C)OD+T:%3'T/&R8$/%?'O$%C)OD"),
+  (824, "O$O4WeL$>$ARi3WI%%%IO4O6%'%$O'P9(-&);O(%':O.*)%)&'(O@78&?$%0)$%&)$%&1$%$R5$%(R0$%&)$%-R)$%3P:)%$%%%*PC$%$%$%-@QJVq'a&8)C%C/C'C$O5$CQoMX6$%*1$%:O&$%*1$%*1$%*1$%:O&$%+3*1$%*1$%P#R7O7C"),
+  (837, "O7d-VpH)C5P-&Q1%C&D)C5P-(%QoJS3$%$%$%$%$%$%$%$%$%$%$%$%$%$%$%4%$%$%$%$%$%$%$%$%$%$%$%$%$%$%$%O)%$%$%$%$%$%$%$%$%$%$%$%$%$%$%$%$)'C+P-O2PB3CO(P-a+$s>Om$$)s>Om&D%%'PDU.4E&H$$s>Om*`/&OY9Pf&+3&)Q$$O^,Pm=<$O^,Pm?V2$Og)QS7;$Og)QS1$$Og)QS9"),
+  (3006, "%Oj'QY3$%<%OhIQVHO,P=PL$Om&Q`-P9$Op%Qf/6&OoIQeF*1'+$$Op%Qf+P5%Os$Ql-$%<$Os$Ql1P@%Ov6QrK&)($Ov6Qs$3$Ov6Qs([C$PX(Rc/Oe?.QnHUcD%'%'%'%''+LOJ%'%)$%&'"),
+  (12441, "O(Tl4[b5(Q1%'%'%'%'%'%'%'%'%'%'%'&)%'%'*1&)&)&)&)EO<,R#(Q1%'%'%'%'%'%'%'%'%'%'%'&)%'%'*1&)&)&)&)7O.$%$%$%.+$-Tm2[`E&)&)&)&)OLQJ&)&)&)&)nO1&tnJOocH%'-AP:%tr6OojC$%Z6$uRHOpWJ<$uRHOpWLP.$uUBOp^@&$uT/OpZ=*%uT6Op[$O/P;*&uT-OpZ91?O*P;S3$u[7Opj&"),
+  (70842, "$u[7Opj$&$u[7Opj*S>%ub4OpuI$%cH$uw*Oqt7Wx-$OSu/PYpA$'OSu/PYpE&)$%*($%OSu/PYpI&),$OSu/PYpCOlI&OUh1P^UK'$%'"),
+]
+
+// Decodes one UTF-8 scalar at byte offset i: returns (codepoint << 3) | byte_len.
+fn nfkc_decode_utf8(s : String, i : Int, n : Int) -> Int {
+  let b0 = s.code_unit_at(i)
+  if b0 < 0x80 { return (b0 << 3) | 1 }
+  if b0 < 0xC2 || b0 > 0xF4 || i + 1 >= n { return (0xFFFD << 3) | 1 }
+  let b1 = s.code_unit_at(i + 1)
+  if b0 < 0xE0 {
+    if b1 < 0x80 || b1 > 0xBF { return (0xFFFD << 3) | 1 }
+    return ((((b0 & 0x1F) << 6) | (b1 & 0x3F)) << 3) | 2
+  }
+  let lo = if b0 == 0xE0 { 0xA0 } else if b0 == 0xF0 { 0x90 } else { 0x80 }
+  let hi = if b0 == 0xED { 0x9F } else if b0 == 0xF4 { 0x8F } else { 0xBF }
+  if b1 < lo || b1 > hi || i + 2 >= n { return (0xFFFD << 3) | 1 }
+  let b2 = s.code_unit_at(i + 2)
+  if b2 < 0x80 || b2 > 0xBF { return (0xFFFD << 3) | 1 }
+  if b0 < 0xF0 {
+    return ((((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)) << 3) | 3
+  }
+  if i + 3 >= n { return (0xFFFD << 3) | 1 }
+  let b3 = s.code_unit_at(i + 3)
+  if b3 < 0x80 || b3 > 0xBF { return (0xFFFD << 3) | 1 }
+  ((((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)) << 3) | 4
+}
+
+fn nfkc_write_utf8(sb : StringBuilder, cp : Int) -> Unit {
+  if cp < 0x80 {
+    sb.write_byte(cp.to_byte())
+  } else if cp < 0x800 {
+    sb.write_byte((0xC0 | (cp >> 6)).to_byte()); sb.write_byte((0x80 | (cp & 0x3F)).to_byte())
+  } else if cp < 0x10000 {
+    sb.write_byte((0xE0 | (cp >> 12)).to_byte()); sb.write_byte((0x80 | ((cp >> 6) & 0x3F)).to_byte()); sb.write_byte((0x80 | (cp & 0x3F)).to_byte())
+  } else {
+    sb.write_byte((0xF0 | (cp >> 18)).to_byte()); sb.write_byte((0x80 | ((cp >> 12) & 0x3F)).to_byte())
+    sb.write_byte((0x80 | ((cp >> 6) & 0x3F)).to_byte()); sb.write_byte((0x80 | (cp & 0x3F)).to_byte())
+  }
+}
+
+///|
+/// Strips leading and trailing ECMAScript WhiteSpace and LineTerminator scalars (1:1 with JS String.prototype.trim).
+pub fn trim_es_whitespace(s : String) -> String {
+  let n = s.length()
+  let mut start = 0
+  while start < n {
+    let packed = nfkc_decode_utf8(s, start, n)
+    if ecma_string::is_white_space(packed >> 3) { start = start + (packed & 7) } else { break }
+  }
+  if start == n { return "" }
+  let mut end = n
+  while end > start {
+    let mut j = end - 1
+    while j > start && (s.code_unit_at(j) & 0xC0) == 0x80 { j = j - 1 }
+    let packed = nfkc_decode_utf8(s, j, end)
+    if j + (packed & 7) == end && ecma_string::is_white_space(packed >> 3) { end = j } else { break }
+  }
+  if start == 0 && end == n { s } else { s.slice(start, end).to_string() }
+}
+
+///|
+/// Splits `s` on ECMAScript WhiteSpace and LineTerminator runs (`/\s+/u`), dropping empty segments.
+pub fn split_es_whitespace(s : String) -> Array[String] {
+  let out : Array[String] = []
+  let n = s.length()
+  let mut i = 0
+  let mut tok_start = -1
+  while i < n {
+    let packed = nfkc_decode_utf8(s, i, n)
+    let w = packed & 7
+    if ecma_string::is_white_space(packed >> 3) {
+      if tok_start >= 0 {
+        out.push(s.slice(tok_start, i).to_string())
+        tok_start = -1
+      }
+    } else if tok_start < 0 {
+      tok_start = i
+    }
+    i = i + w
+  }
+  if tok_start >= 0 {
+    out.push(s.slice(tok_start, n).to_string())
+  }
+  out
+}
+
+///|
+/// Unicode 17.0 lowercase via `ecma_string::to_lower_case` (single shared entry point).
+pub fn unicode_lower(s : String) -> String {
+  ecma_string::to_lower_case(s)
+}
+
+fn nfkc_read_u(s : String, pos : Array[Int]) -> Int {
+  let mut v = 0
+  let mut i = pos[0]
+  while true {
+    let c = s.code_unit_at(i); i = i + 1
+    let d = if c >= 0x5D { c - 0x24 } else { c - 0x23 }
+    if d < 43 { pos[0] = i; return v * 43 + d }
+    v = v * 43 + (d - 43)
+  }
+  0
+}
+
+fn nfkc_read_s(s : String, pos : Array[Int]) -> Int {
+  let u = nfkc_read_u(s, pos)
+  if (u & 1) == 0 { u >> 1 } else { -((u + 1) >> 1) }
+}
+
+fn nfkc_find_chunk(chunks : FixedArray[(Int, String)], key : Int) -> Int {
+  let mut lo = 0
+  let mut hi = chunks.length() - 1
+  let mut hit = -1
+  while lo <= hi {
+    let mid = (lo + hi) >> 1
+    if chunks[mid].0 <= key { hit = mid; lo = mid + 1 } else { hi = mid - 1 }
+  }
+  hit
+}
+
+fn nfkc_pool_at(idx : Int) -> Int {
+  let n = NFKC_POOL.length()
+  let pos = [0]
+  let mut cur = 0
+  let mut k = 0
+  while pos[0] < n {
+    cur = cur + nfkc_read_s(NFKC_POOL, pos)
+    if k == idx { return cur }
+    k = k + 1
+  }
+  0
+}
+
+fn nfkc_ccc(cp : Int) -> Int {
+  if cp < NFKC_MIN_CCC_CP || cp > NFKC_MAX_CCC_CP { return 0 }
+  let ci = nfkc_find_chunk(NFKC_CCC, cp)
+  if ci < 0 { return 0 }
+  let chunk = NFKC_CCC[ci]
+  let s = chunk.1; let n = s.length(); let pos = [0]; let mut cur = chunk.0
+  while pos[0] < n {
+    if pos[0] > 0 { cur = cur + nfkc_read_u(s, pos) }
+    let len = nfkc_read_u(s, pos) + 1
+    let rank = nfkc_read_u(s, pos) + 1
+    if cp >= cur && cp < cur + len { return rank }
+    cur = cur + len
+    if cur > cp { return 0 }
+  }
+  0
+}
+
+fn nfkc_decompose_cp(cp : Int, buf : Array[Int]) -> Unit {
+  if cp < 0xA0 || cp > NFKC_MAX_DECOMP_CP { buf.push(cp); return }
+  // Algorithmic Hangul Jamo decomposition.
+  if cp >= 0xAC00 && cp <= 0xD7A3 {
+    let si = cp - 0xAC00
+    buf.push(0x1100 + si / 588); buf.push(0x1161 + (si % 588) / 28)
+    let t = si % 28
+    if t != 0 { buf.push(0x11A7 + t) }
+    return
+  }
+  let ri = nfkc_find_chunk(NFKC_RUNS, cp)
+  if ri >= 0 {
+    let chunk = NFKC_RUNS[ri]
+    let s = chunk.1; let n = s.length(); let pos = [0]; let mut cur = chunk.0
+    while pos[0] < n {
+      if pos[0] > 0 { cur = cur + nfkc_read_u(s, pos) }
+      let len = nfkc_read_u(s, pos) + 2; let delta = nfkc_read_s(s, pos)
+      if cp >= cur && cp < cur + len { buf.push(cp + delta); return }
+      cur = cur + len
+      if cur > cp { break }
+    }
+  }
+  let si = nfkc_find_chunk(NFKC_SINGLES, cp)
+  if si >= 0 {
+    let chunk = NFKC_SINGLES[si]
+    let s = chunk.1; let n = s.length(); let pos = [0]; let mut cur = chunk.0; let mut dst = 0
+    while pos[0] < n {
+      if pos[0] == 0 { dst = nfkc_read_u(s, pos) } else { cur = cur + nfkc_read_u(s, pos); dst = dst + nfkc_read_s(s, pos) }
+      if cur == cp { buf.push(dst); return }
+      if cur > cp { break }
+      cur = cur + 1
+    }
+  }
+  let mi = nfkc_find_chunk(NFKC_MULTIS, cp)
+  if mi >= 0 {
+    let chunk = NFKC_MULTIS[mi]
+    let s = chunk.1; let n = s.length(); let pos = [0]; let mut cur = chunk.0
+    while pos[0] < n {
+      if pos[0] > 0 { cur = cur + nfkc_read_u(s, pos) }
+      let len = nfkc_read_u(s, pos) + 2
+      if cur == cp {
+        for _ in 0..<len { buf.push(nfkc_pool_at(nfkc_read_u(s, pos))) }
+        return
+      }
+      if cur > cp { break }
+      for _ in 0..<len { let _ = nfkc_read_u(s, pos) }
+      cur = cur + 1
+    }
+  }
+  buf.push(cp)
+}
+
+fn nfkc_compose_pair(a : Int, b : Int) -> Int {
+  // Algorithmic Hangul Jamo composition (L+V -> LV, LV+T -> LVT).
+  if a >= 0x1100 && a <= 0x1112 && b >= 0x1161 && b <= 0x1175 {
+    return 0xAC00 + (a - 0x1100) * 588 + (b - 0x1161) * 28
+  }
+  if a >= 0xAC00 && a <= 0xD7A3 && (a - 0xAC00) % 28 == 0 && b >= 0x11A8 && b <= 0x11C2 {
+    return a + (b - 0x11A7)
+  }
+  if b < NFKC_MIN_COMP_B || b > NFKC_MAX_COMP_B { return -1 }
+  let gi = nfkc_find_chunk(NFKC_COMP, b)
+  if gi < 0 { return -1 }
+  let chunk = NFKC_COMP[gi]
+  let s = chunk.1; let n = s.length(); let pos = [0]; let mut cur_b = chunk.0
+  while pos[0] < n {
+    if pos[0] > 0 { cur_b = cur_b + nfkc_read_u(s, pos) }
+    let cnt = nfkc_read_u(s, pos)
+    if cur_b == b {
+      let mut pa = 0; let mut pc = 0
+      for _ in 0..<cnt {
+        pa = pa + nfkc_read_u(s, pos); pc = pc + nfkc_read_s(s, pos)
+        if pa == a { return pc }
+        if pa > a { return -1 }
+      }
+      return -1
+    }
+    if cur_b > b { return -1 }
+    for _ in 0..<cnt { let _ = nfkc_read_u(s, pos); let _ = nfkc_read_s(s, pos) }
+  }
+  -1
+}
+
+fn nfkc_run(s : String, track : Bool, compose : Bool) -> (String, Array[Int], Array[Int]) {
+  let n = s.length()
+  let mut ascii = true
+  for i in 0..<n { if s.code_unit_at(i) >= 0x80 { ascii = false; break } }
+  if ascii {
+    if !track { return (s, [], []) }
+    let os : Array[Int] = Array::with_capacity(n)
+    let oe : Array[Int] = Array::with_capacity(n)
+    for i in 0..<n { os.push(i); oe.push(i + 1) }
+    return (s, os, oe)
+  }
+  let buf : Array[Int] = []
+  let orig_s : Array[Int] = []
+  let orig_e : Array[Int] = []
+  let mut i = 0
+  while i < n {
+    let packed = nfkc_decode_utf8(s, i, n)
+    let next_i = i + (packed & 7)
+    let before = buf.length()
+    nfkc_decompose_cp(packed >> 3, buf)
+    if track {
+      for _ in before..<buf.length() { orig_s.push(i); orig_e.push(next_i) }
+    }
+    i = next_i
+  }
+  let len = buf.length()
+  let cccs : Array[Int] = []
+  let mut has_ccc = false
+  for k in 0..<len {
+    let c = nfkc_ccc(buf[k])
+    cccs.push(c)
+    if c != 0 { has_ccc = true }
+  }
+  if has_ccc {
+    let mut r = 0
+    while r < len {
+      if cccs[r] == 0 { r = r + 1; continue }
+      let start = r
+      while r < len && cccs[r] != 0 { r = r + 1 }
+      let rlen = r - start
+      if rlen <= 1 { continue }
+      if rlen <= 16 {
+        for k in (start + 1)..<r {
+          let ck = cccs[k]; let vk = buf[k]
+          let sk = if track { orig_s[k] } else { 0 }
+          let ek = if track { orig_e[k] } else { 0 }
+          let mut j = k
+          while j > start && cccs[j - 1] > ck {
+            buf[j] = buf[j - 1]; cccs[j] = cccs[j - 1]
+            if track { orig_s[j] = orig_s[j - 1]; orig_e[j] = orig_e[j - 1] }
+            j = j - 1
+          }
+          buf[j] = vk; cccs[j] = ck
+          if track { orig_s[j] = sk; orig_e[j] = ek }
+        }
+      } else {
+        let counts : Array[Int] = Array::with_capacity(256)
+        for _ in 0..<256 { counts.push(0) }
+        for k in start..<r { let c = cccs[k]; counts[c] = counts[c] + 1 }
+        let mut total = 0
+        for c in 1..<256 { let cnt = counts[c]; counts[c] = total; total = total + cnt }
+        let tmp_v : Array[Int] = Array::with_capacity(rlen)
+        let tmp_c : Array[Int] = Array::with_capacity(rlen)
+        let tmp_s : Array[Int] = if track { Array::with_capacity(rlen) } else { [] }
+        let tmp_e : Array[Int] = if track { Array::with_capacity(rlen) } else { [] }
+        for _ in 0..<rlen {
+          tmp_v.push(0); tmp_c.push(0)
+          if track { tmp_s.push(0); tmp_e.push(0) }
+        }
+        for k in start..<r {
+          let c = cccs[k]; let dst = counts[c]; counts[c] = dst + 1
+          tmp_v[dst] = buf[k]; tmp_c[dst] = c
+          if track { tmp_s[dst] = orig_s[k]; tmp_e[dst] = orig_e[k] }
+        }
+        for idx in 0..<rlen {
+          buf[start + idx] = tmp_v[idx]; cccs[start + idx] = tmp_c[idx]
+          if track { orig_s[start + idx] = tmp_s[idx]; orig_e[start + idx] = tmp_e[idx] }
+        }
+      }
+    }
+  }
+  let mut out_len = len
+  if compose {
+    out_len = 0
+    let mut starter_idx = -1
+    let mut last_ccc = -1
+    for k in 0..<len {
+      let ch = buf[k]; let c = cccs[k]
+      if starter_idx >= 0 && (last_ccc < c || last_ccc == 0) {
+        let hit = nfkc_compose_pair(buf[starter_idx], ch)
+        if hit >= 0 {
+          buf[starter_idx] = hit
+          if track {
+            if orig_s[k] < orig_s[starter_idx] { orig_s[starter_idx] = orig_s[k] }
+            if orig_e[k] > orig_e[starter_idx] { orig_e[starter_idx] = orig_e[k] }
+          }
+          continue
+        }
+      }
+      if c == 0 { starter_idx = out_len; last_ccc = 0 } else { last_ccc = c }
+      buf[out_len] = ch
+      if track { orig_s[out_len] = orig_s[k]; orig_e[out_len] = orig_e[k] }
+      out_len = out_len + 1
+    }
+  }
+  let sb = StringBuilder::new()
+  for k in 0..<out_len { nfkc_write_utf8(sb, buf[k]) }
+  if !track { return (sb.to_string(), [], []) }
+  if out_len == len { return (sb.to_string(), orig_s, orig_e) }
+  let fin_s : Array[Int] = Array::with_capacity(out_len)
+  let fin_e : Array[Int] = Array::with_capacity(out_len)
+  for k in 0..<out_len { fin_s.push(orig_s[k]); fin_e.push(orig_e[k]) }
+  (sb.to_string(), fin_s, fin_e)
+}
+
+///|
+/// Full Unicode NFKD normalization (UAX #15): recursive compat/canonical decomposition and CCC reordering, without canonical composition.
+pub fn unicode_nfkd(s : String) -> String {
+  nfkc_run(s, false, false).0
+}
+
+///|
+/// Full Unicode 17.0 NFKD normalization followed by ECMAScript Unicode lowercase (`normalize("NFKD").toLowerCase()`).
+pub fn normalize_nfkd_lower(s : String) -> String {
+  ecma_string::to_lower_case(unicode_nfkd(s))
+}
+
+///|
+/// Full Unicode NFKC normalization (UAX #15): recursive compat/canonical decomposition, CCC reordering, canonical composition.
+pub fn normalize_nfkc(s : String) -> String {
+  nfkc_run(s, false, true).0
+}
+
+///|
+/// Full Unicode 17.0 NFKC normalization followed by ECMAScript Unicode lowercase (`normalize("NFKC").toLowerCase()`).
+pub fn normalize_nfkc_lower(s : String) -> String {
+  ecma_string::to_lower_case(normalize_nfkc(s))
+}
+
+///|
+/// NFKC + Unicode 17.0 lowercase of `s` together with each output scalar's original UTF-8 `[start, end)` byte span in `s`.
+pub fn fold_nfkc_lower_spans(s : String) -> (String, Array[Int], Array[Int]) {
+  let (nfkc, raw_s, raw_e) = nfkc_run(s, true, true)
+  let lower = ecma_string::to_lower_case(nfkc)
+  if lower == nfkc {
+    return (lower, raw_s, raw_e)
+  }
+  // Only U+0130 (İ -> i + U+0307) expands 1 scalar to 2 in Unicode 17.0 toLowerCase().
+  let n = nfkc.length()
+  let out_s : Array[Int] = Array::with_capacity(raw_s.length())
+  let out_e : Array[Int] = Array::with_capacity(raw_e.length())
+  let mut i = 0
+  let mut k = 0
+  while i < n {
+    let packed = nfkc_decode_utf8(nfkc, i, n)
+    let os = raw_s[k]
+    let oe = raw_e[k]
+    out_s.push(os); out_e.push(oe)
+    if (packed >> 3) == 0x0130 {
+      out_s.push(os); out_e.push(oe)
+    }
+    i = i + (packed & 7)
+    k = k + 1
+  }
+  (lower, out_s, out_e)
+}

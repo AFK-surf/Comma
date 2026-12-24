@@ -463,6 +463,12 @@ defmodule CommaWeb.ProactiveReplay do
              "user" => owner["handle"]
            }}
 
+        "conversations.info" ->
+          case get_in(kase, ["slack", "channels", query["channel"]]) do
+            nil -> {:ok, %{"ok" => false, "error" => "channel_not_found"}}
+            channel -> {:ok, %{"ok" => true, "channel" => channel}}
+          end
+
         "conversations.replies" ->
           thread = replies[{query["channel"], query["ts"]}]
 
@@ -883,27 +889,21 @@ defmodule CommaWeb.ProactiveReplay do
 
           if linked == [], do: matter, else: Map.put(matter, "linked", linked)
         end,
+        screening_plan: fn item, timeout ->
+          CommaWeb.ProactiveBriefing.screening_plan(item, timeout, &http(kase, :slack, &1))
+        end,
         research_env: fn matter ->
           CommaWeb.ProactiveResearch.from_replay(kase, matter["url"], now: now)
         end
       },
       llm: fn round_input, llm_opts ->
-        attention_opts =
-          [allow_investigate: Keyword.get(llm_opts, :allow_investigate, false)]
-          |> then(fn acc ->
-            case Keyword.get(llm_opts, :allowed_research_sources) do
-              [_ | _] = sources -> Keyword.put(acc, :allowed_research_sources, sources)
-              _ -> acc
-            end
-          end)
-
         messages =
           RecommendationRenderer.attention_messages(
             round_input,
             effective_locale,
             kase["timezone"] || "UTC",
             now,
-            attention_opts
+            llm_opts
           )
 
         msg_bytes = Enum.reduce(messages, 0, &(&2 + byte_size(&1.content)))

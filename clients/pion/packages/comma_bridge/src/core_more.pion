@@ -351,49 +351,66 @@ fn Bridge::upload_workspace_for(self : Bridge, thread : String) -> String {
   }
 }
 
-// (`attach` within a sync: the files taken in and their uploads asked for, the model told on this sync)
-fn Bridge::attach_now(self : Bridge, thread : String, files : Array[(String, String, Bytes)], pasted : Bool) -> Unit {
+// Admission failures own no upload, bytes or path. Keep them in the same per-thread draft as
+// failed uploads for removal, workspace teardown and send gating, outside the upload quota.
+let refusal_serial : signals::Ref[Int] = signals::ref_new(0)
+
+fn Bridge::retain_refusals(self : Bridge, thread : String, failures : Array[(String, String)]) -> Unit {
+  if failures.length() == 0 || self.ports.core.is_phone() || thread.starts_with(comma_app_state::card_thread("")) { return }
   let all = self.more.attachments
-  let picked_count = signals::untracked(fn() { self.model.attachments_for(thread).length() })
-  let cur_count = all.of(thread).items.length() + picked_count
-  let room = if cur_count >= comma_app_state::ATTACHMENTS_MAX { 0 } else { comma_app_state::ATTACHMENTS_MAX - cur_count }
-  // (a key another thread already holds is that thread's; enforce unified 50-file cap and 128 MiB raw-byte RAM budget)
+  let draft = all.of(thread)
+  let items = draft.items.copy()
+  for failure in failures {
+    refusal_serial.v = refusal_serial.v + 1
+    items.push(comma_app_state::DraftAttachment::{
+      key: comma_app_state::intake_failure_prefix + refusal_serial.v.to_string(), name: failure.0,
+      size: 0L, pasted: false, status: comma_app_state::AttachmentStatus::AttachFailed(failure.1),
+    })
+  }
+  self.more.attachments = all.with(thread, { ..draft, items })
+}
+
+pub fn Bridge::refuse_attachments(self : Bridge, thread : String, failures : Array[(String, String)]) -> Unit {
+  if failures.length() == 0 { return }
+  self.retain_refusals(thread, failures)
+  self.sync()
+}
+
+// Apply the same limits to paths and bytes. Only admitted files consume slots or memory.
+// Screen selections (including their optional logs) have their own all-or-nothing admission.
+fn Bridge::admit_uploads(self : Bridge, thread : String, files : Array[(String, String, Int64)], pasted : Bool, buffered : Bool, limit : Int64) -> Array[String] {
+  let all = self.more.attachments
+  let draft = all.of(thread)
+  let room = comma_app_state::ATTACHMENTS_MAX - draft.attachment_count() - signals::untracked(fn() { self.model.attachments_for(thread).length() })
+  let failures : Array[(String, String)] = []
   let fresh : Array[(String, String, Int64)] = []
-  let mut used_bytes = self.more.buffered_bytes()
+  let mut used_bytes = if buffered { self.more.buffered_bytes() } else { 0L }
   let mut skipped_limit = 0
   let mut skipped_mem = 0
   for f in files {
-    match all.thread_of(f.0) {
-      Some(t) if t != thread => ()
-      _ => {
-        let sz = f.2.length().to_int64()
-        if fresh.length() >= room {
-          skipped_limit = skipped_limit + 1
-        } else if used_bytes + sz > BYTE_BUFFER_MAX {
-          skipped_mem = skipped_mem + 1
-        } else {
-          used_bytes = used_bytes + sz
-          fresh.push((f.0, f.1, sz))
-        }
-      }
+    if all.thread_of(f.0) is Some(_) { continue }
+    let why = if f.2 <= 0L {
+      comma_app::msg("chat_attach_empty_skipped")
+    } else if f.2 > limit {
+      comma_app::msg("chat_attachment_too_large", args=[("limit", comma_app_state::size_label(limit))])
+    } else if fresh.length() >= room {
+      skipped_limit += 1
+      comma_app::msg("chat_attach_refused_many", args=[("count", "1")])
+    } else if buffered && used_bytes + f.2 > BYTE_BUFFER_MAX {
+      skipped_mem += 1
+      comma_app::msg("chat_attach_refused_budget", args=[("count", "1")])
+    } else {
+      fresh.push(f)
+      if buffered { used_bytes += f.2 }
+      continue
+    }
+    if !f.0.starts_with("screen-") && !f.0.starts_with("element-shot-") {
+      failures.push((f.1, why))
     }
   }
-  let station = self.attachment_station(thread)
-  let (next, start) = all.of(thread).add(fresh, pasted)
+  let (next, start) = draft.add_uploads(fresh, pasted, max_bytes=limit)
   self.more.attachments = all.with(thread, next)
-  let explicit_ws = comma_app_state::quick_chat_thread_workspace(thread).unwrap_or("")
-  for f in files {
-    if start.contains(f.0) {
-      self.more.kept.push(KeptFile::{ key: f.0, name: f.1, bytes: f.2, path: "", size: f.2.length().to_int64(), workspace_id: explicit_ws })
-      if station != "" {
-        (self.ports.dispatch)(comma_core::CoreCmd::UploadStationFile(f.0, thread, station, f.1, "", f.2.length().to_int64(), to_imm(f.2)))
-      } else if explicit_ws != "" {
-        (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFileIn(f.0, explicit_ws, f.1, to_imm(f.2)))
-      } else {
-        (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFile(f.0, f.1, to_imm(f.2)))
-      }
-    }
-  }
+  self.retain_refusals(thread, failures)
   if skipped_limit > 0 {
     self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
       comma_app::msg("chat_attach_skipped_limit", args=[("count", skipped_limit.to_string()), ("max", comma_app_state::ATTACHMENTS_MAX.to_string())]),
@@ -408,6 +425,27 @@ fn Bridge::attach_now(self : Bridge, thread : String, files : Array[(String, Str
       comma_app_state::NoticeTone::NoticeFailed,
     )))
   }
+  start
+}
+
+fn Bridge::attach_now(self : Bridge, thread : String, files : Array[(String, String, Bytes)], pasted : Bool) -> Unit {
+  let sizes : Array[(String, String, Int64)] = []
+  for f in files { sizes.push((f.0, f.1, f.2.length().to_int64())) }
+  let start = self.admit_uploads(thread, sizes, pasted, true, comma_app_state::ATTACHMENT_MAX_BYTES)
+  let station = self.attachment_station(thread)
+  let explicit_ws = comma_app_state::quick_chat_thread_workspace(thread).unwrap_or("")
+  for f in files {
+    if start.contains(f.0) {
+      self.more.kept.push(KeptFile::{ key: f.0, name: f.1, bytes: f.2, path: "", size: f.2.length().to_int64(), workspace_id: explicit_ws })
+      if station != "" {
+        (self.ports.dispatch)(comma_core::CoreCmd::UploadStationFile(f.0, thread, station, f.1, "", f.2.length().to_int64(), to_imm(f.2)))
+      } else if explicit_ws != "" {
+        (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFileIn(f.0, explicit_ws, f.1, to_imm(f.2)))
+      } else {
+        (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFile(f.0, f.1, to_imm(f.2)))
+      }
+    }
+  }
 }
 
 ///|
@@ -415,26 +453,11 @@ fn Bridge::attach_now(self : Bridge, thread : String, files : Array[(String, Str
 /// Streamed in chunks from disk via `Effect::HttpFile` (`CoreCmd::UploadGroupFilePath`); no file bytes are held in
 /// bridge or core memory.
 pub fn Bridge::attach_paths(self : Bridge, thread : String, files : Array[(String, String, String, Int64)]) -> Unit {
-  let all = self.more.attachments
-  let picked_count = signals::untracked(fn() { self.model.attachments_for(thread).length() })
-  let cur_count = all.of(thread).items.length() + picked_count
-  let room = if cur_count >= comma_app_state::ATTACHMENTS_MAX { 0 } else { comma_app_state::ATTACHMENTS_MAX - cur_count }
-  let fresh : Array[(String, String, Int64)] = []
-  let mut skipped_limit = 0
-  for f in files {
-    match all.thread_of(f.0) {
-      Some(t) if t != thread => ()
-      _ =>
-        if fresh.length() >= room {
-          skipped_limit = skipped_limit + 1
-        } else {
-          fresh.push((f.0, f.1, f.3))
-        }
-    }
-  }
   let station = self.attachment_station(thread)
-  let (next, start) = all.of(thread).add(fresh, false, max_bytes=if station != "" { comma_app_state::station_file_limit } else { comma_app_state::ATTACHMENT_MAX_BYTES })
-  self.more.attachments = all.with(thread, next)
+  let limit = if station != "" { comma_app_state::station_file_limit } else { comma_app_state::ATTACHMENT_MAX_BYTES }
+  let sizes : Array[(String, String, Int64)] = []
+  for f in files { sizes.push((f.0, f.1, f.3)) }
+  let start = self.admit_uploads(thread, sizes, false, false, limit)
   let ws = self.upload_workspace_for(thread)
   let explicit_ws = comma_app_state::quick_chat_thread_workspace(thread).unwrap_or("")
   let use_local_snap = station == "" && self.local_files_ready_for(ws)
@@ -452,13 +475,6 @@ pub fn Bridge::attach_paths(self : Bridge, thread : String, files : Array[(Strin
         }
       }
     }
-  }
-  if skipped_limit > 0 {
-    self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
-      comma_app::msg("chat_attach_skipped_limit", args=[("count", skipped_limit.to_string()), ("max", comma_app_state::ATTACHMENTS_MAX.to_string())]),
-      "",
-      comma_app_state::NoticeTone::NoticeFailed,
-    )))
   }
   self.sync()
 }
@@ -546,6 +562,10 @@ pub fn Bridge::retry_attachment(self : Bridge, key : String) -> Unit {
 
 pub fn Bridge::remove_attachment(self : Bridge, key : String) -> Unit {
   self.model.forget_attachment_order(key)
+  if key.starts_with(comma_app_state::intake_failure_prefix) {
+    self.more.attachments = self.more.attachments.remove(key)
+    return
+  }
   self.unstage_local_file(key)
   if !self.has_mixed_cloud_upload(key) {
     (self.ports.dispatch)(comma_core::CoreCmd::CancelGroupUpload(key))

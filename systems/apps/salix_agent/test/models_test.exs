@@ -58,6 +58,32 @@ defmodule SalixAgent.ModelsTest do
     assert pinned in Models.listed(~D[2026-12-14])
   end
 
+  test "Claude Opus 5.6 and Sonnet 5.6 route via Anthropic, Claude subscription, and gateways" do
+    for {id, name, openrouter_id} <- [
+          {"claude-opus-5-6", "Opus 5.6", "anthropic/claude-opus-5.6"},
+          {"claude-sonnet-5-6", "Sonnet 5.6", "anthropic/claude-sonnet-5.6"}
+        ] do
+      assert {:ok, %{"name" => ^name, "release_date" => "2026-12-21"} = model} = Models.get(id)
+
+      assert {:ok, %{"model" => ^id, "protocol" => "anthropic"}} = Models.route(id, "anthropic")
+      assert {:ok, %{"model" => ^id, "protocol" => "anthropic"}} = Models.route(id, "claude")
+
+      assert {:ok, %{"model" => ^openrouter_id, "protocol" => "anthropic"}} =
+               Models.route(id, "openrouter")
+
+      assert {:ok, %{"model" => ^openrouter_id, "protocol" => "anthropic"}} =
+               Models.route(id, "vercel-ai-gateway")
+
+      assert {:ok, %{"model" => ^id, "protocol" => "anthropic"}} = Models.route(id, "opencode")
+
+      assert {:ok, %{"model" => ^id, "protocol" => "anthropic"}} =
+               Models.route(id, "cloudflare-ai-gateway")
+
+      assert Models.recent?(model, ~D[2026-12-24])
+      assert model in Models.listed(~D[2026-12-24])
+    end
+  end
+
   test "every route names a source and a protocol Salix speaks" do
     for model <- Models.list(), {source, route} <- model["routes"] do
       assert {:ok, _} = Models.source(source), "#{model["id"]} routes to unknown #{source}"

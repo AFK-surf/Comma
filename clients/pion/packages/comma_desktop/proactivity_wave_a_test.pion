@@ -403,7 +403,7 @@ test "wave A R2: a trigger queued behind another API call is never posted once t
     for c in queued { if c is ProactivityApiCmd::AnchorTrigger(_, _, k, _, _, _, _, _) && k == key { found = Some(c) } }
     match found {
       Some(c) => c
-      None => { debug_assert(false, "queued " + key); ProactivityApiCmd::ListDrafts("") }
+      None => { debug_assert(false, "queued " + key); ProactivityApiCmd::ListDrafts("", 0) }
     }
   }
   let with_docs = fn(c : ProactivityApiCmd) { match c { ProactivityApiCmd::AnchorTrigger(_, _, _, _, _, _, _, ctx) => ctx.docs.length() == 1; _ => false } }

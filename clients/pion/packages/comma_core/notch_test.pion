@@ -213,3 +213,23 @@ test "with_workspace_labels: omits personal prefix, keeps team org name, dedupes
     "team workspace live step keeps Acme prefix",
   )
 }
+
+test "Core::notch_tasks: a station's running Task is never listed beside the Workspace's own (NotchTaskSync.tsx:73)" {
+  let h = signed_in_host()
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/station-tasks", 200, STATION_TASKS_JSON), "station-tasks read")
+  let ids = fn(own : Bool) -> Array[String] {
+    let out : Array[String] = []
+    for t in h.core.tasks_in(Some(comma_protocol::TaskBucket::InProgress)) {
+      if !own || !comma_protocol::is_station_hosted_task_id(t.id) {
+        out.push(t.id)
+      }
+    }
+    out
+  }
+  debug_assert(ids(false).contains("station:mac-mini-1:42") && ids(true).length() > 0, "both kinds run: " + ids(false).join(","))
+  let shown : Array[String] = []
+  for t in h.core.notch_tasks(fn(_ws : String, text : String) { text }) {
+    shown.push(t.id)
+  }
+  debug_assert(shown == ids(true), "the Notch's: " + shown.join(","))
+}

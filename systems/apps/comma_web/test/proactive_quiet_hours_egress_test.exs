@@ -363,7 +363,7 @@ defmodule CommaWeb.ProactiveQuietHoursEgressTest do
         "en"
       )
 
-    assert blank_subject_closure =~ "\n\n[Source](https://e.test/a%29b)"
+    assert String.ends_with?(blank_subject_closure, " [Source](https://e.test/a%29b)")
     assert length(String.split(blank_subject_closure, "https://e.test/a%29b")) == 2
 
     paren_due =
@@ -384,7 +384,7 @@ defmodule CommaWeb.ProactiveQuietHoursEgressTest do
         false
       )
 
-    assert blank_due =~ "\n\n[Source](https://e.test/a%29b)"
+    assert String.ends_with?(blank_due, " [Source](https://e.test/a%29b)")
     assert length(String.split(blank_due, "https://e.test/a%29b")) == 2
   end
 

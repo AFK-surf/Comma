@@ -20,7 +20,7 @@ import {
 } from "@comma/ui/components/icons";
 import {
   FeishuProviderLogo,
-  IMessageBubbleMark,
+  IMessageProviderMark,
   LarkProviderLogo,
   SignalProviderLogo,
   StillfailProviderLogo,
@@ -68,7 +68,6 @@ const originBrandColor: Partial<Record<InboxOrigin, string>> = {
   signal: "#3B45FD",
   feishu: "#3370FF",
   lark: "#3370FF",
-  imessage: "#34C759",
   wecom: "#0082EF",
   monoid: "#1C1D20",
 };
@@ -85,6 +84,13 @@ export const inboxOrigin = (origin: string | undefined): InboxOrigin | undefined
 
 export function InboxOriginAvatar({ origin }: { origin: string | undefined }) {
   const key = inboxOrigin(origin);
+  if (key === "imessage") {
+    return (
+      <span className="inline-flex size-8 items-center justify-center rounded-full">
+        <IMessageProviderMark className="size-8" />
+      </span>
+    );
+  }
   const brand = key ? originBrandColor[key] : undefined;
   return (
     <span
@@ -123,8 +129,6 @@ function OriginMark({ origin }: { origin: InboxOrigin | undefined }) {
       }[origin];
       return <Logo className="size-[18px] brightness-0 invert" />;
     }
-    case "imessage":
-      return <IMessageBubbleMark className="size-[18px]" />;
     case "monoid":
       // still.fail's mark is already white on dark.
       return <StillfailProviderLogo className="size-5" />;

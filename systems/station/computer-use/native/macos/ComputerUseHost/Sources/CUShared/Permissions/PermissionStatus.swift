@@ -39,6 +39,18 @@ public struct PermissionStatusReport: Codable, Sendable, Equatable {
     }
 }
 
+/// What a new process says about the grants.
+public struct FreshPermissions: Sendable, Equatable {
+    public var grants: [PermissionPane: Bool]
+    /// The user allowed the app to control some apps only. Accessibility is then not granted.
+    public var chosenAppsOnly: Bool
+
+    public init(grants: [PermissionPane: Bool], chosenAppsOnly: Bool) {
+        self.grants = grants
+        self.chosenAppsOnly = chosenAppsOnly
+    }
+}
+
 public enum PermissionStatusProbe {
     public static func check(_ pane: PermissionPane) -> Bool {
         switch pane {
@@ -53,9 +65,19 @@ public enum PermissionStatusProbe {
     /// `--permissions-status`), as a running one keeps what it had when it started. Nil when it does not say. Ported
     /// from still.fail's Status.swift `fresh` (its `status` argument).
     public static func fresh(_ pane: PermissionPane) -> Bool? {
+        freshGrants()?.grants[pane]
+    }
+
+    /// `fresh` for every pane, from one process.
+    public static func freshGrants() -> FreshPermissions? {
         guard let executable = Bundle.main.executablePath else { return nil }
+        return freshGrants(executable: URL(fileURLWithPath: executable), timeout: 10)
+    }
+
+    /// Ends a process that does not answer within `timeout` seconds.
+    static func freshGrants(executable: URL, timeout: TimeInterval) -> FreshPermissions? {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
+        process.executableURL = executable
         process.arguments = ["--permissions-status"]
         let pipe = Pipe()
         process.standardOutput = pipe
@@ -65,11 +87,37 @@ public enum PermissionStatusProbe {
         } catch {
             return nil
         }
+        nonisolated(unsafe) let child = process
+        let deadline = DispatchWorkItem {
+            guard child.isRunning, child.processIdentifier > 0 else { return }
+            kill(child.processIdentifier, SIGKILL)
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: deadline)
+        defer { deadline.cancel() }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
+        guard process.terminationReason == .exit else { return nil }
         let said = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        let permissions = said?["permissions"] as? [String: Any]
-        return permissions?[pane == .screenRecording ? "screenRecording" : "accessibility"] as? Bool
+        guard
+            let permissions = said?["permissions"] as? [String: Any],
+            let accessibility = permissions["accessibility"] as? Bool,
+            let screenRecording = permissions["screenRecording"] as? Bool
+        else { return nil }
+        return FreshPermissions(
+            grants: [.accessibility: accessibility, .screenRecording: screenRecording],
+            chosenAppsOnly: permissions["chosenAppsOnly"] as? Bool ?? false
+        )
+    }
+
+    /// `own`, with the answers of a new process where it gives any. Asks off the caller's thread.
+    public static func report(
+        own: PermissionStatusReport = report(), freshProbe: (@Sendable () -> FreshPermissions?)?
+    ) async -> PermissionStatusReport {
+        guard let freshProbe, let fresh = await Task.detached(operation: freshProbe).value else { return own }
+        return PermissionStatusReport(
+            bundlePath: own.bundlePath,
+            statuses: own.statuses.map { PermissionPaneStatus(pane: $0.pane, granted: fresh.grants[$0.pane] ?? $0.granted) }
+        )
     }
 
     public static func report() -> PermissionStatusReport {

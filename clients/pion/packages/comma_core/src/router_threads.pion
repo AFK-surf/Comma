@@ -90,6 +90,8 @@ struct RouterThreadsState {
   mut send_failed : Array[(RouterThreadTarget, String)]
   // Sends the server took, each by its thread and request id (`take_router_thread_sends_done`).
   mut send_done : Array[(RouterThreadTarget, String)]
+  // Sends paused while a session probe is in flight, flushed by `resume_held_after_probe()`.
+  mut held_sends : Array[(Int, RouterThreadTarget, String, String, String, Option[comma_protocol::ThreadSummary], Option[comma_protocol::ThreadSummary])]
   // Reads ahead (`ReadAhead`): each chat's threads wanted (its target and the latest reply it is read for), those under
   // way and the reply each was read for, those read and the reply they were read for, and the tries for each reply.
   ahead_want : Map[String, Array[(RouterThreadTarget, String)]]; ahead_busy : Map[String, String]; ahead_done : Map[String, String]
@@ -103,7 +105,7 @@ fn new_router_threads() -> RouterThreadsState {
     unread_count_by_conv: Map::new(), unread_by_root: Map::new(), unread_root_lru: [],
     conv_epoch: Map::new(), feed_refs: Map::new(), active_drafts: Map::new(), prefetch_reqs: Map::new(),
     generation: 0, last_error: None, ver: 0,
-    live_counts: Map::new(), read_gen: Map::new(), read_busy: Map::new(), read_next: Map::new(), read_failed: [], send_failed: [], send_done: [],
+    live_counts: Map::new(), read_gen: Map::new(), read_busy: Map::new(), read_next: Map::new(), read_failed: [], send_failed: [], send_done: [], held_sends: [],
     ahead_want: Map::new(), ahead_busy: Map::new(), ahead_done: Map::new(), ahead_tries: Map::new(),
   }
 }
@@ -557,7 +559,7 @@ fn Core::rt_reset_for_account_change(self : Core) -> Unit {
   self.rt.lists.clear(); self.rt.threads.clear(); self.rt.thread_lru = []
   self.rt.drafts.clear(); self.rt.draft_lru = []; self.rt.last_read_seq_sent.clear(); self.rt.read_seq_lru = []
   self.rt.unread_count_by_conv.clear(); self.rt.unread_by_root.clear(); self.rt.unread_root_lru = []; self.rt.conv_epoch.clear(); self.rt.active_drafts.clear(); self.rt.last_error = None
-  self.rt.live_counts.clear(); self.rt.read_gen.clear(); self.rt.read_busy.clear(); self.rt.read_next.clear(); self.rt.read_failed = []; self.rt.send_failed = []; self.rt.send_done = []
+  self.rt.live_counts.clear(); self.rt.read_gen.clear(); self.rt.read_busy.clear(); self.rt.read_next.clear(); self.rt.read_failed = []; self.rt.send_failed = []; self.rt.send_done = []; self.rt.held_sends = []
   self.rt.ahead_want.clear(); self.rt.ahead_busy.clear(); self.rt.ahead_done.clear(); self.rt.ahead_tries.clear()
   self.bump_rt()
 }
@@ -631,6 +633,20 @@ fn Core::on_router_threads_cmd(self : Core, cmd : RouterThreadsCmd) -> Unit {
     }
     RouterThreadsCmd::Send(t, text_opt, crid_opt) => {
       if self.rt_is_agent_task(t.conversation) { self.rt.last_error = Some("Threads are only available on Router Chat."); return }
+      match self.chats.get(t.conversation) {
+        Some(c) =>
+          match is_conversation_unavailable(c) {
+            Some(why) => {
+              let crid = match crid_opt { Some(id) if id != "" => id; _ => self.send_id() }
+              self.rt.last_error = Some(why)
+              self.rt.send_failed.push((t, crid))
+              self.bump_rt()
+              return
+            }
+            None => ()
+          }
+        None => ()
+      }
       let t_key = rt_thread_key(t)
       let text = (match text_opt { Some(s) => s; None => self.rt.drafts.get(t_key).unwrap_or("") }).trim(" \t\r\n").to_string()
       if text == "" { self.rt.last_error = Some("Message text is required."); return }
@@ -650,7 +666,11 @@ fn Core::on_router_threads_cmd(self : Core, cmd : RouterThreadsCmd) -> Unit {
         None => None
       }
       self.bump_rt()
-      let body = comma_protocol::send_text_body(text, crid, Some(reply_to), self.info.timezone)
+      if self.session_probe_in_flight() {
+        self.rt.held_sends.push((self.rt.generation, t, crid, text, reply_to, prev_s, opt_s))
+        return
+      }
+      let body = comma_protocol::send_text_body(text, crid, Some(reply_to), self.info.timezone, client_location=self.location_for_group(t.group), client_device_id=self.client_device_for_group(t.group))
       if self.rt_request("POST", comma_protocol::send_message_path(t.group, t.conversation), Some(body), RtReq::Send(self.rt.generation, t, crid, prev_s, opt_s)) is None {
         self.rt.send_failed.push((t, crid))
         self.rt_drop_failed_send(t_key, crid, prev_s, opt_s)
@@ -784,6 +804,46 @@ pub fn Core::router_thread_root_of(self : Core, conv : String, message_id : Stri
     }
   }
   None
+}
+
+fn Core::rt_flush_held_sends(self : Core) -> Unit {
+  if self.rt.held_sends.length() == 0 {
+    return
+  }
+  let items = self.rt.held_sends.copy()
+  self.rt.held_sends.clear()
+  for item in items {
+    let (g, t, crid, text, reply_to, prev_s, opt_s) = item
+    if g != self.rt.generation {
+      continue
+    }
+    let t_key = rt_thread_key(t)
+    let still_pending = match self.rt.threads.get(t_key) {
+      Some(d) => {
+        let mut found = false
+        for p in d.pending {
+          if p.client_request_id == crid {
+            found = true
+            break
+          }
+        }
+        found
+      }
+      None => true
+    }
+    if !still_pending {
+      if !self.rt.send_done.contains((t, crid)) {
+        self.rt.send_done.push((t, crid))
+        self.bump_rt()
+      }
+      continue
+    }
+    let body = comma_protocol::send_text_body(text, crid, Some(reply_to), self.info.timezone, client_location=self.location_for_group(t.group), client_device_id=self.client_device_for_group(t.group))
+    if self.rt_request("POST", comma_protocol::send_message_path(t.group, t.conversation), Some(body), RtReq::Send(g, t, crid, prev_s, opt_s)) is None {
+      self.rt.send_failed.push((t, crid))
+      self.rt_drop_failed_send(t_key, crid, prev_s, opt_s)
+    }
+  }
 }
 
 fn Core::rt_drop_failed_send(self : Core, t_key : String, crid : String, prev_s : Option[comma_protocol::ThreadSummary], opt_s : Option[comma_protocol::ThreadSummary]) -> Unit {

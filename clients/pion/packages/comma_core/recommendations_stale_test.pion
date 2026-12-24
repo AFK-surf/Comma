@@ -54,7 +54,7 @@ test "upcoming meetings: opens, decodes calendar_connected and meetings, dismiss
 }
 
 
-test "station task archive: active refuses not_finished, finished refuses unavailable with 0 fake Salix requests; personal meeting bot join posts real Salix route" {
+test "station task archive: active refuses not_finished, finished is asked of its station with 0 fake Salix requests; personal meeting bot join posts real Salix route" {
   let h = signed_in_host()
   let path = "/v1/comma/groups/g_1/station-tasks"
   let payload = "{\"tasks\": [{\"station_id\": \"mac-mini-1\", \"device_id\": \"dev_mac_1\", \"thread\": \"43\", \"title\": \"Done task\", \"status\": \"done\", \"created_at\": 100, \"last_activity_at\": 700, \"labels\": [], \"rev\": 4}, {\"station_id\": \"mac-mini-1\", \"device_id\": \"dev_mac_1\", \"thread\": \"44\", \"title\": \"Active task\", \"status\": \"working\", \"created_at\": 100, \"last_activity_at\": 710, \"labels\": [], \"rev\": 5}]}"
@@ -74,12 +74,10 @@ test "station task archive: active refuses not_finished, finished refuses unavai
   let active_reason = match h.core.extra().failed { Some((_, r)) => r; None => "" }
   debug_assert(active_reason == "not_finished", "active station task reports not_finished: \{active_reason}")
 
-  // Finished station task refuses honestly with unavailable and 0 fake Salix requests until device mesh lands
-  let before_done = h.sent.length()
+  // Finished station task is archived on its station: shown so at once, its station's link asked for, no Salix archive
   h.cmd(CoreCmd::Extra(ExtraCmd::Archive(done_id)))
-  debug_assert(h.sent.length() == before_done, "finished station task must not forge Salix archive request")
-  let done_reason = match h.core.extra().failed { Some((_, r)) => r; None => "" }
-  debug_assert(done_reason == "unavailable", "finished station task reports unavailable: \{done_reason}")
+  debug_assert(no_salix_station_requests(h) && h.has_request("GET", "/v1/comma/stations/me"), "finished station task goes to its station, never to a Salix archive route")
+  debug_assert(h.core.extra().busy.contains("archive:" + done_id) && h.core.extra().failed is None, "finished station task's archive under way")
 
   // Personal meeting bot join enables default-disabled settings first (PUT /settings), then posts /join
   let before_join = h.sent.length()

@@ -876,3 +876,276 @@ test "ASC app review closes open dialogs and clears leaving state on app switch"
   debug_assert(shows(t, iap_label), "leaving cleared on app switch")
   t.dispose()
 }
+
+fn asc_aso_sample(
+  country : String,
+  editable : Bool,
+  ongoing : Bool,
+  with_ranks : Bool,
+  many_reviews : Bool,
+) -> comma_protocol::AscDetail {
+  let loc = comma_protocol::AscLoc::{ locale: "en-US", name: "Orchard", subtitle: "Plan calmly", description: "", keywords: "plan,notes,focus", promotional_text: "", whats_new: "" }
+  let md = comma_protocol::AscMetadata::{
+    app_id: "a",
+    editable_version: if editable { Some(comma_protocol::AscVersionRef::{ id: "v2", version_string: "2.4.0", app_store_state: "PREPARE_FOR_SUBMISSION" }) } else { None },
+    live_version: Some(comma_protocol::AscVersionRef::{ id: "v1", version_string: "2.3.0", app_store_state: "READY_FOR_SALE" }),
+    app_infos: [comma_protocol::AscAppInfoLocs::{ id: "ai1", localizations: [loc] }],
+    versions: [comma_protocol::AscMetaVersion::{ id: "v2", version_string: "2.4.0", app_store_state: if editable { "PREPARE_FOR_SUBMISSION" } else { "READY_FOR_SALE" }, editable, localizations: [loc] }],
+  }
+  let revs : Array[comma_protocol::AscCustomerReview] = [
+    comma_protocol::AscCustomerReview::{ id: "rv-ans", rating: 5, title: "Answered newest", body: "Great speed", reviewer_nickname: "Maya", territory: "USA", created_date: "2026-12-22T10:00:00Z", response: Some(comma_protocol::AscReviewReply::{ id: "rp1", response_body: "Thank you!", state: "PENDING_PUBLISH", last_modified_date: "" }) },
+    comma_protocol::AscCustomerReview::{ id: "rv-open", rating: 4, title: "Waiting reply", body: "Please add widgets.", reviewer_nickname: "Lin", territory: "JPN", created_date: "2026-12-19T10:00:00Z", response: None },
+  ]
+  if many_reviews {
+    for i in 0..<4 {
+      revs.push(comma_protocol::AscCustomerReview::{ id: "rv-x-" + i.to_string(), rating: 3, title: "Extra " + i.to_string(), body: "Notes", reviewer_nickname: "Sam", territory: "USA", created_date: "2026-12-1" + i.to_string() + "T10:00:00Z", response: None })
+    }
+  }
+  let kr = if with_ranks {
+    Some(comma_protocol::AscKeywordRanks::{
+      country, limit: 200, checked_at: "2026-12-23T10:00:00Z",
+      rankings: [
+        comma_protocol::AscKeywordRank::{ keyword: "calm", rank: None, in_top_limit: false, total_results: 200 },
+        comma_protocol::AscKeywordRank::{ keyword: "plan", rank: Some(6), in_top_limit: true, total_results: 150 },
+        comma_protocol::AscKeywordRank::{ keyword: "notes", rank: Some(28), in_top_limit: true, total_results: 200 },
+        comma_protocol::AscKeywordRank::{ keyword: "focus", rank: Some(112), in_top_limit: true, total_results: 200 },
+      ],
+    })
+  } else { None }
+  comma_protocol::AscDetail::Aso(comma_protocol::AscAso::{
+    app_id: "a", country, keyword_source: "metadata", metadata: Some(md), reviews: Some(revs),
+    analytics: Some(comma_protocol::AscAnalytics::{ ongoing_enabled: ongoing, status: if ongoing { "generating" } else { "" } }),
+    store_listing: Some(comma_protocol::AscStoreListing::{ name: "Orchard", version: "2.3.0", average_user_rating: Some(4.8), user_rating_count: Some(1240), primary_genre: "Productivity" }),
+    category_rankings: Some(comma_protocol::AscCategoryRankings::{
+      country, chart: "topfreeapplications", limit: 200, primary_genre: "Productivity", checked_at: "2026-12-23T10:00:00Z",
+      iphone: comma_protocol::AscChartPlacement::{ device: "iphone", rank: Some(14), in_top_limit: true, chart_size: 200 },
+      ipad: comma_protocol::AscChartPlacement::{ device: "ipad", rank: None, in_top_limit: false, chart_size: 200 },
+    }),
+    keyword_ranks: kr,
+  })
+}
+
+test "ASC aso hero, keyword tiers, custom keyword refresh and market failure toast" {
+  let (m, t) = asc_show_detail("aso", asc_aso_sample("us", true, false, true, false), 460.0)
+  let fx = effects_of(m)
+  debug_assert(shows(t, "4.8") && shows(t, "#14") && shows(t, "iPhone") && shows(t, "iPad"), "hero ratings and placements")
+  debug_assert(shows(t, "#6") && shows(t, "#28") && shows(t, "#112") && shows(t, "calm"), "sorted keywords")
+  // Submit custom keyword check.
+  t.click(view::Role::TextField, label=msg("asc_aso_keywords"))
+  t.type_text("journal, habits")
+  t.run_for(100.0)
+  let rbtns = t.all(view::Role::Button, label=msg("asc_refresh"))
+  let (rkx, rky) = rs_mid(rbtns[rbtns.length() - 1])
+  t.tap(rkx, rky)
+  t.run_for(200.0)
+  let mut kw_sent = ""
+  for e in fx { if e is comma_app_state::Effect::Asc("w", "aso-keywords", b) { kw_sent = b } }
+  debug_assert(kw_sent.contains("\"country\":\"us\"") && kw_sent.contains("\"journal\"") && kw_sent.contains("\"habits\""), "keyword-ranks sent [\{kw_sent}]")
+  // Switch market -> Core SSOT drives loading overlay -> cancel back to US sends AscDo -> failure toast keeps us.
+  t.tap_by_name(msg("asc_aso_market") + ": " + asc_region("US"))
+  t.run_for(300.0)
+  t.tap_by_name(asc_region("JP"))
+  t.run_for(250.0)
+  let mut sw_sent = ""
+  for e in fx { if e is comma_app_state::Effect::Asc("w", "aso-country", b) { sw_sent = b } }
+  debug_assert(sw_sent == "jp", "aso-country sent [\{sw_sent}]")
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..m.asc.get(), aso_pending_country: "jp", reading: true }))
+  t.run_for(200.0)
+  debug_assert(t.all(view::Role::Status, label=msg("asc_aso_market_loading", args=[("market", asc_region("JP"))])).length() == 1, "market loading overlay from Core SSOT")
+  // Select US while JP is pending -> dispatches AscDo("aso-country", "us") to cancel in Core.
+  t.tap_by_name(msg("asc_aso_market") + ": " + asc_region("JP"))
+  t.run_for(250.0)
+  t.tap_by_name(asc_region("US"))
+  t.run_for(200.0)
+  let mut cancel_sent = ""
+  for e in fx { if e is comma_app_state::Effect::Asc("w", "aso-country", b) { cancel_sent = b } }
+  debug_assert(cancel_sent == "us", "re-selecting US dispatches cancel [\{cancel_sent}]")
+  // Core cancels pending JP switch back to US, then a fresh JP switch fails and emits market toast.
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..m.asc.get(), aso_pending_country: "", reading: false }))
+  t.run_for(150.0)
+  t.tap_by_name(msg("asc_aso_market") + ": " + asc_region("US"))
+  t.run_for(250.0)
+  t.tap_by_name(asc_region("JP"))
+  t.run_for(200.0)
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..m.asc.get(), aso_pending_country: "jp", reading: true }))
+  t.run_for(150.0)
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..m.asc.get(), aso_pending_country: "", reading: false, failed_action: "aso-country", action_done: "", action_seq: 1 }))
+  t.run_for(250.0)
+  let n = signals::untracked(fn() { m.ui.notice.get() })
+  debug_assert(match n { Some(x) => x.said == "asc_aso_market_failed" && x.said_args == [("market", asc_region("JP"))]; None => false }, "market failed toast")
+  debug_assert(t.all(view::Role::Status, label=msg("asc_aso_market_loading", args=[("market", asc_region("JP"))])).is_empty(), "overlay cleared")
+  // Over-100-UTF16 single keyword disables Refresh button.
+  let mut long_kw = ""
+  for _i in 0..<101 { long_kw = long_kw + "a" }
+  t.click(view::Role::TextField, label=msg("asc_aso_keywords"))
+  t.key(ui::key_code_select_all)
+  t.type_text(long_kw)
+  t.run_for(150.0)
+  let rbtns2 = t.all(view::Role::Button, label=msg("asc_refresh"))
+  debug_assert(rbtns2[rbtns2.length() - 1].disabled, "101-char keyword disables Refresh")
+  t.click(view::Role::TextField, label=msg("asc_aso_keywords"))
+  t.key(ui::key_code_select_all)
+  t.type_text("plan")
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..m.asc.get(), reading: true }))
+  t.run_for(150.0)
+  let rbtns3 = t.all(view::Role::Button, label=msg("asc_refresh"))
+  debug_assert(rbtns3[rbtns3.length() - 1].disabled, "reading disables Refresh")
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..m.asc.get(), reading: false }))
+  t.run_for(100.0)
+  // Edit keywords opens Metadata dialog focused on keywords with caret at end.
+  t.tap_by_name(msg("asc_aso_edit_keywords"))
+  t.run_for(350.0)
+  debug_assert(t.all(view::Role::Dialog, label=msg("asc_aso_edit_title")).length() == 1, "edit keywords opened dialog")
+  t.type_text(",extra")
+  t.run_for(150.0)
+  t.tap_by_name(msg("asc_save"))
+  t.run_for(200.0)
+  let mut kw_md = ""
+  for e in fx { if e is comma_app_state::Effect::Asc("w", "aso-metadata", b) { kw_md = b } }
+  debug_assert(kw_md.contains("\"keywords\":\"plan,notes,focus,extra\""), "caret at end appended to keywords [\{kw_md}]")
+  t.dispose()
+}
+
+test "ASC aso bilingual listing switches locale live, enforces 100-byte keywords cap, and resets tab when version disappears" {
+  let en_loc = comma_protocol::AscLoc::{ locale: "en-US", name: "Orchard EN", subtitle: "Plan EN", description: "", keywords: "plan,en", promotional_text: "", whats_new: "" }
+  let ja_loc = comma_protocol::AscLoc::{ locale: "ja", name: "Orchard JP", subtitle: "Plan JA", description: "", keywords: "keikaku,jp", promotional_text: "", whats_new: "" }
+  let md = comma_protocol::AscMetadata::{
+    app_id: "a",
+    editable_version: Some(comma_protocol::AscVersionRef::{ id: "v2", version_string: "2.4.0", app_store_state: "PREPARE_FOR_SUBMISSION" }),
+    live_version: None,
+    app_infos: [comma_protocol::AscAppInfoLocs::{ id: "ai1", localizations: [en_loc, ja_loc] }],
+    versions: [comma_protocol::AscMetaVersion::{ id: "v2", version_string: "2.4.0", app_store_state: "PREPARE_FOR_SUBMISSION", editable: true, localizations: [en_loc, ja_loc] }],
+  }
+  let bi = comma_protocol::AscDetail::Aso(comma_protocol::AscAso::{
+    app_id: "a", country: "us", keyword_source: "metadata", metadata: Some(md), reviews: Some([]),
+    analytics: None, store_listing: None, category_rankings: None, keyword_ranks: None,
+  })
+  let (m, t) = asc_show_detail("aso", bi, 460.0)
+  let fx = effects_of(m)
+  // Empty keyword ranks still exposes Edit keywords action when editable.
+  debug_assert(shows(t, msg("asc_aso_edit_keywords")), "edit keywords shown on empty ranks")
+  t.tap_by_name(msg("asc_aso_tab_listing"))
+  t.run_for(300.0)
+  debug_assert(shows(t, "Orchard EN") && !shows(t, "Orchard JP"), "starts on en-US")
+  t.tap_by_name(msg("asc_aso_language") + ": " + asc_lang_name("en-US"))
+  t.run_for(250.0)
+  t.tap_by_name(asc_lang_name("ja"))
+  t.run_for(300.0)
+  debug_assert(shows(t, "Orchard JP") && shows(t, "Plan JA") && shows(t, "keikaku,\u{200b}jp"), "switches live to ja without refresh")
+  t.tap_by_name(msg("asc_aso_edit"))
+  t.run_for(350.0)
+  // 34 CJK chars = 34 UTF-16, 102 UTF-8 bytes -> shows 34/100 and blocks save.
+  let mut cjk34 = ""
+  for _i in 0..<34 { cjk34 = cjk34 + "好" }
+  t.click(view::Role::TextField, label=msg("asc_aso_field_keywords"))
+  t.key(ui::key_code_select_all)
+  t.type_text(cjk34)
+  t.run_for(150.0)
+  debug_assert(shows(t, "34/100") && shows(t, "UTF-8 102/100 B") && !shows(t, msg("asc_aso_too_long", args=[("count", "2")])), "102 UTF-8 byte error shown")
+  t.tap_by_name(msg("asc_save"))
+  t.run_for(150.0)
+  for e in fx { debug_assert(!(e is comma_app_state::Effect::Asc("w", "aso-metadata", _)), "102-byte keywords blocked") }
+  t.click(view::Role::TextField, label=msg("asc_aso_field_keywords"))
+  t.key(ui::key_code_select_all)
+  t.type_text("keikaku,jp,new")
+  t.run_for(150.0)
+  t.tap_by_name(msg("asc_save"))
+  t.run_for(200.0)
+  let mut ja_sent = ""
+  for e in fx { if e is comma_app_state::Effect::Asc("w", "aso-metadata", b) { ja_sent = b } }
+  debug_assert(ja_sent.contains("\"locale\":\"ja\"") && ja_sent.contains("\"keywords\":\"keikaku,jp,new\""), "ja edit saved [\{ja_sent}]")
+  // Version disappears while on Listing tab -> part resets to 0 (Keywords tab).
+  let no_ver = comma_protocol::AscDetail::Aso(comma_protocol::AscAso::{
+    app_id: "a", country: "us", keyword_source: "metadata", metadata: None, reviews: Some([]),
+    analytics: None, store_listing: None, category_rankings: None, keyword_ranks: None,
+  })
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..m.asc.get(), detail: Some(no_ver) }))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("asc_aso_keywords")) && t.get(view::Role::Radio, label=msg("asc_aso_tab_keywords")).check == Some(view::Check::On), "tab reset to Keywords when version gone")
+  t.dispose()
+}
+
+test "ASC aso reviews sort unanswered first, expand past 5, reply and auto-close stale reply dialog" {
+  let (m, t) = asc_show_detail("aso", asc_aso_sample("us", true, false, true, true), 460.0)
+  let fx = effects_of(m)
+  t.tap_by_name(msg("asc_aso_tab_reviews"))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("asc_aso_reviews_waiting", args=[("count", "5")])), "waiting count")
+  debug_assert(shows(t, msg("asc_aso_reviews_all", args=[("count", "6")])), "expand >5 button")
+  debug_assert(!shows(t, "Answered newest"), "6th review hidden before expand")
+  let exp_lbl = msg("asc_aso_reviews_all", args=[("count", "6")])
+  let side = rs_side(t).rect
+  t.wheel(side.0 + side.2 * 0.5, side.1 + side.3 * 0.6, 300.0)
+  t.run_for(300.0)
+  t.tap_by_name(exp_lbl)
+  t.run_for(200.0)
+  debug_assert(shows(t, "Answered newest") && t.all(view::Role::Button, label=exp_lbl).is_empty(), "6th review shown after expand")
+  t.wheel(side.0 + side.2 * 0.5, side.1 + side.3 * 0.6, -300.0)
+  t.run_for(300.0)
+  t.tap_by_name(msg("asc_aso_reply"))
+  t.run_for(350.0)
+  debug_assert(t.all(view::Role::Dialog, label=msg("asc_aso_reply_title")).length() == 1, "reply dialog open")
+  t.click(view::Role::TextField, label=msg("asc_aso_reply"))
+  t.type_text("  Thanks for the note!  ")
+  t.run_for(100.0)
+  t.tap_by_name(msg("asc_aso_reply_send"))
+  t.run_for(200.0)
+  let mut rp_sent = ""
+  for e in fx { if e is comma_app_state::Effect::Asc("w", "aso-reply", b) { rp_sent = b } }
+  debug_assert(rp_sent.contains("\"review_id\":\"rv-open\"") && rp_sent.contains("\"response_body\":\"Thanks for the note!\""), "reply sent [\{rp_sent}]")
+  // Re-open reply dialog, then refresh with reply already present -> auto-closes without sending.
+  t.tap_by_name(msg("asc_aso_reply"))
+  t.run_for(350.0)
+  debug_assert(t.all(view::Role::Dialog, label=msg("asc_aso_reply_title")).length() == 1, "reply dialog re-opened")
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..m.asc.get(), aso_country: "jp", detail: Some(asc_aso_sample("jp", true, false, true, false)) }))
+  t.run_for(300.0)
+  debug_assert(t.all(view::Role::Dialog, label=msg("asc_aso_reply_title")).is_empty(), "reply dialog auto-closed on country switch")
+  t.dispose()
+}
+
+test "ASC aso listing metadata dialog counts UTF-16 chars, blocks over-limit, sends trimmed diff, toggles analytics and shows ASC-4b placeholder" {
+  let (m, t) = asc_show_detail("aso", asc_aso_sample("us", true, false, true, false), 460.0)
+  let fx = effects_of(m)
+  t.tap_by_name(msg("asc_aso_tab_listing"))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("asc_aso_metadata")) && shows(t, msg("asc_shots_title")) && shows(t, msg("asc_aso_analytics_off_hint")), "listing sections and screenshot placeholder")
+  // Enable analytics confirm.
+  t.tap_by_name(msg("asc_aso_analytics_turn_on"))
+  t.run_for(350.0)
+  debug_assert(t.all(view::Role::Dialog, label=msg("asc_aso_analytics_enable")).length() == 1, "analytics confirm open")
+  t.click(view::Role::Button, label=msg("asc_aso_analytics_enable"))
+  t.run_for(200.0)
+  let mut an_sent = false
+  for e in fx { if e is comma_app_state::Effect::Asc("w", "aso-analytics", _) { an_sent = true } }
+  debug_assert(an_sent, "analytics enable sent")
+  // Open Metadata dialog, verify over-limit error blocks save, then save valid trimmed edit.
+  t.tap_by_name(msg("asc_aso_edit"))
+  t.run_for(350.0)
+  debug_assert(t.all(view::Role::Dialog, label=msg("asc_aso_edit_title")).length() == 1, "metadata dialog open")
+  t.click(view::Role::TextField, label=msg("asc_aso_field_name"))
+  t.key(ui::key_code_select_all)
+  t.type_text("1234567890123456789012345678901")
+  t.run_for(150.0)
+  debug_assert(shows(t, "31/30") && shows(t, msg("asc_aso_too_long", args=[("count", "1")])), "over-limit message shown")
+  t.tap_by_name(msg("asc_save"))
+  t.run_for(150.0)
+  for e in fx { debug_assert(!(e is comma_app_state::Effect::Asc("w", "aso-metadata", _)), "over-limit blocked") }
+  t.click(view::Role::TextField, label=msg("asc_aso_field_name"))
+  t.key(ui::key_code_select_all)
+  t.type_text("  苹果规划助手  ")
+  t.run_for(150.0)
+  debug_assert(shows(t, "6/30"), "UTF-16 CJK char count 6/30")
+  t.tap_by_name(msg("asc_save"))
+  t.run_for(200.0)
+  let mut md_sent = ""
+  for e in fx { if e is comma_app_state::Effect::Asc("w", "aso-metadata", b) { md_sent = b } }
+  debug_assert(md_sent.contains("\"version_id\":\"v2\"") && md_sent.contains("\"name\":\"苹果规划助手\"") && !md_sent.contains("\"subtitle\"") && !md_sent.contains("\"keywords\""), "minimal metadata diff [\{md_sent}]")
+  // Re-open Metadata dialog, then refresh with editable=false -> auto-closes.
+  t.tap_by_name(msg("asc_aso_edit"))
+  t.run_for(350.0)
+  debug_assert(t.all(view::Role::Dialog, label=msg("asc_aso_edit_title")).length() == 1, "metadata dialog re-opened")
+  asc_act(m, comma_app_state::SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..m.asc.get(), detail: Some(asc_aso_sample("us", false, true, true, false)) }))
+  t.run_for(300.0)
+  debug_assert(t.all(view::Role::Dialog, label=msg("asc_aso_edit_title")).is_empty() && shows(t, msg("asc_aso_locked")) && shows(t, msg("asc_aso_analytics_generating")), "auto-closed on lock + generating notice")
+  t.dispose()
+}

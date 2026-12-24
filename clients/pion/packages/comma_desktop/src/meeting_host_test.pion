@@ -357,7 +357,8 @@ test "MoreHost: a stopped meeting is inspected and finalized into its Task throu
   debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Uploading(60000L), "still not Saved before the Task took it")
   debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, lane_receipt(occ, "processing", 2)), "finalized")
   mh.sync_lane()
-  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Saved("/data/recordings/recording-1.wav") && !mh.awaiting_sync, "Saved once its Task took it")
+  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Saved("task:ws_demo:t_meet") && !mh.awaiting_sync, "Saved once its Task took it")
+  debug_assert(signals::untracked(fn() { b.model.more.meeting_local_path.get() }) == "/data/recordings/recording-1.wav", "local path preserved for reveal")
   // (the summary's outputs, read from the Task, written next to the recording)
   let task = "{\"status\":\"active\",\"title\":\"x\",\"messages\":[{\"message_id\":\"m1\",\"seq\":3,\"actor_type\":\"agent\",\"content\":[{\"type\":\"file\",\"file_name\":\"recording-1.transcript.txt\"},{\"type\":\"file\",\"file_name\":\"recording-1.transcript.json\"},{\"type\":\"file\",\"file_name\":\"recording-1.summary.md\"}]}]}"
   debug_assert(app.host.respond("GET", "/v1/comma/groups/g_demo/conversations/t_meet", 200, task), "Task read")
@@ -454,7 +455,8 @@ test "MoreHost: the card's Retry resends the same meeting; Settings' Retry waits
   debug_assert(signals::untracked(fn() { b.model.more.meeting_pending_syncs.get() }).length() == 1, "still one queue item")
   debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, lane_receipt(occ, "saved", 2)), "taken")
   mh.sync_lane()
-  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Saved("/data/recordings/recording-2.wav"), "Saved after the Retry")
+  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Saved("task:ws_demo:t_meet"), "Saved after the Retry")
+  debug_assert(signals::untracked(fn() { b.model.more.meeting_local_path.get() }) == "/data/recordings/recording-2.wav", "local path preserved after Retry")
   debug_assert(signals::untracked(fn() { b.model.more.meeting_pending_syncs.get() }).length() == 0, "the queue empty")
   // (a card whose meeting the lane never took is failed and let go, never left uploading)
   b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Acknowledge)))
@@ -969,7 +971,8 @@ test "MeetingPresence: matches cross-platform meeting apps + Google Meet URLs; 2
   }
   debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, lane_receipt(occ, "processing", 2)), "Zoom finalized")
   mh.sync_lane()
-  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Saved(wav_zoom), "Zoom saved after finalize")
+  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Saved("task:ws_demo:t_meet"), "Zoom saved after finalize")
+  debug_assert(signals::untracked(fn() { b.model.more.meeting_local_path.get() }) == wav_zoom, "Zoom local path preserved")
   b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Acknowledge)))
 
   // 3. Auto mode: Teams detected -> auto-starts immediately without Detected prompt; manual mode ignores presence
@@ -1018,7 +1021,8 @@ test "MeetingPresence: matches cross-platform meeting apps + Google Meet URLs; 2
   }
   debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ_man, 200, lane_receipt(occ_man, "saved", 2)), "manual finalized")
   mh.sync_lane()
-  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Saved(wav_man), "manual recording saved after finalize")
+  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Saved("task:ws_demo:t_meet"), "manual recording saved after finalize")
+  debug_assert(signals::untracked(fn() { b.model.more.meeting_local_path.get() }) == wav_man, "manual local path preserved")
   t.dispose()
 }
 
@@ -1137,7 +1141,8 @@ test "R2 P1 #5 (Astra adversarial 2): Undismissed Saved + next auto meeting keep
   debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/uploads/up_m1/complete", 201, "{\"path\":\"/uploads/AbCdEfGhIjKlMnOpQrStUv-rec-m1.wav\",\"name\":\"rec-m1.wav\",\"size\":640044}"), "m1 complete")
   debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ1, 200, lane_receipt(occ1, "saved", 2)), "m1 finalize")
   mh.sync_lane()
-  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Saved("/data/recordings/rec-m1.wav"), "UI left in undismissed Saved")
+  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Saved("task:ws_demo:t_meet"), "UI left in undismissed Saved")
+  debug_assert(signals::untracked(fn() { b.model.more.meeting_local_path.get() }) == "/data/recordings/rec-m1.wav", "m1 local path preserved")
 
   // Meeting 2 arrives in auto mode while UI is still Saved: BOTH UI and host must transition to Recording together.
   b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingStartRecording", "auto"))))
@@ -1410,7 +1415,8 @@ test "R2 P1 #10 + P2-5: NoInput stops silent spin, MicRestored emits MicBack, an
   debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/uploads/up_int/complete", 201, "{\"path\":\"/uploads/AbCdEfGhIjKlMnOpQrStUv-partial.wav\",\"name\":\"partial.wav\",\"size\":320044}"), "partial WAV complete")
   debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, lane_receipt(occ, "saved", 2)), "partial WAV finalized")
   mh.sync_lane()
-  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Saved(wav), "partial WAV saved")
+  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Saved("task:ws_demo:t_meet"), "partial WAV saved")
+  debug_assert(signals::untracked(fn() { b.model.more.meeting_local_path.get() }) == wav, "partial local path preserved")
   debug_assert(signals::untracked(fn() { b.model.more.meeting_capture_issue.get() }) == "the microphone stopped", "interrupted capture reason surfaced honestly on Saved state")
   t.dispose()
 }
@@ -2054,4 +2060,88 @@ test "system audio grant (#8067): a tap that drops under a grant is no missing g
   comma_app::meeting_level_unwired()
   ui_t.dispose()
   t.dispose()
+}
+
+test "w4 P-426: synced meeting sends task_id to Uploaded while keeping local path for Show in Folder; falls back when task is empty" {
+  // 1. Real desktop finalize receipt with task_id="t-synced-426" (synced -> meeting_pending_syncs is empty)
+  let wav = "/data/recordings/rec-synced-426.wav"
+  let files : Map[String, Int64] = Map::new()
+  files.set(wav, 640044L)
+  let written : Array[String] = []
+  let (app, b, audio, mh, _, t) = lane_rig(files, written)
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let occ = lane_record(app, b, audio, mh, wav, t)
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/uploads", 201, "{\"upload_id\":\"up_426\",\"part_size\":8388608}"), "upload begun")
+  debug_assert(app.host.respond("PUT", "/v1/comma/groups/g_demo/uploads/up_426/parts/1", 200, "{\"etag\":\"e426\"}"), "part uploaded")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/uploads/up_426/complete", 201, "{\"path\":\"/uploads/AbCdEfGhIjKlMnOpQrStUv-rec-synced-426.wav\",\"name\":\"rec-synced-426.wav\",\"size\":640044}"), "upload completed")
+  let receipt_ok = "{\"group_id\":\"g_demo\",\"task_id\":\"t-synced-426\",\"status\":\"active\",\"meeting\":{\"occurrence_id\":\"" + occ + "\",\"name\":\"Design Sync\",\"archive_date\":\"2023-11-15\",\"started_at\":1,\"phase\":\"saved\",\"version\":2}}"
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, receipt_ok), "finalized with task_id")
+  let notices_before_sync = signals::untracked(fn() { b.model.ui.notice_queue.get() }).length()
+  mh.sync_lane()
+  let ui_t = ui::Tester::tree(fn(root : view::View) { comma_bridge::render_app(root, b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  ui_t.run_shown(300.0)
+  debug_assert(signals::untracked(fn() { b.model.ui.notice_queue.get() }).length() == notices_before_sync, "visible RecSaved card emits no duplicate toast covering its buttons")
+  debug_assert(signals::untracked(fn() { b.model.more.meeting_pending_syncs.get() }).length() == 0, "synced item dropped from meeting_pending_syncs")
+  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Saved("task:ws_demo:t-synced-426"), "Uploaded receives task:<ws>:<tid> when synced task is present")
+  debug_assert(signals::untracked(fn() { b.model.more.meeting_local_path.get() }) == wav, "meeting_local_path preserved for Show in Folder")
+  let jump = comma_app::msg("recording_check_summary")
+  let reveal = comma_app::msg("file_download_show_in_folder")
+  debug_assert(ui_t.query(view::Role::Button, label=jump) is Some(_), "Check the summary button rendered for synced desktop recording")
+  debug_assert(ui_t.query(view::Role::Button, label=reveal) is Some(_), "Show in Folder preserved alongside Check the summary")
+  ui_t.click(view::Role::Button, label=jump)
+  ui_t.run_shown(300.0)
+  let tv = signals::untracked(fn() { b.model.tasks_view.get() })
+  debug_assert(signals::untracked(fn() { b.model.route.get() }) == comma_app_state::Route::Tasks(tv, None, Some("t-synced-426")), "clicking Check the summary navigates to t-synced-426")
+  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::NotRecording, "clicking Check the summary acknowledges saved notice")
+  ui_t.dispose()
+  t.dispose()
+
+  // 2. Empty task_id receipt and None task both fall back to meeting_local_path and omit jump button
+  let wav_fb = "/data/recordings/rec-fallback-426.wav"
+  debug_assert(saved_upload_ref(None, wav_fb) == wav_fb, "None task falls back to local_path")
+  debug_assert(saved_upload_ref(Some(("g_demo", "", "ws_demo")), wav_fb) == wav_fb, "empty tid falls back to local_path")
+  debug_assert(saved_upload_ref(Some(("g_demo", "t:bad", "ws_demo")), wav_fb) == wav_fb, "tid with colon falls back to local_path")
+  debug_assert(saved_upload_ref(Some(("g_demo", "t/bad", "ws_demo")), wav_fb) == wav_fb, "tid with slash falls back to local_path")
+  debug_assert(saved_upload_ref(Some(("g_demo", "t-ok", "ws:bad")), wav_fb) == wav_fb, "ws with colon falls back to local_path")
+  debug_assert(saved_upload_ref(Some(("g_demo", "t-ok", "")), wav_fb) == wav_fb, "empty ws falls back to local_path")
+  debug_assert(saved_upload_ref(None, "task:ws_demo:not-a-task") == "path:task:ws_demo:not-a-task", "fallback path colliding with task: prefix is escaped")
+  debug_assert(saved_upload_ref(Some(("g_demo", "t-ok", "ws_demo")), wav_fb) == "task:ws_demo:t-ok", "non-empty valid tid encodes task:<ws>:<tid>")
+  let files2 : Map[String, Int64] = Map::new()
+  files2.set(wav_fb, 640044L)
+  let written2 : Array[String] = []
+  let (app2, b2, audio2, mh2, _, t2) = lane_rig(files2, written2)
+  let occ2 = lane_record(app2, b2, audio2, mh2, wav_fb, t2)
+  debug_assert(app2.host.respond("POST", "/v1/comma/groups/g_demo/uploads", 201, "{\"upload_id\":\"up_426fb\",\"part_size\":8388608}"), "fb upload begun")
+  debug_assert(app2.host.respond("PUT", "/v1/comma/groups/g_demo/uploads/up_426fb/parts/1", 200, "{\"etag\":\"e426fb\"}"), "fb part uploaded")
+  debug_assert(app2.host.respond("POST", "/v1/comma/groups/g_demo/uploads/up_426fb/complete", 201, "{\"path\":\"/uploads/AbCdEfGhIjKlMnOpQrStUv-rec-fallback-426.wav\",\"name\":\"rec-fallback-426.wav\",\"size\":640044}"), "fb upload completed")
+  let receipt_empty = "{\"group_id\":\"g_demo\",\"task_id\":\"\",\"status\":\"active\",\"meeting\":{\"occurrence_id\":\"" + occ2 + "\",\"name\":\"Fallback\",\"archive_date\":\"2023-11-15\",\"started_at\":1,\"phase\":\"saved\",\"version\":2}}"
+  debug_assert(app2.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ2, 200, receipt_empty), "finalized with empty task_id")
+  mh2.sync_lane()
+  let ui_t2 = ui::Tester::tree(fn(root : view::View) { comma_bridge::render_app(root, b2) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  ui_t2.run_shown(300.0)
+  debug_assert(recorder(b2) == comma_app_state::MeetingRecorder::Saved(wav_fb), "empty task_id falls back to meeting_local_path")
+  debug_assert(ui_t2.query(view::Role::Button, label=comma_app::msg("recording_check_summary")) is None, "fallback omits Check the summary")
+  debug_assert(ui_t2.query(view::Role::Button, label=comma_app::msg("recording_view_meeting")) is None, "fallback omits View meeting")
+  debug_assert(ui_t2.query(view::Role::Button, label=comma_app::msg("file_download_show_in_folder")) is Some(_), "fallback keeps Show in Folder")
+  ui_t2.dispose()
+  t2.dispose()
+
+  // 3. When meetingHideRecorder=true hides the RecSaved card, the saved toast is still emitted.
+  let wav_hd = "/data/recordings/rec-hidden-426.wav"
+  let files3 : Map[String, Int64] = Map::new()
+  files3.set(wav_hd, 640044L)
+  let written3 : Array[String] = []
+  let (app3, b3, audio3, mh3, _, t3) = lane_rig(files3, written3)
+  b3.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingHideRecorder", "true"))))
+  let occ3 = lane_record(app3, b3, audio3, mh3, wav_hd, t3)
+  debug_assert(app3.host.respond("POST", "/v1/comma/groups/g_demo/uploads", 201, "{\"upload_id\":\"up_426hd\",\"part_size\":8388608}"), "hd upload begun")
+  debug_assert(app3.host.respond("PUT", "/v1/comma/groups/g_demo/uploads/up_426hd/parts/1", 200, "{\"etag\":\"e426hd\"}"), "hd part uploaded")
+  debug_assert(app3.host.respond("POST", "/v1/comma/groups/g_demo/uploads/up_426hd/complete", 201, "{\"path\":\"/uploads/AbCdEfGhIjKlMnOpQrStUv-rec-hidden-426.wav\",\"name\":\"rec-hidden-426.wav\",\"size\":640044}"), "hd upload completed")
+  let receipt_hd = "{\"group_id\":\"g_demo\",\"task_id\":\"t-hidden-426\",\"status\":\"active\",\"meeting\":{\"occurrence_id\":\"" + occ3 + "\",\"name\":\"Hidden\",\"archive_date\":\"2023-11-15\",\"started_at\":1,\"phase\":\"saved\",\"version\":2}}"
+  debug_assert(app3.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ3, 200, receipt_hd), "hd finalized")
+  let n_before_hd = signals::untracked(fn() { b3.model.ui.notice_queue.get() }).length()
+  mh3.sync_lane()
+  debug_assert(signals::untracked(fn() { b3.model.ui.notice_queue.get() }).length() == n_before_hd + 1, "hidden RecSaved card still emits saved toast")
+  debug_assert(recorder(b3) == comma_app_state::MeetingRecorder::Saved("task:ws_demo:t-hidden-426"), "hidden RecSaved still stores task:<ws>:<tid>")
+  t3.dispose()
 }

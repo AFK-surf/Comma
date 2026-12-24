@@ -1,0 +1,558 @@
+// Pre-R1 lifecycle regression tests for P-435 (personal-only invite preview workspace resolution across Team/Guest
+// switches, workspace-list updates, and sign-out) and P-446 (suppressing stale cached credit warnings when
+// summary/plans reads fail, plus epoch-scoped Redeem settlement).
+
+import "comma_protocol"
+
+let IB_INVITE : String = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+let IB_INVITE_PATH : String = "/v1/comma/task-request-invites/" + IB_INVITE
+
+let IB_PLANS : String = "{\"data\":[{\"plan_key\":\"pro-monthly\",\"package_code\":\"pro\",\"package_version\":\"1\",\"mode\":\"subscription\",\"name\":\"Pro\",\"currency\":\"usd\",\"amount_minor\":2000,\"grant_credits\":20000,\"billing_period\":\"month\"}]}"
+
+let IB_LOW_SUMMARY : String = "{\"billing_account_id\":\"ba_1\",\"current_credits\":500,\"workspace_kind\":\"standard\",\"active_subscription\":{\"package_code\":\"pro\",\"package_version\":\"1\",\"status\":\"active\",\"source_id\":\"sub_1\",\"plan\":{\"plan_key\":\"pro-monthly\",\"package_code\":\"pro\",\"package_version\":\"1\",\"mode\":\"subscription\",\"name\":\"Pro\",\"currency\":\"usd\",\"amount_minor\":2000,\"grant_credits\":20000,\"billing_period\":\"month\"},\"source_metadata\":{\"cancel_at_period_end\":false,\"current_period_end\":1798675200}},\"active_grants\":[{\"id\":\"gr_1\",\"package_code\":\"pro\",\"package_version\":\"1\",\"original_credits\":20000,\"remaining_credits\":500,\"valid_from\":\"2026-12-01T00:00:00Z\",\"expires_at\":\"2026-12-31T00:00:00Z\",\"source_type\":\"subscription_cycle\",\"source_id\":\"sub_1\"}]}"
+
+let IB_ORG_EXHAUSTED_SUMMARY : String = "{\"billing_account_id\":\"ba_org\",\"current_credits\":0,\"workspace_kind\":\"team\",\"managed_by_org\":true,\"team_pool\":{\"org_name\":\"Acme\",\"status\":\"active\",\"pool_remaining_credits\":0,\"member_remaining_credits\":0},\"active_grants\":[]}"
+
+let IB_HEALTHY_SUMMARY : String = "{\"billing_account_id\":\"ba_2\",\"current_credits\":18000,\"workspace_kind\":\"standard\",\"active_subscription\":{\"package_code\":\"pro\",\"package_version\":\"1\",\"status\":\"active\",\"source_id\":\"sub_2\",\"plan\":{\"plan_key\":\"pro-monthly\",\"package_code\":\"pro\",\"package_version\":\"1\",\"mode\":\"subscription\",\"name\":\"Pro\",\"currency\":\"usd\",\"amount_minor\":2000,\"grant_credits\":20000,\"billing_period\":\"month\"},\"source_metadata\":{\"cancel_at_period_end\":false,\"current_period_end\":1798675200}},\"active_grants\":[{\"id\":\"gr_2\",\"package_code\":\"pro\",\"package_version\":\"1\",\"original_credits\":20000,\"remaining_credits\":18000,\"valid_from\":\"2026-12-01T00:00:00Z\",\"expires_at\":\"2026-12-31T00:00:00Z\",\"source_type\":\"subscription_cycle\",\"source_id\":\"sub_2\"}]}"
+
+fn ib_host(workspaces_json : String, first_group : String, first_ws : String) -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "login asked")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"bearer-1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify asked")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile asked")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, workspaces_json), "workspaces asked")
+  debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"" + first_group + "\",\"id\":\"" + first_ws + "\",\"name\":\"Workspace\"}}"), "bootstrap asked")
+  let _ = h.respond("GET", "/v1/comma/groups/" + first_group + "/conversations?archive=include", 200, "{\"data\":[]}")
+  h
+}
+
+fn ib_preview(name : String) -> String {
+  "{\"workspace\":{\"id\":\"inv\",\"name\":\"" + name + "\",\"owner\":{\"id\":\"u9\",\"name\":\"Ines\",\"email\":\"ines@example.com\"}},\"own\":false,\"back\":null,\"expires_at\":null}"
+}
+
+fn ib_preview_name(h : FakeHost) -> String {
+  match h.core.extra().invite_preview {
+    Some(p) => p.workspace_name
+    None => ""
+  }
+}
+
+fn ib_reqs(h : FakeHost, method : String, prefix : String) -> Array[(Int, String)] {
+  let out : Array[(Int, String)] = []
+  for r in h.sent {
+    if r.req.method == method && r.req.path.starts_with(prefix) {
+      out.push((r.id, r.req.path))
+    }
+  }
+  out
+}
+
+fn ib_exact_count(h : FakeHost, method : String, path : String) -> Int {
+  let mut n = 0
+  for r in h.sent {
+    if r.req.method == method && r.req.path == path {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn ib_waiting_id(h : FakeHost, method : String, path : String, pick_last : Bool) -> Int {
+  let mut id = -1
+  for r in h.waiting() {
+    if r.req.method == method && r.req.path == path {
+      id = r.id
+      if !pick_last {
+        return id
+      }
+    }
+  }
+  id
+}
+
+fn ib_answer_id(h : FakeHost, id : Int, status : Int, body : String) -> Unit {
+  debug_assert(id >= 0, "expected waiting request id")
+  h.answer_id(id, status, [], body.to_bytes())
+}
+
+fn ib_push_workspaces(h : FakeHost, body : String) -> Unit {
+  h.cmd(CoreCmd::Team(TeamCmd::AcceptInvitation("inv_" + h.sent.length().to_string(), 1L)))
+  debug_assert(h.respond("POST", "/v1/comma/me/team-workspace-invitations/", 200, "{\"workspace\":{\"group_id\":\"g_x\",\"id\":\"ws_x\",\"name\":\"X\"}}"), "trigger workspaces refresh")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, body), "workspaces refreshed")
+}
+
+test "P-435: EnterInvite from Team workspace resolves to personal workspace instead of Team ID" {
+  let h = ib_host(
+    "{\"data\":[{\"group_id\":\"g_p\",\"id\":\"ws_p\",\"name\":\"Personal\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_t\",\"id\":\"ws_t\",\"name\":\"Team\",\"kind\":\"team\",\"status\":\"ready\"},{\"group_id\":\"g_g\",\"id\":\"ws_g\",\"name\":\"Guest\",\"kind\":\"guest\",\"status\":\"ready\"}]}",
+    "g_p",
+    "ws_p",
+  )
+  h.cmd(CoreCmd::SelectWorkspace("ws_t"))
+  h.cmd(CoreCmd::Extra(ExtraCmd::EnterInvite("https://comma.example/i?invite=" + IB_INVITE)))
+  let reqs = ib_reqs(h, "GET", IB_INVITE_PATH)
+  debug_assert(reqs.length() == 1, "one invite preview GET")
+  debug_assert(reqs[0].1 == IB_INVITE_PATH + "?workspace_id=ws_p", "uses personal workspace, got: " + reqs[0].1)
+  debug_assert(!h.has_request("GET", IB_INVITE_PATH + "?workspace_id=ws_t"), "never passes team ID")
+  debug_assert(h.respond("GET", IB_INVITE_PATH + "?workspace_id=ws_p", 200, ib_preview("From personal")), "preview answered")
+  debug_assert(ib_preview_name(h) == "From personal", "preview shown")
+}
+
+test "P-435: multiple personal workspaces prefer current personal workspace and fall back to first when on Team" {
+  let h = ib_host(
+    "{\"data\":[{\"group_id\":\"g_p1\",\"id\":\"ws_p1\",\"name\":\"P1\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_p2\",\"id\":\"ws_p2\",\"name\":\"P2\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_t\",\"id\":\"ws_t\",\"name\":\"Team\",\"kind\":\"team\",\"status\":\"ready\"}]}",
+    "g_p1",
+    "ws_p1",
+  )
+  h.cmd(CoreCmd::SelectWorkspace("ws_p2"))
+  h.cmd(CoreCmd::Extra(ExtraCmd::EnterInvite("https://comma.example/i?invite=" + IB_INVITE)))
+  let reqs = ib_reqs(h, "GET", IB_INVITE_PATH)
+  debug_assert(reqs.length() == 1 && reqs[0].1 == IB_INVITE_PATH + "?workspace_id=ws_p2", "prefers current personal workspace ws_p2")
+  h.cmd(CoreCmd::SelectWorkspace("ws_t"))
+  let reqs2 = ib_reqs(h, "GET", IB_INVITE_PATH)
+  debug_assert(reqs2.length() == 2 && reqs2[1].1 == IB_INVITE_PATH + "?workspace_id=ws_p1", "falls back to first personal workspace ws_p1 on Team")
+}
+
+test "P-435: EnterInvite with only Team and Guest workspaces omits workspace_id query parameter" {
+  let h = ib_host(
+    "{\"data\":[{\"group_id\":\"g_t\",\"id\":\"ws_t\",\"name\":\"Team\",\"kind\":\"team\",\"status\":\"ready\"},{\"group_id\":\"g_g\",\"id\":\"ws_g\",\"name\":\"Guest\",\"kind\":\"guest\",\"status\":\"ready\"}]}",
+    "g_t",
+    "ws_t",
+  )
+  h.cmd(CoreCmd::Extra(ExtraCmd::EnterInvite("https://comma.example/i?invite=" + IB_INVITE)))
+  let reqs = ib_reqs(h, "GET", IB_INVITE_PATH)
+  debug_assert(reqs.length() == 1, "one invite preview GET")
+  debug_assert(reqs[0].1 == IB_INVITE_PATH, "omits workspace_id when no personal workspace exists, got: " + reqs[0].1)
+  debug_assert(h.respond("GET", IB_INVITE_PATH, 200, ib_preview("One way")), "preview answered")
+  debug_assert(ib_preview_name(h) == "One way", "one-way preview shown")
+  // Bare switch to Guest immediately re-reads without workspace_id and drops the prior preview response.
+  h.cmd(CoreCmd::SelectWorkspace("ws_g"))
+  let reqs2 = ib_reqs(h, "GET", IB_INVITE_PATH)
+  debug_assert(reqs2.length() == 2 && reqs2[1].1 == IB_INVITE_PATH, "guest switch also omits workspace_id")
+  debug_assert(h.core.extra().invite_preview is None, "cleared while re-reading")
+}
+
+test "P-435: Personal -> Team -> Guest -> Personal never sends Team/Guest IDs, drops stale replies, and SignOut clears preview" {
+  let h = ib_host(
+    "{\"data\":[{\"group_id\":\"g_p\",\"id\":\"ws_p\",\"name\":\"Personal\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_t\",\"id\":\"ws_t\",\"name\":\"Team\",\"kind\":\"team\",\"status\":\"ready\"},{\"group_id\":\"g_g\",\"id\":\"ws_g\",\"name\":\"Guest\",\"kind\":\"guest\",\"status\":\"ready\"}]}",
+    "g_p",
+    "ws_p",
+  )
+  let p_path = IB_INVITE_PATH + "?workspace_id=ws_p"
+  h.cmd(CoreCmd::Extra(ExtraCmd::EnterInvite("https://comma.example/i?invite=" + IB_INVITE)))
+  h.cmd(CoreCmd::SelectWorkspace("ws_t"))
+  h.cmd(CoreCmd::SelectWorkspace("ws_g"))
+  h.cmd(CoreCmd::SelectWorkspace("ws_p"))
+
+  let reqs = ib_reqs(h, "GET", IB_INVITE_PATH)
+  debug_assert(reqs.length() == 4, "four invite preview reads across switches without requiring Open")
+  for req in reqs {
+    debug_assert(req.1 == p_path, "never sends Team/Guest ID, got: " + req.1)
+  }
+  ib_answer_id(h, reqs[0].0, 200, ib_preview("Stale 1"))
+  ib_answer_id(h, reqs[1].0, 200, ib_preview("Stale Team"))
+  ib_answer_id(h, reqs[2].0, 404, "{\"error\":{\"code\":\"not_found\"}}")
+  debug_assert(h.core.extra().invite_preview is None && h.core.extra().failed is None, "stale answers and errors ignored")
+
+  ib_answer_id(h, reqs[3].0, 200, ib_preview("Fresh Personal"))
+  debug_assert(ib_preview_name(h) == "Fresh Personal", "current response shown")
+
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(h.core.extra().invite_preview is None && h.core.extra().entered is None && h.core.extra().entered_read == 0 && h.core.extra().failed is None, "SignOut clears preview")
+}
+
+test "P-435: same Team workspace with personal candidate changing P -> Q -> none re-reads and drops stale preview" {
+  let h = ib_host(
+    "{\"data\":[{\"group_id\":\"g_t\",\"id\":\"ws_t\",\"name\":\"Team\",\"kind\":\"team\",\"status\":\"ready\"},{\"group_id\":\"g_p1\",\"id\":\"ws_p1\",\"name\":\"P1\",\"kind\":\"standard\",\"status\":\"ready\"}]}",
+    "g_t",
+    "ws_t",
+  )
+  h.cmd(CoreCmd::Extra(ExtraCmd::EnterInvite("https://comma.example/i?invite=" + IB_INVITE)))
+  let reqs1 = ib_reqs(h, "GET", IB_INVITE_PATH)
+  debug_assert(reqs1.length() == 1 && reqs1[0].1 == IB_INVITE_PATH + "?workspace_id=ws_p1", "initial P1 preview")
+
+  // Personal candidate changes P1 -> P2 while staying on the same Team workspace.
+  ib_push_workspaces(h, "{\"data\":[{\"group_id\":\"g_t\",\"id\":\"ws_t\",\"name\":\"Team\",\"kind\":\"team\",\"status\":\"ready\"},{\"group_id\":\"g_p2\",\"id\":\"ws_p2\",\"name\":\"P2\",\"kind\":\"standard\",\"status\":\"ready\"}]}")
+  let reqs2 = ib_reqs(h, "GET", IB_INVITE_PATH)
+  debug_assert(reqs2.length() == 2 && reqs2[1].1 == IB_INVITE_PATH + "?workspace_id=ws_p2", "re-read for P2")
+  ib_answer_id(h, reqs1[0].0, 200, ib_preview("Stale P1"))
+  debug_assert(h.core.extra().invite_preview is None, "stale P1 preview dropped")
+  ib_answer_id(h, reqs2[1].0, 200, ib_preview("Fresh P2"))
+  debug_assert(ib_preview_name(h) == "Fresh P2", "P2 preview shown")
+
+  // Personal candidate removed -> re-reads one-way without workspace_id and clears P2 preview.
+  ib_push_workspaces(h, "{\"data\":[{\"group_id\":\"g_t\",\"id\":\"ws_t\",\"name\":\"Team\",\"kind\":\"team\",\"status\":\"ready\"}]}")
+  let reqs3 = ib_reqs(h, "GET", IB_INVITE_PATH)
+  debug_assert(reqs3.length() == 3 && reqs3[2].1 == IB_INVITE_PATH, "re-read without workspace_id when no personal workspace remains")
+  debug_assert(h.core.extra().invite_preview is None, "P2 preview cleared")
+}
+
+test "P-446: Summary 500 suppresses cached credit warning, bumps ver per response, and recovers on 200" {
+  let h = ib_host(
+    "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Personal\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Other\",\"kind\":\"standard\",\"status\":\"ready\"}]}",
+    "g_1",
+    "ws_1",
+  )
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("usage")))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/billing/summary", 200, IB_LOW_SUMMARY), "initial summary")
+  debug_assert(h.respond("GET", comma_protocol::BILLING_PLANS_PATH, 200, IB_PLANS), "initial plans")
+  debug_assert(h.core.credit_warning() is Some(_), "low balance warning shown")
+
+  // Sample ver_before AFTER issuing RefreshBilling and BEFORE delivering the HTTP response.
+  h.cmd(CoreCmd::Extra(ExtraCmd::RefreshBilling))
+  let fail_id = ib_waiting_id(h, "GET", "/v1/comma/workspaces/ws_1/billing/summary", true)
+  let ver_before_fail = h.core.version_extra()
+  ib_answer_id(h, fail_id, 500, "{}")
+  debug_assert(h.core.credit_warning() is None, "stale warning suppressed on summary 500")
+  debug_assert(h.core.extra().credit_warning is None, "ExtraView reflects suppressed warning")
+  debug_assert(h.core.extra().billing_error == Some("http_500"), "billing_error recorded")
+  debug_assert(h.core.version_extra() > ver_before_fail, "ver bumped solely by summary 500 response")
+
+  h.cmd(CoreCmd::Extra(ExtraCmd::RefreshBilling))
+  let ok_id = ib_waiting_id(h, "GET", "/v1/comma/workspaces/ws_1/billing/summary", true)
+  let ver_before_recover = h.core.version_extra()
+  ib_answer_id(h, ok_id, 200, IB_LOW_SUMMARY)
+  debug_assert(h.core.credit_warning() is Some(_), "warning restored after summary 200")
+  debug_assert(h.core.extra().billing_error is None, "billing_error cleared")
+  debug_assert(h.core.version_extra() > ver_before_recover, "ver bumped solely by summary 200 response")
+}
+
+test "P-446: Plans failure suppresses non-org warning (individual ver bumps), allows managed_by_org warning, and recovers" {
+  let h = ib_host(
+    "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Personal\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_t\",\"id\":\"ws_t\",\"name\":\"Team\",\"kind\":\"team\",\"status\":\"ready\"}]}",
+    "g_1",
+    "ws_1",
+  )
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("usage")))
+  let s1 = ib_waiting_id(h, "GET", "/v1/comma/workspaces/ws_1/billing/summary", true)
+  let p1 = ib_waiting_id(h, "GET", comma_protocol::BILLING_PLANS_PATH, true)
+  ib_answer_id(h, s1, 200, IB_LOW_SUMMARY)
+  ib_answer_id(h, p1, 200, IB_PLANS)
+  debug_assert(h.core.credit_warning() is Some(_), "warning shown initially")
+
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("usage")))
+  let s2 = ib_waiting_id(h, "GET", "/v1/comma/workspaces/ws_1/billing/summary", true)
+  let p2 = ib_waiting_id(h, "GET", comma_protocol::BILLING_PLANS_PATH, true)
+  let ver_before_p2 = h.core.version_extra()
+  ib_answer_id(h, p2, 500, "{}")
+  debug_assert(h.core.credit_warning() is None, "non-org warning suppressed right after Plans 500")
+  debug_assert(h.core.version_extra() > ver_before_p2, "ver bumped by Plans 500 alone")
+  // Summary 200 arrives after Plans 500 in the same refresh: must NOT unmask failed Plans!
+  let ver_before_s2 = h.core.version_extra()
+  ib_answer_id(h, s2, 200, IB_LOW_SUMMARY)
+  debug_assert(h.core.credit_warning() is None, "non-org warning still suppressed after Summary 200")
+  debug_assert(h.core.version_extra() > ver_before_s2, "ver bumped by Summary 200 alone")
+
+  // Duplicate RefreshBilling in same epoch deduplicates both summary and plans requests.
+  h.cmd(CoreCmd::Extra(ExtraCmd::RefreshBilling))
+  let sum_before_dup = ib_exact_count(h, "GET", "/v1/comma/workspaces/ws_1/billing/summary")
+  let plans_before_dup = ib_exact_count(h, "GET", comma_protocol::BILLING_PLANS_PATH)
+  h.cmd(CoreCmd::Extra(ExtraCmd::RefreshBilling))
+  debug_assert(ib_exact_count(h, "GET", "/v1/comma/workspaces/ws_1/billing/summary") == sum_before_dup, "duplicate summary deduped")
+  debug_assert(ib_exact_count(h, "GET", comma_protocol::BILLING_PLANS_PATH) == plans_before_dup, "duplicate plans deduped")
+  let s3 = ib_waiting_id(h, "GET", "/v1/comma/workspaces/ws_1/billing/summary", true)
+  let p3 = ib_waiting_id(h, "GET", comma_protocol::BILLING_PLANS_PATH, true)
+  ib_answer_id(h, s3, 200, IB_LOW_SUMMARY)
+  ib_answer_id(h, p3, 200, IB_PLANS)
+  debug_assert(h.core.credit_warning() is Some(_), "warning restored after Plans 200")
+
+  // managed_by_org: Plans 500 keeps org exhaustion warning; Summary 500 suppresses it.
+  h.cmd(CoreCmd::SelectWorkspace("ws_t"))
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("usage")))
+  let ts1 = ib_waiting_id(h, "GET", "/v1/comma/workspaces/ws_t/billing/summary", true)
+  let tp1 = ib_waiting_id(h, "GET", comma_protocol::BILLING_PLANS_PATH, true)
+  ib_answer_id(h, ts1, 200, IB_ORG_EXHAUSTED_SUMMARY)
+  ib_answer_id(h, tp1, 500, "{}")
+  match h.core.credit_warning() {
+    Some(w) => debug_assert(w.exhaustion_scope == "team_pool_exhausted", "org warning kept despite Plans 500")
+    None => debug_assert(false, "expected org warning when only Plans failed")
+  }
+  h.cmd(CoreCmd::Extra(ExtraCmd::RefreshBilling))
+  let ts2 = ib_waiting_id(h, "GET", "/v1/comma/workspaces/ws_t/billing/summary", true)
+  ib_answer_id(h, ts2, 500, "{}")
+  debug_assert(h.core.credit_warning() is None, "org warning suppressed on Summary 500")
+}
+
+test "P-446: bare SelectWorkspace(B) ignores late A responses immediately without Open" {
+  let h = ib_host(
+    "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"One\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Two\",\"kind\":\"standard\",\"status\":\"ready\"}]}",
+    "g_1",
+    "ws_1",
+  )
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("usage")))
+  h.cmd(CoreCmd::Extra(ExtraCmd::EnterInvite("https://comma.example/i?invite=" + IB_INVITE)))
+  let s1 = ib_waiting_id(h, "GET", "/v1/comma/workspaces/ws_1/billing/summary", true)
+  let p1 = ib_waiting_id(h, "GET", comma_protocol::BILLING_PLANS_PATH, true)
+  let inv1 = ib_waiting_id(h, "GET", IB_INVITE_PATH + "?workspace_id=ws_1", true)
+
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  ib_answer_id(h, s1, 500, "{}")
+  ib_answer_id(h, p1, 500, "{}")
+  ib_answer_id(h, inv1, 200, ib_preview("Stale ws_1"))
+  debug_assert(h.core.extra().workspace == "ws_2", "extra switched immediately on bare SelectWorkspace")
+  debug_assert(h.core.extra().billing_error is None && !h.core.extra.billing_warning_failed && !h.core.extra.billing_plans_failed, "late ws_1 billing errors ignored")
+  debug_assert(h.core.extra().invite_preview is None, "late ws_1 invite preview ignored")
+}
+
+test "P-446: Redeem late response from A never marks B redeemed or locks B's summary reading, including B redeeming and A -> B -> A" {
+  let ws_list = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"One\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Two\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+  let h = ib_host(ws_list, "g_1", "ws_1")
+  h.cmd(CoreCmd::Extra(ExtraCmd::Redeem("CODE-A")))
+  let ra = ib_waiting_id(h, "POST", "/v1/comma/workspaces/ws_1/billing/redeem", true)
+
+  // Switch to B, complete B's summary, then deliver late Redeem 200 from A.
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("usage")))
+  let sb1 = ib_waiting_id(h, "GET", "/v1/comma/workspaces/ws_2/billing/summary", true)
+  let pb1 = ib_waiting_id(h, "GET", comma_protocol::BILLING_PLANS_PATH, true)
+  ib_answer_id(h, sb1, 200, IB_HEALTHY_SUMMARY)
+  ib_answer_id(h, pb1, 200, IB_PLANS)
+  let sum_count_before = ib_exact_count(h, "GET", "/v1/comma/workspaces/ws_2/billing/summary")
+
+  ib_answer_id(h, ra, 200, "{\"idempotent\":false}")
+  debug_assert(h.core.extra().redeemed == "", "A's late Redeem must not mark B redeemed")
+  debug_assert(ib_exact_count(h, "GET", "/v1/comma/workspaces/ws_1/billing/summary") == 0, "A's late Redeem must not fetch A summary under B")
+
+  // B must still be able to issue and complete a fresh summary request.
+  h.cmd(CoreCmd::Extra(ExtraCmd::RefreshBilling))
+  debug_assert(ib_exact_count(h, "GET", "/v1/comma/workspaces/ws_2/billing/summary") == sum_count_before + 1, "B's summary read is not locked")
+  let sb2 = ib_waiting_id(h, "GET", "/v1/comma/workspaces/ws_2/billing/summary", true)
+  ib_answer_id(h, sb2, 200, IB_LOW_SUMMARY)
+  debug_assert(h.core.credit_warning() is Some(_), "B's refreshed summary updates warning")
+
+  // Variant: A redeeming -> switch B -> B redeeming -> A 409 arrives -> B remains busy until B finishes.
+  let h2 = ib_host(ws_list, "g_1", "ws_1")
+  h2.cmd(CoreCmd::Extra(ExtraCmd::Redeem("CODE-A")))
+  let ra2 = ib_waiting_id(h2, "POST", "/v1/comma/workspaces/ws_1/billing/redeem", true)
+  h2.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h2.cmd(CoreCmd::Extra(ExtraCmd::Redeem("CODE-B")))
+  let rb2 = ib_waiting_id(h2, "POST", "/v1/comma/workspaces/ws_2/billing/redeem", true)
+  ib_answer_id(h2, ra2, 409, "{\"error\":\"redeem_code_expired\"}")
+  debug_assert(h2.core.extra().busy.contains("billing:redeem") && h2.core.extra().failed is None && h2.core.extra().redeemed == "", "A's late 409 leaves B redeeming cleanly")
+  ib_answer_id(h2, rb2, 200, "{\"idempotent\":false}")
+  debug_assert(h2.core.extra().redeemed == "ok" && !h2.core.extra().busy.contains("billing:redeem"), "B completes its own redeem")
+
+  // Variant: A -> B -> A revisit ignores A's earlier Redeem 200.
+  let h3 = ib_host(ws_list, "g_1", "ws_1")
+  h3.cmd(CoreCmd::Extra(ExtraCmd::Redeem("CODE-OLD")))
+  let ra_old = ib_waiting_id(h3, "POST", "/v1/comma/workspaces/ws_1/billing/redeem", true)
+  h3.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h3.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  ib_answer_id(h3, ra_old, 200, "{\"idempotent\":false}")
+  debug_assert(h3.core.extra().redeemed == "" && ib_exact_count(h3, "GET", "/v1/comma/workspaces/ws_1/billing/summary") == 0, "stale A redeem ignored after A -> B -> A")
+}
+
+test "P-446: watchers fetch plans on workspace switch, retry on WatchCreditWarning in failed state, poll fail/recover, and unsubscribe/resubscribe" {
+  let h = ib_host(
+    "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"One\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Two\",\"kind\":\"standard\",\"status\":\"ready\"}]}",
+    "g_1",
+    "ws_1",
+  )
+  h.cmd(CoreCmd::Extra(ExtraCmd::WatchCreditWarning(true)))
+  let s1 = ib_waiting_id(h, "GET", "/v1/comma/workspaces/ws_1/billing/summary", true)
+  let p1 = ib_waiting_id(h, "GET", comma_protocol::BILLING_PLANS_PATH, true)
+  ib_answer_id(h, s1, 200, IB_LOW_SUMMARY)
+  ib_answer_id(h, p1, 200, IB_PLANS)
+  debug_assert(h.core.credit_warning() is Some(_), "initial watch shows warning")
+
+  // Virtual clock poll failure -> recovery.
+  h.advance(60000L)
+  let s_poll_fail = ib_waiting_id(h, "GET", "/v1/comma/workspaces/ws_1/billing/summary", true)
+  let ver_before_pf = h.core.version_extra()
+  ib_answer_id(h, s_poll_fail, 500, "{}")
+  debug_assert(h.core.credit_warning() is None && h.core.version_extra() > ver_before_pf, "poll 500 suppresses warning and bumps ver")
+
+  // WatchCreditWarning(true) while in failed state triggers an immediate retry.
+  let sum_before_rewatch = ib_exact_count(h, "GET", "/v1/comma/workspaces/ws_1/billing/summary")
+  h.cmd(CoreCmd::Extra(ExtraCmd::WatchCreditWarning(true)))
+  debug_assert(ib_exact_count(h, "GET", "/v1/comma/workspaces/ws_1/billing/summary") == sum_before_rewatch + 1, "failed state re-watch triggers retry")
+  let s_retry = ib_waiting_id(h, "GET", "/v1/comma/workspaces/ws_1/billing/summary", true)
+  ib_answer_id(h, s_retry, 200, IB_LOW_SUMMARY)
+  debug_assert(h.core.credit_warning() is Some(_), "retry restores warning")
+
+  // Unsubscribe both watchers -> no polls fire -> resubscribe fetches summary again.
+  h.cmd(CoreCmd::Extra(ExtraCmd::WatchCreditWarning(false)))
+  h.cmd(CoreCmd::Extra(ExtraCmd::WatchCreditWarning(false)))
+  let sum_before_idle = ib_exact_count(h, "GET", "/v1/comma/workspaces/ws_1/billing/summary")
+  h.advance(120000L)
+  debug_assert(ib_exact_count(h, "GET", "/v1/comma/workspaces/ws_1/billing/summary") == sum_before_idle, "no poll when unwatched")
+  h.cmd(CoreCmd::Extra(ExtraCmd::WatchCreditWarning(true)))
+  debug_assert(ib_exact_count(h, "GET", "/v1/comma/workspaces/ws_1/billing/summary") == sum_before_idle + 1, "resubscribe fetches summary")
+  let s_resub = ib_waiting_id(h, "GET", "/v1/comma/workspaces/ws_1/billing/summary", true)
+  ib_answer_id(h, s_resub, 200, IB_LOW_SUMMARY)
+
+  // Switching workspace with active watcher fetches BOTH summary and plans immediately.
+  let plans_before_sw = ib_exact_count(h, "GET", comma_protocol::BILLING_PLANS_PATH)
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(ib_exact_count(h, "GET", "/v1/comma/workspaces/ws_2/billing/summary") == 1, "ws_2 summary fetched on switch")
+  debug_assert(ib_exact_count(h, "GET", comma_protocol::BILLING_PLANS_PATH) == plans_before_sw + 1, "plans refetched on switch with active watcher")
+}
+
+test "P-446: SignOut with both failure flags true and in-flight responses never resurrects state" {
+  let h = ib_host(
+    "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"One\",\"kind\":\"standard\",\"status\":\"ready\"}]}",
+    "g_1",
+    "ws_1",
+  )
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("usage")))
+  let s1 = ib_waiting_id(h, "GET", "/v1/comma/workspaces/ws_1/billing/summary", true)
+  let p1 = ib_waiting_id(h, "GET", comma_protocol::BILLING_PLANS_PATH, true)
+  ib_answer_id(h, s1, 500, "{}")
+  ib_answer_id(h, p1, 500, "{}")
+  debug_assert(h.core.extra.billing_warning_failed && h.core.extra.billing_plans_failed, "both failure flags set before SignOut")
+
+  // Kick off in-flight RefreshBilling and EnterInvite right before SignOut.
+  h.cmd(CoreCmd::Extra(ExtraCmd::RefreshBilling))
+  h.cmd(CoreCmd::Extra(ExtraCmd::EnterInvite("https://comma.example/i?invite=" + IB_INVITE)))
+  let s_late = ib_waiting_id(h, "GET", "/v1/comma/workspaces/ws_1/billing/summary", true)
+  let p_late = ib_waiting_id(h, "GET", comma_protocol::BILLING_PLANS_PATH, true)
+  let inv_late = ib_waiting_id(h, "GET", IB_INVITE_PATH + "?workspace_id=ws_1", true)
+
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(!h.core.extra.billing_warning_failed && !h.core.extra.billing_plans_failed && h.core.credit_warning() is None, "SignOut clears flags immediately")
+
+  // Late responses arriving after SignOut must not resurrect summary, plans, flags, or invite preview.
+  ib_answer_id(h, s_late, 200, IB_LOW_SUMMARY)
+  ib_answer_id(h, p_late, 200, IB_PLANS)
+  ib_answer_id(h, inv_late, 200, ib_preview("Ghost"))
+  debug_assert(h.core.credit_warning() is None && h.core.extra().summary is None && h.core.extra().plans.length() == 0, "no billing resurrection")
+  debug_assert(!h.core.extra.billing_warning_failed && !h.core.extra.billing_plans_failed, "flags stay cleared")
+  debug_assert(h.core.extra().invite_preview is None && h.core.extra().entered is None, "no invite resurrection")
+}
+
+test "P-446: ws_1 -> ws_2 -> ws_1 ignores stale summary 500 and clears failure flags on switch" {
+  let h = ib_host(
+    "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"One\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Two\",\"kind\":\"standard\",\"status\":\"ready\"}]}",
+    "g_1",
+    "ws_1",
+  )
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("usage")))
+  let s1_old = ib_waiting_id(h, "GET", "/v1/comma/workspaces/ws_1/billing/summary", true)
+  let p1_old = ib_waiting_id(h, "GET", comma_protocol::BILLING_PLANS_PATH, true)
+
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("usage")))
+  let s2 = ib_waiting_id(h, "GET", "/v1/comma/workspaces/ws_2/billing/summary", true)
+  let p2 = ib_waiting_id(h, "GET", comma_protocol::BILLING_PLANS_PATH, true)
+  ib_answer_id(h, s2, 200, IB_HEALTHY_SUMMARY)
+  ib_answer_id(h, p2, 200, IB_PLANS)
+  debug_assert(h.core.credit_warning() is None, "healthy ws_2 has no warning")
+
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("usage")))
+  let s1_new = ib_waiting_id(h, "GET", "/v1/comma/workspaces/ws_1/billing/summary", true)
+  let p1_new = ib_waiting_id(h, "GET", comma_protocol::BILLING_PLANS_PATH, true)
+  ib_answer_id(h, s1_new, 200, IB_LOW_SUMMARY)
+  ib_answer_id(h, p1_new, 200, IB_PLANS)
+  debug_assert(h.core.credit_warning() is Some(_), "fresh ws_1 warning visible")
+
+  ib_answer_id(h, s1_old, 500, "{}")
+  ib_answer_id(h, p1_old, 500, "{}")
+  debug_assert(h.core.credit_warning() is Some(_), "stale ws_1 500 ignored")
+  debug_assert(h.core.extra().billing_error is None, "stale ws_1 error ignored")
+
+  // Failing summary/plans in ws_1 are cleared on switch to ws_2 and back to ws_1.
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("usage")))
+  let s1_f = ib_waiting_id(h, "GET", "/v1/comma/workspaces/ws_1/billing/summary", true)
+  let p1_f = ib_waiting_id(h, "GET", comma_protocol::BILLING_PLANS_PATH, true)
+  ib_answer_id(h, s1_f, 500, "{}")
+  ib_answer_id(h, p1_f, 500, "{}")
+  debug_assert(h.core.extra.billing_warning_failed && h.core.extra.billing_plans_failed, "failure flags set in ws_1")
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(!h.core.extra.billing_warning_failed && !h.core.extra.billing_plans_failed && h.core.extra().billing_error is None, "failure flags cleared on switch to ws_2")
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  debug_assert(!h.core.extra.billing_warning_failed && !h.core.extra.billing_plans_failed && h.core.credit_warning() is None, "back in ws_1 starts clean until fresh load")
+}
+
+test "P-435/P-446: lost Team workspace honors WatchCreditWarning(false) and ClearInvite while current_ws is None" {
+  let both = "{\"data\":[{\"group_id\":\"g_t\",\"id\":\"ws_t\",\"name\":\"Team\",\"kind\":\"team\",\"org_name\":\"Acme\",\"status\":\"ready\"},{\"group_id\":\"g_b\",\"id\":\"ws_b\",\"name\":\"Personal B\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+  let only_b = "{\"data\":[{\"group_id\":\"g_b\",\"id\":\"ws_b\",\"name\":\"Personal B\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+  let h = ib_host(both, "g_t", "ws_t")
+  h.cmd(CoreCmd::Extra(ExtraCmd::WatchCreditWarning(true)))
+  h.cmd(CoreCmd::Extra(ExtraCmd::EnterInvite("https://comma.example/i?invite=" + IB_INVITE)))
+  let inv_t = ib_waiting_id(h, "GET", IB_INVITE_PATH + "?workspace_id=ws_b", true)
+  let s_t = ib_waiting_id(h, "GET", "/v1/comma/workspaces/ws_t/billing/summary", true)
+  let p_t = ib_waiting_id(h, "GET", comma_protocol::BILLING_PLANS_PATH, true)
+  ib_answer_id(h, s_t, 200, IB_ORG_EXHAUSTED_SUMMARY)
+  ib_answer_id(h, p_t, 200, IB_PLANS)
+
+  // Team workspace T disappears -> current_workspace becomes None; no new invite preview GET fires while None.
+  ib_push_workspaces(h, only_b)
+  debug_assert(h.core.current_workspace().is_none(), "current_workspace is None after Team lost")
+  debug_assert(ib_reqs(h, "GET", IB_INVITE_PATH).length() == 1, "no invite GET while current_ws is None")
+
+  // Unsubscribe and clear invite while current_workspace is None.
+  h.cmd(CoreCmd::Extra(ExtraCmd::WatchCreditWarning(false)))
+  h.cmd(CoreCmd::Extra(ExtraCmd::ClearInvite))
+  ib_answer_id(h, inv_t, 200, ib_preview("Late Team"))
+  debug_assert(h.core.extra().invite_preview is None && h.core.extra().entered is None, "cleared invite does not resurrect")
+  debug_assert(h.core.extra.credit_watchers == 0 && h.core.extra.credit_poll_timer is None, "watcher and poll timer cleared while None")
+
+  let inv_before = ib_reqs(h, "GET", IB_INVITE_PATH).length()
+  let plans_before = ib_exact_count(h, "GET", comma_protocol::BILLING_PLANS_PATH)
+  h.cmd(CoreCmd::SelectWorkspace("ws_b"))
+  h.advance(60000L)
+  debug_assert(h.core.extra().invite_preview is None && h.core.extra().entered is None, "no invite resurrection after selecting B")
+  debug_assert(ib_reqs(h, "GET", IB_INVITE_PATH).length() == inv_before, "no new invite GET after selecting B")
+  debug_assert(ib_exact_count(h, "GET", "/v1/comma/workspaces/ws_b/billing/summary") == 0, "no summary GET after unsubscribing while None")
+  debug_assert(ib_exact_count(h, "GET", comma_protocol::BILLING_PLANS_PATH) == plans_before, "no plans GET after unsubscribing while None")
+  debug_assert(h.core.extra.credit_poll_timer is None, "no poll timer scheduled after selecting B")
+}
+
+test "P-446: lost Team workspace without unsubscribing resumes summary, plans, and poll when selecting B" {
+  let both = "{\"data\":[{\"group_id\":\"g_t\",\"id\":\"ws_t\",\"name\":\"Team\",\"kind\":\"team\",\"org_name\":\"Acme\",\"status\":\"ready\"},{\"group_id\":\"g_b\",\"id\":\"ws_b\",\"name\":\"Personal B\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+  let only_b = "{\"data\":[{\"group_id\":\"g_b\",\"id\":\"ws_b\",\"name\":\"Personal B\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+  let h = ib_host(both, "g_t", "ws_t")
+  h.cmd(CoreCmd::Extra(ExtraCmd::WatchCreditWarning(true)))
+  let s_t = ib_waiting_id(h, "GET", "/v1/comma/workspaces/ws_t/billing/summary", true)
+  let p_t = ib_waiting_id(h, "GET", comma_protocol::BILLING_PLANS_PATH, true)
+  ib_answer_id(h, s_t, 200, IB_ORG_EXHAUSTED_SUMMARY)
+  ib_answer_id(h, p_t, 200, IB_PLANS)
+
+  ib_push_workspaces(h, only_b)
+  debug_assert(h.core.current_workspace().is_none(), "current_workspace is None after Team lost")
+  let plans_before = ib_exact_count(h, "GET", comma_protocol::BILLING_PLANS_PATH)
+  h.advance(60000L)
+  debug_assert(ib_exact_count(h, "GET", "/v1/comma/workspaces/ws_b/billing/summary") == 0, "no poll while current_ws is None")
+
+  h.cmd(CoreCmd::SelectWorkspace("ws_b"))
+  debug_assert(ib_exact_count(h, "GET", "/v1/comma/workspaces/ws_b/billing/summary") == 1, "summary resumed for B")
+  debug_assert(ib_exact_count(h, "GET", comma_protocol::BILLING_PLANS_PATH) == plans_before + 1, "plans resumed for B")
+  debug_assert(h.core.extra.credit_poll_timer is Some(_), "poll timer scheduled for B")
+  let s_b1 = ib_waiting_id(h, "GET", "/v1/comma/workspaces/ws_b/billing/summary", true)
+  let p_b1 = ib_waiting_id(h, "GET", comma_protocol::BILLING_PLANS_PATH, true)
+  ib_answer_id(h, s_b1, 200, IB_LOW_SUMMARY)
+  ib_answer_id(h, p_b1, 200, IB_PLANS)
+  debug_assert(h.core.credit_warning() is Some(_), "B warning active")
+  h.advance(60000L)
+  debug_assert(ib_exact_count(h, "GET", "/v1/comma/workspaces/ws_b/billing/summary") == 2, "B continues polling on timer")
+}
+
+test "P-446: virtual clock poll self-recovers from 500 to 200 without re-subscribing" {
+  let h = ib_host(
+    "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"One\",\"kind\":\"standard\",\"status\":\"ready\"}]}",
+    "g_1",
+    "ws_1",
+  )
+  h.cmd(CoreCmd::Extra(ExtraCmd::WatchCreditWarning(true)))
+  let s0 = ib_waiting_id(h, "GET", "/v1/comma/workspaces/ws_1/billing/summary", true)
+  let p0 = ib_waiting_id(h, "GET", comma_protocol::BILLING_PLANS_PATH, true)
+  ib_answer_id(h, s0, 200, IB_LOW_SUMMARY)
+  ib_answer_id(h, p0, 200, IB_PLANS)
+  debug_assert(h.core.credit_warning() is Some(_), "initial warning active")
+
+  h.advance(60000L)
+  let s1 = ib_waiting_id(h, "GET", "/v1/comma/workspaces/ws_1/billing/summary", true)
+  let ver_before_fail = h.core.version_extra()
+  ib_answer_id(h, s1, 500, "{}")
+  debug_assert(h.core.credit_warning() is None && h.core.version_extra() > ver_before_fail, "poll 500 suppresses warning and bumps ver")
+
+  // Do not re-subscribe or call RefreshBilling: next scheduled poll recovers automatically.
+  h.advance(60000L)
+  let s2 = ib_waiting_id(h, "GET", "/v1/comma/workspaces/ws_1/billing/summary", true)
+  let ver_before_ok = h.core.version_extra()
+  ib_answer_id(h, s2, 200, IB_LOW_SUMMARY)
+  debug_assert(h.core.credit_warning() is Some(_) && h.core.version_extra() > ver_before_ok, "next poll 200 self-recovers warning and bumps ver")
+}

@@ -588,6 +588,7 @@ defmodule Comma.Recommendations do
           case profile |> RecommendationProfile.settings_changeset(updates) |> Repo.update() do
             {:ok, updated} ->
               :ok = retain_member_pool(profile, updated)
+              Comma.OpenThreads.retime_rechecks(updated, profile.timezone)
               public_envelope(updated)
 
             {:error, changeset} ->
@@ -1351,7 +1352,17 @@ defmodule Comma.Recommendations do
     case strict_timezone(timezone) do
       {:ok, zone}
       when zone not in ~w(Etc/UTC UTC Etc/GMT GMT) and zone != profile.timezone ->
-        profile |> Ecto.Changeset.change(timezone: zone) |> Repo.update()
+        Repo.transact(fn ->
+          locked =
+            Repo.one!(
+              from(p in RecommendationProfile, where: p.id == ^profile.id, lock: "FOR UPDATE")
+            )
+
+          with {:ok, updated} <- locked |> Ecto.Changeset.change(timezone: zone) |> Repo.update() do
+            Comma.OpenThreads.retime_rechecks(updated, locked.timezone)
+            {:ok, updated}
+          end
+        end)
 
       _ ->
         {:ok, profile}

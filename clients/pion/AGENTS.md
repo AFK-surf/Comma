@@ -22,7 +22,7 @@ to this file.
 - `comma_desktop`: the desktop app. The render thread runs Invar's window and the core; one worker thread runs `comma_net::NetHost`; only `Send` values cross (`HostCall`, `NetEvent`), and a bearer never does. The OS integration goes through Invar's `hostapi` only. Optional helpers are found where they are, never pretended. On Windows the net worker starts once the window is up, so a second launch handing over never opens the vault or the cache. It needs Invar's native host: build it on its own, never in the pure packages' test run.
 - `comma_web`: the app in the browser on Invar's Web host (no DOM widgets). Sessions use HttpOnly cookies and any in-memory bearer stays in `VaultBook`; zero session credentials or device private keys (e.g. `stations.endpointKey`) are ever written to browser storage. Non-credential preferences and per-account UI caches persist in IndexedDB (`comma-web-store-v1`) under an explicit key allowlist (`comma_web/src/store.pion` + `web/store-bridge.mjs`). Standalone `/c/<token>` external email guest sessions keep their scoped guest token only in browser `sessionStorage` (`comma:collab-guest:v1:*`), use `credentials: "omit"` + `referrerPolicy: "no-referrer"`, and never touch account `VaultBook` or cookies.
 - `comma_mobile`: the phone app (iOS and Android, one code) laid out as the native iOS app; no IO and no native host in the package (`app/` is the entry). Secrets are kept by the platform (Keychain, Android Keystore-sealed file).
-- `comma_mesh`: this device's endpoint on the mesh, and `comma/mesh/1` on it. During the transition the default backend is `native`: the clients' Rust iroh (`clients/packages/mesh/native`), loaded at run time where the package carries it (a build without it reaches no station, and says so). The package also has an optional backend in Pion (`COMMA_MESH_BACKEND=pion`), for running both against the same peers until a later change switches to it and removes the Rust library here.
+- `comma_mesh`: this device's endpoint on the mesh, and `comma/mesh/1` on it, on the Pion iroh of `pion-packages`. Its end-to-end tests run against a station on the Rust iroh (`clients/packages/mesh/native/examples`).
 - `comma_host`: what the native apps share around the core: the net worker, the Mini App host (bundle served from memory under a strict CSP, calls only through comma_core's broker), the file picker and the desktop's window book.
 
 ## Rules
@@ -79,7 +79,7 @@ pionc check --json clients/pion/packages/<p>
 pionc test --json clients/pion/packages/<p>
 PIONC=<pionc2> clients/pion/scripts/shots.sh [dir]  # light and dark PNGs, macOS Metal or Linux EGL
 pionc run clients/pion/packages/comma_net/e2e      # the core and the native host over loopback sockets
-PIONC=<pionc2> clients/pion/packages/comma_mesh/e2e/run.sh  # the desktop's mesh through the iroh C ABI to a loopback station
+PIONC=<pionc2> clients/pion/packages/comma_mesh/e2e/run.sh  # the desktop's mesh to a loopback station
 PIONC=<pionc2> clients/pion/packages/comma_net/mesh_e2e/run.sh  # the core and native host to an own computer's loopback station
 PIONC=<pionc2> clients/pion/packages/comma_desktop/scripts/package.sh <dir> [--identity inherit]   # release build, .app/.dmg/.tar.gz, sizes
 node clients/pion/packages/comma_desktop/scripts/velopack-bridge.mjs --app <app> --version <v> --out <dir>  # an inheriting build as the Electron app's next Velopack release (drills; the workflow's identity inherit): never notarized

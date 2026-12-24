@@ -1,3 +1,5 @@
+import "comma_app"
+import "signals"
 import "comma_app_state"
 import "comma_ui"
 import "ui"
@@ -32,5 +34,27 @@ test "comma_mobile composer continues and exits ordered lists on Shift+Enter and
   t.type_text("\n")
   t.run_for(50.0)
   debug_assert(t.get(view::Role::TextField, label="Ask anything").value == "1. first\n1. second\n", "soft newline exit")
+  t.dispose()
+}
+
+test "P-491 mobile Send keeps the field and saved draft on a refused attachment" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home)
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Picked(comma_app_state::PickFor::PickAttach, [comma_app_state::PickedFile::{ name: "report.pdf", size: 10L }])))
+  let id = m.attachments_for("home")[0].id
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AttachmentSaid(id, comma_app_state::AttachStage::AttachRefused("too large"))))
+  let draft = signals::signal("")
+  let out : Array[comma_app_state::Effect] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = composer(root, m, "Ask anything", fn(w : String) {
+      out.extend(m.dispatch(comma_app_state::AppAction::SendTo("home", w)))
+    }, draft=Some(draft))
+  }, w=393.0, h=852.0, dark=false, theme=comma_ui::ui_theme, platform=1)
+  t.run_for(100.0)
+  t.click(view::Role::TextField, label="Ask anything")
+  t.type_text("Keep this draft")
+  t.click(view::Role::Button, label=comma_app::msg("ui_ai_send_message"))
+  t.run_for(100.0)
+  debug_assert(out.length() == 0 && m.ui.notice.get().is_some(), "blocked with notice")
+  debug_assert(t.get(view::Role::TextField, label="Ask anything").value == "Keep this draft" && draft.get() == "Keep this draft", "no draft loss")
   t.dispose()
 }

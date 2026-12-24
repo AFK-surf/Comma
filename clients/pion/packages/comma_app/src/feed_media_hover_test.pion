@@ -173,7 +173,7 @@ test "Feed P-413: PR chip hover card reuses chat_link_hover tile and lazily read
   let mail_pull = comma_app_state::TaskPull::{ number: 7, state: "open", url: mail_url }
   let (_m2, fx2, t2) = tlf_feed_page([tlf_entry("m", comma_app_state::TaskState::InProgress, 1L, pull=mail_pull)])
   ui::set_pointing(Some(ui::Pointing::Mouse))
-  let read = comma_app_state::WorkCmd::ReadLink(mail_url, "", false)
+  let read = comma_app_state::WorkCmd::HoverLink(mail_url, "")
   debug_assert(!fmh_has_work(fx2, read), "0 ReadLink before hover opens")
   let pr2 = t2.get(view::Role::Button, label="#7").rect
   t2.move_to(pr2.0 + pr2.2 * 0.5, pr2.1 + pr2.3 * 0.5)

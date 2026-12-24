@@ -36,6 +36,8 @@ pub enum StationCmd {
   LocalFileRefResult(Int, String, Int, String)
   // (the local file refs a sent message carried, committed: the core's `LocalFilesCommitted`, each bound once)
   LocalFilesCommitted(ImmArray[String])
+  // Updates the worker's session epoch on sign-in/sign-out/account switch so stale events are dropped on the render thread.
+  SetSession(Int)
   SignOut
   Shutdown
   // This computer's `synch` found (a held Drive node let go within the launch): the Agents' `synch` written again
@@ -58,8 +60,8 @@ pub enum StationEv {
   NeedMintToken(String, String, Int64, Option[String])
   // Ask Core to revoke a connector token best-effort: (ws, token, timeout_ms)
   NeedRevokeToken(String, String, Int64)
-  // Resolved local device id for `ws`
-  LocalDeviceUpdated(String, String)
+  // Connected local device id for `(session_epoch, ws)` derived from `.status.json` (`""` when disconnected/absent/removed).
+  LocalDeviceUpdated(Int, String, String)
   // Local-file snapshot channel readiness for `ws` (true iff `.status.json` acks `connected` + `local_file_index_version == 2`)
   LocalFilesReadinessChanged(String, Bool)
   // Async result for `P1-098` offline local computer scope switch
@@ -96,6 +98,11 @@ pub struct StationWorkerState {
   pub snapshots : LocalFileSnapshotStore
   pub batches : Map[Int, PendingSnapshotBatch]
   pub local_files_ready : Map[String, Bool]
+  pub connected_devices : Map[String, String]
+  pub mut session_epoch : Int
+  pub mut station_started : Bool
+  pub mut station_down : Bool
+  pub mut station_min_status_s : Int64
   /// `StationUnavailable` told (once)
   pub mut unavailable_said : Bool
   // (the local file snapshots' cleanup: when the next retention pass is due, 0 before the first; whether the startup
@@ -135,6 +142,11 @@ pub fn StationWorkerState::new(
     snapshots: LocalFileSnapshotStore::new(data_dir),
     batches: Map::new(),
     local_files_ready: Map::new(),
+    connected_devices: Map::new(),
+    session_epoch: 0,
+    station_started: false,
+    station_down: false,
+    station_min_status_s: 0L,
     unavailable_said: false,
     lfs_next_ms: 0L,
     lfs_repaired: false,
@@ -191,6 +203,66 @@ fn StationWorkerState::sync_local_files_readiness(self : StationWorkerState, emi
     if was {
       emit(StationEv::LocalFilesReadinessChanged(ws, false))
     }
+  }
+}
+
+fn StationWorkerState::note_station_state(self : StationWorkerState, exited : Option[Int], now : Int64) -> Unit {
+  if self.station.running() {
+    self.station_started = true
+    self.station_down = false
+    return
+  }
+  if exited.is_some() || (self.station_started && !self.station_down) {
+    let mut floor_s = now / 1000L + 1L
+    for ws in self.connector.slots.keys() {
+      match self.connector.read_status(ws) {
+        Some(st) if st.updated_at >= floor_s => floor_s = st.updated_at + 1L
+        _ => ()
+      }
+    }
+    if floor_s > self.station_min_status_s {
+      self.station_min_status_s = floor_s
+    }
+    self.station_started = true
+    self.station_down = true
+  }
+}
+
+fn StationWorkerState::sync_connected_devices(self : StationWorkerState, emit : (StationEv) -> Unit) -> Unit {
+  let seen : Map[String, String] = Map::new()
+  for ws in self.connector.slots.keys() {
+    let device_id = if self.station_down {
+      ""
+    } else {
+      match self.connector.slots.get(ws) {
+        Some(slot) if slot.token.is_some() =>
+          match self.connector.read_status(ws) {
+            Some(st) if st.state == "connected" && st.has_valid_scope && st.device_id != "" && st.updated_at >= slot.written_at_s && st.updated_at >= self.station_min_status_s => st.device_id
+            _ => ""
+          }
+        _ => ""
+      }
+    }
+    if device_id != "" {
+      seen.set(ws, device_id)
+      if self.connected_devices.get(ws).unwrap_or("") != device_id {
+        self.connected_devices.set(ws, device_id)
+        emit(StationEv::LocalDeviceUpdated(self.session_epoch, ws, device_id))
+      }
+    } else if self.connected_devices.contains(ws) {
+      self.connected_devices.remove(ws)
+      emit(StationEv::LocalDeviceUpdated(self.session_epoch, ws, ""))
+    }
+  }
+  let gone : Array[String] = []
+  for ws in self.connected_devices.keys() {
+    if !seen.contains(ws) {
+      gone.push(ws)
+    }
+  }
+  for ws in gone {
+    self.connected_devices.remove(ws)
+    emit(StationEv::LocalDeviceUpdated(self.session_epoch, ws, ""))
   }
 }
 
@@ -335,10 +407,14 @@ pub fn station_step_at(
       for pair in state.connector.retire_leftovers() {
         emit(StationEv::NeedRevokeToken(pair.0, pair.1, CONNECTOR_REVOKE_TIMEOUT_MS))
       }
-      let _ = state.station.start(now, path_env=path_env)
+      if state.station.start(now, path_env=path_env) {
+        state.station_started = true
+        state.station_down = false
+      }
     }
     StationCmd::Tick => {
-      let _ = state.station.poll_and_supervise(now, path_env=path_env)
+      let exited = state.station.poll_and_supervise(now, path_env=path_env)
+      state.note_station_state(exited, now)
       if state.station.unavailable != "" && !state.unavailable_said {
         state.unavailable_said = true
         emit(StationEv::StationUnavailable(state.station.unavailable))
@@ -351,6 +427,7 @@ pub fn station_step_at(
       }
       let _ = state.connector.follow_proxy(proxy)
       state.sync_local_files_readiness(emit)
+      state.sync_connected_devices(emit)
       state.resume_reconfiguring_batches(now, emit)
     }
     StationCmd::AdmitWorkspace(ws) => {
@@ -371,6 +448,7 @@ pub fn station_step_at(
             state.request_mint(ws, emit)
           }
           state.sync_local_files_readiness(emit)
+          state.sync_connected_devices(emit)
         }
         Err(_) => ()
       }
@@ -392,6 +470,7 @@ pub fn station_step_at(
         }
       }
       state.sync_local_files_readiness(emit)
+      state.sync_connected_devices(emit)
     }
     StationCmd::DeviceMesh(on) => state.connector.mesh = on
     StationCmd::TokenCreated(ws, res) =>
@@ -399,11 +478,8 @@ pub fn station_step_at(
         Ok(tok) =>
           match state.connector.apply_token(ws, tok, now, proxy=proxy(tok.server)) {
             Ok(_) => {
-              match tok.device_id {
-                Some(did) if did != "" => emit(StationEv::LocalDeviceUpdated(ws, did))
-                _ => ()
-              }
               state.sync_local_files_readiness(emit)
+              state.sync_connected_devices(emit)
               state.resume_reconfiguring_batches(now, emit)
             }
             Err(why) => {
@@ -523,11 +599,17 @@ pub fn station_step_at(
         let _ = state.snapshots.mark_state(r, "bound", now_ms=now)
       }
     }
+    StationCmd::SetSession(epoch) =>
+      if epoch != state.session_epoch {
+        state.session_epoch = epoch
+        state.connected_devices.clear()
+      }
     StationCmd::SignOut => {
       for pair in state.connector.shutdown_all() {
         emit(StationEv::NeedRevokeToken(pair.0, pair.1, CONNECTOR_REVOKE_TIMEOUT_MS))
       }
       state.sync_local_files_readiness(emit)
+      state.sync_connected_devices(emit)
       state.batches.clear()
     }
     StationCmd::Shutdown => {
@@ -535,6 +617,7 @@ pub fn station_step_at(
         emit(StationEv::NeedRevokeToken(pair.0, pair.1, CONNECTOR_REVOKE_TIMEOUT_MS))
       }
       state.sync_local_files_readiness(emit)
+      state.sync_connected_devices(emit)
       state.batches.clear()
       state.station.stop()
     }
@@ -603,7 +686,9 @@ pub struct LocalStationHost {
   reg_reqs : Map[Int, (Int, String)]
   point_reqs : Map[Int, (Result[comma_protocol::LocalFileBlock, String]) -> Unit]
   ready_workspaces : Map[String, Bool]
+  pub mut session_epoch : Int
   mut last_session : String
+  mut last_account : String
   mut last_ws : String
   mut pruned_told : Option[(String, Array[String])]
   // The workspaces that may use this computer's Drive, published for the station worker's writes
@@ -638,7 +723,9 @@ pub fn LocalStationHost::new(
     reg_reqs: Map::new(),
     point_reqs: Map::new(),
     ready_workspaces: Map::new(),
+    session_epoch: 0,
     last_session: "",
+    last_account: "",
     last_ws: "",
     pruned_told: None,
     drive_grants,
@@ -733,22 +820,29 @@ pub fn LocalStationHost::sync_session(self : LocalStationHost) -> Unit {
     return
   }
   let sid = self.bridge.session_id()
+  let acct = self.bridge.ports.core.account_key()
   let ws = signals::untracked(fn() { self.bridge.model.ui.workspace_id.get() })
   if sid == "" {
-    if self.last_session != "" {
+    if self.last_session != "" || self.last_account != "" {
+      self.session_epoch = self.session_epoch + 1
       self.last_session = ""
+      self.last_account = ""
       self.last_ws = ""
       self.pruned_told = None
       self.ready_workspaces.clear()
       let _ = self.to_worker(StationCmd::SignOut)
+      let _ = self.to_worker(StationCmd::SetSession(self.session_epoch))
     }
     return
   }
-  if sid != self.last_session {
-    if self.last_session != "" {
+  if sid != self.last_session || acct != self.last_account {
+    if self.last_session != "" || self.last_account != "" {
       let _ = self.to_worker(StationCmd::SignOut)
+      self.session_epoch = self.session_epoch + 1
+      let _ = self.to_worker(StationCmd::SetSession(self.session_epoch))
     }
     self.last_session = sid
+    self.last_account = acct
     self.last_ws = ""
     self.pruned_told = None
     self.ready_workspaces.clear()
@@ -939,13 +1033,25 @@ fn LocalStationHost::on_event(self : LocalStationHost, ev : StationEv) -> Unit {
       let id = self.fresh_id()
       self.bridge.dispatch_host_rpc(comma_core::HostRpcCmd::RevokeConnectorToken(id, ws, token, timeout_ms))
     }
-    StationEv::LocalDeviceUpdated(ws, device_id) =>
-      if ws == signals::untracked(fn() { self.bridge.model.ui.workspace_id.get() }) {
-        // (the station's token for `ws` names it: this workspace's own)
-        self.bridge.set_local_device_in(ws, device_id, true)
-      } else {
-        self.bridge.sync_voice_call_local_device(ws, Some(device_id))
+    StationEv::LocalDeviceUpdated(epoch, ws, device_id) => {
+      let sid = self.bridge.session_id()
+      let acct = self.bridge.ports.core.account_key()
+      if epoch != self.session_epoch || sid == "" || sid != self.last_session || acct != self.last_account {
+        return
       }
+      if device_id == "" {
+        self.bridge.set_client_device(ws, None)
+        self.bridge.sync_voice_call_local_device(ws, None)
+      } else {
+        self.bridge.set_client_device(ws, Some(device_id))
+        if ws == signals::untracked(fn() { self.bridge.model.ui.workspace_id.get() }) {
+          // (the station's status for `ws` names it: this workspace's own)
+          self.bridge.set_local_device_in(ws, device_id, true)
+        } else {
+          self.bridge.sync_voice_call_local_device(ws, Some(device_id))
+        }
+      }
+    }
     StationEv::LocalFilesReadinessChanged(ws, ready) =>
       if ws != "" {
         if ready {

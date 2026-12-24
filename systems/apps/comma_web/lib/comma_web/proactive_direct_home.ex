@@ -15,7 +15,7 @@ defmodule CommaWeb.ProactiveDirectHome do
   - kill switch disabled (`:proactive_direct_home_enabled` set to `false`)
   - unverified / non-fast-pass `code` pool matters
   - untrusted / junk-folder matters (`ProactiveTrust.untrusted?/1`)
-  - blank screening message (before appending the source link)
+  - blank screening message (before adding the source link)
   - Gate 1: owner message arrived in Home after the screening history snapshot
     (checked both pre-route and atomically inside `ConversationActor`)
   - Gate 2: fresh post-screening link evidence (`linked_after_screening`)
@@ -23,6 +23,7 @@ defmodule CommaWeb.ProactiveDirectHome do
     continued earlier matter
   """
 
+  alias Comma.ProactiveText
   alias CommaWeb.{Proactive, ProactiveTrust, ProactiveUnreadFallback}
 
   alias SalixIM.{
@@ -31,7 +32,8 @@ defmodule CommaWeb.ProactiveDirectHome do
     MailInteraction
   }
 
-  @max_link_label_graphemes 48
+  # ConversationQuestion limits each choice description, including its quotes, to 1,000 bytes.
+  @max_description_bytes 1_000
   @max_reason_chars 240
   @max_subject_chars 200
   @max_excerpt_chars 600
@@ -146,8 +148,10 @@ defmodule CommaWeb.ProactiveDirectHome do
 
     human_title = Comma.ProviderDisplay.humanize_text(item["title"], item["facts"] || %{})
     human_excerpt = Comma.ProviderDisplay.humanize_text(item["excerpt"], item["facts"] || %{})
-    short_title = fallback_link_label(item, human_title)
-    visible_text = Proactive.message(String.trim(message), short_title, item["url"])
+
+    visible_text =
+      Map.get_lazy(params, :visible_text, fn -> source_message(item, message, locale) end)
+
     content = build_content(visible_text, item, pool, evidence["execution"], zh?)
 
     scope = SalixIM.ProactiveScope.from_item(item)
@@ -232,67 +236,15 @@ defmodule CommaWeb.ProactiveDirectHome do
     )
   end
 
-  @doc false
-  def shorten_link_label(title, fallback \\ "Source")
-
-  def shorten_link_label(title, fallback) when is_binary(title) do
-    clean =
-      title
-      |> strip_link_label_markup()
-      |> String.replace(~r/\s+/u, " ")
-      |> String.trim()
-
-    cond do
-      clean == "" ->
-        fallback_label(fallback)
-
-      String.length(clean) <= @max_link_label_graphemes ->
-        clean
-
-      true ->
-        String.slice(clean, 0, @max_link_label_graphemes - 1) <> "…"
-    end
+  @doc "Uses the same source label for direct delivery and the Router handoff."
+  def source_message(item, message, locale) do
+    Proactive.message(String.trim(message), item["app"], item["url"],
+      toolkit: item["toolkit"],
+      channel: get_in(item, ["facts", "channelName"]),
+      pool: item["pool"],
+      locale: locale
+    )
   end
-
-  def shorten_link_label(_title, fallback), do: fallback_label(fallback)
-
-  defp fallback_link_label(item, human_title) do
-    fallback = item["app"] || item["toolkit"]
-
-    if item["toolkit"] == "slack" do
-      case get_in(item, ["facts", "channelName"]) do
-        ch when is_binary(ch) ->
-          trimmed = ch |> String.trim() |> String.trim_leading("#")
-
-          if trimmed != "" and not Regex.match?(~r/^[CDG][A-Z0-9]{7,}$/, trimmed),
-            do: "#" <> String.slice(trimmed, 0, 32),
-            else: shorten_link_label(human_title, fallback)
-
-        _ ->
-          shorten_link_label(human_title, fallback)
-      end
-    else
-      shorten_link_label(human_title, fallback)
-    end
-  end
-
-  defp strip_link_label_markup(text) do
-    text
-    |> String.replace(~r/<https?:\/\/[^>|]+\|[^>]+>/u, "")
-    |> String.replace(~r/<https?:\/\/[^>]+>/u, "")
-    |> String.replace(~r/<#[A-Z0-9]+\|([^>]+)>/u, "#\\1")
-    |> String.replace(~r/<@[UW][A-Z0-9]+\|([^>]+)>/u, "@\\1")
-    |> String.replace(~r/<@[UW][A-Z0-9]+>/u, "")
-    |> String.replace(~r/<https?:\/\/[^\s>|]+(?:\|[^>]*)?\z/u, "")
-    |> String.replace(~r/<[@#][A-Z0-9]+(?:\|[^>]*)?\z/u, "")
-    |> String.replace(~r/[\p{Co}\p{Cc}]+/u, " ")
-    |> String.replace(~r/[(（]\s*[)）]/u, "")
-    |> String.replace(~r/[(（]\s*\z/u, "")
-    |> String.replace(~r/\s+([.,;:!?）】，。；、])/u, "\\1")
-  end
-
-  defp fallback_label(label) when is_binary(label) and label != "", do: String.trim(label)
-  defp fallback_label(_label), do: "Source"
 
   @doc """
   Whether a proactive matter is eligible to carry a direct-delivery question
@@ -377,12 +329,12 @@ defmodule CommaWeb.ProactiveDirectHome do
       |> Enum.flat_map(&grounded_choice_parts(&1, zh?, ask?))
       |> Enum.take(2)
       |> Enum.map(fn {kind, label, description} ->
-        base = %{"kind" => kind, "label" => label}
+        description =
+          if kind in ["reply_slack", "draft_gmail"],
+            do: description,
+            else: ProactiveText.slice_utf8(description, @max_description_bytes)
 
-        case clip_text(description, 240) do
-          nil -> base
-          desc -> Map.put(base, "description", desc)
-        end
+        %{"kind" => kind, "label" => label, "description" => description}
       end)
 
     case choices do
@@ -496,16 +448,16 @@ defmodule CommaWeb.ProactiveDirectHome do
           end
 
         "draft_gmail" ->
-          body = clip_text(suggestion["body"], 140)
+          body = ProactiveText.blank_to_nil(suggestion["body"])
 
           if is_binary(body) and is_binary(suggestion["subject"]) and
                is_binary(suggestion["to"]) do
             if zh? do
               label = if ask?, do: "是我的，存为 Gmail 回复草稿", else: "存为 Gmail 回复草稿"
-              {label, "草稿预览：「#{body}」"}
+              {label, gmail_preview(body, "草稿预览：「", "草稿节选：「", "」")}
             else
               label = if ask?, do: "Yes, save Gmail reply draft", else: "Save Gmail reply draft"
-              {label, "Draft preview: \"#{body}\""}
+              {label, gmail_preview(body, "Draft preview: \"", "Draft excerpt: \"", "\"")}
             end
           else
             {nil, nil}
@@ -608,6 +560,16 @@ defmodule CommaWeb.ProactiveDirectHome do
   end
 
   defp grounded_choice_parts(_suggestion, _zh?, _ask?), do: []
+
+  defp gmail_preview(body, preview, excerpt, closing) do
+    if byte_size(preview) + byte_size(body) + byte_size(closing) <= @max_description_bytes do
+      preview <> body <> closing
+    else
+      suffix = "…" <> closing
+      budget = @max_description_bytes - byte_size(excerpt) - byte_size(suffix)
+      excerpt <> ProactiveText.slice_utf8(body, budget) <> suffix
+    end
+  end
 
   defp router_instruction(timezone) do
     tz = if is_binary(timezone) and timezone != "", do: timezone, else: "unknown"
@@ -781,6 +743,7 @@ defmodule CommaWeb.ProactiveDirectHome do
         %{
           "source" => entry["source"],
           "query" => clip_text(entry["query"], 100),
+          "status" => entry["status"],
           "matches" => matches
         }
         |> reject_blank()
@@ -788,7 +751,10 @@ defmodule CommaWeb.ProactiveDirectHome do
       _ ->
         %{}
     end)
-    |> Enum.reject(&(not is_list(&1["matches"]) or &1["matches"] == []))
+    |> Enum.filter(
+      &(&1["status"] in ~w(denied unavailable timeout no_grant partial) or
+          List.wrap(&1["matches"]) != [])
+    )
     |> bound_list_bytes(@max_research_bytes)
   end
 

@@ -12,6 +12,10 @@
  },
  "home": [],
  "slack": {
+  "channels": {
+   "C0APPDEV01": {"id": "C0APPDEV01", "name": "app-dev", "is_channel": true, "is_private": false},
+   "C0PATROL01": {"id": "C0PATROL01", "name": "patrol-test", "is_channel": true, "is_private": false}
+  },
   "search": [
    {
     "query": "<@U0OWNER001> after:2026-10-04",

@@ -1,0 +1,368 @@
+// Regression tests for P-438 (Task Order single in-flight write lane + per-column merge)
+// and P-442 (Upcoming Meetings account-scoped dismissed_keys).
+
+import "comma_protocol"
+
+fn to_bucket_ids(h : FakeHost, group : String, bucket : String) -> String {
+  for entry in h.core.task_order(group) {
+    if entry.0 == bucket {
+      return entry.1.join(",")
+    }
+  }
+  ""
+}
+
+fn to_count_waiting(h : FakeHost, method : String, path : String) -> Int {
+  let mut n = 0
+  for r in h.waiting() {
+    if r.req.method == method && r.req.path == path {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn to_waiting_body(h : FakeHost, method : String, path : String) -> String {
+  for r in h.waiting() {
+    if r.req.method == method && r.req.path == path {
+      return r.req.body.unwrap_or("")
+    }
+  }
+  ""
+}
+
+fn to_sign_in_as(h : FakeHost, user : String, sid : String, bearer : String, ws_json : String) -> Unit {
+  h.cmd(CoreCmd::RequestEmailCode(user + "@example.com"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_" + sid + "\",\"expires_in\":600}")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  let body = "{\"expires_at\":2000000000,\"session_id\":\"" + sid + "\",\"token\":\"" + bearer + "\",\"user\":{\"id\":\"" + user + "\",\"email\":\"" + user + "@example.com\"}}"
+  let _ = h.respond("POST", "/v1/comma/auth/email/verify", 200, body)
+  let _ = h.respond("GET", comma_protocol::WORKSPACES_PATH, 200, ws_json)
+}
+
+fn to_bump_lease(h : FakeHost, sid : String) -> Unit {
+  let gen_before = h.core.lease_gen()
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("usage")))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/billing/summary", 409, "{\"error\":{\"code\":\"session_changed\"}}"), "409 session_changed")
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"" + sid + "\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "new session " + sid)
+  debug_assert(h.core.lease_gen() != gen_before, "lease generation bumped for " + sid)
+}
+
+test "P-438: same-bucket rapid drags coalesce into one in-flight PUT and one trailing PUT" {
+  let h = signed_in_host()
+  let path = comma_protocol::task_order_bucket_path("g_1", "active")
+
+  // Drag 1 sends PUT1; drags 2 and 3 while PUT1 is in flight only update lane.waiting.
+  h.cmd(CoreCmd::SetTaskOrder("g_1", "active", ImmArray::from_array(["a", "b", "c"])))
+  debug_assert(to_count_waiting(h, "PUT", path) == 1, "PUT1 in flight")
+  debug_assert(to_waiting_body(h, "PUT", path) == "{\"ids\":[\"a\",\"b\",\"c\"]}", "PUT1 body")
+
+  h.cmd(CoreCmd::SetTaskOrder("g_1", "active", ImmArray::from_array(["b", "a", "c"])))
+  h.cmd(CoreCmd::SetTaskOrder("g_1", "active", ImmArray::from_array(["c", "b", "a"])))
+  debug_assert(to_count_waiting(h, "PUT", path) == 1, "only 1 PUT in flight during drags 2 and 3")
+  debug_assert(h.core.task_order_failures() == 0, "coalesced drag 2 is not counted as failure")
+  debug_assert(to_bucket_ids(h, "g_1", "active") == "c,b,a", "optimistic order tracks drag 3")
+
+  // PUT1 returns 200 with stale drag 1 order: must NOT overwrite drag 3, must immediately send PUT2 with drag 3.
+  debug_assert(h.respond("PUT", path, 200, "{\"orders\":{\"active\":[\"a\",\"b\",\"c\"]}}"), "PUT1 answered")
+  debug_assert(to_bucket_ids(h, "g_1", "active") == "c,b,a", "stale PUT1 reply does not overwrite waiting drag 3")
+  debug_assert(to_count_waiting(h, "PUT", path) == 1, "PUT2 immediately sent for drag 3")
+  debug_assert(to_waiting_body(h, "PUT", path) == "{\"ids\":[\"c\",\"b\",\"a\"]}", "PUT2 carries drag 3")
+
+  // PUT2 returns 200: lane drains cleanly with zero extra requests.
+  debug_assert(h.respond("PUT", path, 200, "{\"orders\":{\"active\":[\"c\",\"b\",\"a\"]}}"), "PUT2 answered")
+  debug_assert(to_count_waiting(h, "PUT", path) == 0, "no extra PUT after PUT2")
+  debug_assert(h.core.task_order_failures() == 0, "no failures on clean coalesce")
+  debug_assert(to_bucket_ids(h, "g_1", "active") == "c,b,a", "final order is drag 3")
+}
+
+test "P-438: failed PUT1 (500, 403, timeout, invalid JSON) counts failure and still drains waiting PUT2" {
+  let h = signed_in_host()
+  let path = comma_protocol::task_order_bucket_path("g_1", "active")
+
+  h.cmd(CoreCmd::SetTaskOrder("g_1", "active", ImmArray::from_array(["a", "b"])))
+  h.cmd(CoreCmd::SetTaskOrder("g_1", "active", ImmArray::from_array(["b", "a"])))
+  debug_assert(h.respond("PUT", path, 500, "{\"error\":\"boom\"}"), "PUT1 500")
+  debug_assert(h.core.task_order_failures() == 1, "500 counted")
+  debug_assert(to_bucket_ids(h, "g_1", "active") == "b,a", "optimistic order preserved after 500")
+  debug_assert(to_count_waiting(h, "PUT", path) == 1, "PUT2 drained after 500")
+  debug_assert(h.respond("PUT", path, 200, "{\"orders\":{\"active\":[\"b\",\"a\"]}}"), "PUT2 ok")
+  debug_assert(h.core.task_order_failures() == 1, "failure count stays 1")
+  debug_assert(to_count_waiting(h, "PUT", path) == 0, "lane idle")
+
+  // 4xx (403) counts failure and drains waiting.
+  h.cmd(CoreCmd::SetTaskOrder("g_1", "active", ImmArray::from_array(["a", "b"])))
+  h.cmd(CoreCmd::SetTaskOrder("g_1", "active", ImmArray::from_array(["b", "a"])))
+  debug_assert(h.respond("PUT", path, 403, "{\"error\":\"forbidden\"}"), "PUT 403")
+  debug_assert(h.core.task_order_failures() == 2, "403 counted")
+  debug_assert(h.respond("PUT", path, 200, "{\"orders\":{\"active\":[\"b\",\"a\"]}}"), "trailing after 403 ok")
+
+  // Real timeout via Timer::RequestTimeout (timed_out == true) counts failure, drains waiting, and late reply is ignored.
+  h.cmd(CoreCmd::SetTaskOrder("g_1", "active", ImmArray::from_array(["a", "b"])))
+  let timed_req = match h.find("PUT", path) {
+    Some(r) => r
+    None => { debug_assert(false, "timed PUT expected"); return }
+  }
+  h.cmd(CoreCmd::SetTaskOrder("g_1", "active", ImmArray::from_array(["b", "a"])))
+  h.advance(comma_protocol::REQUEST_TIMEOUT_MS + 1L)
+  debug_assert(h.core.task_order_failures() == 3, "real timeout counted")
+  debug_assert(to_count_waiting(h, "PUT", path) == 1, "waiting drained after real timeout")
+  // Late reply for the timed-out request must not affect the new waiting write.
+  h.answer_id(timed_req.id, 200, [], "{\"orders\":{\"active\":[\"stale_timeout\"]}}".to_bytes())
+  debug_assert(to_bucket_ids(h, "g_1", "active") == "b,a", "late reply after timeout ignored")
+  debug_assert(h.respond("PUT", path, 200, "{\"orders\":{\"active\":[\"b\",\"a\"]}}"), "trailing after timeout ok")
+
+  // 200 invalid JSON shape `[]` counts failure BOTH without waiting and with waiting (and still drains).
+  h.cmd(CoreCmd::SetTaskOrder("g_1", "active", ImmArray::from_array(["a", "b"])))
+  debug_assert(h.respond("PUT", path, 200, "[]"), "200 [] no waiting")
+  debug_assert(h.core.task_order_failures() == 4, "200 [] without waiting counted")
+  debug_assert(to_count_waiting(h, "PUT", path) == 0, "lane cleaned after 200 []")
+
+  h.cmd(CoreCmd::SetTaskOrder("g_1", "active", ImmArray::from_array(["a", "b"])))
+  h.cmd(CoreCmd::SetTaskOrder("g_1", "active", ImmArray::from_array(["b", "a"])))
+  debug_assert(h.respond("PUT", path, 200, "[]"), "200 [] with waiting")
+  debug_assert(h.core.task_order_failures() == 5, "200 [] with waiting counted")
+  debug_assert(to_count_waiting(h, "PUT", path) == 1, "waiting still drained after 200 []")
+  debug_assert(h.respond("PUT", path, 200, "{\"orders\":{\"active\":[\"b\",\"a\"]}}"), "trailing after 200 [] ok")
+  debug_assert(to_count_waiting(h, "PUT", path) == 0, "lane idle after recovery")
+}
+
+test "P-438: two buckets merge per-column only, empty/missing keeps optimistic, and GET/PUT both orders are safe" {
+  let h = signed_in_host()
+  let path_a = comma_protocol::task_order_bucket_path("g_1", "col_a")
+  let path_b = comma_protocol::task_order_bucket_path("g_1", "col_b")
+  let get_path = comma_protocol::task_order_path("g_1")
+
+  // Concurrent PUTs for col_a and col_b.
+  h.cmd(CoreCmd::SetTaskOrder("g_1", "col_a", ImmArray::from_array(["a1", "a2"])))
+  h.cmd(CoreCmd::SetTaskOrder("g_1", "col_b", ImmArray::from_array(["b1", "b2"])))
+
+  // PUT col_a returns distinct canonical col_a order + stale col_b -> merges col_a, preserves col_b.
+  debug_assert(h.respond("PUT", path_a, 200, "{\"orders\":{\"col_a\":[\"a2\",\"a1\",\"a0\"],\"col_b\":[\"b_old\"]}}"), "PUT col_a answered")
+  debug_assert(to_bucket_ids(h, "g_1", "col_a") == "a2,a1,a0", "col_a merged canonical reply")
+  debug_assert(to_bucket_ids(h, "g_1", "col_b") == "b1,b2", "col_b preserved from stale PUT col_a")
+
+  // Empty array `[]` keeps local optimistic order and does not count failure.
+  h.cmd(CoreCmd::SetTaskOrder("g_1", "col_a", ImmArray::from_array(["a2", "a1"])))
+  debug_assert(to_bucket_ids(h, "g_1", "col_a") == "a2,a1,a0", "optimistic before empty reply")
+  debug_assert(h.respond("PUT", path_a, 200, "{\"orders\":{\"col_a\":[],\"col_b\":[\"b_new\"]}}"), "PUT col_a empty array")
+  debug_assert(to_bucket_ids(h, "g_1", "col_a") == "a2,a1,a0", "empty col_a keeps optimistic order")
+  debug_assert(to_bucket_ids(h, "g_1", "col_b") == "b1,b2", "col_b still untouched")
+  debug_assert(h.core.task_order_failures() == 0, "empty bucket array is not a failure")
+
+  // Missing bucket in reply also keeps local optimistic order and does not count failure.
+  h.cmd(CoreCmd::SetTaskOrder("g_1", "col_a", ImmArray::from_array(["a1", "a2"])))
+  debug_assert(to_bucket_ids(h, "g_1", "col_a") == "a1,a2,a0", "optimistic before missing reply")
+  debug_assert(h.respond("PUT", path_a, 200, "{\"orders\":{\"col_b\":[\"b_new\"]}}"), "PUT col_a missing bucket")
+  debug_assert(to_bucket_ids(h, "g_1", "col_a") == "a1,a2,a0", "missing col_a keeps optimistic order")
+  debug_assert(to_bucket_ids(h, "g_1", "col_b") == "b1,b2", "col_b still untouched on missing bucket")
+  debug_assert(h.core.task_order_failures() == 0, "missing bucket is not a failure")
+
+  // Order 1: GET sent while PUT col_a in flight; GET arrives FIRST -> preserves col_a, merges col_c.
+  h.cmd(CoreCmd::SetTaskOrder("g_1", "col_a", ImmArray::from_array(["a3", "a1"])))
+  debug_assert(to_bucket_ids(h, "g_1", "col_a") == "a3,a2,a0,a1", "optimistic col_a before GET")
+  h.cmd(CoreCmd::LoadTaskOrder("g_1"))
+  debug_assert(h.respond("GET", get_path, 200, "{\"orders\":{\"col_a\":[\"a_stale\"],\"col_c\":[\"c1\",\"c2\"]}}"), "GET before PUT")
+  debug_assert(to_bucket_ids(h, "g_1", "col_a") == "a3,a2,a0,a1", "GET before PUT preserves in-flight col_a")
+  debug_assert(to_bucket_ids(h, "g_1", "col_c") == "c1,c2", "GET merges idle col_c")
+  debug_assert(h.respond("PUT", path_a, 200, "{\"orders\":{\"col_a\":[\"a3\",\"a1\"]}}"), "PUT after GET")
+  debug_assert(to_bucket_ids(h, "g_1", "col_a") == "a3,a1", "PUT commits col_a")
+
+  // Order 2: PUT col_a in flight -> GET sent (same drops) -> PUT finishes FIRST & deletes lane -> late GET arrives.
+  h.cmd(CoreCmd::SetTaskOrder("g_1", "col_a", ImmArray::from_array(["a4", "a3"])))
+  debug_assert(to_bucket_ids(h, "g_1", "col_a") == "a4,a1,a3", "optimistic col_a before Order 2 PUT")
+  h.cmd(CoreCmd::LoadTaskOrder("g_1"))
+  debug_assert(h.respond("PUT", path_a, 200, "{\"orders\":{\"col_a\":[\"a4\",\"a3\"]}}"), "PUT finishes before GET")
+  debug_assert(h.respond("GET", get_path, 200, "{\"orders\":{\"col_a\":[\"a_old\"],\"col_d\":[\"d1\"]}}"), "stale GET after PUT")
+  debug_assert(to_bucket_ids(h, "g_1", "col_a") == "a4,a3", "late GET after PUT does not roll back saved col_a")
+  debug_assert(to_bucket_ids(h, "g_1", "col_d") == "d1", "late GET still merges idle col_d")
+
+  // Order 3: GET sent -> drag happens (drops increments) -> GET arrives -> discarded by drops.
+  h.cmd(CoreCmd::LoadTaskOrder("g_1"))
+  h.cmd(CoreCmd::SetTaskOrder("g_1", "col_a", ImmArray::from_array(["a5", "a4"])))
+  debug_assert(h.respond("GET", get_path, 200, "{\"orders\":{\"col_a\":[\"a_older\"],\"col_e\":[\"e1\"]}}"), "GET after drag")
+  debug_assert(to_bucket_ids(h, "g_1", "col_e") == "", "GET after drag discarded entirely by drops")
+
+  // Drain remaining col_a and col_b.
+  let _ = h.respond("PUT", path_a, 200, "{\"orders\":{\"col_a\":[\"a5\",\"a4\"]}}")
+  let _ = h.respond("PUT", path_b, 200, "{\"orders\":{\"col_b\":[\"b1\",\"b2\"]}}")
+}
+
+test "P-438: first-send/drain no-lease, lease change, 401 sign-out, and account switch" {
+  let path = comma_protocol::task_order_bucket_path("g_1", "active")
+
+  // Case 1: signed out (account_key == "") -> no PUT, no failure, no wedged lane.
+  let h0 = FakeHost::new(test_host_info())
+  h0.start()
+  h0.cmd(CoreCmd::SetTaskOrder("g_1", "active", ImmArray::from_array(["x", "y"])))
+  debug_assert(to_count_waiting(h0, "PUT", path) == 0, "no PUT while signed out")
+  debug_assert(h0.core.task_order_failures() == 0, "no failure while signed out")
+  to_sign_in_as(h0, "u_1", "s_1", "b_1", "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"One\",\"kind\":\"team\",\"status\":\"ready\"}]}")
+  h0.cmd(CoreCmd::SetTaskOrder("g_1", "active", ImmArray::from_array(["y", "x"])))
+  debug_assert(to_count_waiting(h0, "PUT", path) == 1, "PUT sent normally once lease opens")
+
+  // Case 2: first PUT while signed in with gate_open == false -> failure counted, no lane wedged.
+  let hf = signed_in_host()
+  hf.core.gate_open = false
+  hf.cmd(CoreCmd::SetTaskOrder("g_1", "active", ImmArray::from_array(["f1", "f2"])))
+  debug_assert(hf.core.task_order_failures() == 1, "first PUT without lease while signed in counts failure")
+  debug_assert(to_count_waiting(hf, "PUT", path) == 0, "no PUT sent without lease")
+  hf.core.gate_open = true
+  hf.cmd(CoreCmd::SetTaskOrder("g_1", "active", ImmArray::from_array(["f2", "f1"])))
+  debug_assert(to_count_waiting(hf, "PUT", path) == 1, "lane not wedged after gate reopens")
+
+  // Case 3: same-account lease change with waiting PUT2 -> old 500 not counted, waiting drains on new lease.
+  let h1 = signed_in_host()
+  h1.cmd(CoreCmd::SetTaskOrder("g_1", "active", ImmArray::from_array(["a", "b"])))
+  let put1 = match h1.find("PUT", path) {
+    Some(r) => r
+    None => { debug_assert(false, "PUT1 expected"); return }
+  }
+  h1.cmd(CoreCmd::SetTaskOrder("g_1", "active", ImmArray::from_array(["b", "a"])))
+  let gen_before = h1.core.lease_gen()
+  tq_session_changed(h1)
+  debug_assert(h1.core.lease_gen() != gen_before, "lease generation bumped")
+  h1.answer_id(put1.id, 500, [], "{\"error\":\"stale_lease\"}".to_bytes())
+  debug_assert(h1.core.task_order_failures() == 0, "old-lease 500 with waiting does not count failure")
+  debug_assert(to_count_waiting(h1, "PUT", path) == 1, "waiting PUT2 drained on new lease")
+  debug_assert(h1.respond("PUT", path, 200, "{\"orders\":{\"active\":[\"b\",\"a\"]}}"), "PUT2 ok")
+
+  // Case 4: same-account lease change with NO waiting: (a) 500, (b) 200 `[]`, (c) 200 non-JSON, (d) valid 200.
+  h1.cmd(CoreCmd::SetTaskOrder("g_1", "active", ImmArray::from_array(["s1", "s2"])))
+  let solo_500 = match h1.find("PUT", path) {
+    Some(r) => r
+    None => { debug_assert(false, "solo 500 PUT expected"); return }
+  }
+  to_bump_lease(h1, "s_3")
+  h1.answer_id(solo_500.id, 500, [], "{\"error\":\"stale_solo\"}".to_bytes())
+  debug_assert(h1.core.task_order_failures() == 1, "old-lease 500 with no waiting counts failure")
+
+  h1.cmd(CoreCmd::SetTaskOrder("g_1", "active", ImmArray::from_array(["s2", "s1"])))
+  debug_assert(to_count_waiting(h1, "PUT", path) == 1, "lane deleted after old-lease 500")
+  let solo_arr = match h1.find("PUT", path) {
+    Some(r) => r
+    None => { debug_assert(false, "solo [] PUT expected"); return }
+  }
+  to_bump_lease(h1, "s_4")
+  h1.answer_id(solo_arr.id, 200, [], "[]".to_bytes())
+  debug_assert(h1.core.task_order_failures() == 2, "old-lease 200 [] with no waiting counts failure")
+
+  h1.cmd(CoreCmd::SetTaskOrder("g_1", "active", ImmArray::from_array(["s1", "s2"])))
+  debug_assert(to_count_waiting(h1, "PUT", path) == 1, "lane deleted after old-lease 200 []")
+  let solo_bad = match h1.find("PUT", path) {
+    Some(r) => r
+    None => { debug_assert(false, "solo bad JSON PUT expected"); return }
+  }
+  to_bump_lease(h1, "s_5")
+  h1.answer_id(solo_bad.id, 200, [], "not-json".to_bytes())
+  debug_assert(h1.core.task_order_failures() == 3, "old-lease 200 non-JSON with no waiting counts failure")
+
+  h1.cmd(CoreCmd::SetTaskOrder("g_1", "active", ImmArray::from_array(["s2", "s1"])))
+  debug_assert(to_count_waiting(h1, "PUT", path) == 1, "lane deleted after old-lease 200 non-JSON")
+  let solo_ok = match h1.find("PUT", path) {
+    Some(r) => r
+    None => { debug_assert(false, "solo valid 200 PUT expected"); return }
+  }
+  to_bump_lease(h1, "s_6")
+  h1.answer_id(solo_ok.id, 200, [], "{\"orders\":{\"active\":[\"old_srv\"]}}".to_bytes())
+  debug_assert(h1.core.task_order_failures() == 3, "old-lease valid 200 does not count failure")
+  debug_assert(to_bucket_ids(h1, "g_1", "active") == "b,a,s2,s1", "old-lease valid 200 got: " + to_bucket_ids(h1, "g_1", "active"))
+  h1.cmd(CoreCmd::SetTaskOrder("g_1", "active", ImmArray::from_array(["s1", "s2"])))
+  debug_assert(to_count_waiting(h1, "PUT", path) == 1, "lane deleted after old-lease valid 200")
+
+  // Case 5: drain waiting PUT while gate_open == false -> lane cleared, failure counted, recovers.
+  let h_drain = signed_in_host()
+  h_drain.cmd(CoreCmd::SetTaskOrder("g_1", "active", ImmArray::from_array(["d1", "d2"])))
+  let drain_put1 = match h_drain.find("PUT", path) {
+    Some(r) => r
+    None => { debug_assert(false, "drain PUT1 expected"); return }
+  }
+  h_drain.cmd(CoreCmd::SetTaskOrder("g_1", "active", ImmArray::from_array(["d2", "d1"])))
+  h_drain.core.gate_open = false
+  h_drain.answer_id(drain_put1.id, 200, [], "{\"orders\":{\"active\":[\"d1\",\"d2\"]}}".to_bytes())
+  debug_assert(h_drain.core.task_order_failures() == 1, "failed drain while signed in counts failure")
+  debug_assert(to_count_waiting(h_drain, "PUT", path) == 0, "no PUT emitted without lease")
+  h_drain.core.gate_open = true
+  h_drain.cmd(CoreCmd::SetTaskOrder("g_1", "active", ImmArray::from_array(["d1", "d2"])))
+  debug_assert(to_count_waiting(h_drain, "PUT", path) == 1, "lane not wedged after lease returns")
+
+  // Case 6: 401 triggering sign-out keeps task_order_failures == 0.
+  let h401 = FakeHost::new(web_cookie_host_info())
+  h401.start()
+  let _ = h401.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_w\",\"user\":{\"id\":\"u_w\",\"email\":\"w@example.com\"}}")
+  let _ = h401.respond("GET", comma_protocol::WORKSPACES_PATH, 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Web\",\"kind\":\"team\",\"status\":\"ready\"}]}")
+  h401.cmd(CoreCmd::SetTaskOrder("g_1", "active", ImmArray::from_array(["w1", "w2"])))
+  debug_assert(h401.respond("PUT", path, 401, "{\"error\":{\"code\":\"unauthorized\"}}"), "401 delivered")
+  debug_assert(h401.core.task_order_failures() == 0, "401 sign-out does not leave failure count at 1")
+
+  // Case 7: real SignOut + switch to u_2 drops late old-account 500 without polluting u_2.
+  let h2 = signed_in_host()
+  h2.cmd(CoreCmd::SetTaskOrder("g_1", "active", ImmArray::from_array(["old1", "old2"])))
+  let old_put = match h2.find("PUT", path) {
+    Some(r) => r
+    None => { debug_assert(false, "old PUT expected"); return }
+  }
+  h2.cmd(CoreCmd::SignOut)
+  to_sign_in_as(h2, "u_2", "s_2", "b_2", "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Two\",\"kind\":\"team\",\"status\":\"ready\"}]}")
+  h2.cmd(CoreCmd::SetTaskOrder("g_1", "active", ImmArray::from_array(["new1", "new2"])))
+  let mut new_put_id = -1
+  for r in h2.waiting() {
+    if r.req.method == "PUT" && r.req.path == path && r.id != old_put.id {
+      new_put_id = r.id
+    }
+  }
+  debug_assert(new_put_id != -1, "new account starts fresh PUT")
+  h2.answer_id(old_put.id, 500, [], "{\"error\":\"old_account\"}".to_bytes())
+  debug_assert(h2.core.task_order_failures() == 0, "late old-account 500 does not pollute failure count")
+  debug_assert(to_bucket_ids(h2, "g_1", "active") == "new1,new2", "new account order untouched")
+  debug_assert(to_count_waiting(h2, "PUT", path) == 1, "new account PUT still in flight")
+}
+
+test "P-442: upcoming meetings dismissed_keys survives workspace switch, guest, close/reopen, real workspace_lost, and clears on SignOut" {
+  let h = lost_host()
+  h.cmd(CoreCmd::SelectWorkspace("ws_t"))
+  h.cmd(CoreCmd::OpenUpcomingMeetings("ws_t"))
+  h.cmd(CoreCmd::DismissUpcomingMeeting("k1"))
+  debug_assert(h.core.upcoming_meetings().dismissed_keys.contains("k1"), "k1 dismissed in ws_t")
+
+  // Switch workspace to ws_1 -> k1 still dismissed.
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  h.cmd(CoreCmd::OpenUpcomingMeetings("ws_1"))
+  debug_assert(h.core.upcoming_meetings().dismissed_keys.contains("k1"), "k1 survives workspace switch")
+
+  // Close and reopen -> k1 still dismissed.
+  h.cmd(CoreCmd::CloseUpcomingMeetings)
+  h.cmd(CoreCmd::OpenUpcomingMeetings("ws_t"))
+  debug_assert(h.core.upcoming_meetings().dismissed_keys.contains("k1"), "k1 survives close and reopen")
+
+  // Guest / empty-group workspace -> k1 still dismissed.
+  h.core.workspaces.push(comma_protocol::Workspace::{
+    group_id: "",
+    id: "ws_guest",
+    name: "Guest",
+    owner_user_id: None,
+    billing_account_id: None,
+    status: Some("ready"),
+    org_status: None,
+    created_at: None,
+    updated_at: None,
+  })
+  h.cmd(CoreCmd::OpenUpcomingMeetings("ws_guest"))
+  debug_assert(h.core.upcoming_meetings().group_id == "", "guest workspace has empty group")
+  debug_assert(h.core.upcoming_meetings().dismissed_keys.contains("k1"), "k1 survives guest workspace")
+
+  // Real workspace_lost (revoked ws_t removed from workspaces list) -> k1 still dismissed.
+  h.cmd(CoreCmd::SelectWorkspace("ws_t"))
+  h.cmd(CoreCmd::OpenUpcomingMeetings("ws_t"))
+  reread(h, LOST_MINE)
+  debug_assert(h.core.lost_workspace().is_some(), "workspace_lost triggered")
+  debug_assert(h.core.upcoming_meetings().dismissed_keys.contains("k1"), "k1 survives real workspace_lost")
+
+  // Real SignOut + sign in as another account -> dismissed_keys cleared.
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(!h.core.upcoming_meetings().dismissed_keys.contains("k1"), "k1 cleared on CoreCmd::SignOut")
+  debug_assert(h.core.upcoming_meetings().dismissed_keys.length() == 0, "dismissed_keys empty after SignOut")
+  to_sign_in_as(h, "u_2", "s_2", "b_2", "{\"data\":[{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Second\",\"kind\":\"team\",\"status\":\"ready\"}]}")
+  h.cmd(CoreCmd::OpenUpcomingMeetings("ws_2"))
+  debug_assert(!h.core.upcoming_meetings().dismissed_keys.contains("k1"), "k1 stays cleared after signing in as u_2")
+}

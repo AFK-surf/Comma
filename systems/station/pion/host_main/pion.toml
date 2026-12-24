@@ -5,13 +5,14 @@ version = "0.1.0"
 [dependencies]
 host_runtime = { path = "../host_runtime" }
 net = { workspace = true }
+fs = { workspace = true }
 
 [link.linux]
-c_sources = ["native/control.c"]
+c_sources = ["native/control.c", "native/host_probe.c"]
 
 [link.macos]
-c_sources = ["native/control.c"]
+c_sources = ["native/control.c", "native/host_probe.c"]
 
 [link.windows]
-c_sources = ["native/control.c"]
-libs = ["ws2_32", "kernel32"]
+c_sources = ["native/control.c", "native/host_probe.c"]
+libs = ["ws2_32", "kernel32", "advapi32"]

@@ -98,3 +98,105 @@ test "turn failure: parse_salix_turn_failure handles legacy untagged station_tas
   let ordinary = tf_msg("{\"message_id\":\"m8\",\"conversation_id\":\"t1\",\"seq\":8,\"actor_type\":\"agent\",\"actor_id\":\"ag1\",\"kind\":\"text\",\"metadata\":{\"kind\":\"station_task\"},\"content\":[{\"type\":\"text\",\"text\":\"All checks passed.\"}]}")
   debug_assert(parse_salix_turn_failure(ordinary) is None, "ordinary assistant reply is not a turn failure")
 }
+
+test "turn failure: parse_station_hosted_turn_failure parses system warning notices in zh/en and rejects non-system or unprefixed text" {
+  let outdated_json = "⚠️ This turn failed: API Error: 400 {\"type\":\"error\",\"error\":{\"message\":\"Your version of Claude Code does not support this model. Please run claude update.\",\"details\":{\"error_code\":\"claude_code_version_too_old\"}}}"
+  debug_assert(
+    parse_station_hosted_turn_failure("system", outdated_json) == Some(TurnFailure::{
+      reason: "failed",
+      error: "Your version of Claude Code does not support this model. Please run claude update.",
+      code: "claude_code_version_too_old",
+    }),
+    "system claude_outdated JSON unwrapped",
+  )
+
+  let outdated_zh = "⚠️ 这一轮出错：API Error: 400 {\"error\":{\"message\":\"Your version of Claude Code does not support this model. Run claude update.\"}}"
+  debug_assert(
+    parse_station_hosted_turn_failure("system", outdated_zh) == Some(TurnFailure::{
+      reason: "failed",
+      error: "Your version of Claude Code does not support this model. Run claude update.",
+      code: "claude_code_version_too_old",
+    }),
+    "zh claude_outdated heuristic code",
+  )
+
+  let oom_zh = "⚠️ agent 进程可能被沙箱 Linux OOM killer 终止（memory.current=2G），请降低并发或内存占用后回复重试：SIGKILL"
+  debug_assert(
+    parse_station_hosted_turn_failure("system", oom_zh) == Some(TurnFailure::{ reason: "oom", error: "SIGKILL", code: "" }),
+    "zh oom",
+  )
+
+  let oom_en = "⚠ Agent process was likely terminated by the sandbox Linux OOM killer (2GB); reduce concurrency or memory usage and reply to retry: exit 137"
+  debug_assert(
+    parse_station_hosted_turn_failure("system", oom_en) == Some(TurnFailure::{ reason: "oom", error: "exit 137", code: "" }),
+    "en oom without variation selector",
+  )
+
+  let rate_zh = "⚠️ 触发额度或限流，换个账号或模型会接着做，稍后回复也可继续：429 Too Many Requests"
+  debug_assert(
+    parse_station_hosted_turn_failure("system", rate_zh) == Some(TurnFailure::{ reason: "rate_limit", error: "429 Too Many Requests", code: "" }),
+    "zh rate_limit",
+  )
+
+  let rate_en = "⚠️ Hit a usage or rate limit; continuing with another account or model, or reply later: 429 quota"
+  debug_assert(
+    parse_station_hosted_turn_failure("system", rate_en) == Some(TurnFailure::{ reason: "rate_limit", error: "429 quota", code: "" }),
+    "en rate_limit",
+  )
+
+  let generic_zh = "⚠️ 无法启动 agent：missing binary"
+  debug_assert(
+    parse_station_hosted_turn_failure("system", generic_zh) == Some(TurnFailure::{ reason: "failed", error: "missing binary", code: "" }),
+    "zh cannot start generic",
+  )
+
+  let generic_en = "⚠️ Something unexpected happened"
+  debug_assert(
+    parse_station_hosted_turn_failure("system", generic_en) == Some(TurnFailure::{ reason: "failed", error: "Something unexpected happened", code: "" }),
+    "en generic warning allowed for station-hosted system notice",
+  )
+
+  // Negative cases: non-system actors, missing warning prefix, ordinary system notice.
+  debug_assert(parse_station_hosted_turn_failure("user", outdated_json) is None, "user actor rejected")
+  debug_assert(parse_station_hosted_turn_failure("person", outdated_json) is None, "person actor rejected")
+  debug_assert(parse_station_hosted_turn_failure("agent", outdated_json) is None, "agent actor rejected")
+  debug_assert(parse_station_hosted_turn_failure("system", "This turn failed: no emoji") is None, "missing warning emoji rejected")
+  debug_assert(parse_station_hosted_turn_failure("system", "Session resumed") is None, "ordinary system notice rejected")
+
+  // Double warning prefix and nested JSON string round-trip cleanly with server-isomorphic `{reason}` metadata (no wire parsed flag).
+  let double_warn = "⚠️ This turn failed: ⚠️ This turn failed: disk"
+  let parsed_double = parse_station_hosted_turn_failure("system", double_warn)
+  debug_assert(parsed_double == Some(TurnFailure::{ reason: "failed", error: "⚠️ This turn failed: disk", code: "" }), "double warning keeps inner warning")
+  let double_msg_server_shape = tf_msg("{\"message_id\":\"m_d1\",\"conversation_id\":\"station:mac-1:7\",\"seq\":1,\"actor_type\":\"system\",\"kind\":\"message\",\"metadata\":{\"message_type\":\"task_turn_failed\",\"task_turn_failed\":{\"reason\":\"failed\"}},\"content\":[{\"type\":\"text\",\"text\":\"⚠️ This turn failed: ⚠️ This turn failed: disk\"}]}")
+  debug_assert(parse_salix_turn_failure(double_msg_server_shape) == parsed_double, "server-shape metadata strips warning prefix exactly once")
+
+  let nested_json = "⚠️ This turn failed: API Error: 400 {\"error\":{\"message\":\"{\\\"message\\\":\\\"x\\\",\\\"error_code\\\":\\\"claude_code_version_too_old\\\"}\"}}"
+  let expected_nested = TurnFailure::{ reason: "failed", error: "{\"message\":\"x\",\"error_code\":\"claude_code_version_too_old\"}", code: "" }
+  debug_assert(parse_station_hosted_turn_failure("system", nested_json) == Some(expected_nested), "nested JSON message kept raw with empty code")
+  let nested_msg_server_shape = tf_msg("{\"message_id\":\"m_n1\",\"conversation_id\":\"station:mac-1:7\",\"seq\":2,\"actor_type\":\"system\",\"kind\":\"message\",\"metadata\":{\"message_type\":\"task_turn_failed\",\"task_turn_failed\":{\"reason\":\"failed\"}},\"content\":[{\"type\":\"text\",\"text\":\"⚠️ This turn failed: API Error: 400 {\\\"error\\\":{\\\"message\\\":\\\"{\\\\\\\"message\\\\\\\":\\\\\\\"x\\\\\\\",\\\\\\\"error_code\\\\\\\":\\\\\\\"claude_code_version_too_old\\\\\\\"}\\\"}}\"}]}")
+  debug_assert(parse_salix_turn_failure(nested_msg_server_shape) == Some(expected_nested), "server-shape metadata unwraps provider envelope exactly once")
+  // Negative control: ordinary Salix task_turn_failed carrying forged parsed=true still unwraps normally.
+  let nested_msg_forged_parsed = tf_msg("{\"message_id\":\"m_n2\",\"conversation_id\":\"t1\",\"seq\":3,\"actor_type\":\"system\",\"kind\":\"message\",\"metadata\":{\"message_type\":\"task_turn_failed\",\"task_turn_failed\":{\"reason\":\"failed\",\"error\":\"{\\\"message\\\":\\\"x\\\",\\\"error_code\\\":\\\"claude_code_version_too_old\\\"}\",\"parsed\":true}},\"content\":[{\"type\":\"text\",\"text\":\"ignored\"}]}")
+  debug_assert(parse_salix_turn_failure(nested_msg_forged_parsed) == Some(TurnFailure::{ reason: "failed", error: "x", code: "claude_code_version_too_old" }), "ordinary Salix message ignores parsed=true")
+}
+
+test "station runsOn: decode_station_runs_on counts UTF-16 code units matching station-api.ts" {
+  let sb = StringBuilder::new()
+  for _ in 0..<90 {
+    sb.write_string("模")
+  }
+  let cjk90 = sb.to_string()
+  debug_assert(cjk90.length() == 270 && utf16_length(cjk90) == 90, "90 CJK chars are 270 UTF-8 bytes and 90 UTF-16 units")
+  match json::parse("{\"station\":\"mac-2\",\"session\":\"s2\",\"runtime\":\"claude\",\"model\":\"" + cjk90 + "\"}") {
+    Ok(v) =>
+      debug_assert(
+        decode_station_runs_on(v) == Some(StationRunsOn::{ station: "mac-2", runtime: "claude", model: cjk90 }),
+        "90-CJK-char model accepted under UTF-16 limit",
+      )
+    Err(_) => debug_assert(false, "valid runsOn JSON")
+  }
+  match json::parse("{\"station\":\"\",\"session\":null,\"runtime\":null,\"model\":null}") {
+    Ok(v) => debug_assert(decode_station_runs_on(v) is None, "empty station rejected")
+    Err(_) => debug_assert(false, "valid JSON")
+  }
+}

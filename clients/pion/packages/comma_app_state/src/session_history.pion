@@ -123,6 +123,7 @@ pub struct SessionTimelineSpan {
 #derive(Eq)
 pub struct SessionTimelineModel {
   pub spans : Array[SessionTimelineSpan]
+  pub unknown : Array[String]
   pub tracks : Array[Int]
   pub start_ms : Double
   pub end_ms : Double
@@ -142,6 +143,8 @@ pub struct SessionTimelineAxis {
   pub removed_through : Array[Double]
   pub model_start : Double
   pub model_end : Double
+  pub view_start : Double
+  pub view_end : Double
   pub duration : Double
   pub from : Double
   pub to : Double
@@ -154,6 +157,17 @@ pub struct SessionIdleMarker {
   pub position : Double
   pub duration_ms : Double
   pub count : Int
+  pub intervals : Array[SessionTimelineFold]
+}
+
+#derive(Eq)
+pub struct SessionRequestPhaseLayout {
+  pub start_visible : Bool
+  pub end_visible : Bool
+  pub first_token_share : Option[Double]
+  pub start_x : Option[Double]
+  pub ttft_x : Option[Double]
+  pub end_x : Option[Double]
 }
 
 pub fn lift_session_history_record(r : SessionHistoryRecord) -> SessionHistoryRichRecord {
@@ -827,7 +841,7 @@ pub fn session_mini_timeline(entries : Array[SessionHistoryEntry], now_ms : Int6
     spans.push(SessionTimelineSpan::{ ..sp, track: 0 })
   }
   let tracks = sh_pack_tracks(spans, lane_indices)
-  SessionTimelineModel::{ spans, tracks, start_ms: win_start, end_ms: win_end }
+  SessionTimelineModel::{ spans, unknown: [], tracks, start_ms: win_start, end_ms: win_end }
 }
 
 ///|
@@ -835,6 +849,7 @@ pub fn session_mini_timeline(entries : Array[SessionHistoryEntry], now_ms : Int6
 /// Lane 0 = input/other, Lane 1 = model/thinking, Lane 2 = tool.
 pub fn session_timeline(entries : Array[SessionHistoryEntry], now_ms : Int64) -> SessionTimelineModel {
   let spans : Array[SessionTimelineSpan] = Array::with_capacity(entries.length())
+  let unknown : Array[String] = []
   let lane_indices : Array[Array[Int]] = [[], [], []]
   for entry in entries {
     let rec = entry.record
@@ -882,13 +897,15 @@ pub fn session_timeline(entries : Array[SessionHistoryEntry], now_ms : Int64) ->
             kind: entry.kind,
             shape: "point",
           })
+        } else {
+          unknown.push(entry.id)
         }
     }
   }
   // Stable interval partitioning per lane.
   let tracks = sh_pack_tracks(spans, lane_indices)
   if spans.length() == 0 {
-    return SessionTimelineModel::{ spans, tracks, start_ms: 0.0, end_ms: 1.0 }
+    return SessionTimelineModel::{ spans, unknown, tracks, start_ms: 0.0, end_ms: 1.0 }
   }
   let mut min_s = spans[0].start_ms
   let mut max_e = spans[0].end_ms
@@ -897,7 +914,98 @@ pub fn session_timeline(entries : Array[SessionHistoryEntry], now_ms : Int64) ->
     if sp.end_ms > max_e { max_e = sp.end_ms }
   }
   let end_ms = if max_e > min_s + 1.0 { max_e } else { min_s + 1.0 }
-  SessionTimelineModel::{ spans, tracks, start_ms: min_s, end_ms }
+  SessionTimelineModel::{ spans, unknown, tracks, start_ms: min_s, end_ms }
+}
+
+///|
+/// Record IDs for model/assistant/thinking records lacking a `lane == "model"` execution interval
+/// (`SessionHistoryTimeline.tsx` `unmeasuredModels`, P-424).
+pub fn session_unmeasured_model_ids(records : Array[SessionHistoryRichRecord]) -> Array[String] {
+  let out : Array[String] = []
+  for rec in records {
+    let is_model = rec.kind == "assistant" || rec.event_kind == "model" || rec.event_kind == "thinking"
+    if !is_model {
+      continue
+    }
+    let measured = match rec.execution {
+      Some(ex) => ex.lane == "model"
+      None => false
+    }
+    if !measured {
+      out.push(rec.id)
+    }
+  }
+  out
+}
+
+///|
+/// Horizontal placement for `request-start`, `first-token` (TTFT), and `request-end` phase ticks
+/// on a measured model timeline bar (`SessionHistoryTimeline.tsx`, P-425).
+pub fn session_request_phase_layout(
+  sp : SessionTimelineSpan,
+  exec : SessionHistoryExecution,
+  ax : SessionTimelineAxis,
+  view_start_ms : Double,
+  view_end_ms : Double,
+  bar_w : Double,
+) -> Option[SessionRequestPhaseLayout] {
+  if sp.lane != 1 || exec.lane != "model" {
+    return None
+  }
+  let clamp01 = fn(v : Double) -> Double { if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v } }
+  let s_ms = exec.started_at_ms.to_double()
+  let start_visible = s_ms >= view_start_ms && s_ms <= view_end_ms
+  let end_visible = match exec.completed_at_ms {
+    Some(c) => {
+      let c_ms = c.to_double()
+      c_ms >= view_start_ms && c_ms <= view_end_ms
+    }
+    None => false
+  }
+  let first_token_share = match exec.first_token_at_ms {
+    Some(ft) => {
+      let ft_ms = ft.to_double()
+      if ft_ms >= view_start_ms && ft_ms <= view_end_ms {
+        let fs = ax.folded(sp.start_ms)
+        let fe = ax.folded(sp.end_ms)
+        let ft_f = ax.folded(ft_ms)
+        let share = if fe > fs { clamp01((ft_f - fs) / (fe - fs)) } else { 0.0 }
+        Some(share)
+      } else {
+        None
+      }
+    }
+    None => None
+  }
+  let marker_w = 2.0
+  let bw = if bar_w < 0.0 { 0.0 } else { bar_w }
+  let start_x = if start_visible { Some(0.0) } else { None }
+  let end_x = if end_visible { Some(if bw > marker_w { bw - marker_w } else { 0.0 }) } else { None }
+  let ttft_x = match first_token_share {
+    Some(sh) => {
+      if bw <= 6.0 {
+        let lo = if start_visible { marker_w } else { 0.0 }
+        let hi = if end_visible { bw - 2.0 * marker_w } else { bw - marker_w }
+        if hi < lo {
+          None
+        } else {
+          let raw = sh * bw
+          Some(if raw < lo { lo } else if raw > hi { hi } else { raw })
+        }
+      } else {
+        Some(sh * bw)
+      }
+    }
+    None => None
+  }
+  Some(SessionRequestPhaseLayout::{
+    start_visible,
+    end_visible,
+    first_token_share,
+    start_x,
+    ttft_x,
+    end_x,
+  })
 }
 
 ///|
@@ -968,6 +1076,8 @@ pub fn session_timeline_axis(model : SessionTimelineModel) -> SessionTimelineAxi
       removed_through: [],
       model_start: model.start_ms,
       model_end: model.end_ms,
+      view_start: model.start_ms,
+      view_end: model.end_ms,
       duration: 0.0,
       from: 0.0,
       to: 1.0,
@@ -988,6 +1098,8 @@ pub fn session_timeline_axis(model : SessionTimelineModel) -> SessionTimelineAxi
     removed_through,
     model_start: model.start_ms,
     model_end: model.end_ms,
+    view_start: model.start_ms,
+    view_end: model.end_ms,
     duration: active,
     from: 0.0,
     to: 1.0,
@@ -1011,6 +1123,13 @@ pub fn SessionTimelineAxis::base_position(self : SessionTimelineAxis, time : Dou
     time
   }
   (clamped - self.model_start - removed) / self.duration
+}
+
+pub fn SessionTimelineAxis::folded(self : SessionTimelineAxis, time : Double) -> Double {
+  if self.duration <= 0.0 {
+    return 0.0
+  }
+  self.base_position(time) * self.duration
 }
 
 pub fn SessionTimelineAxis::position(self : SessionTimelineAxis, time : Double) -> Double {
@@ -1046,42 +1165,58 @@ pub fn session_zoom_axis(base : SessionTimelineAxis, start_ms : Double, end_ms :
   let f = base.base_position(start_ms)
   let t = base.base_position(end_ms)
   if f >= t {
-    return SessionTimelineAxis::{ ..base, from: 0.0, to: 1.0 }
+    return SessionTimelineAxis::{
+      ..base,
+      from: 0.0,
+      to: 1.0,
+      view_start: base.model_start,
+      view_end: base.model_end,
+    }
   }
-  SessionTimelineAxis::{ ..base, from: f, to: t }
+  SessionTimelineAxis::{ ..base, from: f, to: t, view_start: start_ms, view_end: end_ms }
 }
 
 ///|
 /// Aggregate idle-gap markers within 48px (`sessionHistoryTimelineModel.ts` `sessionIdleMarkers`).
+/// Strictly intersects real-ms zoom bounds `[view_start, view_end]` and truncates visible durations.
 pub fn session_idle_markers(axis : SessionTimelineAxis, width : Double) -> Array[SessionIdleMarker] {
   let markers : Array[SessionIdleMarker] = []
   let span = axis.to - axis.from
   if span <= 0.0 {
     return markers
   }
+  let clamp01 = fn(v : Double) -> Double { if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v } }
   for gap in axis.folds {
-    let pos = (gap.left - axis.from) / span
-    if pos < 0.0 || pos > 1.0 {
+    if gap.end_ms <= axis.view_start || gap.start_ms >= axis.view_end {
       continue
     }
-    let dur = gap.end_ms - gap.start_ms
+    let g_start = if gap.start_ms > axis.view_start { gap.start_ms } else { axis.view_start }
+    let g_end = if gap.end_ms < axis.view_end { gap.end_ms } else { axis.view_end }
+    let left = clamp01((gap.left - axis.from) / span)
+    let right = clamp01((gap.right - axis.from) / span)
+    let pos = (left + right) / 2.0
+    let interval = SessionTimelineFold::{ start_ms: g_start, end_ms: g_end, left, right }
+    let dur = g_end - g_start
     let n = markers.length()
     if n > 0 && (pos - markers[n - 1].position) * width < 48.0 {
       let prev = markers[n - 1]
+      prev.intervals.push(interval)
       markers[n - 1] = SessionIdleMarker::{
         start_ms: prev.start_ms,
-        end_ms: gap.end_ms,
+        end_ms: g_end,
         position: prev.position,
         duration_ms: prev.duration_ms + dur,
         count: prev.count + 1,
+        intervals: prev.intervals,
       }
     } else {
       markers.push(SessionIdleMarker::{
-        start_ms: gap.start_ms,
-        end_ms: gap.end_ms,
+        start_ms: g_start,
+        end_ms: g_end,
         position: pos,
         duration_ms: dur,
         count: 1,
+        intervals: [interval],
       })
     }
   }

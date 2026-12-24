@@ -8,6 +8,7 @@
 //   their lifecycle.pion machines stepped here; each step's work for the host is an `Effect::More`.
 // Signed out, everything here goes; a workspace switched, all but this device's own (the reset, the recorder).
 
+import "comma_protocol"
 import "ecma_string"
 
 ///|
@@ -852,7 +853,7 @@ pub fn skill_families_of(skills : Array[SkillCatalogRow]) -> Array[String] {
 /// fewer than two families; else the one `chosen`, or the first (Plugins.tsx `activeSkillCategoryId`).
 pub fn skill_family_shown(skills : Array[SkillCatalogRow], chosen : String, query : String) -> String {
   let fams = skill_families_of(skills)
-  if ascii_lower(query).trim(" ").to_string() != "" || fams.length() < 2 {
+  if comma_protocol::trim_es_whitespace(query) != "" || fams.length() < 2 {
     return ""
   }
   if fams.contains(chosen) { chosen } else { fams[0] }
@@ -862,10 +863,10 @@ pub fn skill_family_shown(skills : Array[SkillCatalogRow], chosen : String, quer
 /// The skills the tab lists (Plugins.tsx `filteredSkills`): of the family shown, `<name> <description>` holding the words.
 pub fn skills_listed(skills : Array[SkillCatalogRow], chosen : String, query : String) -> Array[SkillCatalogRow] {
   let fam = skill_family_shown(skills, chosen, query)
-  let q = ascii_lower(query).trim(" ").to_string()
+  let q = comma_protocol::unicode_lower(comma_protocol::trim_es_whitespace(query))
   let out : Array[SkillCatalogRow] = []
   for s in skills {
-    if (fam == "" || s.source == fam) && (q == "" || ascii_lower(s.name + " " + s.description).contains(q)) {
+    if (fam == "" || s.source == fam) && (q == "" || comma_protocol::unicode_lower(s.name + " " + s.description).contains(q)) {
       out.push(s)
     }
   }
@@ -1363,6 +1364,8 @@ pub enum MoreFeed {
   // Whether more of Drive's files match what is typed than the `@` menu's Drive lists now (a page of 50 more each
   // time, useDriveCatalogMentions.ts `BROWSE_PAGE` and `more`).
   MentionDriveMore(Bool)
+  // The query the Bridge prefiltered `mentions`' Drive file rows for (`useComposerMentionSources.ts` `prefiltered`).
+  MentionDriveQuery(String)
   // The workspace's Tasks together (ids).
   Together(Array[String])
   Search(Option[SearchFeed])
@@ -1379,6 +1382,8 @@ pub enum MoreFeed {
   DocumentSources(Array[(String, String, String)])
   ChatFiles(Array[ChatFile])
   ChatReplies(Array[ReplyLink])
+  ChatReplyPreviews(Array[(String, comma_protocol::ReplyPreview)])
+  ChatQuestionAnswers(Array[String])
   ChatSenders(Array[ChatSender])
   // The active chat thread's messages that have no thread root from the owner yet, each by the message it answers
   // (`reply_to`; replyThread.ts: a pending reply's `replyToMessageId`, the streaming reply's last
@@ -1451,8 +1456,14 @@ pub enum MoreFeed {
   McpAdded(String)
   // Home "To decide" lightweight per-task message previews.
   TaskPreviews(Array[(String, TaskPreviewState)])
-  // The Messages those previews read, for the command palette's (task, its thread; the core keeps the latest 16).
+  // The Messages those previews read, for the command palette's (task, its thread; the core keeps the latest 24).
   PreviewThreads(Array[(String, Array[Message])])
+  // Full `(group, conv, reveal)` preview slots synced from the core (cross-workspace and context previews included).
+  TaskPreviewContexts(Array[TaskPreviewSlot])
+  // The current workspace's Group id, per-task Group ids, and loaded thread Group ids.
+  CurrentGroup(String)
+  TaskGroups(Array[(String, String)])
+  ThreadGroups(Array[(String, String)])
   // What the server found for the command palette's words (None: nothing typed).
   PaletteFound(Option[PaletteFound])
   // Per-group canonical Task board order (`GET/PUT /v1/comma/groups/{group}/task-order`).
@@ -2062,9 +2073,11 @@ pub enum MoreCmd {
   // the Chat Sidebar's browser tab: its page as a picture attached to the chat; a site's permission (origin, kind, on)
   CaptureBrowser(Int)
   SitePermission(String, String, Bool)
-  // dictation's microphone, the reset's steps (stop | clear | restart), the Lost Workspace notice's action
+  // dictation's microphone (started, stopped for its words, given up with nothing kept or sent), the reset's steps
+  // (stop | clear | restart), the Lost Workspace notice's action
   StartDictation
   StopDictation
+  CancelDictation
   ResetStep(String)
   LostAct
   // the meeting recorder: start, stop, paused (true) or going on, retry failed cloud upload, discard retained recording,
@@ -2151,6 +2164,8 @@ pub enum MoreCmd {
   ReloadMcp
   // Home "To decide" lightweight per-task message preview load/retry (task_id).
   LoadTaskPreview(String)
+  // Command palette active preview slot: `(group, task_id, reveal, ver_hint)`, or `None` to blur/cancel.
+  FocusTaskPreview(Option[(String, String, String, String)])
   // The command palette's words searched in the workspace's Group ("" let go).
   SearchPalette(String)
   // Per-group canonical Task board order (`core/src/task-order.ts`): load or set one bucket's visible order.
@@ -2263,6 +2278,7 @@ pub struct MoreState {
   team : signals::Signal[TeamFeed]
   invitations : signals::Signal[Array[TeamInvitationRow]]
   mut pending_task_link : Option[(AppLink, Bool)]
+  mut palette_preview_focus_key : String
   system_files : signals::Signal[SystemFilesFeed]
   skills : signals::Signal[Array[SkillRow]]
   skills_loading : signals::Signal[Bool]
@@ -2274,20 +2290,27 @@ pub struct MoreState {
   slack_members : signals::Signal[(String, Array[String])]
   mention_drive : signals::Signal[(Bool, String)]
   mention_drive_more : signals::Signal[Bool]
+  mention_drive_query : signals::Signal[Option[String]]
   // The search bar open (its thread; "" closed), what the core found.
   search_for : signals::Signal[String]
   search_query : signals::Signal[String]
   search : signals::Signal[Option[SearchFeed]]
   // The Message a search shown in a Task should show first, once its matches come (a palette hit's; "" none).
   search_reveal : signals::Signal[String]
+  // Core's `at` mirrored when `search_reveal` stayed unmatched in a ready hit list (-1 when synced).
+  search_reveal_core_at : signals::Ref[Int]
   // The message an Activity milestone asked shown (its Task, the message, how many were asked: each press shows it
   // again).
   step_reveal : signals::Signal[(String, String, Int)]
   // The command palette: what the server found for its words, the Task its preview shows (where the pointer settled
   // or the keys lit; "" the lit row's or the first), and the Messages its previews read.
   palette_found : signals::Signal[Option[PaletteFound]]
-  palette_preview : signals::Signal[String]
+  palette_preview : signals::Signal[PalettePreviewTarget]
   preview_threads : signals::Signal[Array[(String, Array[Message])]]
+  preview_slots : signals::Signal[Array[TaskPreviewSlot]]
+  current_group : signals::Signal[String]
+  task_groups : signals::Signal[Array[(String, String)]]
+  thread_groups : signals::Signal[Array[(String, String)]]
   // The names of the files opened from the palette, by their preview tab's key, before their Task's files are read.
   preview_names : signals::Signal[Array[(String, String)]]
   media : signals::Signal[Array[(String, MediaState)]]
@@ -2303,6 +2326,8 @@ pub struct MoreState {
   chat_files : signals::Signal[Array[ChatFile]]
   workspace_generation : signals::Signal[Int]
   chat_replies : signals::Signal[Array[ReplyLink]]
+  chat_reply_previews : signals::Signal[Array[(String, comma_protocol::ReplyPreview)]]
+  chat_question_answers : signals::Signal[Array[String]]
   chat_senders : signals::Signal[Array[ChatSender]]
   // What has no thread root from the owner yet, by the message it answers (`MoreFeed::ChatReplyJoins`).
   chat_reply_joins : signals::Signal[Array[ReplyLink]]
@@ -2405,6 +2430,8 @@ pub struct MoreState {
   // Why the shown conversation cannot be shown (ChatBanner.tsx `errorKind`): its thread and `unauthorized` |
   // `cannot-open` ("" none).
   chat_error : signals::Signal[(String, String)]
+  // All concurrently visible conversations with a read refusal (main route, floating Home, sidebar Task).
+  chat_errors : signals::Signal[Array[(String, String)]]
   task_runs : signals::Signal[Array[(String, Int64)]]
   mcp_load : signals::Signal[String]
   mcp_adding : signals::Signal[McpAdding]
@@ -2483,6 +2510,48 @@ pub fn ThreadAttachments::remove(self : ThreadAttachments, key : String) -> Thre
     Some(t) => self.with(t, self.of(t).remove(key))
     None => self
   }
+}
+
+///|
+/// A refused selection has no upload to retry and occupies no upload slot.
+pub let intake_failure_prefix : String = "chat-intake-failure:"
+
+pub fn Attachments::attachment_count(self : Attachments, include_local~ : Bool = true) -> Int {
+  let mut count = 0
+  for d in self.items {
+    if d.key.starts_with(intake_failure_prefix) { continue }
+    if !include_local && d.status is AttachmentStatus::LocalStaged { continue }
+    count += 1
+  }
+  count
+}
+
+pub fn AppModel::attachment_count(self : AppModel, thread : String) -> Int {
+  self.attachments_for(thread).length() + self.pasted_for(thread).attachment_count()
+}
+
+// Restoring or adding uploads must not spend a slot on an intake error.
+pub fn Attachments::add_uploads(self : Attachments, files : Array[(String, String, Int64)], pasted : Bool, max_bytes~ : Int64 = ATTACHMENT_MAX_BYTES) -> (Attachments, Array[String]) {
+  if self.attachment_count() == self.items.length() { return self.add(files, pasted, max_bytes~) }
+  let items : Array[DraftAttachment] = []
+  let rejected : Array[DraftAttachment] = []
+  for d in self.items {
+    if d.key.starts_with(intake_failure_prefix) { rejected.push(d) } else { items.push(d) }
+  }
+  let uploads = Attachments::{ items, refused: None }
+  let (next, start) = uploads.add(files, pasted, max_bytes~)
+  next.items.extend(rejected)
+  (next, start)
+}
+
+pub fn AppModel::has_failed_attachment(self : AppModel, thread : String) -> Bool {
+  for d in self.pasted_for(thread).items {
+    if d.status is AttachmentStatus::AttachFailed(_) { return true }
+  }
+  for a in self.attachments_for(thread) {
+    if a.stage is AttachStage::AttachRefused(_) { return true }
+  }
+  false
 }
 
 ///|
@@ -3010,6 +3079,7 @@ pub fn MoreState::new() -> MoreState {
     team: signals::signal(team_none),
     invitations: signals::signal([]),
     pending_task_link: None,
+    palette_preview_focus_key: "",
     system_files: signals::signal(system_files_none),
     skills: signals::signal([]),
     skills_loading: signals::signal(false),
@@ -3021,14 +3091,20 @@ pub fn MoreState::new() -> MoreState {
     slack_members: signals::signal(("", [])),
     mention_drive: signals::signal((false, "")),
     mention_drive_more: signals::signal(false),
+    mention_drive_query: signals::signal(None),
     search_for: signals::signal(""),
     search_query: signals::signal(""),
     search: signals::signal(None),
     search_reveal: signals::signal(""),
+    search_reveal_core_at: signals::ref_new(-1),
     step_reveal: signals::signal(("", "", 0)),
     palette_found: signals::signal(None),
-    palette_preview: signals::signal(""),
+    palette_preview: signals::signal(palette_preview_none),
     preview_threads: signals::signal([]),
+    preview_slots: signals::signal([]),
+    current_group: signals::signal(""),
+    task_groups: signals::signal([]),
+    thread_groups: signals::signal([]),
     preview_names: signals::signal([]),
     media: signals::signal([]),
     media_spans: signals::signal([]),
@@ -3038,6 +3114,8 @@ pub fn MoreState::new() -> MoreState {
     chat_files: signals::signal([]),
     workspace_generation: signals::signal(0),
     chat_replies: signals::signal([]),
+    chat_reply_previews: signals::signal([]),
+    chat_question_answers: signals::signal([]),
     chat_senders: signals::signal([]),
     chat_reply_joins: signals::signal([]),
     chat_sources: signals::signal([]),
@@ -3112,6 +3190,7 @@ pub fn MoreState::new() -> MoreState {
     home_conversation: signals::signal(""),
     panel_dismissed: signals::signal([]),
     chat_error: signals::signal(("", "")),
+    chat_errors: signals::signal([]),
     task_runs: signals::signal([]),
     mcp_load: signals::signal(""),
     mcp_adding: signals::signal(McpAdding::McpAddIdle),
@@ -3132,6 +3211,19 @@ pub fn MoreState::new() -> MoreState {
   }
 }
 
+fn MoreState::forget_drafts(self : MoreState) -> Unit {
+  self.snippets.set([])
+  self.passages.set([])
+  self.document_sources.set([])
+  self.screen_notes.set([])
+  self.attachments.set(ThreadAttachments::new())
+  self.attach_pictures.set([])
+  self.attach_progress.set([])
+  self.send_missing.set([])
+  // (another workspace's Router chat or another account: their words come again from what the device kept)
+  self.drafts.set([])
+}
+
 // (the workspace's and the session's values let go; `all` this device's own too)
 fn MoreState::forget(self : MoreState, all : Bool) -> Unit {
   self.channels.set(channels_none)
@@ -3150,24 +3242,29 @@ fn MoreState::forget(self : MoreState, all : Bool) -> Unit {
   self.skills_status.set(SkillsStatus::SkillsLoading)
   self.skill_page.set(None)
   self.mentions.set([])
-  self.snippets.set([])
-  self.passages.set([])
-  self.document_sources.set([])
-  self.screen_notes.set([])
+  self.forget_drafts()
   self.together.set([])
   self.search_for.set("")
   self.search_query.set("")
   self.search.set(None)
   self.search_reveal.set("")
+  self.search_reveal_core_at.v = -1
   self.palette_found.set(None)
-  self.palette_preview.set("")
+  self.palette_preview.set(palette_preview_none)
   self.preview_threads.set([])
+  self.preview_slots.set([])
+  self.palette_preview_focus_key = ""
+  self.current_group.set("")
+  self.task_groups.set([])
+  self.thread_groups.set([])
   self.preview_names.set([])
   self.media.set([])
   self.chat_downloads.set([])
   self.workspace_generation.set(self.workspace_generation.untracked() + 1)
   self.chat_files.set([])
   self.chat_replies.set([])
+  self.chat_reply_previews.set([])
+  self.chat_question_answers.set([])
   self.chat_senders.set([])
   self.chat_reply_joins.set([])
   self.chat_sources.set([])
@@ -3177,16 +3274,11 @@ fn MoreState::forget(self : MoreState, all : Bool) -> Unit {
   self.slack_members.set(("", []))
   self.mention_drive.set((false, ""))
   self.mention_drive_more.set(false)
+  self.mention_drive_query.set(None)
   self.roster.set([])
   self.changes.set([])
   self.busy.set([])
   self.lost.set(LostWorkspace::Clear)
-  self.attachments.set(ThreadAttachments::new())
-  self.attach_pictures.set([])
-  self.attach_progress.set([])
-  self.send_missing.set([])
-  // (another workspace's Router chat or another account: their words come again from what the device kept)
-  self.drafts.set([])
   self.preview_tabs.set(PreviewTabs::new())
   self.dictation.set(Dictation::DictationIdle)
   self.dictation_for.set(0)
@@ -3360,6 +3452,49 @@ pub fn AppModel::media_spans_of(self : AppModel, key : String) -> Array[(Int64, 
     }
   }
   out
+}
+
+///|
+/// A preview slot keyed by `(group, conv, reveal)` as mirrored from `comma_core`.
+#derive(Eq)
+pub struct TaskPreviewSlot {
+  pub group : String
+  pub conv : String
+  pub reveal : String
+  pub state : TaskPreviewState
+  pub messages : Option[Array[Message]]
+  pub commit_seq : Int
+}
+
+///|
+/// The recorded Group id of an open thread in `self.threads` ("" when unknown or closed).
+pub fn AppModel::thread_group_of(self : AppModel, id : String) -> String {
+  for p in self.more.thread_groups.get() { if p.0 == id { return p.1 } }
+  ""
+}
+
+///|
+/// Looks up the exact `(group, conv, reveal)` preview slot with `(state, messages, commit_seq)`.
+pub fn AppModel::task_preview_slot_entry(self : AppModel, group : String, conv : String, reveal : String) -> (Option[TaskPreviewState], Option[Array[Message]], Int) {
+  for s in self.more.preview_slots.get() {
+    if s.group == group && s.conv == conv && s.reveal == reveal { return (Some(s.state), s.messages, s.commit_seq) }
+  }
+  let cur_g = self.more.current_group.get()
+  if reveal == "" && (group == "" || (cur_g != "" && group == cur_g)) {
+    let mut st : Option[TaskPreviewState] = None
+    for p in self.more.task_previews.get() { if p.0 == conv { st = Some(p.1); break } }
+    let mut msgs : Option[Array[Message]] = None
+    for t in self.more.preview_threads.get() { if t.0 == conv { msgs = Some(t.1); break } }
+    return (st, msgs, 0)
+  }
+  (None, None, 0)
+}
+
+///|
+/// Looks up the exact `(group, conv, reveal)` preview slot without crossing groups.
+pub fn AppModel::task_preview_slot(self : AppModel, group : String, conv : String, reveal : String) -> (Option[TaskPreviewState], Option[Array[Message]]) {
+  let e = self.task_preview_slot_entry(group, conv, reveal)
+  (e.0, e.1)
 }
 
 ///|
@@ -3625,6 +3760,7 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
     MoreFeed::SlackMembers(ch, ids) => s.slack_members.set((ch, ids))
     MoreFeed::MentionDrive(loading, error) => s.mention_drive.set((loading, error))
     MoreFeed::MentionDriveMore(more) => s.mention_drive_more.set(more)
+    MoreFeed::MentionDriveQuery(q) => s.mention_drive_query.set(Some(q))
     MoreFeed::Search(x) =>
       // (a search the bar no longer shows is not taken up; one opened from a palette hit shows that hit's Message
       // first (TaskMessageFind's `current`), the core told to step there)
@@ -3644,16 +3780,23 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
               }
             }
             // (the match stepped to before the hit's Message is let go, so what the conversation shows stays that Message
-            // throughout: `found_shown`)
-            let fx = if at >= 0 && r.at >= 0 && at != r.at {
+            // throughout: `found_shown`; if the revealed Message is absent from the ready hits, keep it and show – / N)
+            if answered && r.status == "ready" && at < 0 {
+              s.search_reveal_core_at.v = r.at
+              s.search.set(Some(SearchFeed::{ ..r, at: -1 }))
+              return []
+            }
+            let fx = if at >= 0 && at != r.at {
+              let step = if r.at < 0 { at + 1 } else { at - r.at }
               s.search.set(Some(SearchFeed::{ ..r, at }))
-              [Effect::More(MoreCmd::SearchStep(r.thread, at - r.at))]
+              [Effect::More(MoreCmd::SearchStep(r.thread, step))]
             } else {
               s.search.set(x)
               []
             }
             if answered {
               s.search_reveal.set("")
+              s.search_reveal_core_at.v = -1
             }
             return fx
           }
@@ -3661,6 +3804,10 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
       }
     MoreFeed::PaletteFound(x) => if signals::untracked(fn() { s.palette_found.get() }) != x { s.palette_found.set(x) }
     MoreFeed::PreviewThreads(x) => if signals::untracked(fn() { s.preview_threads.get() }) != x { s.preview_threads.set(x) }
+    MoreFeed::TaskPreviewContexts(x) => if signals::untracked(fn() { s.preview_slots.get() }) != x { s.preview_slots.set(x) }
+    MoreFeed::CurrentGroup(g) => if signals::untracked(fn() { s.current_group.get() }) != g { s.current_group.set(g) }
+    MoreFeed::TaskGroups(x) => if signals::untracked(fn() { s.task_groups.get() }) != x { s.task_groups.set(x) }
+    MoreFeed::ThreadGroups(x) => if signals::untracked(fn() { s.thread_groups.get() }) != x { s.thread_groups.set(x) }
     MoreFeed::ConnectionBack(n) => s.connection_back.set(n)
     MoreFeed::Media(key, st) => {
       let now = with_pair(signals::untracked(fn() { s.media.get() }), key, st)
@@ -3694,6 +3841,8 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
     MoreFeed::DocumentSources(xs) => s.document_sources.set(xs)
     MoreFeed::ChatFiles(xs) => s.chat_files.set(xs)
     MoreFeed::ChatReplies(xs) => s.chat_replies.set(xs)
+    MoreFeed::ChatReplyPreviews(xs) => s.chat_reply_previews.set(xs)
+    MoreFeed::ChatQuestionAnswers(xs) => s.chat_question_answers.set(xs)
     MoreFeed::ChatSenders(xs) => s.chat_senders.set(xs)
     MoreFeed::ChatReplyJoins(xs) => s.chat_reply_joins.set(xs)
     MoreFeed::ChatSources(xs) => s.chat_sources.set(xs)
@@ -4226,6 +4375,7 @@ fn AppModel::more_search(self : AppModel, a : MoreAct) -> Array[Effect] {
         s.search_query.set("")
         s.search.set(None)
         s.search_reveal.set("")
+        s.search_reveal_core_at.v = -1
       }
       if before != "" && before != t {
         return [Effect::More(MoreCmd::ClearSearch(before))]
@@ -4239,6 +4389,7 @@ fn AppModel::more_search(self : AppModel, a : MoreAct) -> Array[Effect] {
       s.search_query.set(q)
       // (other words than the palette hit's: its Message no longer the one shown)
       s.search_reveal.set("")
+      s.search_reveal_core_at.v = -1
       let words = q.trim(" ").to_string()
       if words == "" {
         s.search.set(None)
@@ -4251,12 +4402,23 @@ fn AppModel::more_search(self : AppModel, a : MoreAct) -> Array[Effect] {
       match signals::untracked(fn() { s.search.get() }) {
         Some(r) =>
           if r.hits.length() > 0 {
-            // (round the ends, as SearchNavigator does)
+            // (round the ends, as SearchNavigator does; from -1, Down jumps to 0 and Up jumps to the last hit)
             let n = r.hits.length()
-            let at = ((if r.at < 0 { if d > 0 { -1 } else { 0 } } else { r.at }) + d + n) % n
+            let at = if r.at < 0 {
+              if d > 0 { ((d - 1) % n + n) % n } else if d < 0 { ((n + d) % n + n) % n } else { -1 }
+            } else {
+              ((r.at + d) % n + n) % n
+            }
+            let core_at = s.search_reveal_core_at.v
+            let step = if r.at < 0 && core_at >= 0 {
+              if ((core_at + d) % n + n) % n == at { d } else { at - core_at }
+            } else {
+              d
+            }
             s.search.set(Some(SearchFeed::{ ..r, at }))
             s.search_reveal.set("")
-            [Effect::More(MoreCmd::SearchStep(thread, d))]
+            s.search_reveal_core_at.v = -1
+            if step == 0 { [] } else { [Effect::More(MoreCmd::SearchStep(thread, step))] }
           } else {
             []
           }
@@ -4264,6 +4426,7 @@ fn AppModel::more_search(self : AppModel, a : MoreAct) -> Array[Effect] {
       }
     MoreAct::SearchClose => {
       s.search_reveal.set("")
+      s.search_reveal_core_at.v = -1
       s.search_for.set("")
       s.search_query.set("")
       s.search.set(None)
@@ -4298,11 +4461,16 @@ fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
         }
         None => ()
       }
-      match (before, next) {
-        (Dictation::DictationIdle, Dictation::Requesting) | (Dictation::DictationFailed(_), Dictation::Requesting) => [Effect::More(MoreCmd::StartDictation)]
-        // (stopped, or cancelled while it listens: the capture stops; a cancelled one's recording is never transcribed, the
-        // model no longer waiting on it)
-        (Dictation::Listening(_, _), Dictation::Finishing(_)) | (Dictation::Requesting, Dictation::DictationIdle) | (Dictation::Listening(_, _), Dictation::DictationIdle) => [Effect::More(MoreCmd::StopDictation)]
+      match (before, next, e) {
+        (Dictation::DictationIdle, Dictation::Requesting, _) | (Dictation::DictationFailed(_), Dictation::Requesting, _) => [Effect::More(MoreCmd::StartDictation)]
+        // (confirmed: the capture stops and what it heard is transcribed)
+        (Dictation::Listening(_, _), Dictation::Finishing(_), _) => [Effect::More(MoreCmd::StopDictation)]
+        // (given up, wherever it is: the capture keeps nothing, a transcription under way is let go. By the event, for
+        // a dictation whose words came ends idle too)
+        (Dictation::Requesting, Dictation::DictationIdle, _) |
+        (Dictation::Listening(_, _), Dictation::DictationIdle, DictationEvent::Cancel) |
+        (Dictation::Finishing(_), Dictation::DictationIdle, DictationEvent::Cancel) |
+        (Dictation::Transcribing, Dictation::DictationIdle, DictationEvent::Cancel) => [Effect::More(MoreCmd::CancelDictation)]
         _ => []
       }
     }
@@ -4714,6 +4882,10 @@ fn AppModel::apply_more(self : AppModel, a : MoreAct) -> Array[Effect] {
       let fx = self.more_do(c)
       match c {
         MoreCmd::RequestStationRuns(station) => self.more.request_runs.set(NewTaskComputerRuns::{ ..new_task_computer_none, station, loading: station != "" })
+        MoreCmd::FocusTaskPreview(slot) => self.more.palette_preview_focus_key = match slot {
+          Some((g, c, r, _)) if c != "" => "\{g}\u{0}\{c}\u{0}\{r}"
+          _ => ""
+        }
         MoreCmd::DiscardSend(thread, _) => {
           for e in self.doc_carry_undone(thread) {
             fx.push(e)
@@ -4743,6 +4915,7 @@ fn AppModel::more_thread_left(self : AppModel) -> Array[Effect] {
     s.search.set(None)
   }
   s.search_reveal.set("")
+  s.search_reveal_core_at.v = -1
   // The bridge feeds Home and the open task together. Only the task is leaving.
   let cur = s.chat_files.untracked()
   if !cur.is_empty() {
@@ -5125,8 +5298,31 @@ pub fn AppModel::panel_task_dismissed(self : AppModel, id : String) -> Bool {
 /// Why the shown conversation `thread` cannot be shown, as its read was refused (`unauthorized`, `cannot-open`, "" it
 /// can).
 pub fn AppModel::chat_error_said(self : AppModel, thread : String, kind : String) -> Unit {
-  let next = if kind == "" { ("", "") } else { (thread, kind) }
+  self.chat_errors_said(thread, kind, if kind == "" { [] } else { [(thread, kind)] })
+}
+
+///|
+/// Records the main route's read refusal alongside all concurrently visible refused conversations (floating Home,
+/// sidebar Task, etc.).
+pub fn AppModel::chat_errors_said(self : AppModel, route_thread : String, route_kind : String, errors : Array[(String, String)]) -> Unit {
+  let next = if route_kind == "" { ("", "") } else { (route_thread, route_kind) }
   if signals::untracked(fn() { self.more.chat_error.get() }) != next {
     self.more.chat_error.set(next)
   }
+  if signals::untracked(fn() { self.more.chat_errors.get() }) != errors {
+    self.more.chat_errors.set(errors)
+  }
+}
+
+///|
+/// The read refusal (`unauthorized`, `cannot-open`, or `""`) currently recorded for `thread` across all visible
+/// conversation surfaces.
+pub fn AppModel::chat_error_for(self : AppModel, thread : String) -> String {
+  for entry in self.more.chat_errors.get() {
+    if entry.0 == thread {
+      return entry.1
+    }
+  }
+  let (t, k) = self.more.chat_error.get()
+  if t == thread { k } else { "" }
 }

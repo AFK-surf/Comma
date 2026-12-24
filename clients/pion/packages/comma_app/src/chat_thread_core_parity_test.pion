@@ -509,7 +509,23 @@ test "message_actions lazy decoration keeps pre-hover semantics, activates Copy,
   t.run_for(200.0)
   debug_assert(ctc_words(t, clock) is Some(_), "hover shows the reply time")
   let copy = t.get(view::Role::Button, label=msg("chat_copy_reply")).rect
-  for d in t.drawn() { if d.words == clock { debug_assert((d.y + d.h * 0.5 - copy.1 - copy.3 * 0.5).abs() <= 1.0, "time and icon centered") } }
+  let fwd = match ctc_nearest_button(t, msg("chat_forward_collaboration"), copy.1 + copy.3 * 0.5) { Some(r) => r; None => { debug_assert(false, "reply fwd button"); return } }
+  debug_assert((copy.2 - 20.0).abs() <= 0.5, "copy width 20: \{copy.2}")
+  debug_assert((fwd.2 - 20.0).abs() <= 0.5, "fwd width 20: \{fwd.2}")
+  debug_assert(fwd.0 >= copy.0 + copy.2 + comma_tokens::space_xxs - 0.5, "fwd sits space_xxs past copy: copy=\{copy.0}+\{copy.2} fwd=\{fwd.0}")
+  let reply_bubble = ctc_grounds(t, comma_ui::colors().markdown_bg_message)[0]
+  debug_assert((copy.0 - (reply_bubble.x + reply_bubble.w) - comma_tokens::space_md).abs() <= 0.5, "bubble to copy gap is space_md: copy=\{copy.0} bubble=\{ctc_r(reply_bubble)}")
+  let mut time_seen = false
+  for d in t.drawn() {
+    if d.words == clock && d.alpha > 0.5 {
+      time_seen = true
+      debug_assert((d.y + d.h * 0.5 - copy.1 - copy.3 * 0.5).abs() <= 1.0, "time and icon centered")
+      debug_assert(ctc_rects_disjoint(d.x, d.y, d.w, d.h, copy.0, copy.1, copy.2, copy.3), "time disjoint from copy: time=\{ctc_r(d)} copy=(\{copy.0}, \{copy.1}, \{copy.2}, \{copy.3})")
+      debug_assert(ctc_rects_disjoint(d.x, d.y, d.w, d.h, fwd.0, fwd.1, fwd.2, fwd.3), "time disjoint from fwd: time=\{ctc_r(d)} fwd=(\{fwd.0}, \{fwd.1}, \{fwd.2}, \{fwd.3})")
+      debug_assert(d.x >= fwd.0 + fwd.2 + comma_tokens::space_xs - 0.5, "time sits space_xs past fwd: time=\{ctc_r(d)} fwd=(\{fwd.0}, \{fwd.1}, \{fwd.2}, \{fwd.3})")
+    }
+  }
+  debug_assert(time_seen, "visible hover timestamp drawn")
   let mut has_icon = false
   for d in t.drawn() {
     if d.image is Some(_) && d.x >= copy.0 - 4.0 && d.x <= copy.0 + copy.2 + 4.0 && d.y >= copy.1 - 4.0 && d.y <= copy.1 + copy.3 + 4.0 && d.alpha > 0.5 {
@@ -522,6 +538,348 @@ test "message_actions lazy decoration keeps pre-hover semantics, activates Copy,
   debug_assert(!t.wanted_after().is_finite(), "settled hover wants 0 frames: why=\{t.wanted_why()}")
   ui::set_pointing(None)
   t.dispose()
+}
+
+fn ctc_rects_disjoint(ax : Double, ay : Double, aw : Double, ah : Double, bx : Double, by : Double, bw : Double, bh : Double) -> Bool {
+  ax + aw <= bx + 0.01 || bx + bw <= ax + 0.01 || ay + ah <= by + 0.01 || by + bh <= ay + 0.01
+}
+
+fn ctc_find_time_drawn(t : ui::Tester, words : String, near_y : Double) -> Option[view::Drawn] {
+  let mut best : Option[view::Drawn] = None
+  let mut best_d = 1.0e9
+  for d in t.drawn() {
+    if d.words == words && d.alpha > 0.5 && d.w > 0.0 {
+      let dist = (d.y + d.h * 0.5 - near_y).abs()
+      if dist < best_d {
+        best_d = dist
+        best = Some(d)
+      }
+    }
+  }
+  best
+}
+
+fn ctc_nearest_button(t : ui::Tester, label : String, near_y : Double) -> Option[(Double, Double, Double, Double)] {
+  let mut best : Option[(Double, Double, Double, Double)] = None
+  let mut best_d = 1.0e9
+  for n in t.all(view::Role::Button, label=label) {
+    let dist = (n.rect.1 + n.rect.3 * 0.5 - near_y).abs()
+    if dist < best_d {
+      best_d = dist
+      best = Some(n.rect)
+    }
+  }
+  best
+}
+
+fn ctc_drawn_with_words(t : ui::Tester, words : String) -> Array[view::Drawn] {
+  let out : Array[view::Drawn] = []
+  for d in t.drawn() {
+    if d.words == words && d.alpha > 0.5 && d.w > 0.0 {
+      out.push(d)
+    }
+  }
+  out
+}
+
+fn ctc_same_rect(a : view::Drawn, b : view::Drawn) -> Bool {
+  (a.x - b.x).abs() <= 0.5 && (a.y - b.y).abs() <= 0.5 && (a.w - b.w).abs() <= 0.5 && (a.h - b.h).abs() <= 0.5
+}
+
+fn ctc_only_new_drawn(before : Array[view::Drawn], after : Array[view::Drawn]) -> Option[view::Drawn] {
+  let added : Array[view::Drawn] = []
+  for a in after {
+    let mut matched = false
+    for b in before {
+      if ctc_same_rect(a, b) {
+        matched = true
+        break
+      }
+    }
+    if !matched {
+      added.push(a)
+    }
+  }
+  if added.length() == 1 { Some(added[0]) } else { None }
+}
+
+test "Hover timestamp clears single, delayed-forward, recycled assistant, user+badge, and narrow fallback actions" {
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  // 1. Single-button non-forwardable assistant row, then delayed WorkspacesLoaded enables Forward (false -> true).
+  let task_id = "t-hover-delay"
+  let task = comma_app_state::TaskItem::{ id: task_id, title: "Write the report", state: comma_app_state::TaskState::InProgress, assignee: "", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" }
+  let reply1 = ctc_reply("a-delay", 120L, "Delayed forward check.")
+  let m1 = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(task_id)), tasks=[task])
+  m1.act(comma_app_state::AppAction::ChatLoaded(task_id, [ctc_said("u-delay", 0L, "Hello"), reply1]))
+  let _ = m1.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+    comma_app_state::WorkspaceRef::{ id: "ws-own", name: "Lin", kind: "personal", org_name: "", icon_hash: "", status: "", org_status: None },
+  ], "ws-own")))
+  let t1 = page(m1, w=1000.0, h=700.0)
+  t1.run_for(300.0)
+  let body1 = match ctc_words(t1, "Delayed forward check.") { Some(d) => d; None => { debug_assert(false, "reply1 drawn"); return } }
+  t1.move_to(body1.x + body1.w * 0.5, body1.y + body1.h * 0.5)
+  t1.run_for(200.0)
+  let stamp1 = comma_app_state::message_stamp(reply1.at_ms, m1.clock.get(), false, compact=true)
+  let copy1 = t1.get(view::Role::Button, label=msg("chat_copy_reply")).rect
+  debug_assert((copy1.2 - 20.0).abs() <= 0.5, "single copy width 20: \{copy1.2}")
+  debug_assert(t1.query(view::Role::Button, label=msg("chat_forward_collaboration")) is None, "no forward before team workspace")
+  let b1 = ctc_grounds(t1, comma_ui::colors().markdown_bg_message)[0]
+  debug_assert((copy1.0 - (b1.x + b1.w) - comma_tokens::space_md).abs() <= 0.5, "single bubble-to-copy gap space_md")
+  let time1 = match ctc_find_time_drawn(t1, stamp1, copy1.1 + copy1.3 * 0.5) { Some(d) => d; None => { debug_assert(false, "single hover time drawn"); return } }
+  debug_assert(ctc_rects_disjoint(time1.x, time1.y, time1.w, time1.h, copy1.0, copy1.1, copy1.2, copy1.3), "single time disjoint from copy")
+  debug_assert(time1.x >= copy1.0 + (comma_tokens::space_4xl - comma_tokens::space_xs) + comma_tokens::space_xs - 0.5, "single time clears 28px action box: time=\{ctc_r(time1)} copy=(\{copy1.0}, \{copy1.1}, \{copy1.2}, \{copy1.3})")
+  // Enable team workspace while hovered -> Forward appears and time shifts right of the 42px action box.
+  let _ = m1.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+    comma_app_state::WorkspaceRef::{ id: "ws-own", name: "Lin", kind: "personal", org_name: "", icon_hash: "", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "ws-team", name: "Acme", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
+  ], "ws-own")))
+  t1.run_for(200.0)
+  let copy1b = t1.get(view::Role::Button, label=msg("chat_copy_reply")).rect
+  let fwd1b = match ctc_nearest_button(t1, msg("chat_forward_collaboration"), copy1b.1 + copy1b.3 * 0.5) { Some(r) => r; None => { debug_assert(false, "delayed fwd button"); return } }
+  debug_assert((copy1b.2 - 20.0).abs() <= 0.5 && (fwd1b.2 - 20.0).abs() <= 0.5, "delayed copy/fwd widths 20: \{copy1b.2}, \{fwd1b.2}")
+  debug_assert(fwd1b.0 >= copy1b.0 + copy1b.2 + comma_tokens::space_xxs - 0.5, "delayed fwd gap space_xxs")
+  let time1b = match ctc_find_time_drawn(t1, stamp1, copy1b.1 + copy1b.3 * 0.5) { Some(d) => d; None => { debug_assert(false, "delayed hover time drawn"); return } }
+  debug_assert(ctc_rects_disjoint(time1b.x, time1b.y, time1b.w, time1b.h, copy1b.0, copy1b.1, copy1b.2, copy1b.3), "delayed time disjoint from copy")
+  debug_assert(ctc_rects_disjoint(time1b.x, time1b.y, time1b.w, time1b.h, fwd1b.0, fwd1b.1, fwd1b.2, fwd1b.3), "delayed time disjoint from fwd")
+  debug_assert(time1b.x >= fwd1b.0 + fwd1b.2 + comma_tokens::space_xs - 0.5, "delayed time past fwd: time=\{ctc_r(time1b)} fwd=(\{fwd1b.0}, \{fwd1b.1}, \{fwd1b.2}, \{fwd1b.3})")
+  debug_assert(time1b.x > time1.x + 10.0, "delayed time shifted right when fwd appeared: before=\{time1.x} after=\{time1b.x}")
+  t1.dispose()
+
+  // 2. Recycled historical plain assistant row (double buttons).
+  let plain_msgs : Array[comma_app_state::Message] = []
+  for i in 0..<48 {
+    let at = i.to_int64() * 60L
+    if i % 2 == 0 {
+      plain_msgs.push(ctc_said("pu-\{i}", at, "Recycled question #\{i}"))
+    } else {
+      plain_msgs.push(ctc_reply("pa-\{i}", at, "Plain recycled reply #\{i}."))
+    }
+  }
+  let m2 = ctc_task("t-hover-recycled-plain", plain_msgs)
+  thread_rows_made.v = 0
+  let t2 = page(m2, w=1000.0, h=760.0)
+  t2.run_shown(350.0)
+  let area2 = t2.get(view::Role::ScrollArea, label=msg("chat_region")).rect
+  for _up in 0..<24 {
+    t2.wheel(area2.0 + area2.2 * 0.5, area2.1 + area2.3 * 0.5, -900.0)
+    t2.run_shown(16.0)
+  }
+  t2.run_shown(150.0)
+  debug_assert(thread_rows_made.v < 34, "recycled plain assistant rows bounded mounts: made=\{thread_rows_made.v}")
+  let p1 = match ctc_words(t2, "Plain recycled reply #1.") { Some(d) => d; None => { debug_assert(false, "Plain recycled reply #1 drawn"); return } }
+  t2.move_to(p1.x + p1.w * 0.5, p1.y + p1.h * 0.5)
+  t2.run_shown(200.0)
+  let stamp2 = comma_app_state::message_stamp(plain_msgs[1].at_ms, m2.clock.get(), false, compact=true)
+  let copy2 = match ctc_nearest_button(t2, msg("chat_copy_reply"), p1.y + p1.h * 0.5) { Some(r) => r; None => { debug_assert(false, "recycled plain copy"); return } }
+  let fwd2 = match ctc_nearest_button(t2, msg("chat_forward_collaboration"), p1.y + p1.h * 0.5) { Some(r) => r; None => { debug_assert(false, "recycled plain fwd"); return } }
+  debug_assert((copy2.2 - 20.0).abs() <= 0.5 && (fwd2.2 - 20.0).abs() <= 0.5, "recycled plain copy/fwd width 20: \{copy2.2}, \{fwd2.2}")
+  debug_assert(fwd2.0 >= copy2.0 + copy2.2 + comma_tokens::space_xxs - 0.5, "recycled plain fwd gap space_xxs")
+  let time2 = match ctc_find_time_drawn(t2, stamp2, copy2.1 + copy2.3 * 0.5) { Some(d) => d; None => { debug_assert(false, "recycled plain hover time drawn"); return } }
+  debug_assert(ctc_rects_disjoint(time2.x, time2.y, time2.w, time2.h, copy2.0, copy2.1, copy2.2, copy2.3), "recycled plain time disjoint from copy")
+  debug_assert(ctc_rects_disjoint(time2.x, time2.y, time2.w, time2.h, fwd2.0, fwd2.1, fwd2.2, fwd2.3), "recycled plain time disjoint from fwd")
+  debug_assert(time2.x >= fwd2.0 + fwd2.2 + comma_tokens::space_xs - 0.5, "recycled plain time past fwd: time=\{ctc_r(time2)} fwd=(\{fwd2.0}, \{fwd2.1}, \{fwd2.2}, \{fwd2.3})")
+  let mut p1_bubble : Option[view::Drawn] = None
+  for d in ctc_grounds(t2, comma_ui::colors().markdown_bg_message) {
+    if d.y <= p1.y + 1.0 && d.y + d.h >= p1.y + p1.h - 1.0 && d.x <= p1.x + 1.0 && d.x + d.w >= p1.x + p1.w - 1.0 {
+      p1_bubble = Some(d)
+      break
+    }
+  }
+  match p1_bubble {
+    Some(b) => debug_assert((copy2.0 - (b.x + b.w) - comma_tokens::space_md).abs() <= 0.5, "recycled plain bubble-to-copy gap space_md: copy=\{copy2.0} bubble=\{ctc_r(b)}")
+    None => debug_assert(false, "recycled plain bubble found")
+  }
+  t2.dispose()
+
+  // 3. Recycled historical rich assistant row (double buttons).
+  let rich_msgs : Array[comma_app_state::Message] = []
+  for i in 0..<48 {
+    let at = i.to_int64() * 60L
+    if i % 2 == 0 {
+      rich_msgs.push(ctc_said("ru-\{i}", at, "Rich hover q #\{i}"))
+    } else {
+      rich_msgs.push(ctc_reply("ra-\{i}", at, "### Hover #\{i}\n\n- Alpha #\{i}\n- Beta #\{i}"))
+    }
+  }
+  let m3 = ctc_task("t-hover-recycled-rich", rich_msgs)
+  thread_rows_made.v = 0
+  let t3 = page(m3, w=1000.0, h=760.0)
+  t3.run_shown(350.0)
+  let area3 = t3.get(view::Role::ScrollArea, label=msg("chat_region")).rect
+  for _up in 0..<24 {
+    t3.wheel(area3.0 + area3.2 * 0.5, area3.1 + area3.3 * 0.5, -900.0)
+    t3.run_shown(16.0)
+  }
+  t3.run_shown(150.0)
+  debug_assert(thread_rows_made.v < 34, "recycled rich assistant rows bounded mounts: made=\{thread_rows_made.v}")
+  let h1 = match ctc_words(t3, "Hover #1") { Some(d) => d; None => { debug_assert(false, "Hover #1 drawn"); return } }
+  t3.move_to(h1.x + h1.w * 0.5, h1.y + h1.h * 0.5)
+  t3.run_shown(200.0)
+  let stamp3 = comma_app_state::message_stamp(rich_msgs[1].at_ms, m3.clock.get(), false, compact=true)
+  let copy3 = match ctc_nearest_button(t3, msg("chat_copy_reply"), h1.y + h1.h * 0.5) { Some(r) => r; None => { debug_assert(false, "recycled rich copy"); return } }
+  let fwd3 = match ctc_nearest_button(t3, msg("chat_forward_collaboration"), h1.y + h1.h * 0.5) { Some(r) => r; None => { debug_assert(false, "recycled rich fwd"); return } }
+  debug_assert((copy3.2 - 20.0).abs() <= 0.5 && (fwd3.2 - 20.0).abs() <= 0.5, "recycled rich copy/fwd width 20: \{copy3.2}, \{fwd3.2}")
+  debug_assert(fwd3.0 >= copy3.0 + copy3.2 + comma_tokens::space_xxs - 0.5, "recycled rich fwd gap space_xxs")
+  let time3 = match ctc_find_time_drawn(t3, stamp3, copy3.1 + copy3.3 * 0.5) { Some(d) => d; None => { debug_assert(false, "recycled rich hover time drawn"); return } }
+  debug_assert(ctc_rects_disjoint(time3.x, time3.y, time3.w, time3.h, copy3.0, copy3.1, copy3.2, copy3.3), "recycled rich time disjoint from copy")
+  debug_assert(ctc_rects_disjoint(time3.x, time3.y, time3.w, time3.h, fwd3.0, fwd3.1, fwd3.2, fwd3.3), "recycled rich time disjoint from fwd")
+  debug_assert(time3.x >= fwd3.0 + fwd3.2 + comma_tokens::space_xs - 0.5, "recycled rich time past fwd: time=\{ctc_r(time3)} fwd=(\{fwd3.0}, \{fwd3.1}, \{fwd3.2}, \{fwd3.3})")
+  t3.dispose()
+
+  // 4. User message row (double buttons + platform badge).
+  let user_msg = ctc_said("u-badge", 120L, "User badge check.")
+  let m4 = ctc_task("t-hover-user-badge", [user_msg, ctc_reply("a-badge", 180L, "Got it.")])
+  ctc_fed(m4, comma_app_state::MoreFeed::ChatSources([
+    comma_app_state::ChatSource::{ message: "u-badge", platform: "slack", screen_app_bundle_id: "", screen_app_name: "", client_source: "" },
+  ]))
+  let t4 = page(m4, w=1000.0, h=700.0)
+  t4.run_for(300.0)
+  let ub = match ctc_words(t4, "User badge check.") { Some(d) => d; None => { debug_assert(false, "user badge msg drawn"); return } }
+  t4.move_to(ub.x + ub.w * 0.5, ub.y + ub.h * 0.5)
+  t4.run_for(200.0)
+  let stamp4 = comma_app_state::message_stamp(user_msg.at_ms, m4.clock.get(), false, compact=true)
+  let copy4 = t4.get(view::Role::Button, label=msg("chat_copy_message")).rect
+  let fwd4 = match ctc_nearest_button(t4, msg("chat_forward_collaboration"), copy4.1 + copy4.3 * 0.5) { Some(r) => r; None => { debug_assert(false, "user fwd"); return } }
+  let badge4 = t4.get(view::Role::Image, label="Slack").rect
+  debug_assert((copy4.2 - 20.0).abs() <= 0.5 && (fwd4.2 - 20.0).abs() <= 0.5, "user copy/fwd width 20: \{copy4.2}, \{fwd4.2}")
+  debug_assert(fwd4.0 >= copy4.0 + copy4.2 + comma_tokens::space_xxs - 0.5, "user fwd gap space_xxs")
+  debug_assert(ctc_rects_disjoint(badge4.0, badge4.1, badge4.2, badge4.3, copy4.0, copy4.1, copy4.2, copy4.3), "badge disjoint from copy")
+  debug_assert(ctc_rects_disjoint(badge4.0, badge4.1, badge4.2, badge4.3, fwd4.0, fwd4.1, fwd4.2, fwd4.3), "badge disjoint from fwd")
+  let time4 = match ctc_find_time_drawn(t4, stamp4, copy4.1 + copy4.3 * 0.5) { Some(d) => d; None => { debug_assert(false, "user hover time drawn"); return } }
+  debug_assert(ctc_rects_disjoint(time4.x, time4.y, time4.w, time4.h, copy4.0, copy4.1, copy4.2, copy4.3), "user time disjoint from copy")
+  debug_assert(ctc_rects_disjoint(time4.x, time4.y, time4.w, time4.h, fwd4.0, fwd4.1, fwd4.2, fwd4.3), "user time disjoint from fwd")
+  debug_assert(ctc_rects_disjoint(time4.x, time4.y, time4.w, time4.h, badge4.0, badge4.1, badge4.2, badge4.3), "user time disjoint from badge")
+  debug_assert(time4.x + time4.w <= copy4.0 - comma_tokens::space_xs + 0.5, "user time left of copy: time=\{ctc_r(time4)} copy=(\{copy4.0}, \{copy4.1}, \{copy4.2}, \{copy4.3})")
+  t4.dispose()
+
+  // 5. Narrow viewport fallback with double buttons (assistant & user).
+  let narrow_words = ctc_repeat("Waiting for the release notes. ", 4)
+  let nu = ctc_said("nu", -86400L, narrow_words)
+  let na = ctc_reply("na", 120L, narrow_words)
+  let m5 = ctc_task("t-hover-narrow-fwd", [nu, na])
+  let t5 = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let _ = thread_node(root, [nu, na], [], model=m5, thread="t-hover-narrow-fwd")
+  }, w=380.0, h=600.0)
+  t5.run_for(400.0)
+  let copy5u = t5.get(view::Role::Button, label=msg("chat_copy_message")).rect
+  let fwd5u = match ctc_nearest_button(t5, msg("chat_forward_collaboration"), copy5u.1 + copy5u.3 * 0.5) { Some(r) => r; None => { debug_assert(false, "narrow user fwd"); return } }
+  let stamp5u = comma_app_state::message_stamp(nu.at_ms, m5.clock.get(), false, compact=true)
+  let pre_u = ctc_drawn_with_words(t5, stamp5u)
+  debug_assert(pre_u.length() == 1, "narrow user starts with exactly 1 date separator: \{pre_u.length()}")
+  t5.move_to(copy5u.0 + copy5u.2 + 40.0, copy5u.1 + 10.0)
+  t5.run_for(200.0)
+  debug_assert((copy5u.2 - 20.0).abs() <= 0.5 && (fwd5u.2 - 20.0).abs() <= 0.5, "narrow user copy/fwd width 20")
+  debug_assert(fwd5u.0 >= copy5u.0 + copy5u.2 + comma_tokens::space_xxs - 0.5, "narrow user fwd gap space_xxs")
+  let post_u = ctc_drawn_with_words(t5, stamp5u)
+  debug_assert(post_u.length() == pre_u.length() + 1, "narrow user hover adds exactly 1 matching timestamp: pre=\{pre_u.length()} post=\{post_u.length()}")
+  let time5u = match ctc_only_new_drawn(pre_u, post_u) { Some(d) => d; None => { debug_assert(false, "expected exactly 1 newly drawn narrow user hover timestamp"); return } }
+  debug_assert(ctc_rects_disjoint(time5u.x, time5u.y, time5u.w, time5u.h, copy5u.0, copy5u.1, copy5u.2, copy5u.3), "narrow user time disjoint from copy: time=\{ctc_r(time5u)} copy=(\{copy5u.0}, \{copy5u.1}, \{copy5u.2}, \{copy5u.3})")
+  debug_assert(ctc_rects_disjoint(time5u.x, time5u.y, time5u.w, time5u.h, fwd5u.0, fwd5u.1, fwd5u.2, fwd5u.3), "narrow user time disjoint from fwd: time=\{ctc_r(time5u)} fwd=(\{fwd5u.0}, \{fwd5u.1}, \{fwd5u.2}, \{fwd5u.3})")
+  debug_assert(time5u.x >= 0.0 && time5u.x + time5u.w <= 380.0 && time5u.y >= 0.0, "narrow user hover time within viewport: time=\{ctc_r(time5u)}")
+  debug_assert(t5.get(view::Role::Button, label=msg("chat_copy_message")).rect == copy5u, "narrow user no reflow")
+  let copy5a = t5.get(view::Role::Button, label=msg("chat_copy_reply")).rect
+  let fwd5a = match ctc_nearest_button(t5, msg("chat_forward_collaboration"), copy5a.1 + copy5a.3 * 0.5) { Some(r) => r; None => { debug_assert(false, "narrow reply fwd"); return } }
+  let stamp5a = comma_app_state::message_stamp(na.at_ms, m5.clock.get(), false, compact=true)
+  let pre_a = ctc_drawn_with_words(t5, stamp5a)
+  debug_assert(pre_a.length() == 0, "narrow reply starts with no matching timestamp: \{pre_a.length()}")
+  t5.move_to(copy5a.0 - 40.0, copy5a.1 + 10.0)
+  t5.run_for(200.0)
+  debug_assert((copy5a.2 - 20.0).abs() <= 0.5 && (fwd5a.2 - 20.0).abs() <= 0.5, "narrow reply copy/fwd width 20")
+  debug_assert(fwd5a.0 >= copy5a.0 + copy5a.2 + comma_tokens::space_xxs - 0.5, "narrow reply fwd gap space_xxs")
+  let post_a = ctc_drawn_with_words(t5, stamp5a)
+  debug_assert(post_a.length() == 1, "narrow reply hover adds exactly 1 matching timestamp: \{post_a.length()}")
+  let time5a = post_a[0]
+  debug_assert(ctc_rects_disjoint(time5a.x, time5a.y, time5a.w, time5a.h, copy5a.0, copy5a.1, copy5a.2, copy5a.3), "narrow reply time disjoint from copy: time=\{ctc_r(time5a)} copy=(\{copy5a.0}, \{copy5a.1}, \{copy5a.2}, \{copy5a.3})")
+  debug_assert(ctc_rects_disjoint(time5a.x, time5a.y, time5a.w, time5a.h, fwd5a.0, fwd5a.1, fwd5a.2, fwd5a.3), "narrow reply time disjoint from fwd: time=\{ctc_r(time5a)} fwd=(\{fwd5a.0}, \{fwd5a.1}, \{fwd5a.2}, \{fwd5a.3})")
+  debug_assert(time5a.y >= copy5a.1 + copy5a.3 - 0.5 && time5a.y >= fwd5a.1 + fwd5a.3 - 0.5, "narrow reply fallback time lands below buttons: time=\{ctc_r(time5a)} copy=(\{copy5a.0}, \{copy5a.1}, \{copy5a.2}, \{copy5a.3}) fwd=(\{fwd5a.0}, \{fwd5a.1}, \{fwd5a.2}, \{fwd5a.3})")
+  debug_assert(time5a.x >= 0.0 && time5a.x + time5a.w <= 380.0, "narrow reply time within viewport: time=\{ctc_r(time5a)}")
+  debug_assert(t5.get(view::Role::Button, label=msg("chat_copy_reply")).rect == copy5a, "narrow reply no reflow")
+  t5.dispose()
+  ui::set_pointing(None)
+}
+
+test "Narrow scrollable Home chat (<560px) keeps double-button Forward clickable with scrollbar active" {
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let saved_open = send_to_open.get()
+  let saved_msg = send_to_message.get()
+  send_to_open.set(false)
+  send_to_message.set("")
+  let msgs : Array[comma_app_state::Message] = []
+  let long_reply = "ABCDEFGHIJKLMNOPQRSTUVWX_" + ctc_repeat("w", 80) + " " + ctc_repeat("Checking narrow Home layout with double action buttons and scrollbar. ", 5)
+  for i in 0..<10 {
+    let at = i.to_int64() * 60L
+    msgs.push(ctc_said("hu-\{i}", at, "Narrow Home ask #\{i}"))
+    msgs.push(ctc_reply("ha-\{i}", at + 15L, if i == 4 { long_reply } else { "Reply #\{i} with enough words to fill the scrollable narrow Home transcript cleanly." }))
+  }
+  let m = comma_app_state::AppModel::new(chat=msgs, tasks=[])
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+    comma_app_state::WorkspaceRef::{ id: "ws-own", name: "Lin", kind: "personal", org_name: "", icon_hash: "", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "ws-team", name: "Acme", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
+  ], "ws-team")))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    chat_narrow.provide_is(root, true)
+    let _ = thread_node(root, msgs, [], model=m, thread="home")
+  }, w=480.0, h=360.0)
+  t.run_for(300.0)
+  let area = t.get(view::Role::ScrollArea, label=msg("chat_region")).rect
+  // Bring the long reply ha-4 into the middle of the viewport so the scrollbar thumb sits beside its row.
+  let mut target_opt : Option[view::Drawn] = None
+  for _step in 0..<20 {
+    match ctc_words(t, "ABCDEFGHIJKLMNOPQRSTUVWX") {
+      Some(d) if d.y >= 80.0 && d.y <= 180.0 => { target_opt = Some(d); break }
+      _ => ()
+    }
+    t.wheel(area.0 + area.2 * 0.5, area.1 + area.3 * 0.5, 160.0)
+    t.run_for(16.0)
+  }
+  let target = match target_opt { Some(d) => d; None => { debug_assert(false, "ha-4 visible in middle of narrow Home"); send_to_open.set(saved_open); send_to_message.set(saved_msg); ui::set_pointing(None); t.dispose(); return } }
+  // Wheel slightly so the scrollbar stays actively revealed while hovering and clicking.
+  t.wheel(area.0 + area.2 * 0.5, area.1 + area.3 * 0.5, 12.0)
+  t.run_for(16.0)
+  let target2 = match ctc_words(t, "ABCDEFGHIJKLMNOPQRSTUVWX") { Some(d) => d; None => target }
+  let copy = match ctc_nearest_button(t, msg("chat_copy_reply"), target2.y + 10.0) { Some(r) => r; None => { debug_assert(false, "narrow Home copy button"); send_to_open.set(saved_open); send_to_message.set(saved_msg); ui::set_pointing(None); t.dispose(); return } }
+  let fwd = match ctc_nearest_button(t, msg("chat_forward_collaboration"), copy.1 + copy.3 * 0.5) { Some(r) => r; None => { debug_assert(false, "narrow Home fwd button"); send_to_open.set(saved_open); send_to_message.set(saved_msg); ui::set_pointing(None); t.dispose(); return } }
+  let mut bar_info = "none"
+  let mut bar_rect = (0.0, 0.0, 0.0, 0.0)
+  for d in t.drawn() {
+    if d.ground == comma_ui::colors().scrollbar_bg && d.h > d.w && d.alpha > 0.0 {
+      bar_info = ctc_r(d) + " alpha=\{d.alpha}"
+      bar_rect = (d.x, d.y, d.w, d.h)
+    }
+  }
+  debug_assert(bar_info != "none", "scrollbar must be actively revealed in narrow scrollable Home")
+  // Hover ha-4 first so message_actions becomes visible & pointer-interactive.
+  t.move_to(target2.x + 20.0, target2.y + 8.0)
+  t.run_for(200.0)
+  debug_assert((copy.2 - 20.0).abs() <= 0.5 && (fwd.2 - 20.0).abs() <= 0.5, "narrow Home copy/fwd width 20: copy=\{copy.2} fwd=\{fwd.2}")
+  debug_assert(fwd.0 >= copy.0 + copy.2 + comma_tokens::space_xxs - 0.5, "narrow Home fwd gap space_xxs")
+  let copy_after = match ctc_nearest_button(t, msg("chat_copy_reply"), target2.y + 10.0) { Some(r) => r; None => copy }
+  let fwd_after = match ctc_nearest_button(t, msg("chat_forward_collaboration"), copy_after.1 + copy_after.3 * 0.5) { Some(r) => r; None => fwd }
+  let fx = fwd_after.0 + fwd_after.2 * 0.5
+  let fy = fwd_after.1 + fwd_after.3 * 0.5
+  let overlaps_bar_x = fwd_after.0 + fwd_after.2 > bar_rect.0
+  let overlaps_bar_y = fwd_after.1 + fwd_after.3 > bar_rect.1 && fwd_after.1 < bar_rect.1 + bar_rect.3
+  t.tap(fx, fy)
+  t.run_for(50.0)
+  let opened_center = send_to_open.get() && send_to_message.get() == "ha-4"
+  debug_assert(opened_center, "narrow Home fwd center clickable (bar=\{bar_info} fwd=(\{fwd_after.0},\{fwd_after.1},\{fwd_after.2},\{fwd_after.3}) ovx=\{overlaps_bar_x} ovy=\{overlaps_bar_y} open=\{send_to_open.get()} got=\{send_to_message.get()})")
+  send_to_open.set(false)
+  send_to_message.set("")
+  t.wheel(area.0 + area.2 * 0.5, area.1 + area.3 * 0.5, 4.0)
+  t.run_for(16.0)
+  let fwd_r = match ctc_nearest_button(t, msg("chat_forward_collaboration"), target2.y + 10.0) { Some(r) => r; None => fwd_after }
+  t.move_to(target2.x + 20.0, target2.y + 8.0)
+  t.run_for(160.0)
+  t.tap(fwd_r.0 + fwd_r.2 - 3.0, fwd_r.1 + fwd_r.3 * 0.5)
+  t.run_for(50.0)
+  let opened_right = send_to_open.get() && send_to_message.get() == "ha-4"
+  debug_assert(opened_right, "narrow Home fwd right edge clickable with active scrollbar (bar=\{bar_info} fwd=(\{fwd_r.0},\{fwd_r.1},\{fwd_r.2},\{fwd_r.3}) ovx=\{overlaps_bar_x} ovy=\{overlaps_bar_y} open=\{send_to_open.get()} got=\{send_to_message.get()})")
+  send_to_open.set(saved_open)
+  send_to_message.set(saved_msg)
+  t.dispose()
+  ui::set_pointing(None)
 }
 
 test "Cycle 11 parity: static plain user_bubble, URL link, lazy >480px overflow toggle, and flattened markdown paragraphs" {

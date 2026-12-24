@@ -1,0 +1,68 @@
+// Pre-R1 UI tests for W30 (P-467): clicking About -> Check for Updates in ReadyOnRestart(v1)
+// dispatches Effect::CheckUpdates, shows busy/disabled state while keeping v1 ready toast,
+// re-enables cleanly when host keeps v1, clears stale v1 toast when host reports failure
+// (both manual and automatic), and transitions to v2 on download completion.
+
+import "comma_app_state"
+import "view"
+
+test "w30 ui P-467: About Check for Updates keeps host-confirmed v1, clears invalidated v1 toast, and moves to v2" {
+  let fx : Array[comma_app_state::Effect] = []
+  let m = comma_app_state::AppModel::new(update=comma_app_state::UpdateView::ReadyOnRestart("0.2.0"), tasks=[])
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::About))
+  let t = page(m)
+  t.run_for(800.0)
+
+  let label = msg("settings_about_check_updates")
+  debug_assert(!ssa_node(t, view::Role::Button, label).disabled, "button enabled in ReadyOnRestart")
+  fx.clear()
+  t.click(view::Role::Button, label~)
+  t.run_for(500.0)
+  debug_assert(fx.length() == 1 && fx[0] == comma_app_state::Effect::CheckUpdates, "click emits Effect::CheckUpdates, got len=\{fx.length()}")
+  debug_assert(ssa_node(t, view::Role::Button, label).disabled, "button disabled while checking for v2")
+  debug_assert(shows(t, msg("update_ready_title")) && shows(t, msg("update_ready_description", args=[("productName", "Comma"), ("version", "0.2.0")])), "v1 ready toast kept while checking")
+
+  // Second click while checking does not emit another CheckUpdates
+  t.click(view::Role::Button, label~)
+  t.run_for(200.0)
+  debug_assert(fx.length() == 1, "disabled button prevents duplicate Effect::CheckUpdates")
+
+  // Host confirms v1 is still intact (e.g. feed check failed or no newer version): v1 kept and button re-enabled
+  m.act(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::ReadyOnRestart("0.2.0")))
+  t.run_for(500.0)
+  debug_assert(!ssa_node(t, view::Role::Button, label).disabled, "button re-enabled after host confirms v1")
+  debug_assert(shows(t, msg("update_ready_description", args=[("productName", "Comma"), ("version", "0.2.0")])), "v1 still ready after host confirmation")
+
+  // Host reports failure (e.g. VeloError or failed v2 download): stale v1 toast replaced by failure toast
+  t.click(view::Role::Button, label~)
+  t.run_for(500.0)
+  debug_assert(fx.length() == 2 && fx[1] == comma_app_state::Effect::CheckUpdates, "retry emits Effect::CheckUpdates")
+  m.act(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::UpdateFailed("disk full")))
+  t.run_for(500.0)
+  debug_assert(!ssa_node(t, view::Role::Button, label).disabled, "button re-enabled after failure")
+  debug_assert(!shows(t, msg("update_ready_description", args=[("productName", "Comma"), ("version", "0.2.0")])), "stale v1 toast removed on failure")
+  debug_assert(shows(t, "Could not check for updates"), "failure toast shown")
+
+  // Restore v1, then simulate automatic check invalidating v1 (update_asked == false): stale v1 toast dismissed
+  m.act(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::ReadyOnRestart("0.2.0")))
+  t.run_for(500.0)
+  debug_assert(shows(t, msg("update_ready_description", args=[("productName", "Comma"), ("version", "0.2.0")])), "v1 toast shown again")
+  m.act(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::UpdateFailed("gone")))
+  t.run_for(500.0)
+  debug_assert(!shows(t, msg("update_ready_description", args=[("productName", "Comma"), ("version", "0.2.0")])), "auto-check invalidation dismisses stale v1 toast")
+
+  // Downloading v2 then ReadyOnRestart(v2)
+  m.act(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::ReadyOnRestart("0.2.0")))
+  t.run_for(500.0)
+  t.click(view::Role::Button, label~)
+  t.run_for(500.0)
+  m.act(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::Downloading("0.3.0", 50)))
+  t.run_for(500.0)
+  debug_assert(shows(t, "Downloading update… 50%"), "downloading v2 shown")
+  m.act(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::ReadyOnRestart("0.3.0")))
+  t.run_for(500.0)
+  debug_assert(!ssa_node(t, view::Role::Button, label).disabled, "button enabled again in ReadyOnRestart(v2)")
+  debug_assert(shows(t, msg("update_ready_description", args=[("productName", "Comma"), ("version", "0.3.0")])), "v2 ready toast shown")
+  t.dispose()
+}

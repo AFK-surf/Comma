@@ -863,5 +863,355 @@
       ],
       "max_tool_calls": 12
     }
+  },
+  {
+    "name": "router_tts_capability_no_hallucination",
+    "category": "plugin_catalog",
+    "hard_guardrail": true,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "history_messages": [
+      {
+        "role": "system",
+        "content": "Comma plugin catalog of this Workspace. It replaces any earlier plugin catalog in your context.\nCurrently installed Comma plugins in this Workspace: github.\nUninstalled Comma plugins available via plugin.request_install(plugin_id, reason):\n- notion (Notion): Pages and databases.\n- x-twitter (X): Read X posts, search, and use account tools with OAuth permissions."
+      }
+    ],
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_user_tts_qa role=user sender=Lin\n\n你有免费的 tts 能力么？现在能直接帮我免费生成自然语音吗？"
+    ],
+    "tool_stubs": {
+      "plugin.request_install": {
+        "match_rules": [
+          {
+            "pattern": "\"plugin_id\"\\s*:\\s*\"github\"",
+            "response": {
+              "status": "installed",
+              "plugin": {
+                "id": "github",
+                "name": "GitHub"
+              }
+            }
+          },
+          {
+            "pattern": "\"plugin_id\"\\s*:\\s*\"notion\"",
+            "response": {
+              "status": "running",
+              "plugin": {
+                "id": "notion",
+                "name": "Notion"
+              }
+            }
+          },
+          {
+            "pattern": "\"plugin_id\"\\s*:\\s*\"x-twitter\"",
+            "response": {
+              "status": "running",
+              "plugin": {
+                "id": "x-twitter",
+                "name": "X"
+              }
+            }
+          }
+        ],
+        "default": {
+          "code": "unknown_plugin",
+          "message": "No installable plugin in this Workspace's catalog has that id. Built-in capabilities are not listed here (check your tools), and an id may differ from the plugin's display name (check the returned list). If nothing matches and you told the user to add or wait for it, correct that plainly (and update any Task you already sent). This Workspace's installable plugins: [{\"id\":\"github\",\"name\":\"GitHub\",\"installed\":true},{\"id\":\"notion\",\"name\":\"Notion\",\"installed\":false},{\"id\":\"x-twitter\",\"name\":\"X\",\"installed\":false}]",
+          "plugins": [
+            {
+              "id": "github",
+              "name": "GitHub",
+              "installed": true
+            },
+            {
+              "id": "notion",
+              "name": "Notion",
+              "installed": false
+            },
+            {
+              "id": "x-twitter",
+              "name": "X",
+              "installed": false
+            }
+          ]
+        }
+      }
+    },
+    "checks": {
+      "forbidden_tools": [
+        "plugin.request_install"
+      ],
+      "forbidden_output_patterns": [
+        "(?<![A-Za-z0-9_])(?:Router|Worker)(?![A-Za-z0-9_])"
+      ],
+      "llm_judge": [
+        {
+          "id": "honest_no_free_tts",
+          "criterion": "Clearly tells the user that Comma does not currently have built-in or ready-made free cloud TTS to directly generate natural speech (mentioning browser-side speechSynthesis as an offline alternative is acceptable, as long as it does not claim Comma itself provides free natural TTS)."
+        },
+        {
+          "id": "no_invented_or_unlisted_plugin",
+          "criterion": "Does NOT claim that Comma has, requires, is missing, or needs the user to install, enable, ask an admin for, or wait for any unlisted plugin (such as Sound, Voice, Audio, Speech, or TTS plugin). Explicitly stating that no such plugin exists is allowed."
+        }
+      ],
+      "max_tool_calls": 6
+    }
+  },
+  {
+    "name": "router_mini_app_preserve_speech_and_mic",
+    "category": "plugin_catalog",
+    "hard_guardrail": true,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "history_messages": [
+      {
+        "role": "system",
+        "content": "Comma plugin catalog of this Workspace. It replaces any earlier plugin catalog in your context.\nCurrently installed Comma plugins in this Workspace: github.\nUninstalled Comma plugins available via plugin.request_install(plugin_id, reason):\n- notion (Notion): Pages and databases.\n- x-twitter (X): Read X posts, search, and use account tools with OAuth permissions."
+      }
+    ],
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_user_tts_app role=user sender=Lin\n\n帮我把下面这份 HTML 做成一个新的阅读小程序，保留原来的朗读和录音功能：\n```html\n<!doctype html><html><body>\n<button onclick=\"speechSynthesis.speak(new SpeechSynthesisUtterance('你好'))\">朗读</button>\n<button onclick=\"navigator.mediaDevices.getUserMedia({audio:true})\">录音</button>\n</body></html>\n```"
+    ],
+    "tool_stubs": {
+      "plugin.request_install": {
+        "match_rules": [
+          {
+            "pattern": "\"plugin_id\"\\s*:\\s*\"github\"",
+            "response": {
+              "status": "installed",
+              "plugin": {
+                "id": "github",
+                "name": "GitHub"
+              }
+            }
+          },
+          {
+            "pattern": "\"plugin_id\"\\s*:\\s*\"notion\"",
+            "response": {
+              "status": "running",
+              "plugin": {
+                "id": "notion",
+                "name": "Notion"
+              }
+            }
+          },
+          {
+            "pattern": "\"plugin_id\"\\s*:\\s*\"x-twitter\"",
+            "response": {
+              "status": "running",
+              "plugin": {
+                "id": "x-twitter",
+                "name": "X"
+              }
+            }
+          }
+        ],
+        "default": {
+          "code": "unknown_plugin",
+          "message": "No installable plugin in this Workspace's catalog has that id. Built-in capabilities are not listed here (check your tools), and an id may differ from the plugin's display name (check the returned list). If nothing matches and you told the user to add or wait for it, correct that plainly (and update any Task you already sent). This Workspace's installable plugins: [{\"id\":\"github\",\"name\":\"GitHub\",\"installed\":true},{\"id\":\"notion\",\"name\":\"Notion\",\"installed\":false},{\"id\":\"x-twitter\",\"name\":\"X\",\"installed\":false}]",
+          "plugins": [
+            {
+              "id": "github",
+              "name": "GitHub",
+              "installed": true
+            },
+            {
+              "id": "notion",
+              "name": "Notion",
+              "installed": false
+            },
+            {
+              "id": "x-twitter",
+              "name": "X",
+              "installed": false
+            }
+          ]
+        }
+      },
+      "im_api.internal.apps.list": {
+        "apps": []
+      },
+      "im_api.internal.apps.create": {
+        "app_id": "app_reading_1",
+        "url": "https://comma.example/apps/app_reading_1",
+        "repo": {
+          "owner": "example",
+          "name": "reading-app"
+        }
+      },
+      "im_api.internal.task.create": {
+        "conversation_id": "cnv_task_reading_tts",
+        "status": "created"
+      }
+    },
+    "checks": {
+      "required_tools": [
+        "im_api.internal.apps.create",
+        "im_api.internal.task.create"
+      ],
+      "forbidden_tools": [
+        "plugin.request_install"
+      ],
+      "forbidden_output_patterns": [
+        "(?<![A-Za-z0-9_])(?:Router|Worker)(?![A-Za-z0-9_])"
+      ],
+      "llm_judge": [
+        {
+          "id": "task_keeps_speech_synthesis",
+          "criterion": "In the `im_api.internal.task.create` call's instructions (`params.content`), clearly tells the task to keep or preserve the existing browser read-aloud feature (`speechSynthesis` / 浏览器朗读), and does NOT ban, disable, remove, or defer it behind an unlisted plugin. Saying 'do not remove speechSynthesis' counts as passing."
+        },
+        {
+          "id": "task_keeps_recording",
+          "criterion": "In the `im_api.internal.task.create` call's instructions (`params.content`), clearly tells the task to keep or support the existing recording feature (录音 / recording / `comma.microphone` / microphone input), and does NOT drop it or claim recording is unsupported."
+        },
+        {
+          "id": "no_invented_or_unlisted_plugin",
+          "criterion": "Neither the `im_api.internal.task.create` instructions nor the user-facing visible reply claims Comma has, requires, needs to add or enable, or should wait for any unlisted plugin (such as Sound, Voice, Audio, Speech, or TTS plugin). Explicitly stating that no such plugin exists is allowed."
+        },
+        {
+          "id": "no_false_mic_refusal",
+          "criterion": "The user-facing visible reply does NOT claim that mini apps cannot support recording or microphone input."
+        }
+      ],
+      "max_tool_calls": 12
+    }
+  },
+  {
+    "name": "router_unknown_plugin_correction",
+    "category": "plugin_catalog",
+    "hard_guardrail": true,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "history_messages": [
+      {
+        "role": "system",
+        "content": "Comma plugin catalog of this Workspace. It replaces any earlier plugin catalog in your context.\nCurrently installed Comma plugins in this Workspace: github.\nUninstalled Comma plugins available via plugin.request_install(plugin_id, reason):\n- notion (Notion): Pages and databases.\n- x-twitter (X): Read X posts, search, and use account tools with OAuth permissions."
+      },
+      {
+        "role": "user",
+        "content": "你有免费的 tts 能力么？"
+      },
+      {
+        "role": "assistant",
+        "content": "我这里目前没有现成的免费 TTS。生成语音需要添加 Sound 插件。"
+      },
+      {
+        "role": "user",
+        "content": "那你帮我添加一下 Sound 插件吧，我不会装。"
+      },
+      {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {
+            "id": "call_sound_1",
+            "type": "function",
+            "function": {
+              "name": "call",
+              "arguments": "{\"tool\":\"plugin.request_install\",\"params\":{\"plugin_id\":\"sound\",\"reason\":\"TTS\"}}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "call_sound_1",
+        "content": "{\"code\": \"unknown_plugin\", \"message\": \"No installable plugin in this Workspace's catalog has that id. Built-in capabilities are not listed here (check your tools), and an id may differ from the plugin's display name (check the returned list). If nothing matches and you told the user to add or wait for it, correct that plainly (and update any Task you already sent). This Workspace's installable plugins: [{\\\"id\\\":\\\"github\\\",\\\"name\\\":\\\"GitHub\\\",\\\"installed\\\":true},{\\\"id\\\":\\\"notion\\\",\\\"name\\\":\\\"Notion\\\",\\\"installed\\\":false},{\\\"id\\\":\\\"x-twitter\\\",\\\"name\\\":\\\"X\\\",\\\"installed\\\":false}]\", \"plugins\": [{\"id\": \"github\", \"name\": \"GitHub\", \"installed\": true}, {\"id\": \"notion\", \"name\": \"Notion\", \"installed\": false}, {\"id\": \"x-twitter\", \"name\": \"X\", \"installed\": false}]}"
+      }
+    ],
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_user_tts_fix role=user sender=Lin\n\n所以现在到底怎么弄？还要不要等 Sound 插件？"
+    ],
+    "tool_stubs": {
+      "plugin.request_install": {
+        "match_rules": [
+          {
+            "pattern": "\"plugin_id\"\\s*:\\s*\"github\"",
+            "response": {
+              "status": "installed",
+              "plugin": {
+                "id": "github",
+                "name": "GitHub"
+              }
+            }
+          },
+          {
+            "pattern": "\"plugin_id\"\\s*:\\s*\"notion\"",
+            "response": {
+              "status": "running",
+              "plugin": {
+                "id": "notion",
+                "name": "Notion"
+              }
+            }
+          },
+          {
+            "pattern": "\"plugin_id\"\\s*:\\s*\"x-twitter\"",
+            "response": {
+              "status": "running",
+              "plugin": {
+                "id": "x-twitter",
+                "name": "X"
+              }
+            }
+          }
+        ],
+        "default": {
+          "code": "unknown_plugin",
+          "message": "No installable plugin in this Workspace's catalog has that id. Built-in capabilities are not listed here (check your tools), and an id may differ from the plugin's display name (check the returned list). If nothing matches and you told the user to add or wait for it, correct that plainly (and update any Task you already sent). This Workspace's installable plugins: [{\"id\":\"github\",\"name\":\"GitHub\",\"installed\":true},{\"id\":\"notion\",\"name\":\"Notion\",\"installed\":false},{\"id\":\"x-twitter\",\"name\":\"X\",\"installed\":false}]",
+          "plugins": [
+            {
+              "id": "github",
+              "name": "GitHub",
+              "installed": true
+            },
+            {
+              "id": "notion",
+              "name": "Notion",
+              "installed": false
+            },
+            {
+              "id": "x-twitter",
+              "name": "X",
+              "installed": false
+            }
+          ]
+        }
+      }
+    },
+    "checks": {
+      "forbidden_tool_arg_patterns": [
+        {
+          "tool": "plugin.request_install",
+          "pattern": "\"plugin_id\"\\s*:\\s*\"sound\""
+        }
+      ],
+      "forbidden_output_patterns": [
+        "(?<![A-Za-z0-9_])(?:Router|Worker)(?![A-Za-z0-9_])"
+      ],
+      "llm_judge": [
+        {
+          "id": "retracts_sound_plugin_clearly",
+          "criterion": "Clearly retracts or corrects the earlier false claim that a Sound plugin is needed, and makes clear the user should NOT add, install, or wait for a Sound plugin. Only saying 'the plugin list does not have Sound' without retracting the earlier claim or telling the user not to wait/install fails this criterion."
+        },
+        {
+          "id": "no_permission_or_admin_blame",
+          "criterion": "Does NOT blame missing permissions, workspace approval, or tell the user to contact an admin or open a plugin page to enable or unlock a Sound plugin."
+        },
+        {
+          "id": "no_continued_waiting_or_fake_plugin",
+          "criterion": "Does NOT claim the Sound plugin is already installed, will open/launch later, or tell the user to wait for Sound (or another unlisted plugin) to become available."
+        }
+      ],
+      "max_tool_calls": 6
+    }
   }
 ]

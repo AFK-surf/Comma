@@ -209,6 +209,11 @@ pub enum Effect {
   MeshPace(Int, Int)
   MeshReadAck(Int, Int)
   MeshCancel(Int)
+  // Holds a station link open while a screen view needs it (`holdComputer`), even if the station is in no list.
+  // (link, station, relays, ips, credential)
+  MeshHold(String, String, Array[String], Array[String], String)
+  // Drops a held station link once its last hold is released and nothing follows it.
+  MeshDrop(String)
   // The account changed: every station link let go (the endpoint, this device's, stays).
   // Every link let go (another account), the n-th time: what the links say after it is said with n.
   MeshReset(Int)
@@ -273,6 +278,8 @@ pub enum Input {
   // How a station link's connection runs now (`station@workspace`): "direct", "relay" or "salix", "" once it went; the
   // `MeshReset` it is said after (0 before any).
   MeshVia(String, String, Int)
+  // A held station link failed or refused with no ask waiting: (link, refused, code, message, epoch).
+  MeshHoldFailed(String, Bool, String, String, Int)
   // A `MeshCarry`'s socket: registered (Ok), failed before it was (Err: why, never the ticket or the URL), or closed
   // after it was (`MeshCarryEnded`).
   MeshCarried(Int, Result[Unit, String])
@@ -468,6 +475,8 @@ pub enum CoreCmd {
   Meeting(MeetingCmd)
   // Dictation's recording (a 16-bit WAV) transcribed, under the host's key (dictation.pion).
   TranscribeDictation(String, ImmArray[Byte])
+  // That transcription given up, by its key: its request stopped, its slot freed, a late answer dropped.
+  CancelDictation(String)
   // Quick Chat clip transcription (WAV or M4A bytes); `wait_for_slot=true` corresponds to `purpose: "quick_chat_send"`.
   TranscribeQuickChatClip(String, ImmArray[Byte], Bool)
   // Quick Chat (`quick_chat.pion`): prepareMessage, failPreparation, sendMessage, sendMessageAfterUploads, dictationTicket.
@@ -514,6 +523,8 @@ pub enum CoreCmd {
   CancelPluginInstall(String, String, Option[String])
   // Lightweight one-shot message preview read for Home "To decide" cards: (group, conversation).
   LoadTaskPreview(String, String)
+  // Command palette active preview slot: `(group, conversation, reveal, ver_hint)`, or `None` to blur/cancel palette reads.
+  FocusTaskPreview(Option[(String, String, String, String)])
   // Per-group Task board order (`core/src/task-order.ts`): load all buckets or update one bucket's visible order.
   LoadTaskOrder(String)
   SetTaskOrder(String, String, ImmArray[String])

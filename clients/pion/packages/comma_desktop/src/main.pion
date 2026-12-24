@@ -424,13 +424,14 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
     Some(t) => app.add_start_entry(comma_core::LEGACY_SETTINGS_ENTRY, t)
     None => ()
   }
-  // (stations are reached where the app carries the clients' iroh: `stationMesh`)
-  let reaches_stations = mesh_library_path(w, resources_dir(w)) != ""
-  app.core.set_station_mesh(reaches_stations)
+  // (it reaches stations itself: `stationMesh`)
+  app.core.set_station_mesh(true)
   // (the desktop stays on: the stations hosting its unfinished Tasks are followed whether shown or not, `alwaysLinked`)
-  app.core.set_stations_always(reaches_stations)
+  app.core.set_stations_always(true)
   // (the person's presence at this computer told each minute: presence.pion)
   app.core.set_presence_host(true)
+  // (platform IANA timezone offset lookup for daily recommendation delivery scheduling)
+  app.core.set_tz_offset_sec(os_tz_offset_sec)
   let bridge = comma_bridge::Bridge::new(app.ports(fn(u : String) { let _ = hostapi::open_url(u) }, platform_now(), desktop_os() == DesktopOs::MacOS))
   // (a plugin's sign-in page refused at once lets its attempt go and says so: `Bridge::on_open_page`)
   bridge.on_open_page(fn(u : String) { hostapi::open_url(u) })
@@ -439,10 +440,12 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
   // Enable first-login desktop onboarding auto-trigger once device prefs settle (P1-240).
   bridge.enable_auto_onboarding()
   show_build(bridge.model, info)
-  if role.main {
+  let analytics_host = if role.main {
     let res_dir = resources_dir(w)
     let build_json = if res_dir == "" { "" } else { fs_read(w, res_dir + "/build.json").unwrap_or("") }
     install_analytics(w, bridge, calls, build_json, opts.channel.name(), info.version, analytics_launch, analytics_legacy)
+  } else {
+    None
   }
   if host_data_notice.v {
     bridge.model.say("Browser sign-ins are not saved this time", title_zh="本次不会保存浏览器的登录", detail="Comma could not use its data folder. Sites you sign in to in the sidebar browser will ask again next time.", tone=comma_app_state::NoticeTone::NoticeFailed, stays=true)
@@ -462,11 +465,19 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
   let quit_ctl = QuitController::new()
   // (a sign-in's browser came back: the window to the front, unless the app is quitting)
   app.on_return_to_app(fn() { if !quit_ctl.quitting() { window_to_front() } })
-  // The worker's results reach the core before each frame, all of one frame's in one batch.
+  // The worker's results reach the core before each frame, all of one frame's in one batch; an analytics event's end,
+  // the desk (made below).
+  let mut ends_to : Option[DeskHost] = None
   let _ = ui::on_before_frame(fn() {
     // (whether a Router reply in Home reaches the person, as it stands when a presence reading comes in: presence.pion)
     app.core.set_home_replies_shown(desktop_home_replies_shown(bridge.model, quitting=quit_ctl.quitting()))
-    let _ = queue.drain(fn(ev : comma_net::NetEvent) { app.receive(ev) })
+    let _ = queue.drain(fn(ev : comma_net::NetEvent) {
+      let taken = match ends_to {
+        Some(d) => d.analytics_done(ev)
+        None => false
+      }
+      if !taken { app.receive(ev) }
+    })
   })
   // A Comma device's Bluetooth setup where this computer has it (macOS: device_setup_host.pion), its records on a thread
   // of their own; its answers reach the core before each frame.
@@ -520,6 +531,11 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
   let audio = AudioHost::new(bridge, audio_worker, dir, scripted~, util_worker=audio_util_worker, probe_worker=audio_probe_worker)
   let connector_dirs = electron_user_data_dirs(w, opts.channel, dir)
   let desk = DeskHost::new(bridge, desk_worker, dir, book, wipe=fn() { app.wipe_store() }, audio~, prefs~, connector_dirs~, drive_held=drive_hold != "")
+  ends_to = Some(desk)
+  match analytics_host {
+    Some(h) => desk.crashes_to(fn(text : String, tag : Int) { h.send_crash(bridge, text, tag) })
+    None => ()
+  }
   // (this Mac's compute node: Settings › Devices' sandbox, its service on a thread of its own: compute_node_host.pion)
   let compute_thread = compute_node_host(desktop_os() == DesktopOs::MacOS, account=fn() { bridge.model.user_id() })
   let (station_worker, station_ctx) : (ui::Worker[StationCmd, StationEv], ui::WorkerCtx[StationCmd, StationEv]) = ui::Worker::pair()
@@ -913,7 +929,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
   scope(w, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit {
       if window_up.recv() == Some(true) {
-        comma_host::run_net(w, calls, comma_host::Sink::Frames(queue), place, downloads=downloads_dir(w), mesh_lib=mesh_library_path(w, resources_dir(w)), idle=presence_idle_reader(), log=fn(line : String) { hostapi::log(line) })
+        comma_host::run_net(w, calls, comma_host::Sink::Frames(queue), place, downloads=downloads_dir(w), mesh=true, idle=presence_idle_reader(), log=fn(line : String) { hostapi::log(line) })
       }
     })
     spawn(s, fn() -> Unit { voice_audio_core.run_loop(w, s, voice_audio_ch) })
@@ -928,10 +944,11 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
     })
     let desk_slot = quit_ctl.reg.register_slot("desk", fn() {
       keep_win_size(win_size.flush())
+      desk.release_crashes()
       desk_worker.close()
     })
     spawn(s, fn() -> Unit {
-      desk_slot.run(fn() { desk_ctx.run_loop(fn(cmd : DeskCmd, emit : (DeskEv) -> Unit) { desk_step(w, cmd, emit) }) })
+      desk_slot.run(fn() { desk_run(w, desk_ctx) })
     })
     match compute_thread {
       Some(t) => {
@@ -1195,7 +1212,6 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
           }
         })
         comma_bridge::render_app(root, bridge)
-        comma_bridge::install_keys(root, bridge)
         shell.follow(root)
         nearby.mount(root)
         os_sys.follow(root)
@@ -1395,7 +1411,7 @@ pub fn main(world : World) -> Int {
       2
     }
     Mode::Probe(u) => probe(world, if u == "" { opts.api() } else { u })
-    Mode::MeshProbe(station) => mesh_probe(world, station, resources_dir(world))
+    Mode::MeshProbe(station) => mesh_probe(world, station)
     Mode::Smoke(u) => smoke(world, u)
     Mode::ElectronHandoff => {
       // (the window's own check, before anything is read or written)

@@ -89,7 +89,7 @@ pub fn analytics_checks(world : World, failures : Array[String]) -> Unit {
   let take_ends = fn() {
     while true {
       match done.try_recv() {
-        Ok(Some(comma_net::NetEvent::AnalyticsDone(g, st))) => ends.with_lock(fn(xs : Array[(Int, Int)]) -> Unit { xs.push((g, st)) })
+        Ok(Some(comma_net::NetEvent::AnalyticsDone(g, _, st))) => ends.with_lock(fn(xs : Array[(Int, Int)]) -> Unit { xs.push((g, st)) })
         Ok(Some(_)) => ()
         _ => break
       }
@@ -116,24 +116,24 @@ pub fn analytics_checks(world : World, failures : Array[String]) -> Unit {
       }
     })
     // 1. One at a time: the first held, the second and third wait, not begun.
-    a.enqueue(world, s, 0, o, req(1), done)
-    a.enqueue(world, s, 0, o, req(2), done)
-    a.enqueue(world, s, 0, o, req(3), done)
+    a.enqueue(world, s, 0, 0, o, req(1), done)
+    a.enqueue(world, s, 0, 0, o, req(2), done)
+    a.enqueue(world, s, 0, 0, o, req(3), done)
     let got_first = ph_wait(world, fn() { ph_bodies(r).length() >= 1 }, 3000)
     sleep_ms(world, 300)
     let held = ph_bodies(r)
     check(world, got_first && held.length() == 1 && held[0] == ph_body(1), "one request at a time: the second not begun while the first is held (" + held.length().to_string() + " taken)", failures)
     // 2. The consent turned off while it is held: shut; what waited and any try again never sent.
-    a.stop(1)
+    a.stop(1, done)
     let all_ended = ph_wait(world, fn() { ended() >= 1 }, 3000)
     r.hold.store(0)
-    a.enqueue(world, s, 0, o, req(4), done)
+    a.enqueue(world, s, 0, 0, o, req(4), done)
     sleep_ms(world, 2500)
     let after = ph_bodies(r)
     check(world, all_ended && after.length() == 1, "turned off: the held one shut, the two waiting and an old generation's next never sent (" + after.length().to_string() + " taken)", failures)
     // 3. A 503 tried again with the same body: its event id and time the same.
     r.fail_first.store(1)
-    a.enqueue(world, s, 1, o, req(5), done)
+    a.enqueue(world, s, 1, 0, o, req(5), done)
     let twice = ph_wait(world, fn() { ph_bodies(r).length() >= 3 }, 6000)
     let tries = ph_bodies(r)
     let same = tries.length() == 3 && tries[1] == tries[2] && tries[1] == ph_body(5)
@@ -159,8 +159,8 @@ pub fn analytics_checks(world : World, failures : Array[String]) -> Unit {
       host.run(world, fn(_ev : comma_net::NetEvent) -> Bool { true })
       host_done.store(1)
     })
-    calls.send(comma_net::NetEvent::Call(comma_net::HostCall::AnalyticsCapture(0, "https://ph.example.test", ph_body(6))))
-    calls.send(comma_net::NetEvent::Call(comma_net::HostCall::AnalyticsCapture(0, "https://ph.example.test", ph_body(7))))
+    calls.send(comma_net::NetEvent::Call(comma_net::HostCall::AnalyticsCapture(0, 0, "https://ph.example.test", ph_body(6))))
+    calls.send(comma_net::NetEvent::Call(comma_net::HostCall::AnalyticsCapture(0, 0, "https://ph.example.test", ph_body(7))))
     let held_one = ph_wait(world, fn() { ph_bodies(r).length() >= before + 1 }, 3000)
     sleep_ms(world, 300)
     let while_held = ph_bodies(r).length() - before

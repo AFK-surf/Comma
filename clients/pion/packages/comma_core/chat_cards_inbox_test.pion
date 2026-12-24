@@ -17,7 +17,7 @@ fn cc_msg_no_seq(id : String, actor : String, text : String) -> String {
   "{\"message_id\":\"" + id + "\",\"kind\":\"message\",\"actor_type\":\"" + actor + "\",\"content\":[{\"type\":\"text\",\"text\":\"" + text + "\"}]}"
 }
 
-test "chat: open_chat avoids duplicate history fetch while loading and merge_messages orders across unsequenced gaps" {
+test "chat: open_chat avoids duplicate history fetch while loading and merge preserves mixed page order" {
   let h = signed_in_host()
   // OpenChat called twice while its first read is under way -> MUST send only 1 read (a conversation not known yet:
   // its detail, conversationChannel.ts `pollOnce`)
@@ -44,7 +44,7 @@ test "chat: open_chat avoids duplicate history fetch while loading and merge_mes
           _ => ()
         }
       }
-      debug_assert(ids == ["m1", "m3", "m5", "u1", "u2"], "sequenced sorted ascending across gaps, unsequenced preserved in arrival order")
+      debug_assert(ids == ["m5", "u1", "m1", "m3", "u2"], "a missing sequence preserves page order")
     }
     None => debug_assert(false, "chat view expected")
   }
@@ -68,14 +68,16 @@ test "chat: tasks stream 409 session_changed triggers re-probe; chat stream back
   debug_assert(phase(h) == "signed_in", "stays signed_in while probing")
   let _ = h.respond("GET", "/v1/comma/auth/session", 200, probe_json("s_1"))
 
-  // Tasks stream clean close (reason = None) reopens stream immediately without backoff or full list refetch.
+  // Tasks stream clean close (reason = None) waits backoff instead of zero-wait spinning (P-445, tasks.ts:996).
   h.cmd(CoreCmd::RefreshTasks)
   let _ = h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, TASKS)
   debug_assert(h.stream_accept("/v1/comma/groups/g_1/conversations/events", 200, ""), "tasks stream open")
   let reads_before_clean = cc_count(h, "GET", "/v1/comma/groups/g_1/conversations?archive=include")
   debug_assert(h.stream_end("/v1/comma/groups/g_1/conversations/events", None), "tasks stream clean close")
-  debug_assert(h.stream_open("/v1/comma/groups/g_1/conversations/events"), "tasks stream reopened immediately on clean close")
-  debug_assert(cc_count(h, "GET", "/v1/comma/groups/g_1/conversations?archive=include") == reads_before_clean, "no full task-list refetch on clean close")
+  debug_assert(!h.stream_open("/v1/comma/groups/g_1/conversations/events"), "tasks stream waits backoff on clean close")
+  debug_assert(cc_count(h, "GET", "/v1/comma/groups/g_1/conversations?archive=include") == reads_before_clean, "no immediate task-list refetch on clean close")
+  h.advance(1000L)
+  debug_assert(h.stream_open("/v1/comma/groups/g_1/conversations/events"), "tasks stream reopens after 1s backoff on clean close")
 
   // Chat stream 500 backoff sequence: 1s, 2s, 4s, 8s, 15s, 15s; then 401 signs out immediately.
   let path = "/v1/comma/groups/g_1/conversations/cnv_1/events"

@@ -1,0 +1,414 @@
+// Normalization parity and race-fencing tests for `search_conversation` and `search_palette`
+// (aligned with clients/packages/core/src/search.ts and test/search.test.ts).
+
+fn sn_status(s : SearchStatus) -> String {
+  match s {
+    SearchStatus::Searching => "searching"
+    SearchStatus::SearchReady => "ready"
+    SearchStatus::SearchInvalid => "invalid"
+    SearchStatus::SearchError => "error"
+  }
+}
+
+fn sn_req_id_must(h : FakeHost, method : String, path : String) -> Int {
+  let w = h.waiting()
+  let mut id = -1
+  for r in w {
+    if r.req.method == method && r.req.path == path {
+      id = r.id
+    }
+  }
+  debug_assert(id >= 0, "expected in-flight request " + method + " " + path)
+  id
+}
+
+fn sn_task_hit_json(conv_id : String, query : String) -> String {
+  "{\"data\":[{\"conversation_id\":\"" + conv_id + "\",\"title\":\"" + query + "\",\"snippet\":\"" + query + "\",\"matched_field\":\"title\",\"highlights\":[{\"start\":0,\"end\":" + query.length().to_string() + "}]}]}"
+}
+
+fn sn_file_hit_json(conv_id : String, query : String, file_name : String) -> String {
+  "{\"data\":[{\"conversation_id\":\"" + conv_id + "\",\"task_title\":\"" + query + "\",\"message_id\":\"m1\",\"seq\":1,\"index\":0,\"type\":\"file\",\"file_name\":\"" + file_name + "\",\"mime_type\":null,\"size\":1,\"created_at\":1}],\"next_cursor\":null}"
+}
+
+fn sn_sign_in_account_b(h : FakeHost) -> Unit {
+  h.cmd(CoreCmd::RequestEmailCode("other@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_b\"}"), "login B")
+  h.cmd(CoreCmd::VerifyEmailCode("654321"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_b\",\"token\":\"bearer-b\",\"user\":{\"id\":\"u_2\",\"email\":\"other@example.com\",\"name\":\"Other\"}}"), "verify B")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_2\",\"email\":\"other@example.com\",\"name\":\"Other\",\"locale\":\"en\"}"), "profile B")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_b\",\"id\":\"ws_b\",\"name\":\"B\",\"kind\":\"standard\",\"status\":\"ready\"}]}"), "workspaces B")
+  debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_b\",\"id\":\"ws_b\",\"name\":\"B\"}}"), "bootstrap B")
+  let _ = h.respond("GET", "/v1/comma/groups/g_b/conversations?archive=include", 200, "{\"data\":[]}")
+}
+
+fn sn_two_ws_host() -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "login")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"bearer-1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"One\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Two\",\"kind\":\"standard\",\"status\":\"ready\"}]}"), "workspaces")
+  debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"One\"}}"), "bootstrap")
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[]}")
+  h
+}
+
+test "search_conversation normalizes ES trim + NFKC (trim first) and truncates 130 scalars to 128" {
+  let h = wx_host()
+  // " archive " -> q=archive
+  h.cmd(mx(ChatMoreCmd::Search("g_1", "t1", " archive ")))
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/conversations/t1/search?q=archive"), "trimmed archive sent")
+  debug_assert(match h.core.conversation_search("t1") { Some(s) => s.query == "archive"; None => false }, "stored normalized query")
+
+  // Pure ES whitespace stays local SearchInvalid with empty query
+  let before = h.sent.length()
+  h.cmd(mx(ChatMoreCmd::Search("g_1", "t1", "\t \u{3000}\n")))
+  debug_assert(h.sent.length() == before, "whitespace sends no request")
+  match h.core.conversation_search("t1") {
+    Some(s) => debug_assert(s.query == "" && sn_status(s.status) == "invalid", "local invalid with empty query")
+    None => debug_assert(false, "expected invalid state")
+  }
+
+  // Empty group / empty conv stay local SearchInvalid
+  h.cmd(mx(ChatMoreCmd::Search("", "t1", "abc")))
+  debug_assert(h.sent.length() == before, "empty group sends no request")
+  match h.core.conversation_search("t1") {
+    Some(s) => debug_assert(s.query == "" && sn_status(s.status) == "invalid", "empty group invalid")
+    None => debug_assert(false, "expected invalid state")
+  }
+  h.cmd(mx(ChatMoreCmd::Search("g_1", "", "abc")))
+  debug_assert(h.sent.length() == before, "empty conv sends no request")
+  match h.core.conversation_search("") {
+    Some(s) => debug_assert(s.query == "" && sn_status(s.status) == "invalid", "empty conv invalid")
+    None => debug_assert(false, "expected invalid state")
+  }
+
+  // Fullwidth query normalized
+  h.cmd(mx(ChatMoreCmd::Search("g_1", "t1", "\u{3000}ＡＢＣ\u{3000}")))
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/conversations/t1/search?q=ABC"), "fullwidth normalized to ABC")
+
+  // Trim-then-NFKC keeps space produced by U+00A8 -> " \u{0308}"
+  h.cmd(mx(ChatMoreCmd::Search("g_1", "t1", " \u{00A8} ")))
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/conversations/t1/search?q=%20%CC%88"), "leading space after NFKC preserved")
+
+  // 130 code points including emoji truncated to 128 and sent (not SearchInvalid)
+  let raw = StringBuilder::new()
+  for _ in 0..<127 { raw.write_string("a") }
+  raw.write_string("🔎bc")
+  h.cmd(mx(ChatMoreCmd::Search("g_1", "t1", raw.to_string())))
+  let expected = StringBuilder::new()
+  for _ in 0..<127 { expected.write_string("a") }
+  expected.write_string("🔎")
+  debug_assert(match h.core.conversation_search("t1") { Some(s) => s.query == expected.to_string() && sn_status(s.status) == "searching"; None => false }, "130 scalars truncated to 128 and sent")
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/conversations/t1/search?q=" + comma_protocol::enc(expected.to_string())), "truncated query sent on wire")
+}
+
+test "search race seq 1 & 2: A->B->A and empty-query cancel drop stale responses" {
+  let h = wx_host()
+  // Seq 1: A -> B -> A (in-conversation search)
+  h.cmd(mx(ChatMoreCmd::Search("g_1", "t1", "a")))
+  let id_a1 = sn_req_id_must(h, "GET", "/v1/comma/groups/g_1/conversations/t1/search?q=a")
+  h.cmd(mx(ChatMoreCmd::Search("g_1", "t1", "b")))
+  let id_b2 = sn_req_id_must(h, "GET", "/v1/comma/groups/g_1/conversations/t1/search?q=b")
+  h.cmd(mx(ChatMoreCmd::Search("g_1", "t1", "a")))
+  let id_a3 = sn_req_id_must(h, "GET", "/v1/comma/groups/g_1/conversations/t1/search?q=a")
+  debug_assert(id_a3 != id_a1, "second a sent")
+  // Late #1 must NOT overwrite #3's Searching state
+  h.answer_id(id_a1, 200, [], "{\"data\":[{\"message_id\":\"stale-a1\"}]}".to_bytes())
+  match h.core.conversation_search("t1") {
+    Some(s) => debug_assert(sn_status(s.status) == "searching" && s.ids.length() == 0, "stale #1 dropped")
+    None => debug_assert(false, "search kept")
+  }
+  // Late #2 dropped
+  h.answer_id(id_b2, 200, [], "{\"data\":[{\"message_id\":\"stale-b2\"}]}".to_bytes())
+  match h.core.conversation_search("t1") {
+    Some(s) => debug_assert(sn_status(s.status) == "searching" && s.ids.length() == 0, "stale #2 dropped")
+    None => debug_assert(false, "search kept")
+  }
+  // Current #3 applied
+  h.answer_id(id_a3, 200, [], "{\"data\":[{\"message_id\":\"fresh-a3\"}]}".to_bytes())
+  match h.core.conversation_search("t1") {
+    Some(s) => debug_assert(sn_status(s.status) == "ready" && s.ids == ["fresh-a3"], "fresh #3 applied")
+    None => debug_assert(false, "search ready")
+  }
+
+  // Seq 2: in-flight query cancelled by pure whitespace
+  h.cmd(mx(ChatMoreCmd::Search("g_1", "t1", "a")))
+  let id_cancel = sn_req_id_must(h, "GET", "/v1/comma/groups/g_1/conversations/t1/search?q=a")
+  h.cmd(mx(ChatMoreCmd::Search("g_1", "t1", " \t\u{3000} ")))
+  h.answer_id(id_cancel, 200, [], "{\"data\":[{\"message_id\":\"late-cancel\"}]}".to_bytes())
+  match h.core.conversation_search("t1") {
+    Some(s) => debug_assert(s.query == "" && sn_status(s.status) == "invalid" && s.ids.length() == 0, "late response dropped after whitespace cancel")
+    None => debug_assert(false, "invalid state kept")
+  }
+
+  // ClearSearch drops in-flight response too
+  h.cmd(mx(ChatMoreCmd::Search("g_1", "t1", "z")))
+  let id_clr = sn_req_id_must(h, "GET", "/v1/comma/groups/g_1/conversations/t1/search?q=z")
+  h.cmd(mx(ChatMoreCmd::ClearSearch("t1")))
+  h.answer_id(id_clr, 200, [], "{\"data\":[{\"message_id\":\"late-clear\"}]}".to_bytes())
+  debug_assert(h.core.conversation_search("t1") is None, "cleared search stays None")
+
+  // Palette A -> B -> A race
+  h.cmd(mx(ChatMoreCmd::SearchPalette("g_1", "a")))
+  h.advance(180L)
+  let p_t1 = sn_req_id_must(h, "GET", "/v1/comma/groups/g_1/conversations/search?limit=20&q=a")
+  let p_f1 = sn_req_id_must(h, "GET", "/v1/comma/groups/g_1/task-files?limit=20&q=a")
+  h.cmd(mx(ChatMoreCmd::SearchPalette("g_1", "b")))
+  h.advance(180L)
+  h.cmd(mx(ChatMoreCmd::SearchPalette("g_1", "a")))
+  h.advance(180L)
+  let p_t3 = sn_req_id_must(h, "GET", "/v1/comma/groups/g_1/conversations/search?limit=20&q=a")
+  let p_f3 = sn_req_id_must(h, "GET", "/v1/comma/groups/g_1/task-files?limit=20&q=a")
+  debug_assert(p_t3 != p_t1 && p_f3 != p_f1, "palette #3 issued")
+  h.answer_id(p_t1, 200, [], sn_task_hit_json("old", "a").to_bytes())
+  h.answer_id(p_f1, 200, [], sn_file_hit_json("old", "a", "old.txt").to_bytes())
+  match h.core.palette_search() {
+    Some(p) => debug_assert(sn_status(p.tasks) == "searching" && sn_status(p.files_status) == "searching" && p.hits.length() == 0 && p.files.length() == 0, "stale palette #1 dropped")
+    None => debug_assert(false, "palette searching")
+  }
+  h.answer_id(p_t3, 200, [], sn_task_hit_json("new", "a").to_bytes())
+  h.answer_id(p_f3, 200, [], sn_file_hit_json("new", "a", "new.txt").to_bytes())
+  match h.core.palette_search() {
+    Some(p) => debug_assert(sn_status(p.tasks) == "ready" && p.hits[0].conversation_id == "new" && sn_status(p.files_status) == "ready" && p.files[0].file_name == "new.txt", "fresh palette #3 applied")
+    None => debug_assert(false, "palette ready")
+  }
+}
+
+test "search race seq 3 & 4: workspace switch, dedup across workspaces, and debounce switch" {
+  let h = sn_two_ws_host()
+  // Start in ws_1 with "archive"
+  h.cmd(mx(ChatMoreCmd::Search("g_1", "t1", "archive")))
+  let s_ws1 = sn_req_id_must(h, "GET", "/v1/comma/groups/g_1/conversations/t1/search?q=archive")
+  h.cmd(mx(ChatMoreCmd::SearchPalette("g_1", "archive")))
+  h.advance(180L)
+  let pt_ws1 = sn_req_id_must(h, "GET", "/v1/comma/groups/g_1/conversations/search?limit=20&q=archive")
+  let pf_ws1 = sn_req_id_must(h, "GET", "/v1/comma/groups/g_1/task-files?limit=20&q=archive")
+  // Same normalized query in same workspace/group deduplicates and does not reschedule timer
+  h.cmd(mx(ChatMoreCmd::SearchPalette("g_1", " archive ")))
+  h.advance(180L)
+  debug_assert(count_exact(h, "GET", "/v1/comma/groups/g_1/conversations/search?limit=20&q=archive") == 1, "same ws/group/query tasks deduped after 180ms")
+  debug_assert(count_exact(h, "GET", "/v1/comma/groups/g_1/task-files?limit=20&q=archive") == 1, "same ws/group/query files deduped after 180ms")
+
+  // Seq 4: switch to ws_2; old ws_1 search state cleared; same query re-issues; late ws_1 responses arriving AFTER ws_2 starts are dropped
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(h.core.conversation_search("t1") is None, "old ws conversation search cleared")
+  debug_assert(h.core.palette_search() is None, "old ws palette search cleared")
+  // Same query "archive" in ws_2 (even with the same group string "g_1") must NOT dedup against ws_1
+  h.cmd(mx(ChatMoreCmd::SearchPalette("g_1", "archive")))
+  h.advance(180L)
+  let pt_ws2_same_g = sn_req_id_must(h, "GET", "/v1/comma/groups/g_1/conversations/search?limit=20&q=archive")
+  debug_assert(pt_ws2_same_g != pt_ws1, "ws_2 palette search not deduped even with same group")
+  h.cmd(mx(ChatMoreCmd::SearchPalette("g_2", "archive")))
+  h.advance(180L)
+  let pt_ws2 = sn_req_id_must(h, "GET", "/v1/comma/groups/g_2/conversations/search?limit=20&q=archive")
+  let pf_ws2 = sn_req_id_must(h, "GET", "/v1/comma/groups/g_2/task-files?limit=20&q=archive")
+  h.answer_id(s_ws1, 200, [], "{\"data\":[{\"message_id\":\"ws1-msg\"}]}".to_bytes())
+  h.answer_id(pt_ws1, 200, [], sn_task_hit_json("ws1-task", "archive").to_bytes())
+  h.answer_id(pf_ws1, 200, [], sn_file_hit_json("ws1-task", "archive", "ws1.txt").to_bytes())
+  debug_assert(h.core.conversation_search("t1") is None, "old ws conversation late response dropped")
+  match h.core.palette_search() {
+    Some(p) => debug_assert(sn_status(p.tasks) == "searching" && sn_status(p.files_status) == "searching" && p.hits.length() == 0 && p.files.length() == 0, "old ws palette late responses dropped while ws_2 searches")
+    None => debug_assert(false, "expected ws_2 palette still searching")
+  }
+  h.answer_id(pt_ws2, 200, [], sn_task_hit_json("ws2-task", "archive").to_bytes())
+  h.answer_id(pf_ws2, 200, [], sn_file_hit_json("ws2-task", "archive", "ws2.txt").to_bytes())
+  match h.core.palette_search() {
+    Some(p) => debug_assert(p.hits[0].conversation_id == "ws2-task" && p.files[0].file_name == "ws2.txt", "ws_2 results applied")
+    None => debug_assert(false, "expected ws_2 palette")
+  }
+
+  // Switching workspace during the 180 ms debounce cancels firing
+  h.cmd(mx(ChatMoreCmd::SearchPalette("g_2", "later")))
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  h.advance(180L)
+  debug_assert(
+    count_exact(h, "GET", "/v1/comma/groups/g_2/conversations/search?limit=20&q=later") == 0 &&
+      count_exact(h, "GET", "/v1/comma/groups/g_2/task-files?limit=20&q=later") == 0 &&
+      h.core.palette_search() is None,
+    "debounce dropped on workspace switch",
+  )
+}
+
+test "search race: no-search ws_1 -> ws_2 -> ws_1 round-trip cancels debounce, drops stale replies, and re-enables same query" {
+  let h = sn_two_ws_host()
+  // (a) Debounce cancelled across ws_1 -> ws_2 -> ws_1 with no search issued in ws_2
+  h.cmd(mx(ChatMoreCmd::SearchPalette("g_1", "deb-rt")))
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  h.advance(180L)
+  debug_assert(
+    count_exact(h, "GET", "/v1/comma/groups/g_1/conversations/search?limit=20&q=deb-rt") == 0 &&
+      count_exact(h, "GET", "/v1/comma/groups/g_1/task-files?limit=20&q=deb-rt") == 0 &&
+      h.core.palette_search() is None,
+    "round-trip debounce cancelled",
+  )
+
+  // (b) Order 1: three in-flight ws_1 replies arrive AFTER returning to ws_1
+  h.cmd(mx(ChatMoreCmd::Search("g_1", "t1", "rt1")))
+  let s1 = sn_req_id_must(h, "GET", "/v1/comma/groups/g_1/conversations/t1/search?q=rt1")
+  h.cmd(mx(ChatMoreCmd::SearchPalette("g_1", "rt1")))
+  h.advance(180L)
+  let pt1 = sn_req_id_must(h, "GET", "/v1/comma/groups/g_1/conversations/search?limit=20&q=rt1")
+  let pf1 = sn_req_id_must(h, "GET", "/v1/comma/groups/g_1/task-files?limit=20&q=rt1")
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  debug_assert(h.core.conversation_search("t1") is None && h.core.palette_search() is None, "cleared after round-trip")
+  h.answer_id(s1, 200, [], "{\"data\":[{\"message_id\":\"rt1-stale\"}]}".to_bytes())
+  h.answer_id(pt1, 200, [], sn_task_hit_json("rt1-old", "rt1").to_bytes())
+  h.answer_id(pf1, 200, [], sn_file_hit_json("rt1-old", "rt1", "rt1.txt").to_bytes())
+  debug_assert(h.core.conversation_search("t1") is None && h.core.palette_search() is None, "late replies after return dropped")
+
+  // (b) Order 2: three in-flight ws_1 replies arrive WHILE in ws_2, then return to ws_1 and re-query same words
+  h.cmd(mx(ChatMoreCmd::Search("g_1", "t1", "archive")))
+  let s2 = sn_req_id_must(h, "GET", "/v1/comma/groups/g_1/conversations/t1/search?q=archive")
+  h.cmd(mx(ChatMoreCmd::SearchPalette("g_1", "archive")))
+  h.advance(180L)
+  let pt2 = sn_req_id_must(h, "GET", "/v1/comma/groups/g_1/conversations/search?limit=20&q=archive")
+  let pf2 = sn_req_id_must(h, "GET", "/v1/comma/groups/g_1/task-files?limit=20&q=archive")
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.answer_id(s2, 200, [], "{\"data\":[{\"message_id\":\"ws2-dropped\"}]}".to_bytes())
+  h.answer_id(pt2, 200, [], sn_task_hit_json("ws2-dropped", "archive").to_bytes())
+  h.answer_id(pf2, 200, [], sn_file_hit_json("ws2-dropped", "archive", "old.txt").to_bytes())
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  debug_assert(h.core.conversation_search("t1") is None && h.core.palette_search() is None, "never stuck in Searching after return")
+  h.cmd(mx(ChatMoreCmd::Search("g_1", "t1", "archive")))
+  let s3 = sn_req_id_must(h, "GET", "/v1/comma/groups/g_1/conversations/t1/search?q=archive")
+  h.cmd(mx(ChatMoreCmd::SearchPalette("g_1", "archive")))
+  h.advance(180L)
+  let pt3 = sn_req_id_must(h, "GET", "/v1/comma/groups/g_1/conversations/search?limit=20&q=archive")
+  let pf3 = sn_req_id_must(h, "GET", "/v1/comma/groups/g_1/task-files?limit=20&q=archive")
+  debug_assert(s3 != s2 && pt3 != pt2 && pf3 != pf2, "same query re-issued after return")
+  h.answer_id(s3, 200, [], "{\"data\":[{\"message_id\":\"fresh-rt\"}]}".to_bytes())
+  h.answer_id(pt3, 200, [], sn_task_hit_json("fresh-rt", "archive").to_bytes())
+  h.answer_id(pf3, 200, [], sn_file_hit_json("fresh-rt", "archive", "fresh.txt").to_bytes())
+  match h.core.conversation_search("t1") {
+    Some(s) => debug_assert(sn_status(s.status) == "ready" && s.ids == ["fresh-rt"], "fresh conv result applied")
+    None => debug_assert(false, "expected fresh conv search")
+  }
+  match h.core.palette_search() {
+    Some(p) => debug_assert(sn_status(p.tasks) == "ready" && p.hits[0].conversation_id == "fresh-rt" && sn_status(p.files_status) == "ready" && p.files[0].file_name == "fresh.txt", "fresh palette result applied")
+    None => debug_assert(false, "expected fresh palette search")
+  }
+}
+
+test "search race: team workspace lost cancels debounce, rejects searches while lost, and drops old replies after restore" {
+  let h = lost_host()
+  h.cmd(CoreCmd::SelectWorkspace("ws_t"))
+  h.cmd(mx(ChatMoreCmd::Search("g_t", "t1", "teamq")))
+  let st = sn_req_id_must(h, "GET", "/v1/comma/groups/g_t/conversations/t1/search?q=teamq")
+  h.cmd(mx(ChatMoreCmd::SearchPalette("g_t", "teamq")))
+  h.advance(180L)
+  let pt = sn_req_id_must(h, "GET", "/v1/comma/groups/g_t/conversations/search?limit=20&q=teamq")
+  let pf = sn_req_id_must(h, "GET", "/v1/comma/groups/g_t/task-files?limit=20&q=teamq")
+  // Queue a pending debounce right before losing ws_t
+  h.cmd(mx(ChatMoreCmd::SearchPalette("g_t", "pending-lost")))
+  reread(h, "{\"data\":[]}")
+  debug_assert(h.core.lost_workspace().is_some(), "ws_t lost")
+  debug_assert(h.core.conversation_search("t1") is None && h.core.palette_search() is None, "searches cleared on loss")
+  h.advance(180L)
+  debug_assert(
+    count_exact(h, "GET", "/v1/comma/groups/g_t/conversations/search?limit=20&q=pending-lost") == 0 &&
+      count_exact(h, "GET", "/v1/comma/groups/g_t/task-files?limit=20&q=pending-lost") == 0,
+    "pending debounce cancelled on loss",
+  )
+
+  // Searches invoked while lost send zero HTTP requests and stay cleared
+  let sent_before = h.sent.length()
+  h.cmd(mx(ChatMoreCmd::Search("g_t", "t1", "while-lost")))
+  h.cmd(mx(ChatMoreCmd::SearchPalette("g_t", "while-lost")))
+  h.advance(180L)
+  debug_assert(h.sent.length() == sent_before && h.core.conversation_search("t1") is None && h.core.palette_search() is None, "zero HTTP requests while workspace lost")
+
+  // Restore ws_t; old pre-loss replies dropped; re-entering same query works
+  reread(h, LOST_BOTH)
+  debug_assert(h.core.current_workspace() == Some("ws_t") && h.core.lost_workspace().is_none(), "ws_t restored")
+  h.answer_id(st, 200, [], "{\"data\":[{\"message_id\":\"pre-loss\"}]}".to_bytes())
+  h.answer_id(pt, 200, [], sn_task_hit_json("pre-loss", "teamq").to_bytes())
+  h.answer_id(pf, 200, [], sn_file_hit_json("pre-loss", "teamq", "old.txt").to_bytes())
+  debug_assert(h.core.conversation_search("t1") is None && h.core.palette_search() is None, "pre-loss replies dropped after restore")
+
+  h.cmd(mx(ChatMoreCmd::Search("g_t", "t1", "teamq")))
+  let st2 = sn_req_id_must(h, "GET", "/v1/comma/groups/g_t/conversations/t1/search?q=teamq")
+  h.cmd(mx(ChatMoreCmd::SearchPalette("g_t", "teamq")))
+  h.advance(180L)
+  let pt2 = sn_req_id_must(h, "GET", "/v1/comma/groups/g_t/conversations/search?limit=20&q=teamq")
+  let pf2 = sn_req_id_must(h, "GET", "/v1/comma/groups/g_t/task-files?limit=20&q=teamq")
+  debug_assert(st2 != st && pt2 != pt && pf2 != pf, "same query re-issued after restore")
+  h.answer_id(st2, 200, [], "{\"data\":[{\"message_id\":\"post-restore\"}]}".to_bytes())
+  h.answer_id(pt2, 200, [], sn_task_hit_json("post-restore", "teamq").to_bytes())
+  h.answer_id(pf2, 200, [], sn_file_hit_json("post-restore", "teamq", "fresh.txt").to_bytes())
+  match h.core.conversation_search("t1") {
+    Some(s) => debug_assert(sn_status(s.status) == "ready" && s.ids == ["post-restore"], "restored conv result applied")
+    None => debug_assert(false, "expected restored conv search")
+  }
+  match h.core.palette_search() {
+    Some(p) => debug_assert(sn_status(p.tasks) == "ready" && p.hits[0].conversation_id == "post-restore" && sn_status(p.files_status) == "ready" && p.files[0].file_name == "fresh.txt", "restored palette result applied")
+    None => debug_assert(false, "expected restored palette search")
+  }
+}
+
+test "search race: sign-out cancels timer, drops all 3 late replies, and isolates account B" {
+  let h = sn_two_ws_host()
+  // First verify signed-out drops all 3 late replies and cancels pending 180 ms timer
+  h.cmd(mx(ChatMoreCmd::Search("g_1", "t1", "bye")))
+  let s_out = sn_req_id_must(h, "GET", "/v1/comma/groups/g_1/conversations/t1/search?q=bye")
+  h.cmd(mx(ChatMoreCmd::SearchPalette("g_1", "bye")))
+  h.advance(180L)
+  let pt_out = sn_req_id_must(h, "GET", "/v1/comma/groups/g_1/conversations/search?limit=20&q=bye")
+  let pf_out = sn_req_id_must(h, "GET", "/v1/comma/groups/g_1/task-files?limit=20&q=bye")
+  h.cmd(mx(ChatMoreCmd::SearchPalette("g_1", "timer-out")))
+  h.cmd(CoreCmd::SignOut)
+  h.advance(180L)
+  debug_assert(
+    count_exact(h, "GET", "/v1/comma/groups/g_1/conversations/search?limit=20&q=timer-out") == 0 &&
+      count_exact(h, "GET", "/v1/comma/groups/g_1/task-files?limit=20&q=timer-out") == 0,
+    "pending palette timer cancelled on sign-out",
+  )
+  h.answer_id(s_out, 200, [], "{\"data\":[{\"message_id\":\"ghost\"}]}".to_bytes())
+  h.answer_id(pt_out, 200, [], sn_task_hit_json("ghost", "bye").to_bytes())
+  h.answer_id(pf_out, 200, [], sn_file_hit_json("ghost", "bye", "ghost.txt").to_bytes())
+  debug_assert(h.core.conversation_search("t1") is None && h.core.palette_search() is None, "sign-out dropped all 3 late replies")
+
+  // Re-sign in account A, switch to account B while A's 3 replies are still in flight
+  let h2 = sn_two_ws_host()
+  h2.cmd(mx(ChatMoreCmd::Search("g_1", "t1", "bye")))
+  let s_a = sn_req_id_must(h2, "GET", "/v1/comma/groups/g_1/conversations/t1/search?q=bye")
+  h2.cmd(mx(ChatMoreCmd::SearchPalette("g_1", "bye")))
+  h2.advance(180L)
+  let pt_a = sn_req_id_must(h2, "GET", "/v1/comma/groups/g_1/conversations/search?limit=20&q=bye")
+  let pf_a = sn_req_id_must(h2, "GET", "/v1/comma/groups/g_1/task-files?limit=20&q=bye")
+  h2.cmd(CoreCmd::SignOut)
+  sn_sign_in_account_b(h2)
+  h2.cmd(mx(ChatMoreCmd::Search("g_b", "t1", "bye")))
+  let s_b = sn_req_id_must(h2, "GET", "/v1/comma/groups/g_b/conversations/t1/search?q=bye")
+  h2.cmd(mx(ChatMoreCmd::SearchPalette("g_b", "bye")))
+  h2.advance(180L)
+  let pt_b = sn_req_id_must(h2, "GET", "/v1/comma/groups/g_b/conversations/search?limit=20&q=bye")
+  let pf_b = sn_req_id_must(h2, "GET", "/v1/comma/groups/g_b/task-files?limit=20&q=bye")
+  // Inject account A's late responses during account B's active search
+  h2.answer_id(s_a, 200, [], "{\"data\":[{\"message_id\":\"acct-a-ghost\"}]}".to_bytes())
+  h2.answer_id(pt_a, 200, [], sn_task_hit_json("acct-a-ghost", "bye").to_bytes())
+  h2.answer_id(pf_a, 200, [], sn_file_hit_json("acct-a-ghost", "bye", "a.txt").to_bytes())
+  match h2.core.conversation_search("t1") {
+    Some(s) => debug_assert(sn_status(s.status) == "searching" && s.ids.length() == 0, "account A conv reply dropped")
+    None => debug_assert(false, "expected account B conv search")
+  }
+  match h2.core.palette_search() {
+    Some(p) => debug_assert(sn_status(p.tasks) == "searching" && sn_status(p.files_status) == "searching" && p.hits.length() == 0 && p.files.length() == 0, "account A palette replies dropped")
+    None => debug_assert(false, "expected account B palette search")
+  }
+  h2.answer_id(s_b, 200, [], "{\"data\":[{\"message_id\":\"acct-b-ok\"}]}".to_bytes())
+  h2.answer_id(pt_b, 200, [], sn_task_hit_json("acct-b-ok", "bye").to_bytes())
+  h2.answer_id(pf_b, 200, [], sn_file_hit_json("acct-b-ok", "bye", "b.txt").to_bytes())
+  match h2.core.conversation_search("t1") {
+    Some(s) => debug_assert(sn_status(s.status) == "ready" && s.ids == ["acct-b-ok"], "account B conv result applied")
+    None => debug_assert(false, "expected account B conv ready")
+  }
+  match h2.core.palette_search() {
+    Some(p) => debug_assert(sn_status(p.tasks) == "ready" && p.hits[0].conversation_id == "acct-b-ok" && sn_status(p.files_status) == "ready" && p.files[0].file_name == "b.txt", "account B palette results applied")
+    None => debug_assert(false, "expected account B palette ready")
+  }
+}

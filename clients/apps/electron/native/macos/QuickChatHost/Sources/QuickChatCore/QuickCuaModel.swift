@@ -48,6 +48,7 @@ public struct QuickCuaModel: Sendable {
     public var speech: String? { status.speech }
     public var statusLabel: String? { !stopping ? status.statusLabel : nil }
     /// Skydive: an action waiting for the person's Continue or Cancel.
+    public var actions: [QuickCuaAction] { stopping ? [] : status.actions }
     public var confirm: QuickCuaConfirm? { stopping ? nil : status.confirm }
 
     /// The shortcut opens it: listening for a request, with nothing of an earlier opening.

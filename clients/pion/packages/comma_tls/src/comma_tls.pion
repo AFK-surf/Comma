@@ -915,6 +915,13 @@ pub fn LocalIpcConn::hung_up(self : LocalIpcConn) -> Bool {
   comma_local_ipc_hung_up(self.handle) != 0
 }
 
+extern "C" fn comma_test_local_ipc_finish_write(h : Int) -> Int
+
+/// For tests, Unix only. The caller has sent all it will and still reads (a half-close).
+pub fn test_local_ipc_finish_write(c : LocalIpcConn) -> Bool {
+  comma_test_local_ipc_finish_write(c.handle) == 0
+}
+
 pub fn LocalIpcConn::close(self : LocalIpcConn) -> Unit {
   comma_local_ipc_close(self.handle)
 }

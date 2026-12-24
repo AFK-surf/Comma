@@ -1,0 +1,738 @@
+// Cold-start SWR snapshots Phase 2 (P-364): Drive Task Files, MiniApp Detail,
+// and Upcoming Meetings. Covers restart instant display + silent refresh,
+// guest & cross-workspace isolation, 401/403/404 vs 500 handling, truncation &
+// mutation/close races, corrupt snapshot self-healing, and app_detail allowlist.
+
+import "comma_protocol"
+import "json"
+
+fn cs2_tf_row(conv : String, title : String, msg : String, name : String, seq : Int, size : Int, at : Int) -> String {
+  "{\"conversation_id\":\"" + conv + "\",\"task_title\":\"" + title + "\",\"message_id\":\"" + msg +
+  "\",\"seq\":" + seq.to_string() + ",\"index\":0,\"type\":\"file\",\"file_name\":\"" + name +
+  "\",\"mime_type\":\"application/pdf\",\"size\":" + size.to_string() + ",\"created_at\":" + at.to_string() + "}"
+}
+
+fn cs2_tf_page(rows : Array[String], next : String) -> String {
+  "{\"data\":[" + rows.join(",") + "],\"next_cursor\":" + next + "}"
+}
+
+fn cs2_task_ids(h : FakeHost) -> String {
+  let out : Array[String] = []
+  for f in h.core.drive().files {
+    if f.space_id == comma_protocol::DRIVE_TASK_FILES_SPACE {
+      out.push(f.id)
+    }
+  }
+  out.join(",")
+}
+
+fn cs2_app_json(id : String, ws : String, name : String, status : String, extra : String) -> String {
+  "{\"id\":\"" + id + "\",\"slug\":\"s-" + id + "\",\"workspace_id\":\"" + ws + "\",\"name\":\"" + name +
+  "\",\"description\":\"Notes\",\"visibility\":\"workspace\",\"status\":\"" + status +
+  "\",\"installed\":true,\"has_backend\":true,\"live_version\":2,\"latest_version\":2" + extra + "}"
+}
+
+fn cs2_app_detail_json(id : String, ws : String, name : String, status : String, ver_notes : String, extra : String) -> String {
+  let base = cs2_app_json(id, ws, name, status, extra)
+  base.slice(0, base.length() - 1) +
+  ",\"versions\":[{\"number\":2,\"state\":\"ready\",\"commit\":\"abc123\",\"digest\":\"sha256:d2\",\"has_backend\":true,\"notes\":\"" +
+  ver_notes + "\",\"created_at\":\"2026-12-20T00:00:00Z\",\"live\":true}]}"
+}
+
+fn cs2_meetings_json(connected : Bool, id : String, title : String, start_at : String, end_at : String, extra : String) -> String {
+  "{\"calendar_connected\":" + (if connected { "true" } else { "false" }) +
+  ",\"meetings\":[{\"id\":\"" + id + "\",\"title\":\"" + title + "\",\"start_at\":\"" + start_at +
+  "\",\"end_at\":\"" + end_at + "\",\"attendee_count\":2,\"meeting_url\":\"https://meet.google.com/xyz\"," +
+  "\"meeting_platform\":\"google_meet\",\"meet_code\":\"xyz\",\"html_link\":\"https://cal.example/ev\"," +
+  "\"source_toolkit\":\"googlecalendar\",\"organizer_self\":true,\"bot_eligible\":true}]" + extra + "}"
+}
+
+fn cs2_meeting_ids(h : FakeHost) -> String {
+  let out : Array[String] = []
+  for m in h.core.upcoming_meetings().meetings {
+    out.push(m.id + ":" + m.title)
+  }
+  out.join(",")
+}
+
+fn cs2_raw_slot_for(h : FakeHost, acct : String, key : String) -> Option[String] {
+  let idx_raw = h.store.get("acct:" + acct + ":snapshots:v1").unwrap_or("")
+  if idx_raw == "" { return None }
+  match json::parse(idx_raw) {
+    Ok(json::Json::Array(xs)) => {
+      for x in xs {
+        if x is json::Json::Array(pair) && pair.length() == 2 && pair[0] is json::Json::Str(k) && k == key && pair[1] is json::Json::Int(n) {
+          return h.store.get("acct:" + acct + ":snapshots:v1:" + n.to_string())
+        }
+      }
+    }
+    _ => ()
+  }
+  None
+}
+
+fn cs2_seed_all(h : FakeHost) -> Unit {
+  h.cmd(CoreCmd::OpenDrive)
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/drive/tree", 200, "{\"entries\":[],\"truncated\":false}")
+  debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/task-files?limit=200", 200, cs2_tf_page([cs2_tf_row("t1", "Plan", "m1", "a.pdf", 1, 10, 100)], "null")), "seed task files")
+  ma_cmd(h, MiniAppCmd::OpenApp("a_board"))
+  debug_assert(respond_exact(h, "GET", "/v1/comma/workspaces/ws_1/apps/a_board", 200, cs2_app_detail_json("a_board", "ws_1", "Board v1", "active", "Initial", "")), "seed app detail")
+  let _ = h.respond("GET", "/v1/comma/workspaces/ws_1/apps/a_board/link", 200, "{\"token\":\"tok_1\",\"url\":\"https://comma.example/a/tok_1\"}")
+  h.cmd(CoreCmd::OpenUpcomingMeetings(""))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/upcoming-meetings", 200, cs2_meetings_json(true, "ev_1", "Standup", "2026-12-24T10:00:00Z", "2026-12-24T10:30:00Z", "")), "seed upcoming meetings")
+}
+
+fn cs2_guest_host() -> FakeHost {
+  let g = FakeHost::new(web_cookie_host_info())
+  g.now = 1700000000000L
+  g
+}
+
+fn cs2_guest_sign_in(g : FakeHost, user : String, sid : String) -> Unit {
+  g.start()
+  debug_assert(g.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"" + sid + "\",\"user\":{\"id\":\"" + user + "\",\"email\":\"guest@example.com\",\"kind\":\"guest\"}}"), "guest session")
+  debug_assert(g.respond("GET", comma_protocol::WORKSPACES_PATH, 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Guest\",\"kind\":\"team\",\"status\":\"ready\"}]}"), "guest workspace")
+  debug_assert(g.core.is_guest(), "is guest")
+}
+
+test "cold snapshot p2: restart restores drive_tasks, app_detail, and upcoming_meetings immediately then silently refreshes" {
+  let h = cs_host()
+  // Multi-page task-files must NOT write partial page 0 snapshot before final page arrives.
+  h.cmd(CoreCmd::OpenDrive)
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/drive/tree", 200, "{\"entries\":[],\"truncated\":false}")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/task-files?limit=200", 200, cs2_tf_page([cs2_tf_row("t1", "Plan", "m1", "a.pdf", 1, 10, 100)], "\"c2\"")), "tf page 1")
+  debug_assert(h.core.snapshot(snapshot_key("ws_1", "drive_tasks", "g_1")).is_none(), "no partial task_files snapshot on page 1")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/task-files?limit=200&cursor=c2", 200, cs2_tf_page([cs2_tf_row("t2", "Spec", "m2", "b.pdf", 2, 20, 200)], "null")), "tf page 2")
+  debug_assert(h.core.snapshot(snapshot_key("ws_1", "drive_tasks", "g_1")).is_some(), "complete task_files snapshot saved")
+
+  ma_cmd(h, MiniAppCmd::OpenApp("a_board"))
+  debug_assert(respond_exact(h, "GET", "/v1/comma/workspaces/ws_1/apps/a_board", 200, cs2_app_detail_json("a_board", "ws_1", "Board v1", "active", "Initial", "")), "detail seed")
+  let _ = h.respond("GET", "/v1/comma/workspaces/ws_1/apps/a_board/link", 200, "{\"token\":\"tok_1\",\"url\":\"https://comma.example/a/tok_1\"}")
+
+  h.cmd(CoreCmd::OpenUpcomingMeetings(""))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/upcoming-meetings", 200, cs2_meetings_json(true, "ev_1", "Standup", "2026-12-24T10:00:00Z", "2026-12-24T10:30:00Z", "")), "meetings seed")
+
+  // Restart fresh Core on the same store.
+  let b = cs_restart(h)
+
+  // 1) Drive Task Files visible immediately before GET returns, with silent refresh in flight.
+  b.cmd(CoreCmd::OpenDrive)
+  debug_assert(cs2_task_ids(b) == "task:t1:m1:0,task:t2:m2:0", "task files restored before network")
+  debug_assert(b.core.live.drive.loading_tasks && b.has_request("GET", "/v1/comma/groups/g_1/task-files?limit=200"), "silent task-files refresh sent")
+  let _ = b.respond("GET", "/v1/comma/groups/g_1/drive/tree", 200, "{\"entries\":[],\"truncated\":false}")
+  debug_assert(b.respond("GET", "/v1/comma/groups/g_1/task-files?limit=200", 200, cs2_tf_page([cs2_tf_row("t3", "Live", "m3", "c.pdf", 3, 30, 300)], "null")), "live task files 200")
+  debug_assert(cs2_task_ids(b) == "task:t3:m3:0" && !b.core.drive().loading, "live task files updated")
+
+  // 2) MiniApp Detail visible immediately (ready, no link) before GET returns, then refreshes live.
+  ma_cmd(b, MiniAppCmd::OpenApp("a_board"))
+  match b.core.mini_app_detail("a_board") {
+    Some(d) => debug_assert(d.status == "ready" && d.link.is_none() && d.versions.length() == 1 && (match d.app { Some(a) => a.name == "Board v1"; None => false }), "app detail restored before network")
+    None => debug_assert(false, "expected cached app detail")
+  }
+  debug_assert(b.has_request("GET", "/v1/comma/workspaces/ws_1/apps/a_board"), "silent app detail GET sent")
+  debug_assert(respond_exact(b, "GET", "/v1/comma/workspaces/ws_1/apps/a_board", 200, cs2_app_detail_json("a_board", "ws_1", "Board Live", "active", "Live notes", "")), "live app detail 200")
+  match b.core.mini_app_detail("a_board") {
+    Some(d) => debug_assert(d.status == "ready" && d.versions[0].notes == Some("Live notes") && (match d.app { Some(a) => a.name == "Board Live"; None => false }), "live app detail updated")
+    None => debug_assert(false, "expected live app detail")
+  }
+
+  // 3) Upcoming Meetings visible immediately (loading=false) before GET returns, then refreshes live.
+  b.cmd(CoreCmd::OpenUpcomingMeetings(""))
+  let uv = b.core.upcoming_meetings()
+  debug_assert(!uv.loading && !uv.error && uv.calendar_connected && cs2_meeting_ids(b) == "ev_1:Standup", "upcoming meetings restored before network")
+  debug_assert(b.has_request("GET", "/v1/comma/groups/g_1/upcoming-meetings"), "silent upcoming meetings GET sent")
+  debug_assert(b.respond("GET", "/v1/comma/groups/g_1/upcoming-meetings", 200, cs2_meetings_json(true, "ev_2", "Retro", "2026-12-24T11:00:00Z", "2026-12-24T11:30:00Z", "")), "live upcoming meetings 200")
+  let uv2 = b.core.upcoming_meetings()
+  debug_assert(!uv2.loading && !uv2.error && uv2.calendar_connected && cs2_meeting_ids(b) == "ev_2:Retro", "live upcoming meetings updated")
+}
+
+test "cold snapshot p2: guest 0 read 0 write, cross-workspace isolation, and late GET 200 fencing" {
+  // 1) Guest never reads pre-seeded snapshots.
+  let g = cs2_guest_host()
+  let k_tf = snapshot_key("ws_1", "drive_tasks", "g_1")
+  let k_ad = snapshot_key("ws_1", "app_detail", "a_board")
+  let k_um = snapshot_key("ws_1", "upcoming_meetings", "g_1")
+  g.store.set("acct:g_r:snapshots:v1", comma_protocol::encode(json::Json::Array([
+    json::Json::Array([comma_protocol::jstr(k_tf), json::Json::Int(0L)]),
+    json::Json::Array([comma_protocol::jstr(k_ad), json::Json::Int(1L)]),
+    json::Json::Array([comma_protocol::jstr(k_um), json::Json::Int(2L)]),
+  ])))
+  g.store.set("acct:g_r:snapshots:v1:0", comma_protocol::encode(comma_protocol::jobj([("key", comma_protocol::jstr(k_tf)), ("value", json::parse(cs2_tf_page([cs2_tf_row("t1", "T", "m1", "a.pdf", 1, 10, 100)], "null")).unwrap_or(json::Json::Null))])))
+  g.store.set("acct:g_r:snapshots:v1:1", comma_protocol::encode(comma_protocol::jobj([("key", comma_protocol::jstr(k_ad)), ("value", json::parse(cs2_app_detail_json("a_board", "ws_1", "Secret App", "active", "v1", "")).unwrap_or(json::Json::Null))])))
+  g.store.set("acct:g_r:snapshots:v1:2", comma_protocol::encode(comma_protocol::jobj([("key", comma_protocol::jstr(k_um)), ("value", json::parse(cs2_meetings_json(true, "ev_1", "Secret", "2026-12-24T10:00:00Z", "2026-12-24T10:30:00Z", "")).unwrap_or(json::Json::Null))])))
+  cs2_guest_sign_in(g, "g_r", "44444444-4444-4444-8444-444444444450")
+  g.cmd(CoreCmd::OpenDrive)
+  debug_assert(cs2_task_ids(g) == "", "guest never reads drive_tasks")
+  ma_cmd(g, MiniAppCmd::OpenApp("a_board"))
+  debug_assert(match g.core.mini_app_detail("a_board") { Some(d) => d.status == "loading" && d.app.is_none(); None => true }, "guest never reads app_detail")
+  g.cmd(CoreCmd::OpenUpcomingMeetings(""))
+  debug_assert(g.core.upcoming_meetings().loading && g.core.upcoming_meetings().meetings.length() == 0, "guest never reads upcoming_meetings")
+
+  // Guest never writes snapshots after 200 responses.
+  let gw = cs2_guest_host()
+  cs2_guest_sign_in(gw, "g_w", "44444444-4444-4444-8444-444444444451")
+  cs2_seed_all(gw)
+  for k in gw.store.keys() {
+    debug_assert(!k.starts_with("acct:g_w:snapshots:"), "guest never writes phase 2 snapshots")
+  }
+
+  // 2) Cross-workspace isolation on restart.
+  let h = cs_host()
+  cs2_seed_all(h)
+  let b = cs_restart(h)
+  b.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  b.cmd(CoreCmd::OpenDrive)
+  debug_assert(cs2_task_ids(b) == "", "ws_2 does not see ws_1 drive_tasks")
+  ma_cmd(b, MiniAppCmd::OpenApp("a_board"))
+  debug_assert(match b.core.mini_app_detail("a_board") { Some(d) => d.status == "loading" && d.app.is_none(); None => true }, "ws_2 does not see ws_1 app_detail")
+  b.cmd(CoreCmd::OpenUpcomingMeetings(""))
+  debug_assert(b.core.upcoming_meetings().loading && b.core.upcoming_meetings().meetings.length() == 0, "ws_2 does not see ws_1 upcoming_meetings")
+
+  // 3) Late ws_1 GET 200 after switching to ws_2 (and even A->B->A) neither pollutes memory nor writes disk.
+  let hf = cs_host()
+  hf.cmd(CoreCmd::OpenDrive)
+  let tf_id = cs_req_id(hf, "GET", "/v1/comma/groups/g_1/task-files?limit=200")
+  ma_cmd(hf, MiniAppCmd::OpenApp("a_board"))
+  let ad_id = cs_req_id(hf, "GET", "/v1/comma/workspaces/ws_1/apps/a_board")
+  hf.cmd(CoreCmd::OpenUpcomingMeetings(""))
+  let um_id = cs_req_id(hf, "GET", "/v1/comma/groups/g_1/upcoming-meetings")
+
+  hf.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  hf.cmd(CoreCmd::OpenDrive)
+  ma_cmd(hf, MiniAppCmd::OpenApp("a_board"))
+  hf.cmd(CoreCmd::OpenUpcomingMeetings(""))
+
+  cs_answer(hf, tf_id, 200, cs2_tf_page([cs2_tf_row("t1", "WS1", "m1", "a.pdf", 1, 10, 100)], "null"))
+  cs_answer(hf, ad_id, 200, cs2_app_detail_json("a_board", "ws_1", "WS1 App", "active", "v1", ""))
+  cs_answer(hf, um_id, 200, cs2_meetings_json(true, "ev_1", "WS1 Meet", "2026-12-24T10:00:00Z", "2026-12-24T10:30:00Z", ""))
+
+  debug_assert(cs2_task_ids(hf) == "", "late ws_1 task-files ignored in ws_2")
+  debug_assert(match hf.core.mini_app_detail("a_board") { Some(d) => d.app.is_none(); None => true }, "late ws_1 app_detail ignored in ws_2")
+  debug_assert(hf.core.upcoming_meetings().meetings.length() == 0, "late ws_1 meetings ignored in ws_2")
+  debug_assert(hf.core.snapshot(snapshot_key("ws_1", "drive_tasks", "g_1")).is_none(), "late ws_1 task-files did not write disk")
+  debug_assert(hf.core.snapshot(snapshot_key("ws_2", "drive_tasks", "g_2")).is_none(), "late ws_1 task-files did not write ws_2 disk")
+  debug_assert(hf.core.snapshot(snapshot_key("ws_1", "app_detail", "a_board")).is_none(), "late ws_1 app_detail did not write disk")
+  debug_assert(hf.core.snapshot(snapshot_key("ws_2", "app_detail", "a_board")).is_none(), "late ws_1 app_detail did not write ws_2 disk")
+  debug_assert(hf.core.snapshot(snapshot_key("ws_1", "upcoming_meetings", "g_1")).is_none(), "late ws_1 meetings did not write disk")
+  debug_assert(hf.core.snapshot(snapshot_key("ws_2", "upcoming_meetings", "g_2")).is_none(), "late ws_1 meetings did not write ws_2 disk")
+
+  // A -> B -> A late ws_1 GET 200s are fenced by epoch / detail_seq.
+  let hf2 = cs_host()
+  hf2.cmd(CoreCmd::OpenDrive)
+  let tf_aba = cs_req_id(hf2, "GET", "/v1/comma/groups/g_1/task-files?limit=200")
+  ma_cmd(hf2, MiniAppCmd::OpenApp("a_board"))
+  let ad_aba = cs_req_id(hf2, "GET", "/v1/comma/workspaces/ws_1/apps/a_board")
+  hf2.cmd(CoreCmd::OpenUpcomingMeetings(""))
+  let um_aba = cs_req_id(hf2, "GET", "/v1/comma/groups/g_1/upcoming-meetings")
+  hf2.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  hf2.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  cs_answer(hf2, tf_aba, 200, cs2_tf_page([cs2_tf_row("t1", "Stale", "m1", "a.pdf", 1, 10, 100)], "null"))
+  cs_answer(hf2, ad_aba, 200, cs2_app_detail_json("a_board", "ws_1", "Stale Return", "active", "v0", ""))
+  cs_answer(hf2, um_aba, 200, cs2_meetings_json(true, "ev_old", "Stale", "2026-12-24T10:00:00Z", "2026-12-24T10:30:00Z", ""))
+  debug_assert(cs2_task_ids(hf2) == "" && hf2.core.snapshot(snapshot_key("ws_1", "drive_tasks", "g_1")).is_none(), "A->B->A stale task_files dropped")
+  debug_assert(hf2.core.mini_app_detail("a_board").is_none() && hf2.core.snapshot(snapshot_key("ws_1", "app_detail", "a_board")).is_none(), "A->B->A stale detail dropped")
+  debug_assert(hf2.core.upcoming_meetings().meetings.length() == 0 && hf2.core.snapshot(snapshot_key("ws_1", "upcoming_meetings", "g_1")).is_none(), "A->B->A stale meetings dropped")
+}
+
+test "cold snapshot p2: 401/403/404 clears memory and disk, list 403 clears ws app_detail only, and 500 preserves cache" {
+  // Transient 500 keeps disk snapshots (and keeps drive_tasks + upcoming_meetings in memory; app_detail preserves existing failed contract).
+  let h5 = cs_host()
+  cs2_seed_all(h5)
+  let r5 = cs_restart(h5)
+  r5.cmd(CoreCmd::OpenDrive)
+  let _ = r5.respond("GET", "/v1/comma/groups/g_1/drive/tree", 200, "{\"entries\":[],\"truncated\":false}")
+  debug_assert(r5.respond("GET", "/v1/comma/groups/g_1/task-files?limit=200", 500, "{}"), "tf 500")
+  debug_assert(cs2_task_ids(r5) == "task:t1:m1:0" && r5.core.snapshot(snapshot_key("ws_1", "drive_tasks", "g_1")).is_some(), "500 keeps drive_tasks")
+
+  ma_cmd(r5, MiniAppCmd::OpenApp("a_board"))
+  debug_assert(respond_exact(r5, "GET", "/v1/comma/workspaces/ws_1/apps/a_board", 500, "{}"), "app detail 500")
+  debug_assert(match r5.core.mini_app_detail("a_board") { Some(d) => d.status == "failed" && d.app.is_none(); None => false }, "500 preserves existing mini_app_detail failed contract")
+  debug_assert(r5.core.snapshot(snapshot_key("ws_1", "app_detail", "a_board")).is_some(), "500 keeps app_detail snapshot")
+
+  r5.cmd(CoreCmd::OpenUpcomingMeetings(""))
+  debug_assert(r5.respond("GET", "/v1/comma/groups/g_1/upcoming-meetings", 500, "{}"), "meetings 500")
+  let uv5 = r5.core.upcoming_meetings()
+  debug_assert(!uv5.loading && uv5.error && uv5.calendar_connected && cs2_meeting_ids(r5) == "ev_1:Standup", "500 keeps upcoming_meetings in memory")
+  debug_assert(r5.core.snapshot(snapshot_key("ws_1", "upcoming_meetings", "g_1")).is_some(), "500 keeps upcoming_meetings snapshot")
+
+  // 401/403/404 clears memory and disk durably.
+  for status in [401, 403, 404] {
+    let hd = cs_host()
+    cs2_seed_all(hd)
+    let rd = cs_restart(hd)
+    rd.cmd(CoreCmd::OpenDrive)
+    // Seed an in-memory read of the task file so we verify forget_changed_reads ran.
+    rd.cmd(CoreCmd::ReadDriveFile("task:t1:m1:0"))
+    let _ = rd.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages/m1/attachments/0", 200, "pdf")
+    debug_assert(rd.core.drive_read("task:t1:m1:0").is_some(), "task read cached before denied")
+    debug_assert(rd.respond("GET", "/v1/comma/groups/g_1/task-files?limit=200", status, "{\"error\":{\"code\":\"denied\"}}"), "tf denied")
+    debug_assert(cs2_task_ids(rd) == "" && rd.core.drive_read("task:t1:m1:0").is_none(), "tf cleared + read dropped on " + status.to_string())
+    debug_assert(cs2_raw_slot_for(rd, "u_1", snapshot_key("ws_1", "drive_tasks", "g_1")).is_none(), "tf snapshot cleared on " + status.to_string())
+    let after_d = cs_restart(rd)
+    after_d.cmd(CoreCmd::OpenDrive)
+    debug_assert(cs2_task_ids(after_d) == "", "no stale tf after restart on " + status.to_string())
+
+    let ha = cs_host()
+    cs2_seed_all(ha)
+    let ra = cs_restart(ha)
+    ma_cmd(ra, MiniAppCmd::OpenApp("a_board"))
+    debug_assert(respond_exact(ra, "GET", "/v1/comma/workspaces/ws_1/apps/a_board", status, "{\"error\":{\"code\":\"denied\"}}"), "detail denied")
+    if status == 401 {
+      // 401 invalidates the bearer lease via FakeHost drain -> forget_mini_apps clears details to None.
+      debug_assert(ra.core.mini_app_detail("a_board").is_none(), "detail cleared on 401")
+    } else {
+      let want_status = if status == 404 { "missing" } else { "failed" }
+      debug_assert(match ra.core.mini_app_detail("a_board") { Some(d) => d.status == want_status && d.app.is_none(); None => false }, "detail cleared on " + status.to_string())
+    }
+    debug_assert(cs2_raw_slot_for(ra, "u_1", snapshot_key("ws_1", "app_detail", "a_board")).is_none(), "detail snapshot cleared on " + status.to_string())
+    let after_a = cs_restart(ra)
+    ma_cmd(after_a, MiniAppCmd::OpenApp("a_board"))
+    debug_assert(match after_a.core.mini_app_detail("a_board") { Some(d) => d.status == "loading" && d.app.is_none(); None => false }, "no stale detail after restart on " + status.to_string())
+
+    let hu = cs_host()
+    cs2_seed_all(hu)
+    let ru = cs_restart(hu)
+    ru.cmd(CoreCmd::OpenUpcomingMeetings(""))
+    debug_assert(ru.respond("GET", "/v1/comma/groups/g_1/upcoming-meetings", status, "{\"error\":{\"code\":\"denied\"}}"), "um denied")
+    let uvu = ru.core.upcoming_meetings()
+    debug_assert(!uvu.loading && !uvu.calendar_connected && uvu.meetings.length() == 0 && (status == 401 || uvu.error), "um cleared on " + status.to_string())
+    debug_assert(cs2_raw_slot_for(ru, "u_1", snapshot_key("ws_1", "upcoming_meetings", "g_1")).is_none(), "um snapshot cleared on " + status.to_string())
+    let after_u = cs_restart(ru)
+    after_u.cmd(CoreCmd::OpenUpcomingMeetings(""))
+    debug_assert(after_u.core.upcoming_meetings().loading && after_u.core.upcoming_meetings().meetings.length() == 0, "no stale um after restart on " + status.to_string())
+  }
+
+  // Page-2 403 on task-files also clears cached memory and disk.
+  let hp2 = cs_host()
+  cs2_seed_all(hp2)
+  let rp2 = cs_restart(hp2)
+  rp2.cmd(CoreCmd::OpenDrive)
+  debug_assert(rp2.respond("GET", "/v1/comma/groups/g_1/task-files?limit=200", 200, cs2_tf_page([cs2_tf_row("t1", "Plan", "m1", "a.pdf", 1, 10, 100)], "\"p2\"")), "tf p1")
+  debug_assert(rp2.respond("GET", "/v1/comma/groups/g_1/task-files?limit=200&cursor=p2", 403, "{\"error\":{\"code\":\"forbidden\"}}"), "tf p2 403")
+  debug_assert(cs2_task_ids(rp2) == "" && rp2.core.snapshot(snapshot_key("ws_1", "drive_tasks", "g_1")).is_none(), "tf p2 403 clears memory and disk")
+
+  // on_mini_list 403 clears ALL app_detail slots for ws_1 only, preserves ws_2 app_detail, and blocks late Detail 200.
+  let hl = cs_host()
+  ma_cmd(hl, MiniAppCmd::OpenApp("a_one"))
+  debug_assert(hl.respond("GET", "/v1/comma/workspaces/ws_1/apps/a_one", 200, cs2_app_detail_json("a_one", "ws_1", "One", "active", "n1", "")), "seed a_one")
+  ma_cmd(hl, MiniAppCmd::OpenApp("a_two"))
+  debug_assert(hl.respond("GET", "/v1/comma/workspaces/ws_1/apps/a_two", 200, cs2_app_detail_json("a_two", "ws_1", "Two", "active", "n2", "")), "seed a_two")
+  hl.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  ma_cmd(hl, MiniAppCmd::OpenApp("a_ws2"))
+  debug_assert(hl.respond("GET", "/v1/comma/workspaces/ws_2/apps/a_ws2", 200, cs2_app_detail_json("a_ws2", "ws_2", "WS2", "active", "n3", "")), "seed ws_2 app")
+  hl.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  ma_cmd(hl, MiniAppCmd::OpenApp("a_one"))
+  let late_detail_id = cs_req_id(hl, "GET", "/v1/comma/workspaces/ws_1/apps/a_one")
+  ma_cmd(hl, MiniAppCmd::OpenApps)
+  debug_assert(respond_exact(hl, "GET", "/v1/comma/workspaces/ws_1/apps", 403, "{\"error\":{\"code\":\"forbidden\"}}"), "list 403")
+  debug_assert(hl.core.snapshot(snapshot_key("ws_1", "app_detail", "a_one")).is_none(), "ws_1 a_one cleared")
+  debug_assert(hl.core.snapshot(snapshot_key("ws_1", "app_detail", "a_two")).is_none(), "ws_1 a_two cleared")
+  debug_assert(hl.core.snapshot(snapshot_key("ws_2", "app_detail", "a_ws2")).is_some(), "ws_2 a_ws2 preserved")
+  cs_answer(hl, late_detail_id, 200, cs2_app_detail_json("a_one", "ws_1", "Late", "active", "stale", ""))
+  debug_assert(hl.core.mini_app_detail("a_one").is_none() && hl.core.snapshot(snapshot_key("ws_1", "app_detail", "a_one")).is_none(), "late Detail 200 blocked after list 403")
+}
+
+test "cold snapshot p2: truncation, mutation/delete/uninstall races, and upcoming meetings close/switch races" {
+  // 1) Drive Task Files hitting TASK_FILES_MAX_PAGES with next_cursor clears old snapshot and does not cache partial list.
+  let ht = cs_host()
+  cs2_seed_all(ht)
+  debug_assert(ht.core.snapshot(snapshot_key("ws_1", "drive_tasks", "g_1")).is_some(), "old complete snapshot exists")
+  ht.cmd(CoreCmd::OpenDrive)
+  let _ = ht.respond("GET", "/v1/comma/groups/g_1/drive/tree", 200, "{\"entries\":[],\"truncated\":false}")
+  let mut pages = 0
+  while ht.respond("GET", "/v1/comma/groups/g_1/task-files", 200, cs2_tf_page([cs2_tf_row("tp" + pages.to_string(), "P", "m" + pages.to_string(), "f.pdf", 1, 10, 100)], "\"cur_" + pages.to_string() + "\"")) {
+    pages = pages + 1
+  }
+  debug_assert(pages == comma_protocol::TASK_FILES_MAX_PAGES && !ht.core.drive().loading, "hit max pages")
+  debug_assert(ht.core.snapshot(snapshot_key("ws_1", "drive_tasks", "g_1")).is_none(), "truncated task files cleared old snapshot")
+
+  // Empty complete response clears a previously non-empty drive_tasks snapshot (no stale row or wasted LRU slot).
+  let he = cs_host()
+  cs2_seed_all(he)
+  debug_assert(he.core.snapshot(snapshot_key("ws_1", "drive_tasks", "g_1")).is_some(), "non-empty snapshot seeded")
+  he.cmd(CoreCmd::OpenDrive)
+  let _ = he.respond("GET", "/v1/comma/groups/g_1/drive/tree", 200, "{\"entries\":[],\"truncated\":false}")
+  debug_assert(he.respond("GET", "/v1/comma/groups/g_1/task-files?limit=200", 200, cs2_tf_page([], "null")), "empty task files 200")
+  debug_assert(cs2_task_ids(he) == "" && he.core.snapshot(snapshot_key("ws_1", "drive_tasks", "g_1")).is_none(), "empty complete response cleared old snapshot")
+
+  // 2) MiniApp Detail in-flight + Update (Disable) -> late old Detail 200 dropped, snapshot stays cleared.
+  let hu = cs_host()
+  ma_cmd(hu, MiniAppCmd::OpenApp("a_board"))
+  debug_assert(hu.respond("GET", "/v1/comma/workspaces/ws_1/apps/a_board", 200, cs2_app_detail_json("a_board", "ws_1", "Board Old", "active", "v1", "")), "seed board")
+  ma_cmd(hu, MiniAppCmd::OpenApp("a_board"))
+  let old_det = cs_req_id(hu, "GET", "/v1/comma/workspaces/ws_1/apps/a_board")
+  ma_cmd(hu, MiniAppCmd::OpenApp("a_other"))
+  let other_det = cs_req_id(hu, "GET", "/v1/comma/workspaces/ws_1/apps/a_other")
+  ma_cmd(hu, MiniAppCmd::Disable("a_board"))
+  debug_assert(hu.respond("POST", "/v1/comma/workspaces/ws_1/apps/a_board/disable", 200, cs2_app_json("a_board", "ws_1", "Board Disabled", "disabled", "")), "disable ok")
+  debug_assert(hu.core.snapshot(snapshot_key("ws_1", "app_detail", "a_board")).is_none(), "disable cleared app_detail snapshot")
+  hu.answer_id(old_det, 200, [], cs2_app_detail_json("a_board", "ws_1", "Board Old", "active", "v1", "").to_bytes())
+  debug_assert(match hu.core.mini_app_detail("a_board") { Some(d) => match d.app { Some(a) => a.status == "disabled"; None => false }; None => false }, "stale detail did not overwrite disabled state")
+  debug_assert(hu.core.snapshot(snapshot_key("ws_1", "app_detail", "a_board")).is_none(), "stale detail did not rewrite old snapshot")
+  // Unrelated a_other Detail is NOT dropped by a_board mutation.
+  cs_answer(hu, other_det, 200, cs2_app_detail_json("a_other", "ws_1", "Other", "active", "o1", ""))
+  debug_assert(match hu.core.mini_app_detail("a_other") { Some(d) => d.status == "ready" && (match d.app { Some(a) => a.name == "Other"; None => false }); None => false }, "unrelated app detail not dropped")
+
+  // 3) MiniApp Detail in-flight + Delete / Uninstall -> late Detail 200 ignored, snapshot stays cleared.
+  for uninstall in [false, true] {
+    let hd = cs_host()
+    ma_cmd(hd, MiniAppCmd::OpenApp("a_board"))
+    debug_assert(hd.respond("GET", "/v1/comma/workspaces/ws_1/apps/a_board", 200, cs2_app_detail_json("a_board", "ws_1", "Board", "active", "v1", "")), "seed gone")
+    ma_cmd(hd, MiniAppCmd::OpenApp("a_board"))
+    let stale_id = cs_req_id(hd, "GET", "/v1/comma/workspaces/ws_1/apps/a_board")
+    if uninstall {
+      ma_cmd(hd, MiniAppCmd::Uninstall("a_board"))
+      debug_assert(hd.respond("DELETE", "/v1/comma/workspaces/ws_1/apps/a_board/install", 200, "{}"), "uninstall ok")
+    } else {
+      ma_cmd(hd, MiniAppCmd::Delete("a_board"))
+      debug_assert(hd.respond("DELETE", "/v1/comma/workspaces/ws_1/apps/a_board", 200, "{}"), "delete ok")
+    }
+    debug_assert(hd.core.snapshot(snapshot_key("ws_1", "app_detail", "a_board")).is_none(), "gone cleared snapshot")
+    hd.answer_id(stale_id, 200, [], cs2_app_detail_json("a_board", "ws_1", "Board", "active", "v1", "").to_bytes())
+    debug_assert(match hd.core.mini_app_detail("a_board") { Some(d) => d.status == "missing" && d.app.is_none(); None => false }, "stale detail did not resurrect gone app")
+    debug_assert(hd.core.snapshot(snapshot_key("ws_1", "app_detail", "a_board")).is_none(), "stale detail did not rewrite gone snapshot")
+  }
+
+  // Cross-workspace Delete in ws_1 completing while in ws_2 still clears ws_1 app_detail snapshot.
+  let hcw = cs_host()
+  ma_cmd(hcw, MiniAppCmd::OpenApp("a_board"))
+  debug_assert(hcw.respond("GET", "/v1/comma/workspaces/ws_1/apps/a_board", 200, cs2_app_detail_json("a_board", "ws_1", "Board", "active", "v1", "")), "seed cw")
+  ma_cmd(hcw, MiniAppCmd::Delete("a_board"))
+  hcw.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(hcw.respond("DELETE", "/v1/comma/workspaces/ws_1/apps/a_board", 200, "{}"), "cw delete ok")
+  debug_assert(hcw.core.snapshot(snapshot_key("ws_1", "app_detail", "a_board")).is_none(), "cw delete cleared ws_1 app_detail snapshot")
+
+  // Rollback (kind == "versions") drops stale pre-rollback Detail and caches refreshed Detail.
+  let hrb = cs_host()
+  ma_cmd(hrb, MiniAppCmd::OpenApp("a_board"))
+  let stale_rb = cs_req_id(hrb, "GET", "/v1/comma/workspaces/ws_1/apps/a_board")
+  ma_cmd(hrb, MiniAppCmd::Rollback("a_board", 1L))
+  debug_assert(hrb.respond("POST", "/v1/comma/workspaces/ws_1/apps/a_board/rollback", 200, cs2_app_json("a_board", "ws_1", "Board RB", "active", "")), "rollback ok")
+  let fresh_rb = cs_req_id_last(hrb, "GET", "/v1/comma/workspaces/ws_1/apps/a_board")
+  debug_assert(fresh_rb != stale_rb, "rollback triggered fresh detail GET")
+  hrb.answer_id(stale_rb, 200, [], cs2_app_detail_json("a_board", "ws_1", "Board Old", "active", "old", "").to_bytes())
+  debug_assert(hrb.core.snapshot(snapshot_key("ws_1", "app_detail", "a_board")).is_none(), "stale pre-rollback detail ignored")
+  cs_answer(hrb, fresh_rb, 200, cs2_app_detail_json("a_board", "ws_1", "Board RB", "active", "rolled", ""))
+  debug_assert(hrb.core.snapshot(snapshot_key("ws_1", "app_detail", "a_board")).is_some(), "fresh post-rollback detail cached")
+  match hrb.core.mini_app_detail("a_board") {
+    Some(d) => debug_assert(d.status == "ready" && d.versions.length() == 1 && d.versions[0].notes == Some("rolled") && (match d.app { Some(a) => a.name == "Board RB"; None => false }), "rollback version content verified")
+    None => debug_assert(false, "expected rolled back detail")
+  }
+
+  // 4) Upcoming Meetings Open -> Close -> late GET 200 dropped and never written.
+  let hm = cs_host()
+  hm.cmd(CoreCmd::OpenUpcomingMeetings(""))
+  let um_close_id = cs_req_id(hm, "GET", "/v1/comma/groups/g_1/upcoming-meetings")
+  hm.cmd(CoreCmd::CloseUpcomingMeetings)
+  cs_answer(hm, um_close_id, 200, cs2_meetings_json(true, "ev_late", "Late", "2026-12-24T10:00:00Z", "2026-12-24T10:30:00Z", ""))
+  debug_assert(hm.core.upcoming_meetings().meetings.length() == 0, "closed meeting response ignored")
+  debug_assert(hm.core.snapshot(snapshot_key("ws_1", "upcoming_meetings", "g_1")).is_none(), "closed meeting response did not write disk")
+}
+
+test "cold snapshot p2: corrupt schema and raw broken JSON self-heal cleanly across all 3 surfaces" {
+  // 1) Corrupt schema payloads (plus partial drive_tasks cursor and mismatched app_detail owner).
+  let h = cs_host()
+  cs_seed_raw(h, [
+    (snapshot_key("ws_1", "drive_tasks", "g_1"), json::parse(cs2_tf_page([cs2_tf_row("t1", "T", "m1", "a.pdf", 1, 10, 100)], "\"partial\"")).unwrap_or(json::Json::Null)),
+    (snapshot_key("ws_1", "app_detail", "a_board"), json::parse(cs2_app_detail_json("a_board", "ws_2", "Wrong WS", "active", "x", "")).unwrap_or(json::Json::Null)),
+    (snapshot_key("ws_1", "upcoming_meetings", "g_1"), comma_protocol::jobj([("calendar_connected", comma_protocol::jstr("bad")), ("meetings", comma_protocol::jstr("bad"))])),
+  ])
+  let b = cs_restart(h)
+  b.cmd(CoreCmd::OpenDrive)
+  debug_assert(cs2_task_ids(b) == "" && b.store.get("acct:u_1:snapshots:v1:0").is_none(), "partial drive_tasks dropped")
+  debug_assert(respond_exact(b, "GET", "/v1/comma/groups/g_1/task-files?limit=200", 200, cs2_tf_page([cs2_tf_row("t9", "OK", "m9", "ok.pdf", 1, 10, 100)], "null")), "drive_tasks recovered")
+  debug_assert(cs2_task_ids(b) == "task:t9:m9:0", "recovered drive_tasks visible")
+
+  ma_cmd(b, MiniAppCmd::OpenApp("a_board"))
+  debug_assert(match b.core.mini_app_detail("a_board") { Some(d) => d.status == "loading" && d.app.is_none(); None => false }, "mismatched app_detail ignored")
+  debug_assert(b.store.get("acct:u_1:snapshots:v1:1").is_none(), "mismatched app_detail dropped")
+  debug_assert(respond_exact(b, "GET", "/v1/comma/workspaces/ws_1/apps/a_board", 200, cs2_app_detail_json("a_board", "ws_1", "Recovered", "active", "ok", "")), "app_detail recovered")
+  debug_assert(match b.core.mini_app_detail("a_board") { Some(d) => d.status == "ready" && (match d.app { Some(a) => a.name == "Recovered"; None => false }); None => false }, "recovered app_detail visible")
+
+  b.cmd(CoreCmd::OpenUpcomingMeetings(""))
+  debug_assert(b.core.upcoming_meetings().loading && b.store.get("acct:u_1:snapshots:v1:2").is_none(), "corrupt upcoming_meetings dropped")
+  debug_assert(b.respond("GET", "/v1/comma/groups/g_1/upcoming-meetings", 200, cs2_meetings_json(true, "ev_9", "Recovered", "2026-12-24T10:00:00Z", "2026-12-24T10:30:00Z", "")), "upcoming_meetings recovered")
+  debug_assert(cs2_meeting_ids(b) == "ev_9:Recovered", "recovered upcoming_meetings visible")
+
+  // 2) Unparseable raw JSON in each slot is cleared immediately without crashing.
+  let h2 = cs_host()
+  h2.store.set("acct:u_1:snapshots:v1", comma_protocol::encode(json::Json::Array([
+    json::Json::Array([comma_protocol::jstr(snapshot_key("ws_1", "drive_tasks", "g_1")), json::Json::Int(0L)]),
+    json::Json::Array([comma_protocol::jstr(snapshot_key("ws_1", "app_detail", "a_board")), json::Json::Int(1L)]),
+    json::Json::Array([comma_protocol::jstr(snapshot_key("ws_1", "upcoming_meetings", "g_1")), json::Json::Int(2L)]),
+  ])))
+  h2.store.set("acct:u_1:snapshots:v1:0", "{broken")
+  h2.store.set("acct:u_1:snapshots:v1:1", "{broken")
+  h2.store.set("acct:u_1:snapshots:v1:2", "{broken")
+  let b2 = cs_restart(h2)
+  b2.cmd(CoreCmd::OpenDrive)
+  debug_assert(cs2_task_ids(b2) == "" && b2.store.get("acct:u_1:snapshots:v1:0").is_none(), "broken raw drive_tasks dropped")
+  ma_cmd(b2, MiniAppCmd::OpenApp("a_board"))
+  debug_assert(match b2.core.mini_app_detail("a_board") { Some(d) => d.status == "loading"; None => false } && b2.store.get("acct:u_1:snapshots:v1:1").is_none(), "broken raw app_detail dropped")
+  b2.cmd(CoreCmd::OpenUpcomingMeetings(""))
+  debug_assert(b2.core.upcoming_meetings().loading && b2.store.get("acct:u_1:snapshots:v1:2").is_none(), "broken raw upcoming_meetings dropped")
+}
+
+test "cold snapshot p2: app_detail and upcoming_meetings snapshots strictly exclude sensitive fields" {
+  let h = cs_host()
+  let ver_extra = ",\"capabilities\":[\"SENTINEL_VER_CAP\"],\"grants\":[\"SENTINEL_VER_GRANT\"],\"secrets\":[\"SENTINEL_VER_SECRET\"],\"link\":{\"token\":\"SENTINEL_VER_LINK\"},\"broker\":{\"sid\":\"SENTINEL_VER_BROKER\"},\"session\":\"SENTINEL_VER_SESSION\",\"token\":\"SENTINEL_VER_TOKEN\""
+  let app_extra = ",\"capabilities\":[\"SENTINEL_CAP\"],\"grants\":[\"SENTINEL_GRANT\"],\"secrets\":[\"SENTINEL_SECRET\"],\"link\":{\"token\":\"SENTINEL_LINK\",\"url\":\"https://x.example\"},\"broker\":{\"sid\":\"SENTINEL_BROKER\"},\"session\":\"SENTINEL_SESSION\",\"token\":\"SENTINEL_TOKEN\""
+  let detail_body = cs2_app_json("a_board", "ws_1", "Clean App", "active", app_extra)
+  let with_ver = detail_body.slice(0, detail_body.length() - 1) +
+    ",\"versions\":[{\"number\":2,\"state\":\"ready\",\"commit\":\"abc123\",\"digest\":\"sha256:d2\",\"has_backend\":true,\"notes\":\"v2 notes\",\"created_at\":\"2026-12-20T00:00:00Z\",\"live\":true" + ver_extra + "}]}"
+  ma_cmd(h, MiniAppCmd::OpenApp("a_board"))
+  debug_assert(respond_exact(h, "GET", "/v1/comma/workspaces/ws_1/apps/a_board", 200, with_ver), "app detail with sensitive fields")
+  debug_assert(respond_exact(h, "GET", "/v1/comma/workspaces/ws_1/apps/a_board/link", 200, "{\"token\":\"SENTINEL_LIVE_LINK\",\"url\":\"https://comma.example/a/tok_live\"}"), "link 200")
+  let raw_detail = cs2_raw_slot_for(h, "u_1", snapshot_key("ws_1", "app_detail", "a_board")).unwrap_or("")
+  debug_assert(raw_detail != "", "app_detail slot present")
+  let parsed_detail = json::parse(raw_detail).unwrap_or(json::Json::Null)
+  let detail_val = parsed_detail.get("value").unwrap_or(json::Json::Null)
+  let ver0 = detail_val.get_array("versions").unwrap_or([])[0]
+  for banned in ["capabilities", "grants", "secrets", "link", "broker", "session", "token"] {
+    debug_assert(detail_val.get(banned).is_none(), "app_detail value leaked key " + banned)
+    debug_assert(ver0.get(banned).is_none(), "app_detail versions[0] leaked key " + banned)
+  }
+  for sentinel in [
+    "SENTINEL_CAP", "SENTINEL_GRANT", "SENTINEL_SECRET", "SENTINEL_LINK", "SENTINEL_BROKER", "SENTINEL_SESSION", "SENTINEL_TOKEN",
+    "SENTINEL_VER_CAP", "SENTINEL_VER_GRANT", "SENTINEL_VER_SECRET", "SENTINEL_VER_LINK", "SENTINEL_VER_BROKER", "SENTINEL_VER_SESSION", "SENTINEL_VER_TOKEN",
+    "SENTINEL_LIVE_LINK",
+  ] {
+    debug_assert(!raw_detail.contains(sentinel), "app_detail slot leaked sentinel " + sentinel)
+  }
+
+  // Upcoming Meetings strips meeting_url/html_link (prevents ?pwd= / signed tokens on disk) and restores them live.
+  h.cmd(CoreCmd::OpenUpcomingMeetings(""))
+  let pwd_url = "https://meet.google.com/xyz?pwd=SECRET_PWD_TOKEN"
+  let cal_url = "https://cal.example/ev?token=SECRET_HTML_TOKEN"
+  let um_body = "{\"calendar_connected\":true,\"meetings\":[{\"id\":\"ev_1\",\"title\":\"Sync\",\"start_at\":\"2026-12-24T10:00:00Z\",\"end_at\":\"2026-12-24T10:30:00Z\",\"attendee_count\":4,\"meeting_url\":\"" + pwd_url + "\",\"meeting_platform\":\"google_meet\",\"meet_code\":\"xyz\",\"html_link\":\"" + cal_url + "\",\"source_toolkit\":\"googlecalendar\",\"organizer_self\":true,\"bot_eligible\":true}],\"access_token\":\"CAL_SECRET_TOKEN\"}"
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/upcoming-meetings", 200, um_body), "meetings with url tokens")
+  let raw_um = cs2_raw_slot_for(h, "u_1", snapshot_key("ws_1", "upcoming_meetings", "g_1")).unwrap_or("")
+  debug_assert(raw_um != "", "upcoming_meetings slot present")
+  for leaked in ["SECRET_PWD_TOKEN", "SECRET_HTML_TOKEN", "access_token", "CAL_SECRET_TOKEN"] {
+    debug_assert(!raw_um.contains(leaked), "upcoming_meetings slot leaked " + leaked)
+  }
+  let raw_um_v = json::parse(raw_um).unwrap_or(json::Json::Null).get("value").unwrap_or(json::Json::Null)
+  let raw_m0 = raw_um_v.get_array("meetings").unwrap_or([])[0]
+  debug_assert(raw_m0.get_str("meeting_url") == Some("") && raw_m0.get_str("html_link") == Some(""), "meeting_url and html_link blanked on disk")
+  let r_um = cs_restart(h)
+  r_um.cmd(CoreCmd::OpenUpcomingMeetings(""))
+  let restored_m0 = r_um.core.upcoming_meetings().meetings[0]
+  debug_assert(restored_m0.title == "Sync" && restored_m0.meeting_platform == "google_meet" && restored_m0.attendee_count == 4 && restored_m0.bot_eligible, "cached metadata intact")
+  debug_assert(restored_m0.meeting_url == "" && restored_m0.html_link == "", "restored urls are empty until live GET")
+  debug_assert(r_um.respond("GET", "/v1/comma/groups/g_1/upcoming-meetings", 200, um_body), "live meetings 200")
+  let live_m0 = r_um.core.upcoming_meetings().meetings[0]
+  debug_assert(live_m0.meeting_url == pwd_url && live_m0.html_link == cal_url, "live GET restores full meeting urls")
+}
+
+fn cs2_count_req(h : FakeHost, method : String, path : String) -> Int {
+  let mut n = 0
+  for r in h.sent {
+    if r.req.method == method && r.req.path == path {
+      n = n + 1
+    }
+  }
+  n
+}
+
+test "cold snapshot p2 r2: concurrent OpenApp out-of-order 403/404/200 and LinkRead A->B->A/unlink/reset fencing" {
+  let detail_path = "/v1/comma/workspaces/ws_1/apps/a_board"
+  let link_path = detail_path + "/link"
+
+  // 1) Dual concurrent OpenApp: newer 403/404 arrives first, older 200 arrives second -> stays cleared, no disk write, no /link.
+  for status in [403, 404] {
+    let h = cs_host()
+    ma_cmd(h, MiniAppCmd::OpenApp("a_board"))
+    let req1 = cs_req_id(h, "GET", detail_path)
+    let seq_now = h.core.mini.detail_seq
+    let rseq1 = h.core.mini.detail_read_seq.get("a_board").unwrap_or(0)
+    ma_cmd(h, MiniAppCmd::OpenApp("a_board"))
+    let req2 = cs_req_id_last(h, "GET", detail_path)
+    debug_assert(req1 != req2, "two distinct detail GETs")
+    cs_answer(h, req2, status, "{\"error\":{\"code\":\"denied\"}}")
+    let links_before = cs2_count_req(h, "GET", link_path)
+    // Exercise both cancelled-flight delivery and direct out-of-order core sequence fencing.
+    h.answer_id(req1, 200, [], cs2_app_detail_json("a_board", "ws_1", "Old App", "active", "v1", "").to_bytes())
+    h.core.on_mini_detail("ws_1", "a_board", seq_now, rseq1, Ok(json::parse(cs2_app_detail_json("a_board", "ws_1", "Old App", "active", "v1", "")).unwrap_or(json::Json::Null)))
+    let want = if status == 404 { "missing" } else { "failed" }
+    debug_assert(match h.core.mini_app_detail("a_board") { Some(d) => d.status == want && d.app.is_none(); None => false }, "late 200 blocked after " + status.to_string())
+    debug_assert(h.core.snapshot(snapshot_key("ws_1", "app_detail", "a_board")).is_none(), "no disk write after " + status.to_string())
+    debug_assert(cs2_count_req(h, "GET", link_path) == links_before, "no /link GET after " + status.to_string())
+    let r = cs_restart(h)
+    ma_cmd(r, MiniAppCmd::OpenApp("a_board"))
+    debug_assert(match r.core.mini_app_detail("a_board") { Some(d) => d.status == "loading" && d.app.is_none(); None => false }, "restart stays loading after " + status.to_string())
+  }
+
+  // 2) Dual concurrent OpenApp: newer 200 arrives first, older 200 arrives second -> keeps new data, no extra /link.
+  let h2 = cs_host()
+  ma_cmd(h2, MiniAppCmd::OpenApp("a_board"))
+  let old_req = cs_req_id(h2, "GET", detail_path)
+  let seq_now2 = h2.core.mini.detail_seq
+  let rseq_old = h2.core.mini.detail_read_seq.get("a_board").unwrap_or(0)
+  ma_cmd(h2, MiniAppCmd::OpenApp("a_board"))
+  let new_req = cs_req_id_last(h2, "GET", detail_path)
+  cs_answer(h2, new_req, 200, cs2_app_detail_json("a_board", "ws_1", "New App", "active", "new-notes", ""))
+  let links_after_new = cs2_count_req(h2, "GET", link_path)
+  h2.answer_id(old_req, 200, [], cs2_app_detail_json("a_board", "ws_1", "Old App", "active", "old-notes", "").to_bytes())
+  h2.core.on_mini_detail("ws_1", "a_board", seq_now2, rseq_old, Ok(json::parse(cs2_app_detail_json("a_board", "ws_1", "Old App", "active", "old-notes", "")).unwrap_or(json::Json::Null)))
+  match h2.core.mini_app_detail("a_board") {
+    Some(d) => debug_assert(d.status == "ready" && d.versions[0].notes == Some("new-notes") && (match d.app { Some(a) => a.name == "New App"; None => false }), "kept newer 200 over older 200")
+    None => debug_assert(false, "expected ready detail")
+  }
+  debug_assert(cs2_count_req(h2, "GET", link_path) == links_after_new, "older 200 did not send /link")
+  let r2 = cs_restart(h2)
+  ma_cmd(r2, MiniAppCmd::OpenApp("a_board"))
+  debug_assert(match r2.core.mini_app_detail("a_board") { Some(d) => match d.app { Some(a) => a.name == "New App"; None => false }; None => false }, "restart keeps newer snapshot")
+
+  // 3) LinkRead fencing: A -> B -> A late /link 200 dropped.
+  let hl1 = cs_host()
+  ma_cmd(hl1, MiniAppCmd::OpenApp("a_board"))
+  debug_assert(respond_exact(hl1, "GET", detail_path, 200, cs2_app_detail_json("a_board", "ws_1", "Board", "active", "v1", "")), "detail 200")
+  let old_link_aba = cs_req_id(hl1, "GET", link_path)
+  hl1.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  hl1.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  ma_cmd(hl1, MiniAppCmd::OpenApp("a_board"))
+  cs_answer(hl1, old_link_aba, 200, "{\"token\":\"tok_stale_aba\",\"url\":\"https://comma.example/a/stale\"}")
+  debug_assert(match hl1.core.mini_app_detail("a_board") { Some(d) => d.link.is_none(); None => false }, "A->B->A stale /link 200 ignored")
+
+  // 4) LinkRead fencing: unlink (LinkRevoke) followed by late /link 200 dropped.
+  let hl2 = cs_host()
+  ma_cmd(hl2, MiniAppCmd::OpenApp("a_board"))
+  debug_assert(respond_exact(hl2, "GET", detail_path, 200, cs2_app_detail_json("a_board", "ws_1", "Board", "active", "v1", "")), "detail 200")
+  let old_link_ul = cs_req_id(hl2, "GET", link_path)
+  ma_cmd(hl2, MiniAppCmd::LinkRevoke("a_board"))
+  debug_assert(respond_exact(hl2, "DELETE", link_path, 200, "null"), "unlink ok")
+  cs_answer(hl2, old_link_ul, 200, "{\"token\":\"tok_revoked\",\"url\":\"https://comma.example/a/revoked\"}")
+  debug_assert(match hl2.core.mini_app_detail("a_board") { Some(d) => d.link.is_none(); None => false }, "late /link 200 after unlink ignored")
+
+  // 5) LinkRead fencing: LinkReset followed by late /link 200 keeps new link.
+  let hl3 = cs_host()
+  ma_cmd(hl3, MiniAppCmd::OpenApp("a_board"))
+  debug_assert(respond_exact(hl3, "GET", detail_path, 200, cs2_app_detail_json("a_board", "ws_1", "Board", "active", "v1", "")), "detail 200")
+  let old_link_rs = cs_req_id(hl3, "GET", link_path)
+  ma_cmd(hl3, MiniAppCmd::LinkReset("a_board"))
+  debug_assert(respond_exact(hl3, "POST", link_path + "/reset", 200, "{\"token\":\"tok_fresh\",\"url\":\"https://comma.example/a/fresh\"}"), "reset ok")
+  cs_answer(hl3, old_link_rs, 200, "{\"token\":\"tok_old\",\"url\":\"https://comma.example/a/old\"}")
+  debug_assert(match hl3.core.mini_app_detail("a_board") { Some(d) => match d.link { Some(l) => l.token == "tok_fresh"; None => false }; None => false }, "late /link 200 after reset ignored")
+}
+
+test "cold snapshot p2 r2: in-flight Detail refetches on grants/secrets and rollback->grants clears stale versions" {
+  let detail_path = "/v1/comma/workspaces/ws_1/apps/a_board"
+
+  // (a) v1 -> rollback -> grants interleaving: rollback clears stale versions, grants triggers refetch, final GET restores v2.
+  let h1 = cs_host()
+  ma_cmd(h1, MiniAppCmd::OpenApp("a_board"))
+  debug_assert(respond_exact(h1, "GET", detail_path, 200, cs2_app_detail_json("a_board", "ws_1", "Board", "active", "v1-old", "")), "initial v1")
+  ma_cmd(h1, MiniAppCmd::Rollback("a_board", 1L))
+  debug_assert(respond_exact(h1, "POST", detail_path + "/rollback", 200, cs2_app_json("a_board", "ws_1", "Board RB", "active", "")), "rollback ok")
+  let rb_det = cs_req_id_last(h1, "GET", detail_path)
+  debug_assert(match h1.core.mini_app_detail("a_board") { Some(d) => d.versions.length() == 0; None => false }, "rollback cleared stale v1 versions")
+  ma_cmd(h1, MiniAppCmd::SetGrants("a_board", ["identity.basic"].to_imm()))
+  debug_assert(respond_exact(h1, "PUT", detail_path + "/grants", 200, cs2_app_json("a_board", "ws_1", "Board RB", "active", ",\"capabilities\":[\"identity.basic\"],\"grants\":[\"identity.basic\"]")), "grants ok")
+  let after_grants_det = cs_req_id_last(h1, "GET", detail_path)
+  debug_assert(after_grants_det != rb_det, "grants refetched invalidated in-flight detail")
+  h1.answer_id(rb_det, 200, [], cs2_app_detail_json("a_board", "ws_1", "Board RB", "active", "stale-v1", "").to_bytes())
+  debug_assert(match h1.core.mini_app_detail("a_board") { Some(d) => d.versions.length() == 0; None => false }, "stale rollback detail ignored")
+  cs_answer(h1, after_grants_det, 200, cs2_app_detail_json("a_board", "ws_1", "Board RB", "active", "v2-fresh", ""))
+  match h1.core.mini_app_detail("a_board") {
+    Some(d) => debug_assert(d.status == "ready" && d.versions.length() == 1 && d.versions[0].notes == Some("v2-fresh"), "refetch delivered latest versions")
+    None => debug_assert(false, "expected ready detail after rollback->grants")
+  }
+
+  // (b) Uncached OpenApp -> secrets succeeds first: refetches automatically instead of staying stuck loading.
+  let h2 = cs_host()
+  ma_cmd(h2, MiniAppCmd::OpenApp("a_board"))
+  let det1 = cs_req_id(h2, "GET", detail_path)
+  debug_assert(match h2.core.mini_app_detail("a_board") { Some(d) => d.status == "loading"; None => false }, "initial loading")
+  ma_cmd(h2, MiniAppCmd::SetSecret("a_board", "API_KEY", "val1"))
+  debug_assert(respond_exact(h2, "PUT", detail_path + "/secrets/API_KEY", 200, "{\"secrets\":[\"API_KEY\"]}"), "secret ok")
+  let det2 = cs_req_id_last(h2, "GET", detail_path)
+  debug_assert(det2 != det1, "secrets refetched invalidated in-flight detail")
+  h2.answer_id(det1, 200, [], cs2_app_detail_json("a_board", "ws_1", "Stale", "active", "old", "").to_bytes())
+  debug_assert(match h2.core.mini_app_detail("a_board") { Some(d) => d.status == "loading"; None => false }, "stale pre-secret detail ignored")
+  cs_answer(h2, det2, 200, cs2_app_detail_json("a_board", "ws_1", "Ready", "active", "fresh", ""))
+  debug_assert(match h2.core.mini_app_detail("a_board") { Some(d) => d.status == "ready" && (match d.app { Some(a) => a.name == "Ready"; None => false }); None => false }, "healed to ready after secrets")
+}
+
+test "cold snapshot p2 r2: upcoming_meetings strict validation preserves cache on {} and [{}] and persists valid []" {
+  let h = cs_host()
+  h.cmd(CoreCmd::OpenUpcomingMeetings(""))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/upcoming-meetings", 200, cs2_meetings_json(true, "ev_1", "Keep Me", "2026-12-24T10:00:00Z", "2026-12-24T10:30:00Z", "")), "seed valid meeting")
+
+  // Corrupt live HTTP 200s ({} and [{}]) must preserve old data & disk snapshot and set error=true.
+  for bad_body in ["{}", "{\"calendar_connected\":true,\"meetings\":[{}]}", "{\"calendar_connected\":true,\"meetings\":[{\"id\":\"ev_1\"}]}"] {
+    h.cmd(CoreCmd::RefreshUpcomingMeetings)
+    debug_assert(h.respond("GET", "/v1/comma/groups/g_1/upcoming-meetings", 200, bad_body), "bad live body")
+    let v = h.core.upcoming_meetings()
+    debug_assert(v.error && v.calendar_connected && cs2_meeting_ids(h) == "ev_1:Keep Me", "preserved cache on bad body: " + bad_body)
+    debug_assert(h.core.snapshot(snapshot_key("ws_1", "upcoming_meetings", "g_1")).is_some(), "disk snapshot preserved on bad body")
+  }
+
+  // Valid empty meetings array clears cache and persists empty state.
+  h.cmd(CoreCmd::RefreshUpcomingMeetings)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/upcoming-meetings", 200, "{\"calendar_connected\":false,\"meetings\":[]}"), "valid empty 200")
+  let ve = h.core.upcoming_meetings()
+  debug_assert(!ve.error && !ve.calendar_connected && ve.meetings.length() == 0, "valid [] cleared memory")
+  let re = cs_restart(h)
+  re.cmd(CoreCmd::OpenUpcomingMeetings(""))
+  let ver = re.core.upcoming_meetings()
+  debug_assert(!ver.loading && !ver.calendar_connected && ver.meetings.length() == 0, "valid [] persisted and restored")
+
+  // Corrupt disk slot with [{}] is dropped immediately on open.
+  let hc = cs_host()
+  cs_seed_raw(hc, [
+    (snapshot_key("ws_1", "upcoming_meetings", "g_1"), json::parse("{\"calendar_connected\":true,\"meetings\":[{}]}").unwrap_or(json::Json::Null)),
+  ])
+  let bc = cs_restart(hc)
+  bc.cmd(CoreCmd::OpenUpcomingMeetings(""))
+  debug_assert(bc.core.upcoming_meetings().loading && bc.store.get("acct:u_1:snapshots:v1:0").is_none(), "disk [{}] slot dropped")
+}
+
+test "cold snapshot p2 r2: missing value slot heals, prefix drop spares foreign slot, page-2 500 clears task_rows, account switch isolates" {
+  // 1) Missing value key in wrapper object heals cleanly on read(touch=true).
+  let hm = cs_host()
+  let k_missing = snapshot_key("ws_1", "app_detail", "a_missing")
+  hm.store.set("acct:u_1:snapshots:v1", comma_protocol::encode(json::Json::Array([
+    json::Json::Array([comma_protocol::jstr(k_missing), json::Json::Int(0L)]),
+  ])))
+  hm.store.set("acct:u_1:snapshots:v1:0", comma_protocol::encode(comma_protocol::jobj([("key", comma_protocol::jstr(k_missing))])))
+  let bm = cs_restart(hm)
+  ma_cmd(bm, MiniAppCmd::OpenApp("a_missing"))
+  debug_assert(match bm.core.mini_app_detail("a_missing") { Some(d) => d.status == "loading" && d.app.is_none(); None => false }, "missing value falls back to loading")
+  debug_assert(bm.store.get("acct:u_1:snapshots:v1:0").is_none() && bm.core.snapshot_slots().length() == 0, "missing value slot and index dropped")
+
+  // 2) drop_snapshots_prefix removes stale directory entry WITHOUT deleting physical slot owned by ws_2.
+  let hp = cs_host()
+  let ws2_key = snapshot_key("ws_2", "app_detail", "keep")
+  let ws1_stale = snapshot_key("ws_1", "app_detail", "stale")
+  hp.store.set("acct:u_1:snapshots:v1", comma_protocol::encode(json::Json::Array([
+    json::Json::Array([comma_protocol::jstr(ws1_stale), json::Json::Int(0L)]),
+  ])))
+  hp.store.set("acct:u_1:snapshots:v1:0", comma_protocol::encode(comma_protocol::jobj([("key", comma_protocol::jstr(ws2_key)), ("value", comma_protocol::jstr("foreign"))])))
+  let bp = cs_restart(hp)
+  ma_cmd(bp, MiniAppCmd::OpenApps)
+  debug_assert(respond_exact(bp, "GET", "/v1/comma/workspaces/ws_1/apps", 403, "{\"error\":{\"code\":\"forbidden\"}}"), "list 403 triggers prefix drop")
+  debug_assert(bp.store.get("acct:u_1:snapshots:v1:0").is_some(), "foreign physical slot spared")
+  debug_assert(bp.core.snapshot_slots().length() == 0, "stale ws_1 directory entry removed")
+
+  // 3) Drive task-files page-2 500 clears d.task_rows while keeping previous cached tasks and snapshot.
+  let ht = cs_host()
+  cs2_seed_all(ht)
+  let rt = cs_restart(ht)
+  rt.cmd(CoreCmd::OpenDrive)
+  debug_assert(rt.respond("GET", "/v1/comma/groups/g_1/task-files?limit=200", 200, cs2_tf_page([cs2_tf_row("t1", "P1", "m1", "p1.pdf", 1, 10, 100)], "\"p2\"")), "tf p1")
+  debug_assert(rt.core.live.drive.task_rows.length() == 1, "task_rows buffered page 1")
+  debug_assert(rt.respond("GET", "/v1/comma/groups/g_1/task-files?limit=200&cursor=p2", 500, "{}"), "tf p2 500")
+  debug_assert(rt.core.live.drive.task_rows.length() == 0, "task_rows cleared after page-2 500")
+  debug_assert(cs2_task_ids(rt) == "task:t1:m1:0" && rt.core.snapshot(snapshot_key("ws_1", "drive_tasks", "g_1")).is_some(), "page-2 500 preserved prior cache")
+
+  // 4) Account switch (u_1 -> u_2) isolates all 3 phase-2 snapshots.
+  let ha = cs_host()
+  cs2_seed_all(ha)
+  let u2 = cs_restart(ha, user="u_2", email="kai@example.com")
+  u2.cmd(CoreCmd::OpenDrive)
+  debug_assert(cs2_task_ids(u2) == "", "u_2 does not see u_1 drive_tasks")
+  ma_cmd(u2, MiniAppCmd::OpenApp("a_board"))
+  debug_assert(match u2.core.mini_app_detail("a_board") { Some(d) => d.status == "loading" && d.app.is_none(); None => false }, "u_2 does not see u_1 app_detail")
+  u2.cmd(CoreCmd::OpenUpcomingMeetings(""))
+  debug_assert(u2.core.upcoming_meetings().loading && u2.core.upcoming_meetings().meetings.length() == 0, "u_2 does not see u_1 upcoming_meetings")
+}

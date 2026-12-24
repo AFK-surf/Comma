@@ -1,13 +1,15 @@
 // Point-to-Ask's compact pill turning into the expanded card (comma_app point_ask_panel_node, PointToAskSurface.tsx
 // startExpandMorph, #7532): the question typed into the pill and sent with Enter as a person would, then the panel
 // pictured 0, 90, 180 and 280 ms after it, light and dark, in the panel window's own size (548 wide: the card's
-// max-w-[420px] and the shadow's room each side). With COMMA_SHOTS_FILM=1 the turn is also filmed at 60 fps.
+// max-w-[420px] and the shadow's room each side). With COMMA_SHOTS_FILM=1 the whole way is also filmed at 60 fps over a
+// page: a target picked, a question sent, its answer streamed, the panel closed.
 //
-//   point-ask-morph-<ms>ms-<mode>.png     point-ask-morph-<mode>.mp4
+//   point-ask-morph-<ms>ms-<mode>.png     point-ask-surface-<mode>.mp4     point-ask-closed-<mode>.mp4
 
 import "comma_app"
 import "comma_ui"
 import "film"
+import "motion"
 import "signals"
 import "ui"
 import "view"
@@ -23,6 +25,97 @@ fn point_ask_morph_panel(root : view::View) -> Unit {
     state.set(comma_app::PointAskUiState::{ ..state.untracked(), question: q, awaiting: true, draft_text: "", activity_summary: Some("Reading Notes") })
   }, fn() { () }, fn() { () })
 }
+
+// The whole way, over a page: a message picked, the panel under it, the answer in pieces as it streams.
+fn point_ask_surface_page(root : view::View) -> Unit {
+  let _ = root.fill().ground(.By(fn() { comma_ui::colors().bg_primary }))
+  let rows = [("Lin", "Launch budget is final: 40k for ads, 12k for the event."), ("Ada", "Venue is booked for the 14th."),
+    ("Lin", "Press list goes out on Monday."), ("Ada", "I will share the landing page draft tonight."), ("Lin", "Great, thanks both.")]
+  let (tx, ty, tw, th) = (96.0, 108.0, 528.0, 66.0)
+  let _ = root.box(fn(page) {
+    let _ = page.over(.Is(true)).points(.Is(false)).padding(.Is((tx + 8.0, ty - 48.0, 0.0, 0.0)))
+    let _ = page.box(fn(line) { let _ = line.words(.Is("# launch"), look=comma_ui::words_in(comma_tokens::type_small, weight=comma_tokens::weight_semibold), one_line=true).ink(.By(fn() { comma_ui::colors().text_primary })).height(.Is(Some(48.0))) })
+    for each in rows {
+      let (who, said) = each
+      let _ = page.box(fn(row) {
+        let _ = row.row(.Is(true)).gap(.Is(12.0)).height(.Is(Some(th))).padding(.Is((0.0, 12.0, 0.0, 0.0)))
+        let _ = row.box(fn(face) {
+          let _ = face.width(.Is(Some(36.0))).height(.Is(Some(36.0))).radius(.Is(8.0)).ground(.By(fn() { comma_ui::colors().bg_tertiary }))
+        })
+        let _ = row.box(fn(words) {
+          let _ = words.box(fn(line) { let _ = line.words(.Is(who), look=comma_ui::words_in(comma_tokens::type_small, weight=comma_tokens::weight_semibold), one_line=true).ink(.By(fn() { comma_ui::colors().text_primary })) })
+          let _ = words.box(fn(line) { let _ = line.words(.Is(said), look=comma_ui::words_in(comma_tokens::type_small), one_line=true).ink(.By(fn() { comma_ui::colors().text_secondary })) })
+        })
+      })
+    }
+  })
+  let state = signals::signal(comma_app::PointAskUiState::{
+    ..comma_app::point_ask_closed_ui,
+    bundle_id: "com.tinyspeck.slackmacgap", app_name: "Slack", summary: "Launch budget thread",
+    bx: tx, by: ty, bw: tw, bh: th,
+  })
+  let (card_w, card_y) = (420.0, ty + th + 8.0)
+  let card_x = tx + (tw - card_w) * 0.5
+  let opened = signals::signal(0); let taken = signals::signal(false); let leaving = signals::signal(false)
+  let unmark : signals::Signal[Option[comma_app::PointMark]] = signals::signal(None)
+  let reply = "Lin did, on Thursday. The ads line is capped at 40k and the event at 12k, so anything above that needs a new approval."
+  // (ms after the question is sent, and how much of the reply is there)
+  let pieces = [(1300.0, 21), (1800.0, 82), (2100.0, reply.length()), (2700.0, reply.length())]
+  let clock = motion::Eased::new(0.0)
+  let ask = fn(q : String) {
+    unmark.set(Some(comma_app::PointMark::asked(state.untracked())))
+    state.set(comma_app::PointAskUiState::{ ..state.untracked(), question: q, awaiting: true, draft_text: "", activity_summary: Some("Reading Slack") })
+    clock.go_from(root, 0.0, 1.0, motion::tween_to(duration=3000.0, ease=fn(t) { t }))
+  }
+  root.reacts(fn() {
+    let at = clock.shown(root) * 3000.0
+    let mut n = 0
+    for p in pieces { if at >= p.0 { n = n + 1 } }
+    n
+  }, fn(n) {
+    if n == 0 || state.untracked().question == "" { return }
+    let text = reply.slice(0, pieces[n - 1].1)
+    state.set(if n < pieces.length() {
+      comma_app::PointAskUiState::{ ..state.untracked(), draft_text: text }
+    } else {
+      comma_app::PointAskUiState::{ ..state.untracked(), awaiting: false, draft_text: "", answer: text, answer_id: "a1", activity_summary: None }
+    })
+  }, at_start=false)
+  let place = signals::signal(Some(comma_app::PointPlace::{ card: (card_x, card_y, card_w), overlay: (0.0, 0.0), room: (1440.0, 900.0) }))
+  let _ = root.box(fn(over) {
+    let _ = over.over(.Is(true))
+    comma_app::point_ask_overlay_node(over, state, fn() { () }, fn() {
+      state.set(comma_app::PointAskUiState::{ ..state.untracked(), input_top: Some(card_y) })
+      opened.set(opened.untracked() + 1)
+    }, fn() { () }, taken~, unmark~)
+  })
+  let _ = root.box(fn(panel) {
+    let _ = panel.over(.Is(true))
+    comma_app::point_ask_panel_node(panel, state, ask, fn() { () }, fn() {
+      if unmark.untracked().is_none() { unmark.set(Some(comma_app::PointMark::closed(state.untracked()))) }
+      leaving.set(true)
+      state.set(comma_app::point_ask_closed_ui)
+    }, place~, opened~, on_opened=fn() { taken.set(true) }, leaving~, on_left=fn() { leaving.set(false) })
+  })
+}
+
+fn point_ask_surface_script() -> String {
+  let b = StringBuilder::new()
+  b.write_string("wait 600\ntapxy 360 140\nwait 500\n")
+  let q = "who signed this off?"
+  let mut i = 0
+  while i < q.length() {
+    // (a space goes in with the letter after it)
+    let n = if q.slice(i, i + 1) == " " { 2 } else { 1 }
+    b.write_string("type " + q.slice(i, i + n) + "\nwait 34\n")
+    i = i + n
+  }
+  b.write_string("wait 400\nenter\nwait 3900\nkey escape\nwait 800")
+  b.to_string()
+}
+
+// (picked, and closed with nothing sent)
+let point_ask_closed_script : String = "wait 600\ntapxy 360 140\nwait 900\nkey escape\nwait 800"
 
 // (the question in the pill, the caret's blink and the field settled)
 let point_ask_morph_prepare : String = "type Who approves the Q4 budget?\nwait 400"
@@ -45,11 +138,14 @@ fn point_ask_morph_shots(dir : String, wanted : (String) -> Bool) -> Int {
         failed += 1
       }
     }
-    let name = "point-ask-morph-\{mode}"
-    if comma_ui_shots_film() && wanted(name) {
+    for way in [("point-ask-surface", point_ask_surface_script()), ("point-ask-closed", point_ask_closed_script)] {
+      let name = "\{way.0}-\{mode}"
+      if !comma_ui_shots_film() || !wanted(name) {
+        continue
+      }
       let out = "\{dir}/\{name}.mp4"
-      let ok = film::film(point_ask_morph_panel, script="wait 500\nenter\nwait 1000", out=out, w=548.0, h=420.0, scale=2.0,
-        dark=dark, prepare=point_ask_morph_prepare, theme=comma_ui::ui_theme)
+      let ok = film::film(point_ask_surface_page, script=way.1, out=out, w=720.0, h=480.0, scale=2.0,
+        dark=dark, prepare="wait 100", theme=comma_ui::ui_theme, faults_held=false)
       film::say("shots: \{out} \{if ok { "ok" } else { "failed" }}")
       if !ok {
         failed += 1

@@ -323,13 +323,15 @@ defmodule SalixIM.Provider.OperationRegistry do
       "safety" => "write",
       "required_scopes" => ["chat:write"],
       "description" =>
-        "Start a new top-level Slack topic only when you are certain a channel post is intended; otherwise use slack.reply_message. Never use this operation for an existing request or Task reply, or as a fallback when its source is unclear. Requires an explicit channel and rejects thread_ts. Send standard Markdown, not Block Kit JSON; the provider owns rendering. Use dedicated operations for map, stock, and weather cards.",
-      "required_params" => ["channel", "text"],
+        "Start a new top-level Slack topic only when you are certain a channel post is intended; otherwise use slack.reply_message. Never use this operation for an existing request or Task reply, or as a fallback when its source is unclear. Requires an explicit channel and rejects thread_ts. Send standard Markdown or an optional declarative view, not raw Block Kit JSON; the provider owns rendering. Use dedicated operations for map, stock, and weather cards.",
+      "required_params" => ["channel"],
       "parameters" => %{
         "channel" =>
           "Required Slack channel ID, for example C123. Use source context, user instruction, or slack.list_channels to choose it.",
         "text" =>
-          "Required standard Markdown. Preserve the intended document structure. Use <@USER_ID> to address a resolved Slack user and <#CHANNEL_ID> to refer to a resolved Slack channel; plain @name text is not a mention. Lead with the conclusion and let the provider adapter own native presentation.",
+          "Standard Markdown (required when view is omitted; optional short notification summary when view is passed). Preserve the intended document structure. Use <@USER_ID> to address a resolved Slack user and <#CHANNEL_ID> to refer to a resolved Slack channel; plain @name text is not a mention. Lead with the conclusion and let the provider adapter own native presentation.",
+        "view" => SalixIM.Provider.Slack.View.parameter(),
+        "state" => SalixIM.Provider.Slack.View.state_parameter(),
         "question" => SalixIM.QuestionCard.parameter()
       }
     },
@@ -340,15 +342,17 @@ defmodule SalixIM.Provider.OperationRegistry do
       "safety" => "write",
       "required_scopes" => ["chat:write"],
       "description" =>
-        "Reply in the original request or Task source thread, not the latest unrelated thread. Requires explicit channel and thread_ts; recover missing source coordinates rather than posting to the channel. Send standard Markdown, not Block Kit JSON; the provider owns rendering. Use dedicated operations for map, stock, and weather cards.",
-      "required_params" => ["channel", "text", "thread_ts"],
+        "Reply in the original request or Task source thread, not the latest unrelated thread. Requires explicit channel and thread_ts; recover missing source coordinates rather than posting to the channel. Send standard Markdown or an optional declarative view, not raw Block Kit JSON; the provider owns rendering. Use dedicated operations for map, stock, and weather cards.",
+      "required_params" => ["channel", "thread_ts"],
       "parameters" => %{
         "channel" =>
           "Required Slack channel ID, for example C123. Use source context, user instruction, or slack.list_channels to choose it.",
         "text" =>
-          "Required standard Markdown. Preserve the intended document structure. Use <@USER_ID> to address a resolved Slack user and <#CHANNEL_ID> to refer to a resolved Slack channel; plain @name text is not a mention. Lead with the conclusion and let the provider adapter own native presentation.",
+          "Standard Markdown (required when view is omitted; optional short notification summary when view is passed). Preserve the intended document structure. Use <@USER_ID> to address a resolved Slack user and <#CHANNEL_ID> to refer to a resolved Slack channel; plain @name text is not a mention. Lead with the conclusion and let the provider adapter own native presentation.",
         "thread_ts" =>
           "Required original source thread timestamp (or source message_ts for a top-level request). For Task results use task_reply_source.thread_ts.",
+        "view" => SalixIM.Provider.Slack.View.parameter(),
+        "state" => SalixIM.Provider.Slack.View.state_parameter(),
         "question" => SalixIM.QuestionCard.parameter()
       }
     },
@@ -358,14 +362,16 @@ defmodule SalixIM.Provider.OperationRegistry do
       "safety" => "write",
       "description" =>
         "Open or resume a DM with a Slack user and send a message. When the target is named by handle or display name instead of user ID, resolve it with slack.list_users, paginate with next_cursor when needed, and use the returned id; ask for clarification if the match remains ambiguous or absent. A DM channel ID is not a user ID. The message is refused, unsent, when user_id is not the recipient.",
-      "required_params" => ["user_id", "recipient", "text"],
+      "required_params" => ["user_id", "recipient"],
       "parameters" => %{
         "user_id" =>
           "Required Slack user ID, for example U123. Use source context, an explicit <@U...> mention, or slack.list_users with query to resolve a named Slack user.",
         "recipient" =>
           "Required name, handle or email of the person you mean, for example Peng Xiao or pengxiao@example.com. It must match that user's Slack name, display name, real name or email, as a slack.list_users query would.",
         "text" =>
-          "Required standard Markdown message text. Use <@USER_ID> to address a Slack user and <#CHANNEL_ID> to refer to a Slack channel."
+          "Standard Markdown message text (required when view is omitted; optional short notification summary when view is passed). Use <@USER_ID> to address a Slack user and <#CHANNEL_ID> to refer to a Slack channel.",
+        "view" => SalixIM.Provider.Slack.View.parameter(),
+        "state" => SalixIM.Provider.Slack.View.state_parameter()
       }
     },
     %{
@@ -444,13 +450,15 @@ defmodule SalixIM.Provider.OperationRegistry do
       "method" => "chat.update",
       "safety" => "write",
       "description" =>
-        "Update an existing Slack message from standard Markdown by channel and message timestamp.",
-      "required_params" => ["channel", "ts", "text"],
+        "Update an existing Slack message from standard Markdown or an optional declarative view by channel and message timestamp.",
+      "required_params" => ["channel", "ts"],
       "parameters" => %{
         "channel" => "Required Slack channel ID containing the message.",
         "ts" => "Required Slack message timestamp to update.",
         "text" =>
-          "Required replacement standard Markdown text. Use <@USER_ID> to address a Slack user and <#CHANNEL_ID> to refer to a Slack channel."
+          "Replacement standard Markdown text (required when view is omitted; optional short notification summary when view is passed). Use <@USER_ID> to address a Slack user and <#CHANNEL_ID> to refer to a Slack channel.",
+        "view" => SalixIM.Provider.Slack.View.parameter(),
+        "state" => SalixIM.Provider.Slack.View.state_parameter()
       },
       "example_params" => %{
         "channel" => "C123",

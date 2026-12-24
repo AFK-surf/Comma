@@ -407,6 +407,8 @@ defmodule CommaWeb.MemberPortraitTest do
       "ownMessages" => [
         %{
           "source" => "slack",
+          "public" => true,
+          "direct" => false,
           "channel" => "Eng-Ops",
           "text" => "Deploying hotfix to production",
           "permalink" => "https://acme.slack.com/archives/C1/p1"
@@ -434,8 +436,8 @@ defmodule CommaWeb.MemberPortraitTest do
 
     note = """
     <!-- comma:portrait -->
-    - About you · ongoing: active sprint at day 14 · 2026-11-23
-    - About you · ongoing: finished rollout at day 15 · 2026-11-22
+    - About you · ongoing: active sprint at day 14 · 2026-11-23 · watch: term:ActiveSprint
+    - About you · ongoing: finished rollout at day 15 · 2026-11-22 · watch: term:FinishedRollout
     - About you · duty: owns gateway at day 30 · 2026-11-07
     - About you · duty: old duty at day 61 · 2026-10-07
     - About you · exclusion: payroll at day 90 · 2026-09-08
@@ -620,6 +622,8 @@ defmodule CommaWeb.MemberPortraitTest do
       "ownMessages" => [
         %{
           "source" => "slack",
+          "public" => true,
+          "direct" => false,
           "channel" => "eng-incidents",
           "text" => "Triaging P0 outage in #eng-incidents",
           "permalink" => "https://acme.slack.com/archives/CINC/p1"
@@ -1798,12 +1802,15 @@ defmodule CommaWeb.MemberPortraitTest do
     today = ~D[2026-12-22]
     yesterday = ~D[2026-12-21]
 
+    tasks = Enum.map_join(1..6, " ", &"MinorTask#{&1}")
+
     input =
-      MemberPortrait.input([], [], [%{"text" => "Existing fact"}], "lin", [], %{})
+      MemberPortrait.input([], [], [%{"text" => tasks}], "lin", [], %{})
       |> Map.put("previous", [
         %{
           "kind" => "ongoing",
           "text" => "Top priority launch blocker from yesterday",
+          "watch" => ["term:LaunchBlocker"],
           "seen" => Date.to_iso8601(yesterday)
         }
       ])
@@ -1815,7 +1822,12 @@ defmodule CommaWeb.MemberPortraitTest do
 
     minor_ongoing =
       for i <- 1..6 do
-        %{"kind" => "ongoing", "text" => "Minor task #{i}", "evidence" => ["facts"]}
+        %{
+          "kind" => "ongoing",
+          "text" => "Minor task #{i}",
+          "watch" => ["term:MinorTask#{i}"],
+          "evidence" => ["facts"]
+        }
       end
 
     answer = %{
@@ -1825,6 +1837,7 @@ defmodule CommaWeb.MemberPortraitTest do
             %{
               "kind" => "ongoing",
               "text" => "Top priority launch blocker from yesterday",
+              "watch" => ["term:LaunchBlocker"],
               "evidence" => ["previous"]
             }
           ] ++ minor_ongoing
@@ -1846,9 +1859,9 @@ defmodule CommaWeb.MemberPortraitTest do
 
     pregate = MemberPortrait.select_for_pregate(statements, %{})
     assert length(pregate) == 12
-    assert Enum.at(pregate, 0) =~ "Top priority launch blocker from yesterday"
+    assert Enum.at(pregate, 0) =~ "LaunchBlocker"
 
-    assert Enum.find_index(pregate, &(&1 =~ "Minor task 4")) <
+    assert Enum.find_index(pregate, &(&1 =~ "MinorTask4")) <
              Enum.find_index(pregate, &(&1 =~ "Owns service"))
   end
 
@@ -2120,5 +2133,478 @@ defmodule CommaWeb.MemberPortraitTest do
              "url" => "https://acme.slack.com/archives/C0987654321/p1795000000000001",
              "facts" => %{"chatType" => "group"}
            })
+  end
+end
+
+defmodule CommaWeb.MemberPortraitAttributionTest do
+  use SystemsClock.Case, async: true
+  @moduletag :portrait_attribution
+  alias CommaWeb.{MemberPortrait, ProactiveCheck, ProactiveResearch}
+  @now ~U[2026-12-22 02:40:15Z]
+  @public %{"source" => "slack", "public" => true, "direct" => false}
+  @url "https://acme.slack.com/archives/C01234567/p1795000001000001?thread_ts=1795000000.000001"
+
+  defp build_ongoing(messages) do
+    entry = %{
+      "kind" => "ongoing",
+      "text" => "Track PionRelay",
+      "watch" => ["term:PionRelay"],
+      "evidence" => [hd(messages)["permalink"]]
+    }
+
+    input = MemberPortrait.input(messages, [], [], "lin")
+    assert {:ok, entries} = MemberPortrait.build(%{"entries" => [entry]}, input, ~D[2026-12-22])
+    MemberPortrait.render_note("", entries, "en")
+  end
+
+  defp slack_message(text) do
+    %{
+      "channel" => %{
+        "id" => "C01234567",
+        "name" => "dev",
+        "is_channel" => true,
+        "is_private" => false
+      },
+      "user" => "U1",
+      "ts" => "1795000001.000001",
+      "text" => text,
+      "permalink" => @url
+    }
+  end
+
+  defp read_own(sample, parent) do
+    read = fn "GET", url, _ ->
+      case URI.parse(url).path do
+        "/api/auth.test" ->
+          {:ok, %{"ok" => true, "user_id" => "U1", "team_id" => "TTEST"}}
+
+        "/api/search.messages" ->
+          {:ok, %{"ok" => true, "messages" => %{"matches" => [sample]}}}
+
+        "/api/conversations.replies" ->
+          {:ok, %{"ok" => true, "messages" => [%{"text" => parent}]}}
+      end
+    end
+
+    assert {:ok, [own], _} = CommaWeb.RecommendationSlackMemberSource.own_messages(read, @now)
+    own
+  end
+
+  test "only a public owner message with matching channel and timestamp can be quoted" do
+    msg = slack_message("Can we switch PionRelay back?")
+
+    for {sample, visible} <- [
+          {msg, true},
+          {put_in(msg, ["channel", "is_private"], true), false},
+          {put_in(msg, ["channel", "is_im"], true), false},
+          {%{msg | "ts" => "1795000002.000001"}, false}
+        ] do
+      own = read_own(sample, "Release plan")
+      assert build_ongoing([own]) =~ msg["text"] == visible
+    end
+  end
+
+  test "partial search hits need a matching public channel and share one bounded lookup" do
+    parent = self()
+
+    matches =
+      for i <- 1..22, j <- 1..2 do
+        %{
+          "channel" => %{"id" => "C#{i}", "name" => "dev#{i}"},
+          "user" => "U1",
+          "ts" => "179500000#{j}.000001",
+          "text" => "换了 auth token 了",
+          "permalink" => "https://acme.slack.com/archives/C#{i}/p179500000#{j}000001"
+        }
+      end
+
+    read = fn "GET", url, _ ->
+      uri = URI.parse(url)
+
+      case uri.path do
+        "/api/auth.test" ->
+          {:ok, %{"ok" => true, "user_id" => "U1", "team_id" => "TTEST"}}
+
+        "/api/search.messages" ->
+          {:ok, %{"ok" => true, "messages" => %{"matches" => matches}}}
+
+        "/api/conversations.info" ->
+          id = URI.decode_query(uri.query)["channel"]
+          send(parent, {:lookup, id})
+
+          channel = %{
+            "id" => id,
+            "name" => "public-dev",
+            "is_channel" => true,
+            "is_private" => false
+          }
+
+          case id do
+            "C1" -> {:ok, %{"ok" => true, "channel" => channel}}
+            "C2" -> {:ok, %{"ok" => true, "channel" => %{channel | "id" => "C1"}}}
+            "C3" -> {:ok, %{"ok" => true, "channel" => %{channel | "is_private" => true}}}
+            "C4" -> {:ok, %{"ok" => true, "channel" => Map.delete(channel, "is_private")}}
+            _ -> {:error, :timeout}
+          end
+      end
+    end
+
+    assert {:ok, own, _} = CommaWeb.RecommendationSlackMemberSource.own_messages(read, @now)
+
+    for i <- 1..20 do
+      id = "C#{i}"
+      assert_received {:lookup, ^id}
+    end
+
+    refute_received {:lookup, _}
+
+    input = MemberPortrait.input(own, [], [], "lin")
+    assert input["activeChannels"] == [%{"channel" => "#public-dev", "count" => 2}]
+    assert Enum.filter(input["ownMessages"], & &1["text"]) == Enum.take(own, 2)
+  end
+
+  test "credential values stay out of owner text, thread context and generated entries" do
+    for value <- [
+          "auth token=fixture-only-abcdefgh",
+          "Bearer fixture-only-abcdef",
+          "sk-" <> String.duplicate("a", 32),
+          "ghp_" <> String.duplicate("a", 32)
+        ] do
+      msg = Map.merge(@public, %{"permalink" => @url, "channel" => "ops", "text" => value})
+      input = MemberPortrait.input([msg], [], [], "lin")
+      refute hd(input["ownMessages"])["text"]
+      refute input["activeChannels"]
+
+      safe = Map.merge(msg, %{"text" => "Renewed the patrol token", "thread" => value})
+      input = MemberPortrait.input([safe], [], [], "lin")
+      assert hd(input["ownMessages"])["text"] == safe["text"]
+      refute hd(input["ownMessages"])["thread"]
+
+      entry = %{"kind" => "duty", "text" => value, "evidence" => [@url]}
+      assert {:ok, []} = MemberPortrait.build(%{"entries" => [entry]}, input, ~D[2026-12-22])
+    end
+  end
+
+  for {type, flags} <- [
+        {"DM", %{"direct" => true, "source" => "slack"}},
+        {"private channel", %{"public" => false, "direct" => false, "source" => "slack"}},
+        {"unknown", %{}}
+      ] do
+    test "no #{type} text enters the portrait" do
+      for text <- ["Your code is 123456", "4242 4242 4242 4242 exp 09/29", "下周我要离职，请先保密"] do
+        message = Map.merge(unquote(Macro.escape(flags)), %{"text" => text, "permalink" => @url})
+        note = build_ongoing([message])
+        refute note =~ text
+        assert MemberPortrait.statements(note) == []
+      end
+    end
+  end
+
+  for source <- ["lark", "feishu", "slack"] do
+    test "a shared #{source} URL cannot pair a quote with a different message's watch" do
+      source = unquote(source)
+
+      url =
+        unquote(
+          if source == "slack",
+            do: @url,
+            else: "https://applink.larksuite.com/client/chat/open?openChatId=oc_42"
+        )
+
+      messages =
+        for text <- ["Launch PionRelay", "Lunch tomorrow?"],
+            do: Map.merge(@public, %{"permalink" => url, "source" => source, "text" => text})
+
+      assert build_ongoing(messages) |> MemberPortrait.statements() == []
+    end
+  end
+
+  for kind <- ~w(preference duty interest alias place exclusion ongoing) do
+    test "#{kind} rejects restricted sources, even mixed with a valid fact" do
+      for flags <- [
+            %{"direct" => true, "source" => "slack"},
+            %{"direct" => false, "source" => "slack", "public" => false},
+            %{}
+          ] do
+        text = "下周我要离职，请先保密"
+        msg = Map.merge(flags, %{"permalink" => @url, "text" => text})
+        input = %{"ownMessages" => [msg], "facts" => ["Another project"]}
+
+        for refs <- [[@url], [@url, "facts"]] do
+          entry = %{"kind" => unquote(kind), "text" => text, "evidence" => refs}
+          assert {:ok, []} = MemberPortrait.build(%{"entries" => [entry]}, input, ~D[2026-12-22])
+        end
+      end
+    end
+  end
+
+  for {scenario, text} <- [
+        {"separated from the cue", "Use this code to verify your email: 123456"},
+        {"in a pair", "Use 123456 to verify your account. Use 654321 to verify your email."}
+      ] do
+    test "verification codes #{scenario} stay out of quotes, parent context and duties" do
+      text = unquote(text)
+      own = read_own(slack_message(text), "Release plan")
+      assert own["text"] == text
+      assert MemberPortrait.statements(build_ongoing([own])) == []
+      refute hd(MemberPortrait.input([own], [], [], "lin")["ownMessages"])["text"]
+
+      reply = read_own(slack_message("Track PionRelay"), text)
+      assert reply["thread"] == text
+      input = MemberPortrait.input([reply], [], [], "lin")
+      assert hd(input["ownMessages"])["text"] == reply["text"]
+      refute hd(input["ownMessages"])["thread"]
+
+      duty = %{"kind" => "duty", "text" => text, "evidence" => [@url]}
+      assert {:ok, []} = MemberPortrait.build(%{"entries" => [duty]}, input, ~D[2026-12-22])
+    end
+  end
+
+  test "a public work update keeps its six-digit ticket or build number" do
+    for text <- ["跟进工单 123456 的上线回归", "Build 654321 passed", "PR #123456 is ready"] do
+      msg = read_own(slack_message(text), "Release plan")
+      assert build_ongoing([msg]) =~ "“#{text}”"
+    end
+  end
+
+  for kind <- ~w(ongoing preference duty) do
+    test "#{kind} cannot persist sensitive public messages" do
+      for text <- [
+            "验证码 123456",
+            "OTP 654321",
+            "12345678 completes the email verification.",
+            "Verify this account with 1234567.",
+            "Your code is 123456",
+            "123456",
+            "4242 4242 4242 4242 exp 09/29",
+            "4111111111111111",
+            "有效期 09/29"
+          ] do
+        msg = Map.merge(@public, %{"permalink" => @url, "text" => text})
+        input = MemberPortrait.input([msg], [], [], "lin")
+        refute hd(input["ownMessages"])["text"]
+        entry = %{"kind" => unquote(kind), "text" => text, "evidence" => [@url]}
+        safe = Map.put(msg, "text", "Track PionRelay")
+
+        assert {:ok, []} =
+                 MemberPortrait.build(
+                   %{"entries" => [entry]},
+                   %{"ownMessages" => [safe]},
+                   ~D[2026-12-22]
+                 )
+
+        assert {:ok, []} =
+                 MemberPortrait.build(
+                   %{"entries" => [entry]},
+                   %{"ownMessages" => [msg]},
+                   ~D[2026-12-22]
+                 )
+      end
+    end
+  end
+
+  for kind <- ~w(preference duty) do
+    test "#{kind} cannot reuse an ambiguous chat URL or its watch terms" do
+      for source <- ~w(feishu lark) do
+        url = "https://applink.#{source}.com/client/chat/open?openChatId=oc_42"
+
+        messages =
+          for text <- ["Ship PionRelay", "Lunch tomorrow?"],
+              do: Map.merge(@public, %{"source" => source, "permalink" => url, "text" => text})
+
+        input = %{"ownMessages" => messages, "facts" => ["Works on AeroGuard"]}
+
+        entry = %{
+          "kind" => unquote(kind),
+          "text" => "Lunch tomorrow?",
+          "evidence" => [url],
+          "watch" => ["term:PionRelay"]
+        }
+
+        assert {:ok, []} = MemberPortrait.build(%{"entries" => [entry]}, input, ~D[2026-12-22])
+        clean = %{entry | "evidence" => ["facts"], "text" => "Works on AeroGuard"}
+
+        assert {:ok, [kept]} =
+                 MemberPortrait.build(%{"entries" => [clean]}, input, ~D[2026-12-22])
+
+        refute kept["watch"]
+      end
+    end
+  end
+
+  test "a single chat message can supply a topic without copying its body into a duty or watch" do
+    url = "https://applink.feishu.cn/client/chat/open?openChatId=oc_42"
+    body = "Ship PionRelay"
+    msg = Map.merge(@public, %{"source" => "feishu", "permalink" => url, "text" => body})
+
+    entry = %{
+      "kind" => "duty",
+      "text" => body,
+      "evidence" => [url],
+      "watch" => ["term:" <> body, "term:PionRelay"]
+    }
+
+    assert {:ok, [kept]} =
+             MemberPortrait.build(
+               %{"entries" => [entry]},
+               %{"ownMessages" => [msg]},
+               ~D[2026-12-22]
+             )
+
+    assert kept["watch"] == ["term:PionRelay"]
+    refute kept["text"] =~ body
+  end
+
+  test "private messages cannot supply watch terms for an unrelated duty" do
+    msg = %{"direct" => true, "permalink" => @url, "text" => "Ship PionRelay"}
+    input = MemberPortrait.input([msg], [], [%{"text" => "Owns AeroGuard"}], "lin")
+
+    entry = %{
+      "kind" => "duty",
+      "text" => "Owns AeroGuard",
+      "evidence" => ["facts"],
+      "watch" => ["term:PionRelay", "term:AeroGuard"]
+    }
+
+    assert {:ok, [kept]} = MemberPortrait.build(%{"entries" => [entry]}, input, ~D[2026-12-22])
+    assert kept["watch"] == ["term:AeroGuard"]
+  end
+
+  test "screening skips an unsupported historical assertion with no watch" do
+    entry = %{
+      "kind" => "ongoing",
+      "text" => "You required network fallback before release.",
+      "seen" => ~D[2026-12-22]
+    }
+
+    statements = MemberPortrait.render_note("", [entry], "en") |> MemberPortrait.statements()
+    refute MemberPortrait.input([], [], statements, "lin")["previous"]
+    assert MemberPortrait.view(statements) == []
+    assert MemberPortrait.select_for_pregate(statements, %{}) == []
+  end
+
+  for {name, note} <- [
+        {"inline", "AeroGuard <!-- comma:portrait --> DeltaBridge"},
+        {"incomplete",
+         "AeroGuard\n<!-- comma:portrait -->\n- About you · duty: PionRelay · 2026-12-22\nDeltaBridge"},
+        {"annotated",
+         "AeroGuard\n<!-- comma:portrait: generated automatically -->\nPionRelay\n<!-- /comma:portrait -->\nDeltaBridge"}
+      ] do
+    test "research preserves handwritten text around #{name} markers" do
+      env =
+        ProactiveResearch.from_replay(%{
+          "memory" => [%{"path" => "/memory/semantic/user.md", "text" => unquote(note)}]
+        })
+
+      for term <- ~w(AeroGuard DeltaBridge PionRelay) do
+        auto =
+          ProactiveResearch.local_context(
+            %{"title" => term, "matchedPortraitTerms" => [term]},
+            env
+          )
+
+        for matches <- [auto, env.memory.(term)],
+            do: assert(matches != [] == (term != "PionRelay"))
+      end
+    end
+  end
+
+  for source <- ~w(paraphrase parent question) do
+    test "ongoing work retains only the cited owner question for #{source}" do
+      url = "https://acme.slack.com/archives/C1/p1795000000000001"
+      question = "Can we switch the update channel back?"
+      parent = "Require PionRelay rollback."
+      claim = "Requires network backend rollback before release."
+
+      own = [
+        Map.merge(@public, %{"permalink" => url, "text" => question, "thread" => parent}),
+        %{"permalink" => url <> "2", "text" => claim}
+      ]
+
+      input = MemberPortrait.input(own, [], [], "lin")
+
+      text = %{"paraphrase" => claim, "parent" => parent, "question" => question}[unquote(source)]
+
+      entry = %{
+        "kind" => "ongoing",
+        "text" => text,
+        "evidence" => [url],
+        "watch" => ["term:PionRelay"]
+      }
+
+      assert {:ok, entries} = MemberPortrait.build(%{"entries" => [entry]}, input, ~D[2026-12-22])
+      statements = MemberPortrait.render_note("", entries, "en") |> MemberPortrait.statements()
+      view = MemberPortrait.view(statements) |> Enum.join()
+      refute view =~ claim
+      refute view =~ parent
+      assert view =~ question
+      assert view =~ url
+      refute "PionRelay" in MemberPortrait.targets(statements)["terms"]
+
+      previous = MemberPortrait.input([], [], statements, "lin")
+      [copy] = previous["previous"]
+      unchanged = Map.take(copy, ~w(kind text)) |> Map.put("evidence", ["previous"])
+
+      assert {:ok, [retained]} =
+               MemberPortrait.build(%{"entries" => [unchanged]}, previous, ~D[2026-12-23])
+
+      assert retained["source"] == url
+      assert retained["seen"] == ~D[2026-12-22]
+    end
+  end
+
+  test "a previous inference keeps its watch term without asserting an owner requirement" do
+    entry = %{
+      "kind" => "ongoing",
+      "text" => "Requires network backend rollback before release.",
+      "watch" => ["term:PionRelay"],
+      "seen" => ~D[2026-12-22]
+    }
+
+    statements = MemberPortrait.render_note("", [entry], "en") |> MemberPortrait.statements()
+    assert "PionRelay" in MemberPortrait.targets(statements)["terms"]
+
+    for lines <- [
+          MemberPortrait.view(statements),
+          MemberPortrait.select_for_pregate(statements, %{})
+        ] do
+      assert Enum.join(lines) =~ "PionRelay"
+      refute Enum.join(lines) =~ entry["text"]
+    end
+  end
+
+  test "automatic and explicit research find manual notes on both sides of the portrait only" do
+    entry = %{
+      "kind" => "duty",
+      "text" => "Maintains PionRelay migration in TestFlight",
+      "seen" => ~D[2026-12-22]
+    }
+
+    note =
+      MemberPortrait.render_note("Manual AeroGuard rotation", [entry], "en") <>
+        "Manual DeltaBridge rollout"
+
+    env =
+      ProactiveResearch.from_replay(%{
+        "memory" => [
+          %{"path" => "/memory/semantic/user.md", "text" => note},
+          %{"path" => "/memory/semantic/team.md", "text" => "Manual ZebraCache rotation"}
+        ]
+      })
+
+    matter = %{"title" => entry["text"], "id" => "m1"}
+    input = ProactiveCheck.attention_input([matter], [], MemberPortrait.statements(note))
+    assert Enum.join(input["member"]) =~ "PionRelay"
+    assert ProactiveResearch.local_context(matter, env) == []
+    assert env.memory.("PionRelay") == []
+
+    for term <- ~w(AeroGuard DeltaBridge ZebraCache) do
+      found =
+        ProactiveResearch.local_context(%{"title" => term, "matchedPortraitTerms" => [term]}, env)
+
+      assert Enum.any?(found, &(&1["excerpt"] =~ term))
+      refute Jason.encode!(found) =~ "PionRelay"
+      assert Enum.any?(env.memory.(term), &(&1["excerpt"] =~ term))
+    end
   end
 end

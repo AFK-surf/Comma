@@ -377,6 +377,8 @@ pub struct Shell {
   feed : String
   updates : ui::Worker[UpdateCmd, UpdateEv]
   mut fetching : String
+  mut fetching_file : String
+  mut check_in_flight : Bool
   mut menus_said : String
   // A document's web view asking for its bytes before the core has read them: the file and the answer it waits on.
   docs_waiting : Array[(String, ui::SiteReply)]
@@ -736,7 +738,7 @@ fn window_to_front() -> Unit {
 pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::CommaChannel, feed : String, updates : ui::Worker[UpdateCmd, UpdateEv], mini : comma_host::MiniAppHost, prefs~ : DeskPrefs = default_desk_prefs(), mono_ms~ : () -> Int64 = fn() { clock_monotonic_us() / 1000L }, wall_ms~ : Option[() -> Int64] = None, update_clock~ : UpdateClock = UpdateClock::new(), browser_downloads? : ui::Worker[BrowserDownloadCmd, BrowserDownloadEv]) -> Shell {
   let voice_call = VoiceCallHost::new(bridge)
   let tray = TrayMenuHost::new()
-  let sh = Shell::{ bridge, scheme: comma_protocol::config_for(channel).url_scheme, product: product_name(channel), feed, updates, fetching: "", menus_said: "", docs_waiting: [], picks: [], mini, docs_native: [], document_sources: Map::new(), document_change: signals::signal(0), screen_sources: Map::new(), screen_change: signals::signal(0), desk: None, quick: None, cua: None, point_ask: None, audio: None, voice_sample: None, voice_call, mac: None, nearby: None, notch: None, file_card_presenter: None, call_delivery: None, proactivity: None, downloads: "", sounds: "", hotkeys: ("", ""), open_suspended: false, cua_menu_seen: None, point_ask_hotkey_seen: None, point_ask_env_override: false, quick_chat_enabled: true, focused_seen: ui::window_focused_of(0), front_seen: ui::app_focused(), delivered: comma_app_state::DeliveredNotices::new(), update_sched: UpdateSchedule::new(), update_clock, tray, tray_mono_ms: mono_ms, wall_now_ms: wall_ms, on_quit: None, on_update_quit: None, draft_app: None, quitting: false, velo: None, velo_missing: false }
+  let sh = Shell::{ bridge, scheme: comma_protocol::config_for(channel).url_scheme, product: product_name(channel), feed, updates, fetching: "", fetching_file: "", check_in_flight: false, menus_said: "", docs_waiting: [], picks: [], mini, docs_native: [], document_sources: Map::new(), document_change: signals::signal(0), screen_sources: Map::new(), screen_change: signals::signal(0), desk: None, quick: None, cua: None, point_ask: None, audio: None, voice_sample: None, voice_call, mac: None, nearby: None, notch: None, file_card_presenter: None, call_delivery: None, proactivity: None, downloads: "", sounds: "", hotkeys: ("", ""), open_suspended: false, cua_menu_seen: None, point_ask_hotkey_seen: None, point_ask_env_override: false, quick_chat_enabled: true, focused_seen: ui::window_focused_of(0), front_seen: ui::app_focused(), delivered: comma_app_state::DeliveredNotices::new(), update_sched: UpdateSchedule::new(), update_clock, tray, tray_mono_ms: mono_ms, wall_now_ms: wall_ms, on_quit: None, on_update_quit: None, draft_app: None, quitting: false, velo: None, velo_missing: false }
   let m = bridge.model
   let _ = m.dispatch(comma_app_state::AppAction::DesktopLoaded(comma_app_state::DesktopPrefs::{ launch_at_login: hostapi::auto_launch(), in_menu_bar: prefs.in_menu_bar, launch_at_login_requires_approval: false }))
   let _ = m.dispatch(comma_app_state::AppAction::UpdateState(if feed == "" { comma_app_state::UpdateView::NoFeed } else { comma_app_state::UpdateView::UpdateIdle }))
@@ -1336,7 +1338,7 @@ pub fn Shell::follow(self : Shell, root : view::View) -> Unit {
     root.reacts(fn() { m.inbox_badge_count() }, fn(n : Int) { hostapi::set_badge(n) })
   }
   // (the menu's Tasks and the desk's items as they change; what keeps the computer awake)
-  root.reacts(fn() { tray_tasks(m.tasks.get()) }, fn(_t : Array[TrayTask]) { self.say_menus() }, at_start=false)
+  root.reacts(fn() { tray_tasks(m.salix_tasks()) }, fn(_t : Array[TrayTask]) { self.say_menus() }, at_start=false)
   // (File's and Help's commands greyed or not as their owners say: the recorder, Drive, the Chat Sidebar; the sidebars'
   // ticked as they open and close)
   root.reacts(fn() { (app_menu_enabled(m), app_menu_checked(m)) }, fn(_e : (Array[String], Array[String])) { self.say_menus() }, at_start=false)
@@ -1416,7 +1418,7 @@ fn Shell::say_menus(self : Shell) -> Unit {
   }
   let m = self.bridge.model
   let signed_in = signals::untracked(fn() { m.route.get() }) != comma_app_state::Route::Login
-  let tasks = if signed_in { tray_tasks(signals::untracked(fn() { m.tasks.get() })) } else { [] }
+  let tasks = if signed_in { tray_tasks(signals::untracked(fn() { m.salix_tasks() })) } else { [] }
   let open_keys = signals::untracked(fn() { tray_open_keys(m.pref("openCommaShortcutStatus", ""), m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default)) })
   let qc_on = signals::untracked(fn() { m.pref_on("quickChatEnabled", true) })
   let json = menus_json(desktop_os() == DesktopOs::MacOS, signals::untracked(fn() { m.desktop.get().in_menu_bar }), tasks~, quick_chat=self.quick is Some(_) && signed_in && qc_on, quick_cua=self.cua_row(), open_keys~, shortcuts=signals::untracked(fn() { m.shortcut_table() }), windows=desktop_os() == DesktopOs::Windows, product=self.product, enabled=signals::untracked(fn() { app_menu_enabled(m) }), checked=signals::untracked(fn() { app_menu_checked(m) }))
@@ -1617,16 +1619,25 @@ pub fn Shell::effect(self : Shell, e : comma_app_state::Effect) -> Unit {
       self.say_menus()
     }
     comma_app_state::Effect::CheckUpdates => {
+      if self.check_in_flight {
+        return
+      }
       let now_ms = self.wall_now()
+      let cur = signals::untracked(fn() { m.update.get() })
       if self.velo_missing {
-        let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::UpdateFailed("the updater library is missing")))
+        let next = match cur { comma_app_state::UpdateView::ReadyOnRestart(_) => cur; _ => comma_app_state::UpdateView::UpdateFailed("the updater library is missing") }
+        let _ = m.dispatch(comma_app_state::AppAction::UpdateState(next))
       } else if self.feed == "" {
-        let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::NoFeed))
+        let next = match cur { comma_app_state::UpdateView::ReadyOnRestart(_) => cur; _ => comma_app_state::UpdateView::NoFeed }
+        let _ = m.dispatch(comma_app_state::AppAction::UpdateState(next))
       } else {
         self.update_sched.on_started(now_ms)
-        if !self.updates.send(self.check_cmd()) {
+        if self.updates.send(self.check_cmd()) {
+          self.check_in_flight = true
+        } else {
           self.update_sched.on_settled(now_ms, false)
-          let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::UpdateFailed("the update worker has ended")))
+          let next = match cur { comma_app_state::UpdateView::ReadyOnRestart(_) => cur; _ => comma_app_state::UpdateView::UpdateFailed("the update worker has ended") }
+          let _ = m.dispatch(comma_app_state::AppAction::UpdateState(next))
         }
       }
     }
@@ -1680,12 +1691,10 @@ pub fn Shell::effect(self : Shell, e : comma_app_state::Effect) -> Unit {
     }
     comma_app_state::Effect::Surface(fx) =>
     match (fx, self.audio) {
-      // (the composer's microphone: a dictation recorded natively, its file attached once it stops)
-      (comma_app_state::SurfaceFx::StartVoice, Some(a)) =>
-      if !a.start(dictation=true) {
-        self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::VoiceSaid(comma_app_state::VoiceState::VoiceIdle)))
-      }
-      (comma_app_state::SurfaceFx::StopVoice, Some(a)) => a.stop()
+      // (the composer's microphone: a dictation recorded natively, transcribed once it stops, dropped where it is given up)
+      (comma_app_state::SurfaceFx::StartVoice, Some(a)) => a.start_dictation()
+      (comma_app_state::SurfaceFx::StopVoice, Some(a)) => a.stop_dictation()
+      (comma_app_state::SurfaceFx::CancelVoice, Some(a)) => a.cancel_dictation()
       _ => surface_effect(self.bridge, self.picks, fx)
     }
     // (the pages' asks of the host: more_host.pion)
@@ -1804,7 +1813,7 @@ pub fn Shell::auto_check_updates(self : Shell, now_ms : Int64, _woke_foreground 
   }
   let m = self.bridge.model
   let cur = signals::untracked(fn() { m.update.get() })
-  if !self.update_sched.is_due(now_ms, cur) {
+  if self.check_in_flight || signals::untracked(fn() { m.update_checking.get() }) || !self.update_sched.is_due(now_ms, cur) {
     // (the clock's thread wakes the frame it falls due in, the window shown or not)
     if self.update_sched.due > now_ms {
       self.update_clock.arm((self.tray_mono_ms)(), self.update_sched.due - now_ms)
@@ -1824,6 +1833,7 @@ pub fn Shell::auto_check_updates(self : Shell, now_ms : Int64, _woke_foreground 
     }
     return false
   }
+  self.check_in_flight = true
   true
 }
 
@@ -1833,11 +1843,18 @@ fn Shell::feed_said(self : Shell, ev : UpdateEv) -> Unit {
   let cur = signals::untracked(fn() { m.update.get() })
   match ev {
     UpdateEv::VeloProgress(v, pct) => {
+      match cur {
+        comma_app_state::UpdateView::ReadyOnRestart(prev) if prev == v => return
+        _ => ()
+      }
       let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::Downloading(v, pct)))
     }
     UpdateEv::VeloDone(out) => {
+      self.check_in_flight = false
+      // `velo_check` re-verifies any existing candidate on disk and returns `VeloReadyAt(v)` when it survives;
+      // `VeloNothing` and `VeloError` both mean no verified candidate remains on disk, so never keep a stale v1.
       let (ok, next) = match out {
-        VeloOutcome::VeloNothing => (true, match cur { comma_app_state::UpdateView::ReadyOnRestart(_) => cur; _ => comma_app_state::UpdateView::UpToDate })
+        VeloOutcome::VeloNothing => (true, comma_app_state::UpdateView::UpToDate)
         VeloOutcome::VeloReadyAt(v) => (true, comma_app_state::UpdateView::ReadyOnRestart(v))
         // (a candidate that failed to install: offered once more by hand while that retry is left, never by a start)
         VeloOutcome::VeloFailedBefore(v, retry) => (true, if retry { comma_app_state::UpdateView::ReadyOnRestart(v) } else { comma_app_state::UpdateView::UpdateFailed("version " + v + " could not be installed") })
@@ -1869,28 +1886,43 @@ fn Shell::feed_said(self : Shell, ev : UpdateEv) -> Unit {
       }
     }
     UpdateEv::NotNewer => {
+      self.check_in_flight = false
       self.update_sched.on_settled(now_ms, true)
       match cur {
-        comma_app_state::UpdateView::ReadyOnRestart(_) => ()
+        comma_app_state::UpdateView::ReadyOnRestart(_) => { let _ = m.dispatch(comma_app_state::AppAction::UpdateState(cur)) }
         _ => { let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::UpToDate)) }
       }
     }
     UpdateEv::FeedFailed(e) => {
+      self.check_in_flight = false
       self.update_sched.on_settled(now_ms, false)
       match cur {
-        comma_app_state::UpdateView::ReadyOnRestart(_) => ()
+        comma_app_state::UpdateView::ReadyOnRestart(_) => { let _ = m.dispatch(comma_app_state::AppAction::UpdateState(cur)) }
         _ => { let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::UpdateFailed(e))) }
       }
     }
     UpdateEv::Newer(version, url, sha, size, name, delta) => {
+      self.check_in_flight = false
+      let file = path_basename(name)
       match cur {
-        comma_app_state::UpdateView::ReadyOnRestart(v) if v == version => {
-          self.update_sched.on_settled(now_ms, true)
-          return
+        comma_app_state::UpdateView::ReadyOnRestart(v) => {
+          if v == version {
+            self.update_sched.on_settled(now_ms, true)
+            let _ = m.dispatch(comma_app_state::AppAction::UpdateState(cur))
+            return
+          }
+          let st = updater::parse_update_state(hostapi::update_state())
+          if st.phase == updater::UpdatePhase::Ready && st.file != "" && st.file == file {
+            // Built-in Invar updaters skip downloading when the new asset shares the ready file's basename, leaving v1 intact.
+            self.update_sched.on_settled(now_ms, true)
+            let _ = m.dispatch(comma_app_state::AppAction::UpdateState(cur))
+            return
+          }
         }
         _ => ()
       }
       self.fetching = version
+      self.fetching_file = file
       hostapi::update_fetch(url, sha, size, name, true, delta)
       let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::Downloading(version, -1)))
       self.download_state()
@@ -1900,24 +1932,39 @@ fn Shell::feed_said(self : Shell, ev : UpdateEv) -> Unit {
 
 // (the download as the host says it, each frame while it goes; the update clock wakes one every half second meanwhile)
 fn Shell::download_state(self : Shell) -> Unit {
+  self.settle_download_state(hostapi::update_state())
+}
+
+fn Shell::settle_download_state(self : Shell, raw : String) -> Unit {
   let m = self.bridge.model
   let now_ms = self.wall_now()
-  let raw = hostapi::update_state()
   let v = self.fetching
+  // Built-in Invar updaters clear the prior staged candidate (or enter `failed` on quarantine) when fetching a new
+  // release, so never resurrect a cached ReadyOnRestart(v1) once `update_fetch` has been entered.
   let next = if raw == "" {
     self.fetching = ""
+    self.fetching_file = ""
     self.update_sched.on_settled(now_ms, false)
     comma_app_state::UpdateView::UpdateFailed("this build does not update itself")
   } else {
     let st = updater::parse_update_state(raw)
     match st.phase {
       updater::UpdatePhase::Ready => {
-        self.fetching = ""
-        self.update_sched.on_settled(now_ms, true)
-        comma_app_state::UpdateView::ReadyOnRestart(v)
+        if st.file != "" && self.fetching_file != "" && st.file != self.fetching_file {
+          self.fetching = ""
+          self.fetching_file = ""
+          self.update_sched.on_settled(now_ms, false)
+          comma_app_state::UpdateView::UpdateFailed("the update did not start")
+        } else {
+          self.fetching = ""
+          self.fetching_file = ""
+          self.update_sched.on_settled(now_ms, true)
+          comma_app_state::UpdateView::ReadyOnRestart(v)
+        }
       }
       updater::UpdatePhase::Failed => {
         self.fetching = ""
+        self.fetching_file = ""
         self.update_sched.on_settled(now_ms, false)
         comma_app_state::UpdateView::UpdateFailed(st.error)
       }

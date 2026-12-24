@@ -199,6 +199,61 @@ test "B6 Settings blocks both clipboard paths if Home retains focus" {
   t.dispose()
 }
 
+test "desktop install_desktop_keys keeps paste intercept and held auto-repeat filtering for recording and execution (P-432)" {
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let b = signed_in_bridge()
+  let m = b.model
+  let clip = paste_clip_for(b, 2)
+  let cmd = ui::mod_cmd
+  let key_v = 1000 + 118
+  let key_g = 1000 + 103
+  let t = ui::Tester::tree(fn(root : view::View) {
+    comma_bridge::render_app(root, b)
+    install_desktop_keys(root, b, cmd, clip~)
+  }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(300.0)
+  // Desktop before-callback still intercepts ⌘V in the focused Home composer
+  t.click(view::Role::TextField, label=comma_app::msg("chat_composer_placeholder"))
+  t.run_shown(150.0)
+  t.key(key_v, mods=cmd)
+  t.key_release(key_v, mods=cmd)
+  clip.pump()
+  t.run_shown(150.0)
+  debug_assert(clip.attached == 1, "install_desktop_keys intercepted ⌘V paste once")
+  // Recording path: holding G (3 keydowns without key_release) must not commit G G G
+  b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::KeyboardShortcuts))
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::Recording("app:new-task"))))
+  t.run_shown(200.0)
+  t.key(key_g, mods=0)
+  t.key(key_g, mods=0)
+  t.key(key_g, mods=0)
+  debug_assert(signals::untracked(fn() { m.shortcut_seq() }) == ("app:new-task", ["KeyG"]) && signals::untracked(fn() { m.settings_dialog.get() }) == comma_app_state::SettingsDialog::Recording("app:new-task"), "desktop recording filtered OS auto-repeat")
+  t.key_release(key_g, mods=0)
+  // Re-enter recording and real triple-tap G G G binds immediately
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::NoDialog)))
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::Recording("app:new-task"))))
+  for _ in 0..<3 {
+    t.key(key_g, mods=0)
+    t.key_release(key_g, mods=0)
+  }
+  debug_assert(signals::untracked(fn() { m.settings_dialog.get() }) == comma_app_state::SettingsDialog::NoDialog && comma_app_state::binding_in(m.shortcut_table(), comma_app_state::Shortcut::NewTask) == comma_app_state::Binding::Sequence("KeyG", "KeyG", "KeyG"), "desktop recording committed real G G G")
+  // Execution path: holding G after closing Settings must not open NewTask; real triple-tap after release does
+  b.act(comma_app_state::AppAction::CloseSettings)
+  t.run_shown(150.0)
+  t.key(key_g, mods=0)
+  t.key(key_g, mods=0)
+  t.key(key_g, mods=0)
+  debug_assert(signals::untracked(fn() { m.new_task.get() }) is None, "desktop execution filtered OS auto-repeat")
+  t.key_release(key_g, mods=0)
+  t.run_for(1100.0)
+  for _ in 0..<3 {
+    t.key(key_g, mods=0)
+    t.key_release(key_g, mods=0)
+  }
+  debug_assert(signals::untracked(fn() { m.new_task.get() }) is Some(_), "desktop execution triggered NewTask on real G G G")
+  t.dispose()
+}
+
 test "B6 R2 Settings editor keeps its own paste shortcut" {
   let b = signed_in_bridge()
   b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))

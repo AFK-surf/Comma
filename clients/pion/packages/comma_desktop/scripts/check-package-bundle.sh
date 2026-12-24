@@ -156,10 +156,6 @@ if [ -d "$bundle/Contents/Resources" ]; then
         fi
       done
     fi
-    # (the clients' iroh: package.sh carries it for arm64, the build that reaches stations)
-    if [ "$arch" = "arm64" ]; then
-      check_file_nonempty "$res/native/darwin/$arch/libcomma_mesh.dylib" "mesh library ($arch)"
-    fi
     sg_plist="$(find "$bundle/Contents/Library/LaunchDaemons" -maxdepth 1 -type f -name '*.plist' 2>/dev/null | head -n 1 || true)"
     if [ -z "$sg_plist" ]; then
       err "SleepGuard LaunchDaemon plist missing under $bundle/Contents/Library/LaunchDaemons"
@@ -209,7 +205,7 @@ elif win_exe="$(for n in Comma.exe comma.exe comma-staging.exe; do [ -f "$bundle
       "resources/native/station/station/comma-runner.exe"
       "resources/native/station/station/comma-desktop-screen.exe"
       "resources/native/station/station/main.js"
-      # bundle.sh:48,58-61: Station's own mesh module (not the client's comma_mesh.dll), its read worker, its module type
+      # bundle.sh:48,58-61: Station's own mesh module, its read worker, its module type
       "resources/native/station/station/mesh.node"
       "resources/native/station/station/read/worker.js"
       "resources/native/station/station/package.json"
@@ -233,7 +229,6 @@ elif win_exe="$(for n in Comma.exe comma.exe comma-staging.exe; do [ -f "$bundle
       for p in "${electron_paths[@]}"; do check_file_nonempty "$bundle/$p" "inheriting build: $p (the Electron app's path)"; done
       # bundle.sh:60: Station's skills, a directory
       [ -d "$bundle/resources/native/station/station/skills" ] || err "inheriting build: resources/native/station/station/skills missing (the Electron app's path)"
-      check_file_nonempty "$res/native/win32/x64/comma_mesh.dll" "mesh library comma_mesh.dll (x64)"
     fi
   elif [ "$staging_full" -eq 1 ]; then
     check_file_nonempty "$res/mesh/target/release/comma-station.exe" "comma-station launcher (win)"
@@ -244,7 +239,6 @@ elif win_exe="$(for n in Comma.exe comma.exe comma-staging.exe; do [ -f "$bundle
     check_file_nonempty "$res/native/win32/$arch/cua-driver-uia.exe" "cua-driver-uia.exe ($arch)"
     check_file_nonempty "$res/native/win32/$arch/cua-cursor-theme.exe" "cua-cursor-theme.exe ($arch)"
     check_file_nonempty "$res/native/win32/$arch/cursor-themes/comma.brand.cua-theme" "comma.brand.cua-theme ($arch)"
-    check_file_nonempty "$res/native/win32/$arch/comma_mesh.dll" "mesh library comma_mesh.dll ($arch)"
   fi
 else
   kind="linux"
@@ -269,10 +263,6 @@ else
     check_exec "$res/mesh/target/release/comma-station" "comma-station launcher"
     check_exec "$res/node/bin/node" "comma-station bundled node"
     check_file_nonempty "$res/station/main.js" "comma-station main.js"
-    # (the clients' iroh: package.sh carries it for x64, the build that reaches stations)
-    if [ "$arch" = "x64" ]; then
-      check_file_nonempty "$res/native/linux/$arch/libcomma_mesh.so" "mesh library ($arch)"
-    fi
   fi
 fi
 

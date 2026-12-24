@@ -2476,6 +2476,7 @@ fn task_conversation(slot : view::View, f : Frame, id : String, chat : Option[Ar
   let held = signals::signal(false)
   let _ = slot.box(fn(page : view::View) -> Unit {
     let _ = page.fill().ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
+    provide_outgoing_composer(page)
     task_turn_switch.provide(page, view::Live::Is(Some(fn() {
       m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReadTaskRunChoices)))
       comma_ui::cause(fn() { sw.set(true) })
@@ -2559,23 +2560,27 @@ fn task_conversation(slot : view::View, f : Frame, id : String, chat : Option[Ar
 }
 
 // (a message's first words for the outline: its first heading or line)
-fn outline_words(msg_ : comma_app_state::Message) -> String {
+pub fn outline_words(msg_ : comma_app_state::Message) -> String {
   for p in msg_.parts {
-    let t = match p {
-      comma_app_state::Part::Said(w) => w
-      comma_app_state::Part::Quote(q) => q
-      comma_app_state::Part::AttachedText(_, txt) => txt
-      comma_app_state::Part::Markdown(src) => src
-      comma_app_state::Part::TaskMention(b, _, a) => b + a
-      _ => ""
+    let (t, is_md) = match p {
+      comma_app_state::Part::Said(w) => (w, false)
+      comma_app_state::Part::Quote(q) => (q, false)
+      comma_app_state::Part::AttachedText(_, txt) => (txt, false)
+      comma_app_state::Part::Markdown(src) => (src, true)
+      comma_app_state::Part::TaskMention(b, _, a) => (b + a, false)
+      _ => ("", false)
     }
     for line in t.split("\n") {
       let l = line.to_string().trim(" ").to_string()
-      let mut i = 0
-      while i < l.length() && (l.code_unit_at(i) == 0x23 || l.code_unit_at(i) == 0x2D || l.code_unit_at(i) == 0x2A || l.code_unit_at(i) == 0x20) {
-        i += 1
+      let w = if is_md {
+        let mut i = 0
+        while i < l.length() && (l.code_unit_at(i) == 0x23 || l.code_unit_at(i) == 0x2D || l.code_unit_at(i) == 0x2A || l.code_unit_at(i) == 0x20) {
+          i += 1
+        }
+        l.slice(i, l.length())
+      } else {
+        l
       }
-      let w = l.slice(i, l.length())
       if w != "" {
         return w
       }
@@ -2917,15 +2922,15 @@ fn environment_section(p : view::View, f : Frame, id : String, switching : signa
           }
           let model = run_model_words(r)
           let shown = if model != "" { model } else { msg("task_run_default_model") }
-          let can_switch = !(r.place == "sandbox" && r.repo != "") && workers <= 1
+          let can_switch = !id.starts_with("station:") && !(r.place == "sandbox" && r.repo != "") && workers <= 1
           if workers <= 1 {
             if can_switch {
-              let _ = panel_pill(sec, fn(g : view::View) { model_mark(g, r.vendor) }, fn() { shown }, press=fn() {
+              let _ = panel_pill(sec, fn(g : view::View) { model_mark(g, run_vendor(r)) }, fn() { shown }, press=fn() {
                 m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReadTaskRunChoices)))
                 comma_ui::cause(fn() { switching.set(true) })
               }, label=shown + " · " + msg("task_run_switch"))
             } else if model != "" {
-              let _ = panel_pill(sec, fn(g : view::View) { model_mark(g, r.vendor) }, fn() { model })
+              let _ = panel_pill(sec, fn(g : view::View) { model_mark(g, run_vendor(r)) }, fn() { model })
             }
           }
           if sidebar && r.place == "station" && r.device_id != "" {

@@ -23,6 +23,8 @@ struct RtLink {
   // The thread followed (its root) and the list followed, while a thread shows.
   mut open_root : String
   mut list_on : Bool
+  // How many times the bars and the pane were made; Home's cached cards are read again after each.
+  mut projections : Int
   // The core's thread and chat versions last read, and what was told from them.
   mut ver_seen : (Int, Int, Int)
   mut bars_seen : Array[comma_app_state::ThreadBar]
@@ -59,6 +61,7 @@ fn RtLink::new() -> RtLink {
     scope_conv: "",
     open_root: "",
     list_on: false,
+    projections: 0,
     ver_seen: (-1, -1, -1),
     bars_seen: [],
     streaming_seen: "",
@@ -234,7 +237,7 @@ fn Bridge::rt_from_core(self : Bridge) -> Unit {
   let l = self.rt
   let _ = self.ports.signals.router_threads_version.get()
   let _ = self.ports.signals.chats_version.get()
-  let v = core.home_chat()
+  let v = self.home_view()
   let conv = v.conversation_id.unwrap_or("")
   let group = match v.chat {
     Some(c) => c.group_id
@@ -284,7 +287,7 @@ fn Bridge::rt_from_core(self : Bridge) -> Unit {
     None => ""
   }
   // (asked once for each state of the chats: a chat the core did not hold yet is asked again as it comes)
-  let asked = conv + "\n" + want_scope + "\n" + now_scope + "\n" + core.version_chats().to_string()
+  let asked = conv + "\n" + want_scope + "\n" + now_scope + "\n" + core.home_chat_version().to_string()
   if want_scope != now_scope && asked != l.scope_asked {
     l.scope_asked = asked
     l.scope_conv = conv
@@ -307,11 +310,12 @@ fn Bridge::rt_from_core(self : Bridge) -> Unit {
   self.rt_failures()
   // (the pane is made again as the thread, the chat or the chat's cards move)
   let _ = self.ports.signals.cards_version.get()
-  let ver = (core.version_router_threads() * 2 + (if folded { 1 } else { 0 }), core.version_chats(), core.version_cards())
+  let ver = (core.version_router_threads() * 2 + (if folded { 1 } else { 0 }), core.home_chat_version(), core.version_cards())
   if ver == l.ver_seen {
     return
   }
   l.ver_seen = ver
+  l.projections += 1
   // (the roots' bars and the reply being written, only while replies fold behind their roots)
   let bars : Array[comma_app_state::ThreadBar] = []
   if folded {
@@ -561,7 +565,10 @@ fn Bridge::rt_pane_of(self : Bridge, root : String) -> comma_app_state::ThreadPa
   let sending : Array[String] = []
   for p in v.pending {
     sending.push(p.client_request_id)
-    replies.push(comma_app_state::Message::{ id: p.client_request_id, from: "", at_ms: p.created_at, parts: [comma_app_state::Part::Said(p.text)] })
+    let decoded = comma_protocol::decode_user_message(comma_protocol::strip_comma_protocol_markers(p.text))
+    let parts = user_parts_of_decoded(decoded)
+    let final_parts = if parts.length() > 0 || decoded.files.length() > 0 { parts } else { [comma_app_state::Part::Said(p.text)] }
+    replies.push(comma_app_state::Message::{ id: p.client_request_id, from: "", at_ms: p.created_at, parts: final_parts })
   }
   // (its cards: a question in the message holding it, a request in the reply that raised it or after the replies)
   let all : Array[comma_app_state::Message] = []

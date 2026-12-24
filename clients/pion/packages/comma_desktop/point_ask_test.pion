@@ -11,7 +11,7 @@ import "signals"
 import "ui"
 
 fn point_words(t : ui::Tester, s : String) -> Bool {
-  for w in t.words() { if w.0 == s { return true } }
+  for w in t.words() { if w.0 == s && w.5 > 0.0 { return true } }
   false
 }
 
@@ -89,6 +89,7 @@ test "point_ask: two live window kinds, hover changes, cancellation, stale and l
   let count = queue.length(); h.read(false); h.read(true)
   debug_assert(queue.length() == count,"locked selection cannot retarget or read again")
   t.in_window(h.overlay,fn() { debug_assert(point_words(t,"Second"),"source stays with the selection") })
+  t.run_for(160.0)
   t.in_window(h.panel,fn() { debug_assert(!point_words(t,"Second") && t.focused().is_some(),"only the focused composer opens") })
   t.close_window_beside(h.panel)
   debug_assert(h.overlay == 0 && h.context.is_none() && h.home == "" && h.account == "","external close synchronously clears owner")
@@ -99,7 +100,7 @@ test "point_ask: two live window kinds, hover changes, cancellation, stale and l
   let told : Array[(Int, Bool)] = []
   let host_mouse = comma_host::aux_window_ignores_mouse.v
   comma_host::aux_window_ignores_mouse.v = fn(wid : Int, on : Bool) { told.push((wid, on)) }
-  t.in_window(h.panel,fn() { t.key(ui::key_escape) }); t.run_for(64.0)
+  t.in_window(h.panel,fn() { t.key(ui::key_escape) }); t.run_for(320.0)
   comma_host::aux_window_ignores_mouse.v = host_mouse
   debug_assert(h.panel == 0 && h.overlay == 0 && h.context.is_none(),"Escape closes both windows")
   debug_assert(told.contains((esc_overlay, true)) && told.contains((esc_panel, true)), "both let clicks through as they close: \{told.length()}")
@@ -234,7 +235,7 @@ test "point_ask: a selection ends hiding both windows, kept for the next with no
   t.in_window(panel,fn() { t.type_text("Quarterly") }); t.run_for(32.0)
   t.in_window(panel,fn() { debug_assert(t.field_words() == "Quarterly","typed in the panel: \{t.field_words()}") })
   // 1. Blur ends the selection: both hidden, letting every click through, kept open.
-  h.on_blur(panel); t.run_for(64.0)
+  h.on_blur(panel); t.run_for(320.0)
   debug_assert(h.overlay == 0 && h.panel == 0 && h.context.is_none(), "the selection ended")
   debug_assert(ours() == 2 && !ui::window_visible_of(overlay) && !ui::window_visible_of(panel), "both hidden")
   debug_assert(mouse.contains((overlay, true)) && mouse.contains((panel, true)), "hidden, no click taken")
@@ -427,19 +428,119 @@ test "point_ask: send once, waiting, restore on failure and scroll a capped repl
   t.dispose()
 }
 
-test "point_ask: locked source stays clear of the composer at both screen edges" {
-  for y in [2.0,308.0] {
-    let rect = point_ask_panel_rect((60.0,y,160.0,40.0),(0.0,0.0,548.0,360.0),comma_app::point_input_height())
-    let state = signals::signal(comma_app::PointAskUiState::{ ..comma_app::point_ask_closed_ui,
-      app_name: "Charts", summary: "Revenue", bx: 60.0, by: y, bw: 160.0, bh: 40.0, input_top: Some(rect.1) })
-    let noop = fn() { () }
-    let t = ui::Tester::tree(fn(root) { comma_app::point_ask_overlay_node(root,state,noop,noop,noop) },w=548.0,h=360.0)
-    t.run_for(80.0)
-    debug_assert(point_words(t,"Revenue"),"label remains visible")
-    for r in t.drawn_rects() {
-      debug_assert(r.1+r.3 <= rect.1 || r.1 >= rect.1+rect.3,"label collides with anchored input")
+test "point_ask: the panel's side of its target is chosen for the whole card, and it grows away from the target" {
+  let work = (0.0,25.0,1440.0,875.0)
+  let (small, tall) = (comma_app::point_input_height(), comma_app::point_card_tallest())
+  debug_assert(tall > small * 3.0, "the tallest card: \{tall}")
+  // (the target, then whether the panel stands over it)
+  for each in [((500.0,120.0,300.0,60.0),false),((500.0,700.0,300.0,60.0),true),((900.0,840.0,300.0,40.0),true),((500.0,180.0,300.0,580.0),false)] {
+    let (target, up) = each
+    let side = point_ask_side(target,work)
+    let a = point_ask_panel_rect(target,work,side,small); let b = point_ask_panel_rect(target,work,side,tall)
+    debug_assert(side.1 == up, "side of \{target.1}")
+    debug_assert(a.0 == b.0 && a.2 == b.2, "the same column as it grows")
+    debug_assert(a.1 + a.3 <= target.1 || a.1 >= target.1 + target.3, "the composer beside its target at \{target.1}")
+    debug_assert(b.1 >= work.1 + 12.0 && b.1 + b.3 <= work.1 + work.3 - 12.0, "the whole card inside the work area")
+    if up { debug_assert(a.1 + a.3 == b.1 + b.3, "it grows up from its foot") }
+  }
+  // (a target as tall as the work area: over the foot of it)
+  let all = (0.0,25.0,1440.0,875.0)
+  let r = point_ask_panel_rect(all,work,point_ask_side(all,work),small)
+  debug_assert(r.1 + r.3 == work.1 + work.3 - 12.0, "over the foot of a whole-screen target")
+}
+
+test "point_ask: the panel's window never moves or resizes; ended, it stays for its way back, taking no click and no key" {
+  ui::set_reduced_motion(Some(false))
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_) { () },comma_app_state::Platform::MacOS,false))
+  app.on_step(fn() { b.sync() }); app.start()
+  b.act(.TypeEmail("lin@example.com")); b.act(.SubmitEmail); b.act(.TypeCode("424242"))
+  let queue : Array[PointCmd] = []
+  let worker : ui::Worker[PointCmd,PointEv] = ui::Worker::inline(fn(cmd,_) { queue.push(cmd) })
+  let hosts : Array[PointAskHost] = []
+  let locked = signals::ref_new(false)
+  let clock = signals::ref_new(1000L)
+  let keys = signals::ref_new(0)
+  let t = ui::Tester::tree(fn(root) {
+    let _ = root.fill()
+    let h = install_point_ask(b,app.host.core,fn(cmd) { app.host.cmd(cmd) },worker,AtomicInt::new(0),comma_app_state::point_to_ask_default)
+    h.locked = fn() { locked.v }; h.revoked = h.locked; h.cursor = fn() { Some((520.0,130.0)) }; h.full = fn() { (0.0,0.0,1200.0,800.0) }
+    h.now_ms = fn() { clock.v }; h.release_key = fn() { keys.v += 1 }
+    hosts.push(h)
+  })
+  t.set_windows_in_process(true); t.frame(ms=16.0)
+  let h = hosts[0]
+  b.act(.Settings(.Do(.SetDesktopFlag("point_to_ask_enabled", true))))
+  debug_assert(app.host.respond("PUT","/v1/comma/me/desktop-flags",200,"{\"ok\":true,\"proactivity_enabled\":false,\"point_to_ask_enabled\":true}"), "opt in")
+  app.settle(); h.sync_from_core()
+  let mouse : Array[(Int, Bool)] = []
+  let host_mouse = comma_host::aux_window_ignores_mouse.v
+  comma_host::aux_window_ignores_mouse.v = fn(wid : Int, on : Bool) { mouse.push((wid, on)) }
+  let native = hostapi::host_ext()
+  let framed : Array[Int] = []
+  let set_frame = native.window_set_frame
+  native.window_set_frame = fn(wid : Int, x : Double, y : Double, w : Double, height : Double) { framed.push(wid); set_frame(wid,x,y,w,height) }
+  let pick = fn() {
+    h.enter_selection()
+    for on in [false,true] {
+      h.read(on)
+      let raw = if on { "{\"app\":{\"bundle_id\":\"app.charts\",\"name\":\"Charts\"},\"window\":{},\"target\":{\"bounds\":{\"x\":400,\"y\":100,\"w\":300,\"h\":60}},\"siblings\":[]}" } else {
+        "{\"pid\":12,\"window_id\":34,\"app_name\":\"Charts\",\"summary\":\"Second\",\"protected\":false,\"window_only\":false,\"bounds\":{\"x\":400,\"y\":100,\"w\":300,\"h\":60}}" }
+      h.accept(PointEv::{ gen: queue[queue.length()-1].gen,picking: on,region: false,fill_back: false,fill_msg_id: "",icon_bundle_id: "",raw })
+      t.run_for(64.0)
     }
   }
+  pick(); t.run_for(320.0)
+  let panel = h.panel
+  debug_assert(panel > 0 && h.taken.untracked(), "the panel has the label")
+  // 1. From the composer to the card: the window as it was, the card where its side has it.
+  let column = h.column; let overlay = h.overlay
+  debug_assert(column.1 == 0.0 && column.3 == 800.0 && column.2 < 1200.0, "a column as tall as the display")
+  framed.clear()
+  mouse.clear()
+  t.in_window(panel,fn() { t.type_text("Why?"); t.key(ui::key_enter) })
+  debug_assert(h.overlay == 0 && h.fading == overlay && ui::window_visible_of(overlay) && mouse.contains((overlay, true)), "sent: the box fades, no click taken")
+  t.run_for(400.0)
+  debug_assert(h.fading == 0 && h.kept == overlay && !ui::window_visible_of(overlay), "faded: hidden, kept for the next")
+  debug_assert(h.state.untracked().question == "Why?" && h.place.untracked().unwrap_or(comma_app::PointPlace::{ card: (0.0,0.0,0.0), overlay: (0.0,0.0), room: (0.0,0.0) }).card.1 == 168.0, "sent, under its target")
+  debug_assert(!framed.contains(panel) && h.column == column, "the window neither moved nor resized")
+  // 2. Closed: the selection is over at once, its window in sight till the panel is back.
+  mouse.clear()
+  let given = keys.v
+  h.cancel()
+  debug_assert(h.panel == 0 && h.context.is_none() && h.state.untracked().question == "" && h.going == panel, "the selection over at once")
+  debug_assert(keys.v == given + 1, "the keys given back at once: \{keys.v - given}")
+  debug_assert(mouse.contains((panel, true)) && ui::window_visible_of(panel), "in sight, letting clicks through")
+  h.on_blur(panel); h.sync_from_core(); t.run_for(96.0)
+  debug_assert(ui::window_visible_of(panel) && h.going == panel, "on its way back")
+  t.run_for(240.0)
+  debug_assert(!ui::window_visible_of(panel) && h.going == 0 && h.warm == panel, "back: hidden, kept for the next")
+  // 3. The next selection before it is back: the same window, nothing of the last one.
+  pick(); h.cancel(); debug_assert(h.going == panel && h.fading == overlay, "leaving again, its box with it"); pick()
+  debug_assert(h.panel == panel && h.going == 0 && ui::window_visible_of(panel), "taken at once by the next selection")
+  debug_assert(h.overlay == overlay && h.fading == 0 && ui::window_visible_of(overlay) && h.unmark.untracked().is_none(), "the overlay too, marking anew")
+  t.in_window(panel,fn() { debug_assert(t.focused().is_some() && t.field_words() == "", "an empty composer") })
+  // 4. Its frames stopped (a covered display): gone when its time is up. Locked: gone at once.
+  h.cancel(); clock.v += 1000L; h.sync_from_core(); t.frame(ms=16.0)
+  debug_assert(h.going == 0 && !ui::window_visible_of(panel) && h.fading == 0 && !ui::window_visible_of(overlay), "gone by the clock")
+  pick(); h.cancel(); locked.v = true; h.sync_from_core(); t.frame(ms=16.0)
+  debug_assert(h.going == 0 && !ui::window_visible_of(panel) && h.fading == 0 && !ui::window_visible_of(overlay), "gone as the screen locks")
+  locked.v = false; pick(); locked.v = true; h.cancel(); t.frame(ms=16.0)
+  debug_assert(h.going == 0 && !ui::window_visible_of(panel) && h.fading == 0 && !ui::window_visible_of(overlay), "locked: never on its way at all")
+  locked.v = false
+  // 5. Reduced motion: hidden at once. Turned off mid-way: closed.
+  ui::set_reduced_motion(Some(true)); pick(); h.cancel(); t.frame(ms=16.0)
+  debug_assert(h.going == 0 && !ui::window_visible_of(panel) && h.fading == 0 && !ui::window_visible_of(overlay), "reduced motion: gone at once")
+  // (closed while picking, no target locked: hidden at once)
+  ui::set_reduced_motion(Some(false)); h.enter_selection(); h.cancel()
+  debug_assert(h.fading == 0 && !ui::window_visible_of(overlay), "nothing picked, nothing to fade")
+  ui::set_reduced_motion(Some(false)); pick(); let last = h.panel; h.cancel(); h.close_windows(); t.run_for(64.0)
+  debug_assert(h.fading == 0 && ui::window_shows(overlay) != Some(point_ask_overlay_what), "turned off: the overlay closed too")
+  debug_assert(h.going == 0 && !ui::window_visible_of(last) && ui::window_shows(last) != Some(point_ask_panel_what), "turned off: closed")
+  comma_host::aux_window_ignores_mouse.v = host_mouse
+  native.window_set_frame = set_frame
+  h.shutdown(); t.dispose()
+  ui::set_reduced_motion(None)
 }
 
 test "point_ask: follow_hotkeys syncs preloaded pref after attach, clear to empty, unavailable, and env override" {

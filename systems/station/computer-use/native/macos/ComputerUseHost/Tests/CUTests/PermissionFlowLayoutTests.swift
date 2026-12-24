@@ -8,7 +8,7 @@ final class PermissionFlowLayoutTests: XCTestCase {
     @MainActor
     func testSettingsFocusAndFeedbackDoNotChangePanelHeight() {
         let appURL = URL(fileURLWithPath: "/Users/example/Applications/Comma Computer Use/surf.comma.desktop.computer-use/Comma Computer Use.app")
-        let controller = PermissionGuideController(targetAppURL: appURL, localeIdentifier: "en")
+        let controller = PermissionGuideController(targetAppURL: appURL, localeIdentifier: "en", variant: .addToList)
         controller.guidanceSteps = [(pane: .accessibility, granted: true), (pane: .screenRecording, granted: false)]
 
         for width in stride(from: 340.0, through: 560.0, by: 20.0) {
@@ -34,7 +34,7 @@ final class PermissionFlowLayoutTests: XCTestCase {
     @MainActor
     func testRevealAndCopyCopiesTargetAppPathAndRevealsBundle() {
         let appURL = URL(fileURLWithPath: "/Users/example/Applications/Comma Computer Use/surf.comma.desktop.computer-use/Comma Computer Use.app")
-        let controller = PermissionGuideController(targetAppURL: appURL, localeIdentifier: "en")
+        let controller = PermissionGuideController(targetAppURL: appURL, localeIdentifier: "en", variant: .addToList)
         var copiedPaths: [String] = []
         var revealedURLs: [URL] = []
         controller.copyPathToPasteboard = { copiedPaths.append($0) }
@@ -63,7 +63,7 @@ final class PermissionFlowLayoutTests: XCTestCase {
     @MainActor
     func testPanelOpensAndReopensCleanly() {
         let appURL = URL(fileURLWithPath: "/Users/example/Applications/Comma Computer Use/surf.comma.desktop.computer-use/Comma Computer Use.app")
-        let controller = PermissionGuideController(targetAppURL: appURL, localeIdentifier: "en")
+        let controller = PermissionGuideController(targetAppURL: appURL, localeIdentifier: "en", variant: .addToList)
         for _ in 0..<2 {
             controller.showPanel()
             controller.closePanel()

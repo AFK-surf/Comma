@@ -210,8 +210,13 @@ class Handler(BaseHTTPRequestHandler):
         if t.startswith("/v1/comma/auth/") and self.headers.get("x-comma-session-transport") != "bearer":
             return self.json(400, {"error": "invalid_session_transport"})
         product = t.startswith("/v1/comma/") and not t.startswith("/v1/comma/auth/")
-        if product and auth != "Bearer " + BEARER and not (ANY_BEARER and auth.startswith("Bearer ")):
-            return self.json(401, {"error": "unauthorized"})
+        if product:
+            if auth != "Bearer " + BEARER and not (ANY_BEARER and auth.startswith("Bearer ")):
+                if os.environ.get("STUB_VERBOSE"):
+                    print(f"AUTH_401 {method} {t}", file=sys.stderr, flush=True)
+                return self.json(401, {"error": "unauthorized"})
+            if os.environ.get("STUB_VERBOSE"):
+                print(f"AUTH_OK {method} {t}", file=sys.stderr, flush=True)
         if t == "/v1/comma/auth/email/login":
             return self.json(200, {"challenge_id": "ch_smoke", "expires_in": 600})
         if t == "/v1/comma/auth/email/verify":

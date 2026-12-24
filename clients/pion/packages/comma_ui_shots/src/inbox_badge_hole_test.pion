@@ -147,3 +147,27 @@ test "an Inbox badge shows nothing of the dark avatar round it, light and dark, 
   }
   comma_ui::set_dark(None)
 }
+
+test "iMessage Inbox origin avatar renders the gradient Messages logo instead of a flat disc" {
+  host::install()
+  comma_ui::set_dark(Some(false))
+  let tree = fn(top : view::View) -> Unit {
+    let _ = comma_ui::inbox_origin_avatar(top, "imessage")
+  }
+  guard film::picture_bytes(tree, w=32.0, h=32.0, scale=2.0, dark=false, at=0.0, theme=comma_ui::ui_theme) is Some(png) else {
+    debug_assert(false, "no picture")
+    return
+  }
+  guard pixels::decode_png(png) is Some((pw, ph, px)) else {
+    debug_assert(false, "no PNG")
+    return
+  }
+  // Top rim (x=32, y=4) and bottom rim (x=32, y=59) on the 64x64 @2x disc:
+  // IMessageProviderMark grades from #82F281 at top to #5AC24D at bottom, unlike flat #34C759.
+  let top_i = 4 * (4 * pw + pw / 2)
+  let bot_i = 4 * ((ph - 5) * pw + pw / 2)
+  let top_g = px[top_i + 1].to_int()
+  let bot_g = px[bot_i + 1].to_int()
+  debug_assert(top_g > bot_g + 20, "expected vertical green gradient, got top_g=\{top_g} bot_g=\{bot_g}")
+  comma_ui::set_dark(None)
+}

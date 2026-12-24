@@ -19,15 +19,126 @@ fn dn_sent(h : FakeHost, method : String, path : String) -> Array[String] {
   out
 }
 
+fn dn_repeat(ch : String, count : Int) -> String {
+  let sb = StringBuilder::new()
+  for _i in 0..<count {
+    sb.write_string(ch)
+  }
+  sb.to_string()
+}
+
 test "drive node: its label is DNS-safe, from the device's name and the node's key (drive.test.ts)" {
   debug_assert(drive_node_label("Zanwei's MacBook Pro.local", DN_NK) == "zanwei-s-macbook-pro-local-ybndrfg8ejkm", drive_node_label("Zanwei's MacBook Pro.local", DN_NK))
   debug_assert(drive_node_label("工作电脑", DN_NK) == "comma-desktop-ybndrfg8ejkm", drive_node_label("工作电脑", DN_NK))
-  let long = StringBuilder::new()
-  for _i in 0..<80 {
-    long.write_string("x")
-  }
-  debug_assert(drive_node_label(long.to_string(), DN_NK).length() == 63, "at most 63")
+  debug_assert(drive_node_label(dn_repeat("x", 80), DN_NK).length() == 63, "at most 63")
   debug_assert(drive_node_label("", "") == "comma-desktop-node", drive_node_label("", ""))
+}
+
+test "drive node: drive_node_label matches Electron enrollmentLabel NFKD golden vectors" {
+  // NFC and NFD accents, plus Latin ligatures
+  debug_assert(drive_node_label("José", DN_NK) == "jose-ybndrfg8ejkm", drive_node_label("José", DN_NK))
+  debug_assert(drive_node_label("Jos\u{0065}\u{0301}", DN_NK) == "jose-ybndrfg8ejkm", drive_node_label("Jos\u{0065}\u{0301}", DN_NK))
+  debug_assert(drive_node_label("Café", DN_NK) == "cafe-ybndrfg8ejkm", drive_node_label("Café", DN_NK))
+  debug_assert(drive_node_label("Über-Mac", DN_NK) == "uber-mac-ybndrfg8ejkm", drive_node_label("Über-Mac", DN_NK))
+  debug_assert(drive_node_label("naïve", DN_NK) == "naive-ybndrfg8ejkm", drive_node_label("naïve", DN_NK))
+  debug_assert(drive_node_label("Ångström", DN_NK) == "angstrom-ybndrfg8ejkm", drive_node_label("Ångström", DN_NK))
+  debug_assert(drive_node_label("Việt Nam", DN_NK) == "viet-nam-ybndrfg8ejkm", drive_node_label("Việt Nam", DN_NK))
+  debug_assert(drive_node_label("ﬀi-ﬂow", DN_NK) == "ffi-flow-ybndrfg8ejkm", drive_node_label("ﬀi-ﬂow", DN_NK))
+  debug_assert(drive_node_label("ﬃ-ﬄ-ﬅ-ﬆ", DN_NK) == "ffi-ffl-st-st-ybndrfg8ejkm", drive_node_label("ﬃ-ﬄ-ﬅ-ﬆ", DN_NK))
+  debug_assert(drive_node_label(dn_repeat("\u{0065}\u{0301}", 30), DN_NK) == dn_repeat("e", 30) + "-ybndrfg8ejkm", "repeated NFD e+acute")
+
+  // Non-decomposing Latin letters stay separators in JS NFKD
+  debug_assert(drive_node_label("straße", DN_NK) == "stra-e-ybndrfg8ejkm", drive_node_label("straße", DN_NK))
+  debug_assert(drive_node_label("Łódź", DN_NK) == "odz-ybndrfg8ejkm", drive_node_label("Łódź", DN_NK))
+  debug_assert(drive_node_label("Øresund", DN_NK) == "resund-ybndrfg8ejkm", drive_node_label("Øresund", DN_NK))
+  debug_assert(drive_node_label("Ægir-Đà-œ", DN_NK) == "gir-a-ybndrfg8ejkm", drive_node_label("Ægir-Đà-œ", DN_NK))
+  debug_assert(drive_node_label("Đà Nẵng", DN_NK) == "a-nang-ybndrfg8ejkm", drive_node_label("Đà Nẵng", DN_NK))
+  debug_assert(drive_node_label("İıſẞ", DN_NK) == "i-s-ybndrfg8ejkm", drive_node_label("İıſẞ", DN_NK))
+
+  // Fullwidth ASCII, superscript/subscript, fractions, and mixed/digraph decompositions
+  debug_assert(drive_node_label("ＭａｃＢｏｏｋ　Ｐｒｏ　１６", DN_NK) == "macbook-pro-16-ybndrfg8ejkm", drive_node_label("ＭａｃＢｏｏｋ　Ｐｒｏ　１６", DN_NK))
+  debug_assert(drive_node_label("¼½¾ªº¹²³₀₉ⁱⁿ", DN_NK) == "1-41-23-4ao12309in-ybndrfg8ejkm", drive_node_label("¼½¾ªº¹²³₀₉ⁱⁿ", DN_NK))
+  debug_assert(drive_node_label("ĲĿŉǄǇǊẚ", DN_NK) == "ijl-ndzljnja-ybndrfg8ejkm", drive_node_label("ĲĿŉǄǇǊẚ", DN_NK))
+  debug_assert(drive_node_label("x\u{013f}\u{0301}y", DN_NK) == "xl-y-ybndrfg8ejkm", drive_node_label("x\u{013f}\u{0301}y", DN_NK))
+  debug_assert(drive_node_label("x\u{0149}y", DN_NK) == "x-ny-ybndrfg8ejkm", drive_node_label("x\u{0149}y", DN_NK))
+  debug_assert(drive_node_label("x\u{1e9a}y", DN_NK) == "xa-y-ybndrfg8ejkm", drive_node_label("x\u{1e9a}y", DN_NK))
+  debug_assert(drive_node_label("x\u{00bc}y", DN_NK) == "x1-4y-ybndrfg8ejkm", drive_node_label("x\u{00bc}y", DN_NK))
+  debug_assert(drive_node_label("x\u{00bd}y", DN_NK) == "x1-2y-ybndrfg8ejkm", drive_node_label("x\u{00bd}y", DN_NK))
+  debug_assert(drive_node_label("x\u{00be}y", DN_NK) == "x3-4y-ybndrfg8ejkm", drive_node_label("x\u{00be}y", DN_NK))
+  debug_assert(drive_node_label("ǄǈǌǱǲǳ", DN_NK) == "dzljnjdzdzdz-ybndrfg8ejkm", drive_node_label("ǄǈǌǱǲǳ", DN_NK))
+
+  // Empty, combining-only, CJK-only, and dash-only fallbacks
+  debug_assert(drive_node_label("\u{0301}\u{0308}", DN_NK) == "comma-desktop-ybndrfg8ejkm", drive_node_label("\u{0301}\u{0308}", DN_NK))
+  debug_assert(drive_node_label("", DN_NK) == "comma-desktop-ybndrfg8ejkm", drive_node_label("", DN_NK))
+  debug_assert(drive_node_label("---", DN_NK) == "comma-desktop-ybndrfg8ejkm", drive_node_label("---", DN_NK))
+  debug_assert(drive_node_label(dn_repeat("-", 60), DN_NK) == "comma-desktop-ybndrfg8ejkm", "dash-only 60")
+
+  // Combining range boundaries (U+0300..U+036F dropped, outside turned to `-`) and non-BMP emoji
+  debug_assert(drive_node_label("a\u{02ff}b", DN_NK) == "a-b-ybndrfg8ejkm", drive_node_label("a\u{02ff}b", DN_NK))
+  debug_assert(drive_node_label("a\u{0300}b", DN_NK) == "ab-ybndrfg8ejkm", drive_node_label("a\u{0300}b", DN_NK))
+  debug_assert(drive_node_label("a\u{036f}b", DN_NK) == "ab-ybndrfg8ejkm", drive_node_label("a\u{036f}b", DN_NK))
+  debug_assert(drive_node_label("a\u{0370}b", DN_NK) == "a-b-ybndrfg8ejkm", drive_node_label("a\u{0370}b", DN_NK))
+  debug_assert(drive_node_label("a\u{20d0}b", DN_NK) == "a-b-ybndrfg8ejkm", drive_node_label("a\u{20d0}b", DN_NK))
+  debug_assert(drive_node_label("\u{0301}a\u{0308}-\u{0301}b\u{0308}", DN_NK) == "a-b-ybndrfg8ejkm", drive_node_label("\u{0301}a\u{0308}-\u{0301}b\u{0308}", DN_NK))
+  debug_assert(drive_node_label("🚀 José 💻", DN_NK) == "jose-ybndrfg8ejkm", drive_node_label("🚀 José 💻", DN_NK))
+}
+
+test "drive node: drive_node_label enforces 63-char bound, trailing dash trim, and ASCII-only nk suffix" {
+  // 12-char suffix => max_stem = 50
+  debug_assert(drive_node_label(dn_repeat("x", 80), DN_NK) == dn_repeat("x", 50) + "-ybndrfg8ejkm", "80x with 12-char suffix")
+  debug_assert(drive_node_label(dn_repeat("a", 49) + "-b", DN_NK) == dn_repeat("a", 49) + "-ybndrfg8ejkm", "trailing dash trimmed at 50")
+  debug_assert(drive_node_label(dn_repeat("a", 50) + "-b", DN_NK) == dn_repeat("a", 50) + "-ybndrfg8ejkm", "cut before dash at 50")
+
+  // Empty nk => suffix "node" (4 chars) => max_stem = 58
+  debug_assert(drive_node_label("Café", "") == "cafe-node", drive_node_label("Café", ""))
+  debug_assert(drive_node_label(dn_repeat("a", 57) + "-b", "") == dn_repeat("a", 57) + "-node", "trailing dash trimmed at 58")
+  debug_assert(drive_node_label(dn_repeat("a", 58) + "-b", "") == dn_repeat("a", 58) + "-node", "cut before dash at 58")
+
+  // Short / non-ASCII nk keeps JS `toLowerCase()` + ASCII filtering (only U+0130 and U+212A fold to ASCII)
+  debug_assert(drive_node_label(dn_repeat("a", 60), "ab!@#") == dn_repeat("a", 60) + "-ab", "2-char suffix => max_stem = 60")
+  debug_assert(drive_node_label("José", "É-AB_CD!1234567890") == "jose-abcd12345678", drive_node_label("José", "É-AB_CD!1234567890"))
+  debug_assert(drive_node_label("José", "é") == "jose-node", drive_node_label("José", "é"))
+  debug_assert(drive_node_label("x", "İK") == "x-ik", drive_node_label("x", "İK"))
+  debug_assert(drive_node_label(dn_repeat("a", 50) + "-b", "é12345678901234") == dn_repeat("a", 50) + "-123456789012", "non-ASCII nk dropped before slicing 12")
+}
+
+fn dn_raw_str(xs : Array[Int]) -> String {
+  let b = Bytes::new(xs.length())
+  for i, x in xs {
+    b[i] = x.to_byte()
+  }
+  b.to_string()
+}
+
+test "drive node: full Unicode NFKD blocks, non-BMP emoji separator, and malformed UTF-8 bytes" {
+  // Representative BMP and non-BMP blocks
+  debug_assert(drive_node_label("①", "z") == "1-z", drive_node_label("①", "z"))
+  debug_assert(drive_node_label("Ⅳ", "z") == "iv-z", drive_node_label("Ⅳ", "z"))
+  debug_assert(drive_node_label("𝐀", "z") == "a-z", drive_node_label("𝐀", "z"))
+  debug_assert(drive_node_label("🄐", "z") == "a-z", drive_node_label("🄐", "z"))
+  debug_assert(drive_node_label("㎉", "z") == "kcal-z", drive_node_label("㎉", "z"))
+  debug_assert(drive_node_label("ʰ", "z") == "h-z", drive_node_label("ʰ", "z"))
+  debug_assert(drive_node_label("㊀", "z") == "comma-desktop-z", drive_node_label("㊀", "z"))
+  debug_assert(drive_node_label("x\u{1D455}y", "z") == "x-y-z", "math alpha hole stays separator")
+  debug_assert(drive_node_label("\u{1D7CE}\u{1D7FF}\u{1FBF0}\u{1FBF9}\u{1CCD6}\u{1CCF9}", "z") == "0909a9-z", "math/segmented/outlined alnum")
+  debug_assert(drive_node_label("\u{2460}-\u{2474}-\u{2488}-\u{249C}-\u{24B6}-\u{24D0}-\u{24EA}", "z") == "1-1-1-a-a-a-0-z", "enclosed alnum")
+  debug_assert(drive_node_label("\u{1F100}\u{1F10A}\u{1F12A}\u{1F12E}\u{1F130}\u{1F14E}\u{1F16C}\u{1F190}", "z") == "0-9-s-wzappvmrdj-z", "enclosed supplement")
+  debug_assert(drive_node_label("\u{3250}\u{3251}\u{32BF}\u{32C0}\u{32CF}\u{3358}\u{3370}\u{3371}\u{33C2}\u{33DF}\u{33E0}\u{33FE}\u{33FF}", "z") == "pte21501-ltd0-24-hpaa-m-a-m1-31-gal-z", "CJK compat units/dates")
+  debug_assert(drive_node_label("\u{20A8}\u{2100}\u{212A}\u{212B}\u{2150}\u{215F}\u{2160}\u{217F}\u{2189}", "z") == "rsa-cka1-71-im0-3-z", "letterlike/roman/fractions")
+  debug_assert(drive_node_label("\u{02E1}\u{1D2C}\u{1D65}\u{1D9C}\u{1DA0}\u{1DBB}\u{2C7C}\u{2C7D}\u{A7F1}\u{A7F4}\u{107A5}", "z") == "lavcfzjvsqq-z", "modifier letters")
+
+  // Middle non-BMP emoji separates surrounding ASCII
+  debug_assert(drive_node_label("a🚀b", "") == "a-b-node", drive_node_label("a🚀b", ""))
+
+  // Malformed UTF-8 byte sequences between `a` and `b` stay separators without panicking or dropping `b`
+  debug_assert(drive_node_label(dn_raw_str([0x61, 0xFF, 0x62]), "") == "a-b-node", "lone 0xFF")
+  debug_assert(drive_node_label(dn_raw_str([0x61, 0xC2, 0x62]), "") == "a-b-node", "truncated 2-byte")
+  debug_assert(drive_node_label(dn_raw_str([0x61, 0xE2, 0x82, 0x62]), "") == "a-b-node", "truncated 3-byte")
+  debug_assert(drive_node_label(dn_raw_str([0x61, 0xF0, 0x9F, 0x9A, 0x62]), "") == "a-b-node", "truncated 4-byte")
+  debug_assert(drive_node_label(dn_raw_str([0x61, 0xC0, 0xAF, 0x62]), "") == "a-b-node", "overlong")
+  debug_assert(drive_node_label(dn_raw_str([0x61, 0xED, 0xA0, 0x80, 0x62]), "") == "a-b-node", "UTF-8 surrogate")
+  debug_assert(drive_node_label(dn_raw_str([0x61, 0xF0, 0x9F]), "") == "a-node", "trailing truncated 4-byte")
+  debug_assert(drive_node_label("x", dn_raw_str([0x61, 0xFF, 0x62])) == "x-ab", "malformed UTF-8 in nk")
 }
 
 test "drive node: a node named by its key is enrolled once; the zone the server answers is handed on once" {

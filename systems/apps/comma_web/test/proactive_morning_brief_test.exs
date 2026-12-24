@@ -28,6 +28,451 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
     :ok
   end
 
+  describe "dated open thread reviews" do
+    setup do
+      {owner, workspace, profile, _, home} = setup_owner_workspace("Asia/Shanghai")
+
+      source = %{
+        "connectionId" => "shared",
+        "appId" => "slack",
+        "toolkit" => "slack",
+        "enabled" => true
+      }
+
+      profile = Repo.update!(Ecto.Changeset.change(profile, sources: [source]))
+      now = ~U[2026-12-17 16:00:00.000000Z]
+      {:ok, owner: owner, workspace: workspace, profile: profile, now: now, home: home}
+    end
+
+    test "only the lines that fit in a skipped review defer their threads", c do
+      assert_fallback_coverage(c, use_llm: false)
+    end
+
+    test "missing closes does not verify hidden threads", c do
+      assert_fallback_coverage(c, llm_fn: fn _, _ -> {:ok, %{"message" => ""}} end)
+    end
+
+    test "non-list closes does not verify hidden threads", c do
+      assert_fallback_coverage(c,
+        llm_fn: fn _, _ ->
+          {:ok, %{"message" => "", "closes" => "not reviewed"}}
+        end
+      )
+    end
+
+    test "polish without a review covers only the linked thread", c do
+      shown = assign!(c.profile, "shown", ~D[2026-12-18], c.now)
+      hidden = assign!(c.profile, "hidden", ~D[2026-12-18], c.now)
+
+      llm = fn _, _ ->
+        {:ok, %{"message" => "Please [review the release](#{shown.url}) today."}}
+      end
+
+      assert {:ok, :delivered} = deliver_review(c, llm_fn: llm)
+      assert [remaining] = OpenThreads.due_for_recheck(c.profile, c.now)
+      assert remaining.id == hidden.id
+    end
+
+    test "the last Home read skips due candidates when a quiet window starts", c do
+      assert_last_read_skips(c, fn group, home, owner, now_ms ->
+        ConversationServer.configure_proactive_quiet_window(group, home, owner, %{
+          "until_ms" => now_ms + 3_600_000,
+          "from_ms" => now_ms - 1_000,
+          "request_id" => "late-quiet"
+        })
+      end)
+    end
+
+    test "the last Home read skips due candidates when the owner disables messages", c do
+      assert_last_read_skips(c, fn group, home, owner, _now_ms ->
+        ConversationServer.configure_proactive(group, home, owner, false, "late-disable")
+      end)
+    end
+
+    test "a committed brief repairs lost cooldowns for the entire verified batch exactly once",
+         c do
+      for n <- 1..4, do: assign!(c.profile, "repair-#{n}", ~D[2026-12-18], c.now)
+      llm = fn _, _ -> {:ok, %{"message" => "", "closes" => []}} end
+
+      # Home commits in Salix. Roll back only the Comma transaction.
+      assert {:error, :lost_write} =
+               Repo.transaction(fn ->
+                 assert {:ok, :delivered} = deliver_review(c, llm_fn: llm)
+                 assert [] = OpenThreads.due_for_recheck(c.profile, c.now)
+                 Repo.rollback(:lost_write)
+               end)
+
+      assert length(OpenThreads.due_for_recheck(c.profile, c.now)) == 4
+
+      for _ <- 1..2 do
+        assert {:ok, :already_delivered} = deliver_review(c, use_llm: false)
+        assert [] = OpenThreads.due_for_recheck(c.profile, c.now)
+      end
+
+      next_day = %{c | now: DateTime.add(c.now, 1, :day)}
+
+      assert {:ok, :already_delivered} =
+               deliver_review(next_day, local_date: "2026-12-18", use_llm: false)
+
+      assert length(OpenThreads.due_for_recheck(c.profile, next_day.now)) == 4
+    end
+
+    test "a rejected delivery does not cool the batch", c do
+      t = assign!(c.profile, "rejected", ~D[2026-12-18], c.now)
+      reject = on_second_check(fn -> :deny end)
+      assert {:ok, :skipped} = deliver_review(c, use_llm: false, automatic_fn: reject)
+      assert [pending] = OpenThreads.due_for_recheck(c.profile, c.now)
+      assert pending.id == t.id
+    end
+
+    test "the final permission check cannot return a concurrently dismissed thread", c do
+      t = assign!(c.profile, "dismiss", ~D[2026-12-18], c.now)
+
+      check =
+        on_second_check(fn ->
+          assert {:ok, _} = OpenThreads.set_status(c.profile.id, t.id, "dismissed", c.now)
+        end)
+
+      assert {:ok, []} =
+               ProactiveMorningBrief.review_due_threads(c.workspace, c.profile, "en",
+                 now: c.now,
+                 use_llm: false,
+                 automatic_fn: check
+               )
+
+      assert Repo.reload!(t).status == "dismissed"
+    end
+
+    test "a late extraction with an earlier timestamp cannot cool a rescheduled thread", c do
+      t = assign!(c.profile, "late", ~D[2026-12-17], DateTime.add(c.now, -120, :second))
+
+      check =
+        on_second_check(fn ->
+          assign!(c.profile, "late", ~D[2026-12-18], DateTime.add(c.now, -60, :second))
+        end)
+
+      assert {:ok, :delivered} = deliver_review(c, use_llm: false, automatic_fn: check)
+      assert Repo.reload!(t).due_on == ~D[2026-12-18]
+      assert [pending] = OpenThreads.due_for_recheck(c.profile, c.now)
+      assert pending.id == t.id
+    end
+
+    test "an older writer can move a due date forward without losing today's review", c do
+      t = assign!(c.profile, "mixed", ~D[2026-12-30], c.now)
+      Repo.update!(Ecto.Changeset.change(t, due_on: ~D[2026-12-18]))
+      assert [pending] = OpenThreads.due_for_recheck(c.profile, c.now)
+      assert pending.id == t.id
+      assert assign!(c.profile, "mixed", ~D[2026-12-18], c.now).next_recheck_at == c.now
+      assert {:ok, :delivered} = deliver_review(c, use_llm: false)
+      assert [] = OpenThreads.due_for_recheck(c.profile, c.now)
+    end
+
+    test "uses local midnight, includes old rows, and excludes undated, future and foreign threads",
+         %{profile: profile, workspace: workspace, now: now} do
+      today = assign!(profile, "today", ~D[2026-12-18], now)
+      older = assign!(profile, "older", ~D[2026-12-16], now)
+      future = assign!(profile, "future", ~D[2026-12-19], now)
+      undated = assign!(profile, "undated", nil, DateTime.add(now, -8, :day))
+      assert today.next_recheck_at == now
+      assert older.next_recheck_at == DateTime.add(now, -2, :day)
+      assert future.next_recheck_at == DateTime.add(now, 1, :day)
+      assert is_nil(undated.next_recheck_at)
+      Repo.update!(Ecto.Changeset.change(older, next_recheck_at: nil))
+
+      {_, _, other, _, _} = setup_owner_workspace("Asia/Shanghai")
+      other = Repo.update!(Ecto.Changeset.change(other, sources: profile.sources))
+      foreign = assign!(other, "today", ~D[2026-12-18], now)
+      assert [legacy] = OpenThreads.due_for_recheck(profile, DateTime.add(now, -1, :second))
+      assert legacy.id == older.id
+
+      assert {:ok, candidates} =
+               ProactiveMorningBrief.review_due_threads(workspace, profile, "en",
+                 now: now,
+                 use_llm: false
+               )
+
+      assert Enum.map(candidates, & &1["id"]) == [older.id, today.id]
+
+      assert {:ok, :skipped} =
+               ProactiveMorningBrief.review_due_threads(workspace, other, "en",
+                 now: now,
+                 use_llm: false
+               )
+
+      assert Repo.reload!(foreign).next_recheck_at == now
+    end
+
+    test "clears closed or removed dates and recomputes on reopen or reschedule",
+         %{profile: profile, now: now} do
+      t = assign!(profile, "a", ~D[2026-12-18], now)
+
+      for status <- ~w(dismissed resolved) do
+        assert {:ok, closed} = OpenThreads.set_status(profile.id, t.id, status, now)
+        assert is_nil(closed.next_recheck_at)
+        assert [] = OpenThreads.due_for_recheck(profile, now)
+        assert {:ok, reopened} = OpenThreads.set_status(profile.id, t.id, "open", now)
+        assert reopened.next_recheck_at == now
+      end
+
+      assert is_nil(assign!(profile, "a", nil, now).next_recheck_at)
+
+      assert assign!(profile, "a", ~D[2026-12-19], now).next_recheck_at ==
+               DateTime.add(now, 1, :day)
+
+      assert {:ok, 1} = OpenThreads.resolve_by_url(profile.id, t.url, now: now)
+      assert is_nil(Repo.reload!(t).next_recheck_at)
+      assert [] = OpenThreads.due_for_recheck(profile, DateTime.add(now, 2, :day))
+    end
+
+    test "a committed brief suppresses the reviewed thread until the next local day",
+         %{workspace: workspace, profile: profile, now: now} do
+      t = assign!(profile, "repeat", ~D[2026-12-17], now)
+
+      assert {:ok, :delivered} =
+               ProactiveMorningBrief.maybe_deliver(
+                 workspace,
+                 profile,
+                 %{id: "brief", trigger: "schedule"},
+                 %{},
+                 "en",
+                 now: now,
+                 use_llm: false
+               )
+
+      tomorrow = DateTime.add(now, 1, :day)
+      assert assign!(profile, "repeat", ~D[2026-12-17], now).next_recheck_at == tomorrow
+
+      assert {:ok, []} =
+               ProactiveMorningBrief.review_due_threads(workspace, profile, "en",
+                 now: now,
+                 use_llm: false
+               )
+
+      assert [ready] = OpenThreads.due_for_recheck(profile, tomorrow)
+      assert ready.id == t.id
+    end
+
+    test "moves local dates and brief cooldowns across a daylight saving transition",
+         %{owner: owner, workspace: ws, profile: profile, now: now} do
+      due = assign!(profile, "spring", ~D[2027-03-14], now)
+      assert {:ok, _} = Recommendations.get(owner, %{}, ws["id"], "America/New_York")
+      assert Repo.reload!(due).next_recheck_at == ~U[2027-03-14 05:00:00.000000Z]
+
+      # Refresh the evidence so the thread remains within retention.
+      start = ~U[2027-03-14 05:00:00.000000Z]
+      assign!(profile, "spring", ~D[2027-03-14], start)
+
+      :ok =
+        OpenThreads.defer_reviewed(
+          profile.id,
+          [OpenThreads.review_version(Repo.reload!(due))],
+          "2027-03-14",
+          start
+        )
+
+      assert Repo.reload!(due).next_recheck_at == ~U[2027-03-15 04:00:00.000000Z]
+      assert {:ok, _} = Recommendations.get(owner, %{}, ws["id"], "Asia/Shanghai")
+      assert Repo.reload!(due).next_recheck_at == ~U[2027-03-14 16:00:00.000000Z]
+    end
+
+    test "closes only grounded review entries and returns no unreviewed replacement",
+         %{profile: profile, workspace: workspace, now: now} do
+      seed_healthy_source_states!(profile.id, ["shared"], now)
+      closed = assign!(profile, "closed", ~D[2026-12-17], DateTime.add(now, -1, :hour))
+      open = assign!(profile, "open", ~D[2026-12-18], now)
+      url = "https://example.com/confirmed"
+
+      Repo.insert!(%MemberSourceItem{
+        profile_id: profile.id,
+        source_id: "shared",
+        toolkit: "slack",
+        item_key: "confirmation",
+        url: url,
+        app: "Slack",
+        title: "Release confirmed",
+        excerpt: "Done",
+        relationship: "mentioned",
+        facts: %{"messageTimestamp" => DateTime.to_iso8601(now)},
+        fingerprint: "v1:confirmation",
+        baseline: false,
+        attention: %{"outcome" => "quiet", "at" => DateTime.to_unix(now, :millisecond)},
+        first_seen_at: now,
+        last_seen_at: now,
+        changed_at: now
+      })
+
+      llm = fn [system, user], _ ->
+        schema = review_schema(system)
+        assert %{"closes" => [%{"id" => _, "reason" => _, "evidence_url" => _}]} = schema
+        assert map_size(schema) == 1
+
+        assert %{"openThreads" => [_, _], "recentActivity" => [%{"url" => ^url}]} =
+                 Jason.decode!(user.content)
+
+        assign!(profile, "new", ~D[2026-12-18], now)
+
+        {:ok,
+         %{
+           "closes" => [
+             %{"id" => closed.id, "evidence_url" => url},
+             %{"id" => open.id, "evidence_url" => "https://example.com/unverified"}
+           ]
+         }}
+      end
+
+      assert {:ok, %{threads: [candidate]}} =
+               ProactiveMorningBrief.review_due_threads(workspace, profile, "en",
+                 now: now,
+                 screen_limit: 3,
+                 llm_fn: llm
+               )
+
+      assert candidate["id"] == open.id
+      assert %{status: "resolved", next_recheck_at: nil, corrected_at: nil} = Repo.reload!(closed)
+    end
+
+    test "the morning review also covers threads beyond the three visible entries",
+         %{profile: profile, workspace: workspace, now: now} do
+      for n <- 1..4, do: assign!(profile, "batch-#{n}", ~D[2026-12-18], now)
+
+      assert {:ok, :delivered} =
+               ProactiveMorningBrief.maybe_deliver(
+                 workspace,
+                 profile,
+                 %{id: "batch", trigger: "schedule"},
+                 %{},
+                 "en",
+                 now: now,
+                 llm_fn: fn _, _ -> {:ok, %{"message" => "", "closes" => []}} end
+               )
+
+      assert [] = OpenThreads.due_for_recheck(profile, now)
+      assert length(OpenThreads.due_for_recheck(profile, DateTime.add(now, 1, :day))) == 4
+    end
+
+    test "expired threads and tracked closures leave the due set", %{profile: profile, now: now} do
+      entry = %{
+        "thread_key" => "tracked",
+        "kind" => "promised",
+        "status" => "open",
+        "due_on" => ~D[2026-12-18],
+        "summary" => "Publish the release",
+        "url" => "https://example.com/release",
+        "evidence_at" => now
+      }
+
+      assert {:ok, _} = OpenThreads.record(profile.id, "shared", "slack", [entry], now: now)
+      assert [t] = OpenThreads.due_for_recheck(profile, now)
+      assert t.next_recheck_at == now
+      assert [] = OpenThreads.due_for_recheck(profile, DateTime.add(now, 46, :day))
+
+      assert {:ok, _} =
+               OpenThreads.record(profile.id, "shared", "slack", [], now: now, closed: [t.id])
+
+      assert %{status: "resolved", next_recheck_at: nil} = Repo.reload!(t)
+      assert [] = OpenThreads.due_for_recheck(profile, now)
+    end
+
+    test "a correction during review cannot become a wake candidate",
+         %{workspace: workspace, profile: profile, now: now} do
+      t = assign!(profile, "withdrawn", ~D[2026-12-18], now)
+
+      llm = fn _, _ ->
+        {:ok, _} = OpenThreads.set_status(profile.id, t.id, "dismissed", now)
+        {:ok, %{"message" => "", "closes" => []}}
+      end
+
+      assert {:ok, []} =
+               ProactiveMorningBrief.review_due_threads(workspace, profile, "en",
+                 now: now,
+                 llm_fn: llm
+               )
+
+      assert Repo.reload!(t).status == "dismissed"
+    end
+  end
+
+  defp review_schema(system) do
+    [json] = Regex.run(~r/\{.*\}/s, system.content)
+    Jason.decode!(json)
+  end
+
+  defp assert_last_read_skips(c, change) do
+    now = SystemsClock.utc_now()
+    assign!(c.profile, "late-change", DateTime.to_date(now), now)
+
+    read = fn group, home ->
+      assert {:ok, _} = change.(group, home, c.owner["id"], DateTime.to_unix(now, :millisecond))
+      Conversations.get_group_conversation_record(group, home)
+    end
+
+    assert {:ok, :skipped} =
+             ProactiveMorningBrief.review_due_threads(c.workspace, c.profile, "en",
+               now: now,
+               use_llm: false,
+               conversation_fn: read
+             )
+  end
+
+  defp assert_fallback_coverage(c, opts) do
+    threads =
+      for n <- 1..3 do
+        t = assign!(c.profile, "long-#{n}", ~D[2026-12-18], c.now)
+        Repo.update!(Ecto.Changeset.change(t, url: t.url <> String.duplicate("a", 450)))
+      end
+
+    assert {:ok, :delivered} = deliver_review(c, opts)
+
+    {:ok, messages} =
+      Conversations.list_group_conversation_messages(c.workspace["default_group_id"], c.home)
+
+    [brief] = Enum.filter(messages, &get_in(&1, ["metadata", "proactive_morning_brief"]))
+    text = hd(brief["content"])["text"]
+    assert [shown] = Enum.filter(threads, &String.contains?(text, &1.url))
+    pending = OpenThreads.due_for_recheck(c.profile, c.now)
+
+    assert Enum.sort(Enum.map(pending, & &1.id)) ==
+             Enum.sort(Enum.map(threads -- [shown], & &1.id))
+  end
+
+  defp on_second_check(action) do
+    calls = :atomics.new(1, [])
+
+    fn _, _ ->
+      result = if :atomics.add_get(calls, 1, 1) == 2, do: action.()
+      {:ok, result != :deny}
+    end
+  end
+
+  defp deliver_review(c, opts) do
+    ProactiveMorningBrief.deliver(
+      c.workspace,
+      c.profile,
+      %{id: "review", trigger: "schedule"},
+      "en",
+      Keyword.put(opts, :now, c.now)
+    )
+  end
+
+  defp assign!(profile, key, due, now) do
+    assert {:ok, :ok} =
+             OpenThreads.upsert_assigned(
+               profile.id,
+               %{
+                 source_id: "shared",
+                 toolkit: "slack",
+                 thread_key: key,
+                 summary: "Review release #{key}",
+                 url: "https://example.com/release/#{key}",
+                 due_on: due,
+                 evidence_at: now
+               },
+               now: now
+             )
+
+    Repo.get_by!(Comma.Data.OpenThread, profile_id: profile.id, thread_key: key)
+  end
+
   describe "ProactiveMorningBrief" do
     test "stays strictly silent on an empty day and ignores non-scheduled Routine runs" do
       {_owner, workspace, profile, _ctx, home} = setup_owner_workspace("Asia/Shanghai")
@@ -538,7 +983,9 @@ defmodule CommaWeb.ProactiveMorningBriefTest do
           now: now
         )
 
-      good_llm = fn _msgs, _opts ->
+      good_llm = fn [system, _], _opts ->
+        assert %{"message" => _, "closes" => [_]} = review_schema(system)
+
         {:ok,
          %{
            "message" =>

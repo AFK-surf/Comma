@@ -1,5 +1,7 @@
-// The mesh in Pion without its sockets: what its answers' wait ends for, whose socket through Salix a packet goes on,
+// The mesh without its sockets: what its answers' wait ends for, whose socket through Salix a packet goes on,
 // how an endpoint registers there, what a station publishes of itself in the DHT, and what is read of a relay's answer.
+
+import "tcp"
 
 // Held whatever the build: a check that is false ends the test.
 fn hold(ok : Bool, what : String) -> Unit {
@@ -17,8 +19,8 @@ fn got(g : Gate, timeout_ms : Int) -> Int64 {
   }
 }
 
-// (as wake_test.pion holds the library's: a fixed order on one thread, nothing waits on a race)
-test "mesh in Pion: its answers' wait ends for an answer, a wake, a close and its deadline alone, a wake told first" {
+// (a fixed order on one thread, nothing waits on a race)
+test "mesh: its answers' wait ends for an answer, a wake, a close and its deadline alone, a wake told first" {
   let g = Gate::new()
   hold(got(g, -1) == -1L, "with no mesh open it does not wait")
   g.set_open(true)
@@ -56,7 +58,7 @@ fn peer(n : Int) -> Bytes {
   b
 }
 
-test "mesh in Pion: a peer's packets go on the socket it was last heard on; a socket gone is forgotten; the oldest peer goes" {
+test "mesh: a peer's packets go on the socket it was last heard on; a socket gone is forgotten; the oldest peer goes" {
   let r = SalixRoutes::new(most=3)
   hold(r.of_peer(peer(1)) == -1L, "not heard yet: on every socket")
   r.heard(peer(1), 10L)
@@ -69,7 +71,7 @@ test "mesh in Pion: a peer's packets go on the socket it was last heard on; a so
   hold(r.length() == 3 && r.of_peer(peer(1)) == -1L && r.of_peer(peer(5)) == 12L, "at most three are kept")
 }
 
-test "mesh in Pion: an endpoint registers with its id and its key's signature over the ticket's id and the challenge" {
+test "mesh: an endpoint registers with its id and its key's signature over the ticket's id and the challenge" {
   let seed = Bytes::new(32)
   for i in 0..<32 { seed[i] = (i + 1).to_byte() }
   let text = salix_register(seed, "t9.not-said", "abc").unwrap_or("")
@@ -83,7 +85,7 @@ test "mesh in Pion: an endpoint registers with its id and its key's signature ov
     Some(json::Json::Str(s)) => base64::decode(s).unwrap_or(Bytes::new(0))
     _ => Bytes::new(0)
   }
-  // (the key the e2e's endpoint has with the library too)
+  // (the key the phones' library makes of the same bytes)
   hold(base64::hex_encode(id) == "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664", "its id")
   let key = iroh_endpoint::endpoint_id_from_bytes(id)
   match key {
@@ -102,7 +104,7 @@ fn txt(name : String, texts : Array[String]) -> dns::ResourceRecord {
   dns::ResourceRecord::{ name: dns::Name::parse(name).unwrap_or(dns::Name::root()), rtype: 16, rclass: 1, ttl: 30L, rdata: dns::RData::TXT(parts) }
 }
 
-test "mesh in Pion: a station's relay and addresses are read from what iroh publishes in the DHT, and from no other record" {
+test "mesh: a station's relay and addresses are read from what iroh publishes in the DHT, and from no other record" {
   let query = dns::Message::query(0, dns::Name::parse("_iroh.x.").unwrap_or(dns::Name::root()), 16)
   let packet = fn(answers : Array[dns::ResourceRecord]) {
     dns::encode_message(dns::Message::{ ..query, questions: [], answers }).unwrap_or(Bytes::new(0))
@@ -121,7 +123,7 @@ test "mesh in Pion: a station's relay and addresses are read from what iroh publ
   hold(published(peer(1), "not dns".to_bytes()) is None, "nor does what is no packet")
 }
 
-test "mesh in Pion: a relay's answer is its status once its head is whole; two ways to write a relay's address are one" {
+test "mesh: a relay's answer is its status once its head is whole; two ways to write a relay's address are one" {
   let refused = "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n"
   hold(head_end(refused.to_bytes()) == refused.length() && status_of(refused.to_bytes()) == 401, "refused")
   hold(head_end("HTTP/1.1 101 Switching\r\n".to_bytes()) == -1, "not whole yet")
@@ -134,7 +136,7 @@ test "mesh in Pion: a relay's answer is its status once its head is whole; two w
   hold(name("ftp://relay.example/") == "" && name("relay.example") == "", "and no other address is one")
 }
 
-test "mesh in Pion: the engine's first packets are told by the id they carry, and no other packet is taken for one" {
+test "mesh: the engine's first packets are told by the id they carry, and no other packet is taken for one" {
   let p = Bytes::new(1200)
   p[0] = 0xC3.to_byte()
   p[4] = 1.to_byte()
@@ -149,83 +151,451 @@ test "mesh in Pion: the engine's first packets are told by the id they carry, an
   hold(first_id(p.slice(0, 3)) == 0UL, "nor is a short one read")
 }
 
-extern "C" fn sys_socket(family : Int, kind : Int, protocol : Int) -> Int = "socket"
+/// What a driver has beside its endpoints, with no thread but the test's.
+fn alone(s : Scope) -> Host {
+  let waiter = match Waiter::new(s) {
+    Ok(w) => w
+    Err(e) => panic(e)
+  }
+  let port = Port::{ inbox: Mutex::new(Inbox::{ asks: [], rung: false, over: false }), waker: waiter.poller.waker() }
+  Host::{ port, waiter, items: Map::new(), endpoints: [], next: 1L, waits: Map::new() }
+}
 
-test "mesh in Pion: Salix goes before the relay unless the policy is relay-first, as in the library" {
+fn Host::end(self : Host) -> Unit {
+  self.waiter.close()
+}
+
+test "mesh: Salix goes before the relay unless the policy is relay-first" {
   let secret = match iroh_endpoint::SecretKey::from_seed(peer(1)) {
     Ok(k) => k
     Err(e) => panic(e.to_string())
   }
-  let salix_first = fn(policy : String) { mesh_endpoint_config(secret, None, policy).custom_before_relay }
+  let salix_first = fn(policy : String) { mesh_endpoint_config(secret, None, policy, 0).custom_before_relay }
   hold(salix_first(""), "no policy")
   hold(!salix_first("relay-first"), "relay-first")
   hold(salix_first("salix-first"), "salix-first")
 }
 
-test "mesh in Pion: the socket to wait on is the one bound to the port; a port that is none finds no other" {
-  let io = c_open()
-  // (AF_INET, SOCK_DGRAM: never bound, so the system says port 0 at any address of it; it goes with the process)
-  let unbound = sys_socket(2, 2, 0)
-  hold(unbound >= 0, "a socket")
-  hold(c_udp(io, 0, 0) == -1 && c_udp(io, -1, 0) == -1 && c_udp(io, 65536, 0) == -1, "no port")
-  match UdpPort::open(io, true) {
-    Ok(u) => {
-      hold(u.port > 0 && u.slot >= 0, "a bound one is found")
-      u.close()
+/// Waits, twenty seconds at the most, until `done`.
+fn Waiter::until(self : Waiter, done : () -> Bool, what : String) -> Unit {
+  for _ in 0..<20 {
+    if done() {
+      return
     }
-    Err(e) => hold(false, e)
+    self.wait(1000000L)
   }
-  c_free(io)
+  hold(done(), what)
 }
 
-test "mesh in Pion: with a station being dialled, a packet too short to be a first one goes where it is sent" {
-  let io = c_open()
-  let host = Host::{ port: Port::{ inbox: Mutex::new(Inbox::{ asks: [], rung: false, over: false }), io }, items: Map::new(), next: 1L, waits: Map::new() }
-  let handle = match host.bind(mesh_bind_args([], false, "", false), peer(1), now_us()) {
-    Ok((h, _)) => h
-    Err(e) => panic(e)
+test "mesh: its socket never takes the port of another's IPv4 socket" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let held : Array[udp::UdpSocket] = []
+    let ports : Array[Bool] = Array::make(65536, false)
+    for i in 0..<100 {
+      let ip = if i % 2 == 0 { udp::IpAddr::localhost_v4() } else { udp::IpAddr::v4(0, 0, 0, 0) }
+      match udp::UdpSocket::bind(udp::SocketAddr::new(ip, 0)) {
+        Ok(s) => {
+          if s.local_addr() is Ok(a) { ports[a.port] = true }
+          held.push(s)
+        }
+        Err(e) => panic(e.message())
+      }
+    }
+    let host = alone(s)
+    let w = host.waiter
+    // Left to the system, one in 160 or so takes such a port on macOS.
+    let mut taken = 0
+    let mut bound = 0
+    for _ in 0..<2000 {
+      if UdpPort::open(w, false) is Ok(u) {
+        bound += 1
+        if ports[u.port] { taken += 1 }
+        u.close()
+      }
+    }
+    for s in held { let _ = s.close() }
+    hold(bound > 0 && taken == 0, taken.to_string() + " of " + bound.to_string() + " took a port in use")
+    host.end()
+  })
+}
+
+test "mesh: its thread waits on every UDP socket it added, and on none it dropped" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let host = alone(s)
+    let w = host.waiter
+    let open = fn() -> UdpPort { match UdpPort::open(w, true) {
+      Ok(u) => u
+      Err(e) => panic(e)
+    } }
+    let one = open()
+    let two = open()
+    let to = fn(u : UdpPort) -> udp::Transmit { udp::Transmit::new(udp::SocketAddr::new(udp::IpAddr::localhost_v4(), u.port), "x".to_bytes()) }
+    w.wait(0L)
+    hold(!one.heard.take() && !two.heard.take(), "nothing came yet")
+    hold(one.sock.try_send(to(two)) is Ok(_), "one is sent")
+    w.until(fn() -> Bool { two.heard.readable }, "the wait ends for it")
+    hold(two.heard.take() && !two.heard.take() && !one.heard.take(), "told of its socket, once")
+    w.wait(0L)
+    hold(two.heard.take(), "and again while it is not read")
+    hold(two.sock.recv_status(two.bufs) == 1, "it is read")
+    w.wait(0L)
+    hold(!two.heard.take(), "then no more")
+    hold(two.sock.try_send(to(one)) is Ok(_), "one is sent back")
+    one.close()
+    w.wait(0L)
+    hold(!one.heard.readable && w.heard.length() == 1, "a socket that is closed is waited on no more")
+    // Room to send is told of where it is asked for, and does not pass for a datagram.
+    w.want(two.heard, stuck=true)
+    w.wait(-1L)
+    hold(two.heard.stuck && !two.heard.take(), "there is room")
+    w.want(two.heard)
+    hold(host.port.post(Ask::NetworkMoves) && host.port.post(Ask::NetworkMoves), "another thread's ask")
+    w.wait(-1L)
+    let was = now_us()
+    w.wait(300L)
+    w.wait(2300L)
+    hold(now_us() - was >= 2600L, "ends the wait once, and the next ones last their time")
+    two.close()
+    host.end()
+  })
+}
+
+fn relay_test_ok[T, E](result : Result[T, E], action : String) -> T {
+  match result {
+    Ok(v) => v
+    Err(_) => panic(action)
   }
-  let e = match host.ep_of(handle) {
-    Some(e) => e
-    None => panic("no endpoint")
+}
+
+test "mesh: a failed UDP interest change still lets the driver read" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let host = alone(s)
+    let w = host.waiter
+    let loopback = udp::SocketAddr::new(udp::IpAddr::localhost_v4(), 0)
+    let recv = relay_test_ok(udp::UdpSocket::bind(loopback), "bind loopback")
+    let send = relay_test_ok(udp::UdpSocket::bind(loopback), "bind loopback")
+    let heard = relay_test_ok(w.add(recv), "register receiver")
+    w.want(heard, reading=false)
+    hold(w.poller.remove(recv) is Ok(_), "remove the registration so modify fails")
+    hold(send.try_send(udp::Transmit::new(relay_test_ok(recv.local_addr(), "receiver address"), "ready".to_bytes())) is Ok(_), "queue a datagram")
+    hold(recv.poll_readable(1000) is Ok(true), "the system has delivered the datagram")
+    w.want(heard)
+    w.wait(0L)
+    hold(heard.take(), "the failed edit must allow a read without a poller event")
+    hold(recv.recv_status(udp::RecvBuffers::new(1, linux_slot)) == 1, "the driver can read what was queued")
+    hold(w.poller.add(recv, heard.token, 0) is Ok(_), "restore the registration with its old interest")
+    w.want(heard)
+    w.wait(0L)
+    hold(!heard.take(), "a successful edit restores event-driven reads")
+    w.drop(heard)
+    let _ = send.close()
+    let _ = recv.close()
+    host.end()
+  })
+}
+
+test "mesh: TCP completion wakes the UDP driver, including when it is ready before the wait" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let host = alone(s)
+    let w = host.waiter
+    hold(w.tcp.waker.wake() is Ok(_), "a completion rings before the TCP wait is armed")
+    let _ = w.tcp.arm()
+    hold(w.look(5000000L), "the early TCP wake reaches the UDP poller")
+    let (listener, port) = loopback_tcp(4)
+    let (_, shut) = loopback_tcp(0)
+    for target in [port, shut] {
+      let dial = relay_test_ok(tcp::TcpDial::start("127.0.0.1", target, 5000, waker=w.tcp.waker), "start dial")
+      let mut done = false
+      w.until(fn() -> Bool {
+        match dial.try_take() {
+          Ok(stream) => {
+            hold(target == port, "the listening port accepted")
+            let _ = stream.close()
+            done = true
+          }
+          Err(e) if e.is_would_block() => ()
+          Err(_) => {
+            hold(target == shut, "the unused port refused")
+            done = true
+          }
+        }
+        done
+      }, "the dial finished")
+      dial.close()
+    }
+    for _ in 0..<300 {
+      let lookup = relay_test_ok(tcp::DnsLookup::start("127.0.0.1", 5000, waker=w.tcp.waker), "start lookup")
+      w.until(fn() -> Bool { lookup.try_take() is Ok(_) }, "DNS completion reached the UDP driver")
+      lookup.close()
+    }
+    c_test_close(listener)
+    host.end()
+  })
+}
+
+test "mesh: the TCP waiter closes while parked and while armed" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let parked = alone(s)
+    parked.end()
+    let armed = alone(s)
+    let _ = armed.waiter.tcp.arm()
+    armed.end()
+  })
+}
+
+test "mesh: datagrams for the DHT that are not read yet do not end the waits, and are read once they can be" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let host = alone(s)
+    let w = host.waiter
+    let sock = match udp::UdpSocket::bind(udp::SocketAddr::new(udp::IpAddr::localhost_v4(), 0)) {
+      Ok(s) => s
+      Err(e) => panic(e.message())
+    }
+    let port = match sock.local_addr() {
+      Ok(a) => a.port
+      Err(e) => panic(e.message())
+    }
+    let heard = match w.add(sock) {
+      Ok(h) => h
+      Err(e) => panic(e.message())
+    }
+    let began = now_us()
+    let run = DhtRun::{
+      sock, heard: Some(heard), bufs: udp::RecvBuffers::new(8, 2048), doors: [], entries: [], began, node: None, gets: [], again: Map::new(),
+      known: DhtKnown::new(), needed: began,
+    }
+    let l = Lookup::{ waiter: w, lan: None, dht: Some(run) }
+    let turn = fn() -> Unit { l.step(now_us(), []) }
+    // How many of ten waits of 5 ms ended before their time.
+    let early = fn() -> Int {
+      let mut n = 0
+      for _ in 0..<10 {
+        turn()
+        if w.look(5000L) { n += 1 }
+      }
+      n
+    }
+    for _ in 0..<3 {
+      hold(sock.try_send(udp::Transmit::new(udp::SocketAddr::new(udp::IpAddr::localhost_v4(), port), "x".to_bytes())) is Ok(_), "one is sent")
+    }
+    w.until(fn() -> Bool { heard.readable }, "they come")
+    // (the one wait that may tell of them before the first turn is over)
+    hold(early() == 0, "with no node yet")
+    let mut node = match mainline_dht::Dht::new(mainline_dht::DhtConfig::new([mainline_dht::Addr::{ ip: 0x7F000001.to_uint(), port }], 0), random_bytes(32), now_us() / 1000L, 0) {
+      Some(n) => n
+      None => panic("no node")
+    }
+    // A node that waits after reads that failed.
+    for _ in 0..<5 { node.on_read_error(now_us() / 1000L, "test", -1) }
+    hold(!node.can_read(now_us() / 1000L), "it reads nothing now")
+    run.node = Some(node)
+    turn()
+    hold(!w.look(1000L), "while the node reads nothing")
+    let back = l.flush(now_us())
+    hold(back > 0L && back <= now_us() + 2000000L, "and it is known when to look again")
+    w.until(fn() -> Bool {
+      turn()
+      node.can_read(now_us() / 1000L)
+    }, "it reads again")
+    turn()
+    hold(heard.reading, "they are waited for again")
+    w.until(fn() -> Bool {
+      turn()
+      let n = heard.readable
+      !n && !w.look(1000L)
+    }, "they are read, and it is quiet")
+    hold(sock.recv_status(run.bufs) <= 0, "none is left")
+    l.close()
+    host.end()
+  })
+}
+
+/// What the station `id` says of itself on its network, at `addr`.
+fn announced(id : Bytes, addr : String) -> Bytes {
+  let mut m = match mdns::MdnsAddressLookup::new(id, true, mdns_services[0], peer(99), 0L) {
+    Ok(m) => m
+    Err(_) => panic("no lookup")
   }
-  let to = match iroh_endpoint::SecretKey::from_seed(peer(2)) {
-    Ok(k) => k.public()
-    Err(e) => panic(e.to_string())
+  match netaddr::SocketAddr::parse(addr) {
+    Some(a) => m.publish(mdns::EndpointData::new([a]))
+    None => panic("no address")
   }
-  e.dials.push(Dial::{ op: 1L, peer: to, id: to.to_bytes(), addrs: [], relays: [], salix: false, sought: false, h: 1UL, scid: 0UL, first: None, began: 0L })
-  hold(!e.fanned(Bytes::new(0), 0, 0L), "an empty one")
-  let short = Bytes::new(3)
-  short[0] = 0xC3.to_byte()
-  hold(!e.fanned(short, 0, 0L), "a short one, though the dial has no id yet")
-  e.free()
-  c_free(io)
+  for _ in 0..<20 {
+    m.handle_timeout(m.poll_timeout())
+    while true {
+      match m.poll_transmit() {
+        // (an answer, not a question)
+        Some(t) => if (t.payload[2].to_int() & 0x80) != 0 { return t.payload }
+        None => break
+      }
+    }
+  }
+  panic("it says nothing")
+}
+
+/// A lookup on this network alone, on a port of the test's.
+fn near(w : Waiter, port : Int) -> (Lookup, Lan) {
+  match Lan::open(w, peer(1), now_us(), port~) {
+    Some(lan) => (Lookup::{ waiter: w, lan: Some(lan), dht: None }, lan)
+    None => panic("no multicast socket")
+  }
+}
+
+/// The port of a multicast socket the system chose, free again.
+fn free_port() -> Int {
+  match udp::UdpSocket::bind_multicast_v4(0) {
+    Ok(s) => {
+      let port = match s.local_addr() {
+        Ok(a) => a.port
+        Err(e) => panic(e.message())
+      }
+      let _ = s.close()
+      port
+    }
+    Err(e) => panic(e.message())
+  }
+}
+
+test "mesh: what stations say to the group ends the wait, is read to the last, and nothing is waited on after the close" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let host = alone(s)
+    let w = host.waiter
+    let port = free_port()
+    let (l, lan) = near(w, port)
+    // Another program's socket on the same port.
+    let (other, its) = near(w, port)
+    let lo = udp::IpAddr::localhost_v4()
+    hold(lan.sock.join_multicast_v4(mdns_group, lo) is Ok(_) && its.sock.join_multicast_v4(mdns_group, lo) is Ok(_), "both are in the group")
+    let into : Array[Found] = []
+    let its_into : Array[Found] = []
+    for k in [7, 8] {
+      l.ask_lan(peer(k), now_us(), into)
+      other.ask_lan(peer(k), now_us(), its_into)
+    }
+    hold(into.length() == 0, "not known yet")
+    // More than one turn reads, and the last of them another station's.
+    let said = announced(peer(7), "192.0.2.7:4433")
+    for _ in 0..<100 { hold(its.send(0x7F000001L, said), "it is said") }
+    hold(its.send(0x7F000001L, announced(peer(8), "192.0.2.8:4433")), "and the last")
+    w.until(fn() -> Bool { lan.heard.readable && its.heard.readable }, "the wait ends for both")
+    // (each of them may end a wait of its own)
+    let began = now_us()
+    while (into.length() < 2 || its_into.length() < 2) && now_us() - began < 10000000L {
+      w.wait(1000000L)
+      l.step(now_us(), into)
+      other.step(now_us(), its_into)
+    }
+    hold(into.length() >= 2 && its_into.length() >= 2, "all is read")
+    hold(into.length() == 2 && into[0].addrs.length() == 1 && into[0].addrs[0].to_string() == "192.0.2.7:4433", "the station is found, once")
+    hold(into[1].addrs.length() == 1 && into[1].addrs[0].to_string() == "192.0.2.8:4433", "and the other")
+    hold(!w.look(20000L), "then no wait ends before its time")
+    hold(lan.sock.recv_status(lan.bufs) <= 0, "none is left")
+    l.close()
+    let remaining = match its.v6 {
+      Some(v6) => [its.heard.token, v6.heard.token]
+      None => [its.heard.token]
+    }
+    hold(w.heard.length() == remaining.length(), "a lookup that is closed is waited on no more")
+    for h in w.heard { hold(remaining.contains(h.token), "only the other lookup is waited on") }
+    hold(its.send(0x7F000001L, said), "said again")
+    w.until(fn() -> Bool { its.heard.readable }, "the other still hears")
+    hold(!lan.heard.readable, "and it alone")
+    other.close()
+    hold(w.heard.length() == 0 && !w.look(20000L), "then nothing is waited on")
+    match udp::UdpSocket::bind(udp::SocketAddr::new(udp::IpAddr::v4(0, 0, 0, 0), port)) {
+      Ok(s) => { let _ = s.close() }
+      Err(e) => panic("the port is not free: " + e.message())
+    }
+    host.end()
+  })
+}
+
+test "mesh: announcements the system joined into one are each read" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let host = alone(s)
+    let w = host.waiter
+    let port = free_port()
+    let (l, _) = near(w, port)
+    let from = match udp::UdpSocket::bind(udp::SocketAddr::new(udp::IpAddr::localhost_v4(), 0)) {
+      Ok(s) => s
+      Err(e) => panic(e.message())
+    }
+    let one = announced(peer(7), "192.0.2.7:4433")
+    let two = announced(peer(8), "192.0.2.8:4433")
+    let size = one.length()
+    hold(two.length() == size, "of one length")
+    let both = Bytes::new(2 * size)
+    one.blit_to(both, 0, 0, size)
+    two.blit_to(both, 0, size, size)
+    let to = udp::SocketAddr::new(udp::IpAddr::localhost_v4(), port)
+    let into : Array[Found] = []
+    l.ask_lan(peer(7), now_us(), into)
+    l.ask_lan(peer(8), now_us(), into)
+    // (a run the system cuts, which Linux hands over whole; two datagrams elsewhere)
+    if from.max_gso_segments().unwrap_or(1) > 1 {
+      hold(from.try_send(udp::Transmit::{ ..udp::Transmit::new(to, both), segment_size: Some(size) }) is Ok(_), "both are sent")
+    } else {
+      for each in [one, two] { hold(from.try_send(udp::Transmit::new(to, each)) is Ok(_), "each is sent") }
+    }
+    w.until(fn() -> Bool {
+      l.step(now_us(), into)
+      into.length() >= 2
+    }, "both stations are found")
+    let _ = from.close()
+    l.close()
+    host.end()
+  })
+}
+
+test "mesh: with a station being dialled, a packet too short to be a first one goes where it is sent" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let host = alone(s)
+    let handle = match host.bind(mesh_bind_args([], false, "", false), peer(1), now_us()) {
+      Ok((h, _)) => h
+      Err(e) => panic(e)
+    }
+    let e = match host.ep_of(handle) {
+      Some(e) => e
+      None => panic("no endpoint")
+    }
+    let to = match iroh_endpoint::SecretKey::from_seed(peer(2)) {
+      Ok(k) => k.public()
+      Err(e) => panic(e.to_string())
+    }
+    e.dials.push(Dial::{ op: 1L, peer: to, id: to.to_bytes(), addrs: [], relays: [], salix: false, sought: false, h: 1UL, scid: 0UL, first: None, began: 0L })
+    hold(!e.fanned(Bytes::new(0), 0, 0L), "an empty one")
+    let short = Bytes::new(3)
+    short[0] = 0xC3.to_byte()
+    hold(!e.fanned(short, 0, 0L), "a short one, though the dial has no id yet")
+    e.free()
+    host.end()
+  })
 }
 
 // ── What a long life meets: a relay gone silent, a station dialled again, handles that are over ──
 
-extern "C" fn sys_bind(s : Int, addr : Ptr, len : Int) -> Int = "bind"
-extern "C" fn sys_listen(s : Int, backlog : Int) -> Int = "listen"
-extern "C" fn sys_getsockname(s : Int, addr : Ptr, len : Ptr) -> Int = "getsockname"
-extern "C" fn sys_accept(s : Int, addr : Ptr, len : Ptr) -> Int = "accept"
-extern "C" fn sys_recv(s : Int, to : Ptr, len : Int64, flags : Int) -> Int64 = "recv"
-extern "C" fn sys_send(s : Int, from : Ptr, len : Int64, flags : Int) -> Int64 = "send"
+extern "C" fn c_test_listen(backlog : Int, port : Ptr) -> Int64 = "comma_mesh_test_listen"
+extern "C" fn c_test_accept(s : Int64) -> Int64 = "comma_mesh_test_accept"
+extern "C" fn c_test_read(s : Int64, bytes : Ptr, len : Int) -> Int = "comma_mesh_test_read"
+extern "C" fn c_test_write(s : Int64, bytes : Ptr, len : Int) -> Int = "comma_mesh_test_write"
+extern "C" fn c_test_close(s : Int64) -> Unit = "comma_mesh_test_close"
 
 /// The relay's end of one connection, over a real socket of this machine's.
 struct RelayEnd {
-  sock : Int
+  sock : Int64
   ws : websocket::Decoder
 }
 
 fn RelayEnd::read(self : RelayEnd) -> Bytes {
   let buf = Bytes::new(65536)
-  let n = sys_recv(self.sock, bytes_data_ptr(buf), 65536L, 0) & 0xFFFFFFFFL
-  hold(n > 0L && n <= 65536L, "the relay reads")
-  buf.slice(0, n.to_int())
+  let n = c_test_read(self.sock, bytes_data_ptr(buf), buf.length())
+  hold(n > 0 && n <= buf.length(), "the relay reads")
+  buf.slice(0, n)
 }
 
 fn RelayEnd::write(self : RelayEnd, b : Bytes) -> Unit {
-  hold((sys_send(self.sock, bytes_data_ptr(b), b.length().to_int64(), 0) & 0xFFFFFFFFL) == b.length().to_int64(), "the relay writes")
+  let n = c_test_write(self.sock, bytes_data_ptr(b), b.length())
+  hold(n == b.length(), "the relay writes")
 }
 
 fn RelayEnd::say(self : RelayEnd, frame : Bytes) -> Unit {
@@ -246,26 +616,26 @@ fn RelayEnd::hear(self : RelayEnd) -> Bytes {
 }
 
 /// Turns the relay at the time `now`, which stands still, until `done`.
-fn relay_turns(r : Relay, now : Int64, into : Array[iroh_relay::ClientEvent], done : () -> Bool, what : String) -> Unit {
+fn relay_turns(w : Waiter, r : Relay, now : Int64, into : Array[iroh_relay::ClientEvent], done : () -> Bool, what : String) -> Unit {
   for _ in 0..<200 {
     r.step(now, into)
     let _ = r.flush(now)
     if done() {
       return
     }
-    c_wait(r.io, 100000L)
+    w.wait(100000L)
   }
   panic(what)
 }
 
 /// Takes the client's next connection and lets it in.
-fn relay_lets_in(listener : Int, r : Relay, now : Int64, into : Array[iroh_relay::ClientEvent]) -> RelayEnd {
-  relay_turns(r, now, into, fn() -> Bool { match r.link {
-    Some(l) => l.connected && l.unsent.length() == 0
+fn relay_lets_in(w : Waiter, listener : Int64, r : Relay, now : Int64, into : Array[iroh_relay::ClientEvent]) -> RelayEnd {
+  relay_turns(w, r, now, into, fn() -> Bool { match r.link {
+    Some(l) => l.socket is RelaySocket::Connected(_, _) && l.unsent.length() == 0
     None => false
   } }, "it is dialled")
-  let end = RelayEnd::{ sock: sys_accept(listener, ptr_null(), ptr_null()), ws: websocket::Decoder::new(websocket::Role::Server, 1 << 20) }
-  hold(end.sock >= 0, "its connection")
+  let end = RelayEnd::{ sock: c_test_accept(listener), ws: websocket::Decoder::new(websocket::Role::Server, 1 << 20) }
+  hold(end.sock >= 0L, "its connection")
   let mut asked = Bytes::new(0)
   while true {
     asked = asked.concat(end.read())
@@ -279,7 +649,7 @@ fn relay_lets_in(listener : Int, r : Relay, now : Int64, into : Array[iroh_relay
     }
   }
   end.say(iroh_relay::encode_server_confirms_auth())
-  relay_turns(r, now, into, fn() -> Bool { r.up }, "it is let in")
+  relay_turns(w, r, now, into, fn() -> Bool { r.up }, "it is let in")
   end
 }
 
@@ -290,90 +660,93 @@ fn key_of(n : Int) -> iroh_relay::EndpointId {
   }
 }
 
-test "mesh in Pion: a relay that answers no ping, its connection still open, is dialled again, and datagrams go both ways" {
-  let io = c_open()
-  // (AF_INET, SOCK_STREAM; the address as Linux and Windows lay it out, else as macOS does)
-  let listener = sys_socket(2, 1, 0)
-  let addr = Bytes::new(16)
-  addr[0] = 2.to_byte()
-  addr[4] = 127.to_byte()
-  addr[7] = 1.to_byte()
-  if sys_bind(listener, bytes_data_ptr(addr), 16) != 0 {
-    addr[0] = 16.to_byte()
-    addr[1] = 2.to_byte()
-    hold(sys_bind(listener, bytes_data_ptr(addr), 16) == 0, "a port")
-  }
-  let len = Bytes::new(4)
-  len[0] = 16.to_byte()
-  hold(sys_listen(listener, 4) == 0 && sys_getsockname(listener, bytes_data_ptr(addr), bytes_data_ptr(len)) == 0, "a relay's socket")
-  let port = (addr[2].to_int() << 8) | addr[3].to_int()
-  let (name, target) = match relay_name("http://127.0.0.1:" + port.to_string() + "/") {
-    Ok(x) => x
-    Err(e) => panic(e)
-  }
-  let packet = fn(text : String) -> RelayPacket { RelayPacket::{ dst: key_of(2), ecn: 0, data: text.to_bytes() } }
-  let framed = fn(text : String) -> String {
-    let b = text.to_bytes()
-    base64::hex_encode(iroh_relay::encode_datagram_frame(4, key_of(2), iroh_relay::Datagrams::new(None, b.length(), b.take_imm().view(0, text.length()))))
-  }
-  let ping = iroh_relay::ClientToRelayMsg::Ping(0UL).encode()[0]
-  let mut now = 1000000000L
-  let into : Array[iroh_relay::ClientEvent] = []
-  let r = Relay::new(io, Roots::{ store: None }, name, target, peer(1), true, now)
-  let one = relay_lets_in(listener, r, now, into)
-  r.put(packet("one"), now)
-  relay_turns(r, now, into, fn() -> Bool { r.queue.length() == 0 }, "a datagram goes")
-  hold(base64::hex_encode(one.hear()) == framed("one"), "as it was given")
-  // A ping that is answered: past its time the connection stands.
-  now = now + iroh_relay::ping_interval_ms() * 1000L
-  relay_turns(r, now, into, fn() -> Bool { true }, "")
-  let first = one.hear()
-  hold(first[0] == ping, "a silent relay is asked")
-  one.say(iroh_relay::RelayToClientMsg::Pong(first.read_u64_be(1)).encode())
-  relay_turns(r, now, into, fn() -> Bool { into.length() == 1 }, "its answer is heard")
-  now = now + iroh_relay::ping_timeout_ms() * 1000L
-  relay_turns(r, now, into, fn() -> Bool { true }, "")
-  hold(r.up, "one that answered is kept")
-  // One that is not: nothing closed the connection, and it is over at its time, not before.
-  now = now + iroh_relay::ping_interval_ms() * 1000L
-  relay_turns(r, now, into, fn() -> Bool { true }, "")
-  hold(one.hear()[0] == ping, "it is asked again")
-  let due = match r.client {
-    Some(c) => c.poll_timeout().unwrap_or(0L) * 1000L
-    None => 0L
-  }
-  hold(due > now, "until a time")
-  r.step(due - 1000L, into)
-  hold(r.up, "before it the relay is there")
-  r.step(due, into)
-  hold(!r.up && r.link is None && r.client is None, "at it the connection is given up")
-  now = due
-  r.put(packet("two"), now)
-  let two = relay_lets_in(listener, r, now, into)
-  hold(two.sock != one.sock, "on another connection")
-  relay_turns(r, now, into, fn() -> Bool { r.queue.length() == 0 }, "what waited goes")
-  hold(base64::hex_encode(two.hear()) == framed("two"), "and is what was given while the relay was away")
-  into.clear()
-  two.say(iroh_relay::RelayToClientMsg::Datagrams(key_of(2), iroh_relay::Datagrams::from_bytes("back".to_bytes())).encode())
-  relay_turns(r, now, into, fn() -> Bool { into.length() > 0 }, "and one comes")
-  match into[0] {
-    iroh_relay::ClientEvent::Received(src, d) => hold(src == key_of(2) && d.segment(0).to_bytes().to_string() == "back", "as it was sent")
-    _ => hold(false, "not a datagram")
-  }
-  // One the client can take no more: the connection is over, and the datagram waits for the next.
-  match r.client {
-    Some(c) => c.close()
-    None => hold(false, "no client")
-  }
-  r.put(packet("three"), now)
-  let _ = r.flush(now)
-  hold(!r.up && r.link is None && r.queue.length() == 1, "it is not lost with the connection")
-  c_free(io)
+/// A TCP socket on a port of this machine's loopback, and the port: with no `backlog` it is closed, and who dials the
+/// port is refused (macOS answers nothing for a socket that does not listen).
+fn loopback_tcp(backlog : Int) -> (Int64, Int) {
+  let port = Bytes::new(4)
+  let listener = c_test_listen(backlog, bytes_data_ptr(port))
+  let n = port.read_i32_le(0)
+  hold(n > 0, "its port")
+  (listener, n)
+}
+
+test "mesh: a relay that answers no ping, its connection still open, is dialled again, and datagrams go both ways" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let host = alone(s)
+    let w = host.waiter
+    let (listener, port) = loopback_tcp(4)
+    let (name, target) = match relay_name("http://127.0.0.1:" + port.to_string() + "/") {
+      Ok(x) => x
+      Err(e) => panic(e)
+    }
+    let packet = fn(text : String) -> RelayPacket { RelayPacket::{ dst: key_of(2), ecn: 0, data: text.to_bytes() } }
+    let framed = fn(text : String) -> String {
+      let b = text.to_bytes()
+      base64::hex_encode(iroh_relay::encode_datagram_frame(4, key_of(2), iroh_relay::Datagrams::new(None, b.length(), b.take_imm().view(0, text.length()))))
+    }
+    let ping = iroh_relay::ClientToRelayMsg::Ping(0UL).encode()[0]
+    let mut now = 1000000000L
+    let into : Array[iroh_relay::ClientEvent] = []
+    let r = Relay::new(w.tcp, Roots::{ store: None }, name, target, peer(1), true, now)
+    let one = relay_lets_in(w, listener, r, now, into)
+    r.put(packet("one"), now)
+    relay_turns(w, r, now, into, fn() -> Bool { r.queue.length() == 0 }, "a datagram goes")
+    hold(base64::hex_encode(one.hear()) == framed("one"), "as it was given")
+    // A ping that is answered: past its time the connection stands.
+    now = now + iroh_relay::ping_interval_ms() * 1000L
+    relay_turns(w, r, now, into, fn() -> Bool { true }, "")
+    let first = one.hear()
+    hold(first[0] == ping, "a silent relay is asked")
+    one.say(iroh_relay::RelayToClientMsg::Pong(first.read_u64_be(1)).encode())
+    relay_turns(w, r, now, into, fn() -> Bool { into.length() == 1 }, "its answer is heard")
+    now = now + iroh_relay::ping_timeout_ms() * 1000L
+    relay_turns(w, r, now, into, fn() -> Bool { true }, "")
+    hold(r.up, "one that answered is kept")
+    // One that is not: nothing closed the connection, and it is over at its time, not before.
+    now = now + iroh_relay::ping_interval_ms() * 1000L
+    relay_turns(w, r, now, into, fn() -> Bool { true }, "")
+    hold(one.hear()[0] == ping, "it is asked again")
+    let due = match r.client {
+      Some(c) => c.poll_timeout().unwrap_or(0L) * 1000L
+      None => 0L
+    }
+    hold(due > now, "until a time")
+    r.step(due - 1000L, into)
+    hold(r.up, "before it the relay is there")
+    r.step(due, into)
+    hold(!r.up && r.link is None && r.client is None, "at it the connection is given up")
+    now = due
+    r.put(packet("two"), now)
+    let two = relay_lets_in(w, listener, r, now, into)
+    hold(two.sock != one.sock, "on another connection")
+    relay_turns(w, r, now, into, fn() -> Bool { r.queue.length() == 0 }, "what waited goes")
+    hold(base64::hex_encode(two.hear()) == framed("two"), "and is what was given while the relay was away")
+    into.clear()
+    two.say(iroh_relay::RelayToClientMsg::Datagrams(key_of(2), iroh_relay::Datagrams::from_bytes("back".to_bytes())).encode())
+    relay_turns(w, r, now, into, fn() -> Bool { into.length() > 0 }, "and one comes")
+    match into[0] {
+      iroh_relay::ClientEvent::Received(src, d) => hold(src == key_of(2) && d.segment(0).to_bytes().to_string() == "back", "as it was sent")
+      _ => hold(false, "not a datagram")
+    }
+    // One the client can take no more: the connection is over, and the datagram waits for the next.
+    match r.client {
+      Some(c) => c.close()
+      None => hold(false, "no client")
+    }
+    r.put(packet("three"), now)
+    let _ = r.flush(now)
+    hold(!r.up && r.link is None && r.queue.length() == 1, "it is not lost with the connection")
+    r.hang_up()
+    c_test_close(one.sock)
+    c_test_close(two.sock)
+    c_test_close(listener)
+    host.end()
+  })
 }
 
 /// A driver's things with one endpoint of theirs, turned by the test alone, at the times it says.
-fn bound(relays : Array[String]) -> (Host, Ep) {
-  let host = Host::{ port: Port::{ inbox: Mutex::new(Inbox::{ asks: [], rung: false, over: false }), io: c_open() }, items: Map::new(), next: 1L, waits: Map::new() }
+fn bound(s : Scope, relays : Array[String]) -> (Host, Ep) {
+  let host = alone(s)
   match host.bind(mesh_bind_args(relays, false, "", false), peer(1), 0L) {
     Ok((h, _)) => match host.ep_of(h) {
       Some(e) => {
@@ -406,62 +779,86 @@ fn iroh_packet(texts : Array[String]) -> Bytes {
   dns::encode_message(dns::Message::{ ..query, questions: [], answers: [txt("_iroh.x.", texts)] }).unwrap_or(Bytes::new(0))
 }
 
-test "mesh in Pion: a station dialled again by its id alone is dialled where the DHT said, by the newest record alone" {
-  let (host, e) = bound(["http://127.0.0.1:9/"])
-  let io = host.port.io
-  let l = match e.lookup {
-    Some(l) => l
-    None => panic("no lookup")
-  }
-  // (a DHT with no door: what it hears is what the test says)
-  let sock = match udp::UdpSocket::bind(udp::SocketAddr::new(udp::IpAddr::localhost_v4(), 0)) {
-    Ok(s) => s
-    Err(e) => panic(e.message())
-  }
-  let run = DhtRun::{
-    sock, slot: -1, bufs: udp::RecvBuffers::new(8, 2048), doors: [], entries: [], began: 0L, node: None, gets: [], again: Map::new(),
-    known: DhtKnown::new(), needed: 0L,
-  }
-  l.dht = Some(run)
-  let id = key_of(2).to_bytes()
-  let key = base64::hex_encode(id)
-  run.gets.push(DhtGet::{ handle: 7, peer: id, key })
-  let hears = fn(seq : Int64, texts : Array[String], now : Int64) -> Int {
-    let into : Array[Found] = []
-    run.hear(7, mainline_dht::Response::Mutable(mainline_dht::MutableItem::new_signed_unchecked(id, Bytes::new(64), iroh_packet(texts), seq, None)), into)
-    for f in into { for d in e.dials { d.learn(e, f, now) } }
-    into.length()
-  }
-  // Dials it as operation `op`: where to, and whether the engine was given it in that turn.
-  let dials = fn(op : Int64, now : Int64) -> String {
-    host.start(op, "mesh.connect", "{\"id\":" + e.handle.to_string() + ",\"addr\":{\"id\":\"" + key + "\"}}", Some(Mutex::new([MESH_ALPN.to_bytes()])), now)
-    host.turn_dials(e, now)
-    let d = e.dials[0]
-    let to : Array[String] = []
-    for a in d.addrs { to.push(a.to_string()) }
-    (if d.h == 0UL { "waits" } else { "dialled" }) + " " + to.join(",")
-  }
-  hold(dials(1L, 1000000L) == "waits ", "nothing is known yet")
-  hold(hears(5L, ["addr=192.0.2.5:4433"], 1100000L) == 1, "its record comes")
-  host.turn_dials(e, 1200000L)
-  hold(e.dials[0].h != 0UL, "and it is dialled")
-  host.cancel(1L, 2000000L)
-  hold(e.dials.length() == 0, "that dial is over")
-  hold(dials(2L, 9000000L) == "dialled 192.0.2.5:4433", "the next has the record at once")
-  hold(hears(5L, ["addr=192.0.2.5:4433"], 9100000L) == 0, "the same again says nothing new")
-  hold(hears(4L, ["addr=192.0.2.4:4433"], 9200000L) == 0, "nor does an older one")
-  hold(e.dials[0].addrs.length() == 1, "and the dial goes nowhere else for it")
-  host.cancel(2L, 9300000L)
-  hold(dials(3L, 9400000L) == "dialled 192.0.2.5:4433", "nor is it in the newer one's place")
-  hold(hears(6L, ["addr=192.0.2.6:4433"], 9500000L) == 1, "a newer one is told the dial under way")
-  hold(e.dials[0].addrs.length() == 2, "which goes there too")
-  host.cancel(3L, 9600000L)
-  hold(dials(4L, 9700000L) == "dialled 192.0.2.6:4433", "and is alone what the next has")
-  host.cancel(4L, 9800000L)
-  hold(hears(7L, ["nothing=here"], 9900000L) == 0 && dials(5L, 9900000L) == "waits ", "one that says no address takes them back")
-  the_gate.set_open(false)
-  e.free()
-  c_free(io)
+test "mesh: an id that is no key is refused at once, dialled at an address, through a relay or by itself" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let (host, e) = bound(s, ["http://127.0.0.1:9/"])
+    // y = 2 is on no point of the curve.
+    let y = Bytes::new(32)
+    y[0] = (2).to_byte()
+    let id = base64::hex_encode(y)
+    for ways in ["", ",\"ips\":[\"127.0.0.1:9\"]", ",\"relays\":[\"http://127.0.0.1:9/\"]"] {
+      let args = match json::parse("{\"addr\":{\"id\":\"" + id + "\"" + ways + "}}") {
+        Ok(j) => j
+        Err(_) => panic("json")
+      }
+      for op in [1L, 2L] {
+        hold(e.dial(op, args, MESH_ALPN, 1000000L) is Err(_), "refused" + ways)
+      }
+    }
+    hold(e.dials.length() == 0 && e.ep.connection_count() == 0, "and nothing of it stays")
+    the_gate.set_open(false)
+    e.free()
+    host.end()
+  })
+}
+
+test "mesh: a station dialled again by its id alone is dialled where the DHT said, by the newest record alone" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let (host, e) = bound(s, ["http://127.0.0.1:9/"])
+    let l = match e.lookup {
+      Some(l) => l
+      None => panic("no lookup")
+    }
+    // (a DHT with no door: what it hears is what the test says)
+    let sock = match udp::UdpSocket::bind(udp::SocketAddr::new(udp::IpAddr::localhost_v4(), 0)) {
+      Ok(s) => s
+      Err(e) => panic(e.message())
+    }
+    let run = DhtRun::{
+      sock, heard: None, bufs: udp::RecvBuffers::new(8, 2048), doors: [], entries: [], began: 0L, node: None, gets: [], again: Map::new(),
+      known: DhtKnown::new(), needed: 0L,
+    }
+    l.dht = Some(run)
+    let id = key_of(2).to_bytes()
+    let key = base64::hex_encode(id)
+    run.gets.push(DhtGet::{ handle: 7, peer: id, key })
+    let hears = fn(seq : Int64, texts : Array[String], now : Int64) -> Int {
+      let into : Array[Found] = []
+      run.hear(7, mainline_dht::Response::Mutable(mainline_dht::MutableItem::new_signed_unchecked(id, Bytes::new(64), iroh_packet(texts), seq, None)), into)
+      for f in into { for d in e.dials { d.learn(e, f, now) } }
+      into.length()
+    }
+    // Dials it as operation `op`: where to, and whether the engine was given it in that turn.
+    let dials = fn(op : Int64, now : Int64) -> String {
+      host.start(op, "mesh.connect", "{\"id\":" + e.handle.to_string() + ",\"addr\":{\"id\":\"" + key + "\"}}", Some(Mutex::new([MESH_ALPN.to_bytes()])), now)
+      host.turn_dials(e, now)
+      let d = e.dials[0]
+      let to : Array[String] = []
+      for a in d.addrs { to.push(a.to_string()) }
+      (if d.h == 0UL { "waits" } else { "dialled" }) + " " + to.join(",")
+    }
+    hold(dials(1L, 1000000L) == "waits ", "nothing is known yet")
+    hold(hears(5L, ["addr=192.0.2.5:4433"], 1100000L) == 1, "its record comes")
+    host.turn_dials(e, 1200000L)
+    hold(e.dials[0].h != 0UL, "and it is dialled")
+    host.cancel(1L, 2000000L)
+    hold(e.dials.length() == 0, "that dial is over")
+    hold(dials(2L, 9000000L) == "dialled 192.0.2.5:4433", "the next has the record at once")
+    hold(hears(5L, ["addr=192.0.2.5:4433"], 9100000L) == 0, "the same again says nothing new")
+    hold(hears(4L, ["addr=192.0.2.4:4433"], 9200000L) == 0, "nor does an older one")
+    hold(e.dials[0].addrs.length() == 1, "and the dial goes nowhere else for it")
+    host.cancel(2L, 9300000L)
+    hold(dials(3L, 9400000L) == "dialled 192.0.2.5:4433", "nor is it in the newer one's place")
+    hold(hears(6L, ["addr=192.0.2.6:4433"], 9500000L) == 1, "a newer one is told the dial under way")
+    hold(e.dials[0].addrs.length() == 2, "which goes there too")
+    host.cancel(3L, 9600000L)
+    hold(dials(4L, 9700000L) == "dialled 192.0.2.6:4433", "and is alone what the next has")
+    host.cancel(4L, 9800000L)
+    hold(hears(7L, ["nothing=here"], 9900000L) == 0 && dials(5L, 9900000L) == "waits ", "one that says no address takes them back")
+    the_gate.set_open(false)
+    e.free()
+    host.end()
+  })
 }
 
 /// A connection of the endpoint's to a station, as the engine says one: its handle.
@@ -484,224 +881,264 @@ fn Host::passes(self : Host, now : Int64) -> Unit {
   hold(self.hear([], now), "it goes on")
 }
 
-test "mesh in Pion: links that close again and again keep no more than a minute's handles, whoever waited, none asked of after" {
-  let (host, e) = bound([])
-  let least = host.items.length()
-  let mut now = 1000000L
-  for i in 0..<240 {
-    let h = (1000 + i).to_int64().to_uint64()
-    let c = joined(host, e, h, now)
-    let lost = fn() -> Unit { host.event(e, iroh_endpoint::Event::Closed(h, 3UL, "bye"), now) }
-    match i % 6 {
-      0 => {
-        lost()
-        hold(answered(0L) == "", "nobody waited")
-      }
-      1 => {
-        // A read of a stream's, and nothing of the connection's.
-        let _ = host.hear([asked(2L, "mesh.acceptBi", c)], now)
-        host.event(e, iroh_endpoint::Event::StreamData(h, 1UL, Bytes::new(0), false), now)
-        let s = match json::parse(answered(2L)).unwrap_or(json::Json::Null).get("id") {
-          Some(json::Json::Int(n)) => n
-          _ => panic("no stream")
+test "mesh: links that close again and again keep no more than a minute's handles, whoever waited, none asked of after" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let (host, e) = bound(s, [])
+    let least = host.items.length()
+    let mut now = 1000000L
+    for i in 0..<240 {
+      let h = (1000 + i).to_int64().to_uint64()
+      let c = joined(host, e, h, now)
+      let lost = fn() -> Unit { host.event(e, iroh_endpoint::Event::Closed(h, 3UL, "bye"), now) }
+      match i % 6 {
+        0 => {
+          lost()
+          hold(answered(0L) == "", "nobody waited")
         }
-        let _ = host.hear([asked(3L, "mesh.read", s)], now)
-        lost()
-        hold(answered(3L) == "{\"end\":true}", "the reader is told")
+        1 => {
+          // A read of a stream's, and nothing of the connection's.
+          let _ = host.hear([asked(2L, "mesh.acceptBi", c)], now)
+          host.event(e, iroh_endpoint::Event::StreamData(h, 1UL, Bytes::new(0), false), now)
+          let s = match json::parse(answered(2L)).unwrap_or(json::Json::Null).get("id") {
+            Some(json::Json::Int(n)) => n
+            _ => panic("no stream")
+          }
+          let _ = host.hear([asked(3L, "mesh.read", s)], now)
+          lost()
+          hold(answered(3L) == "{\"end\":true}", "the reader is told")
+        }
+        2 => {
+          let _ = host.hear([asked(2L, "mesh.closed", c), asked(3L, "mesh.nextVia", c), asked(4L, "mesh.acceptBi", c), Ask::Cancel(2L), Ask::Cancel(3L), Ask::Cancel(4L)], now)
+          lost()
+          hold(answered(0L) == "", "who gave up is not told")
+        }
+        3 => {
+          let _ = host.hear([asked(2L, "mesh.closed", c), asked(3L, "mesh.acceptBi", c)], now)
+          lost()
+          hold(answered(3L) == "{\"end\":true}" && answered(2L) == "{\"reason\":\"closed by peer: bye (code 3)\"}", "why, to who waited")
+        }
+        4 => {
+          lost()
+          let _ = host.hear([asked(2L, "mesh.openBi", c)], now)
+          hold(answered(2L) == "!connection closed: closed by peer: bye (code 3)", "why, to who asks for a stream")
+        }
+        _ => {
+          let _ = host.hear([asked(2L, "mesh.close", c)], now)
+          hold(answered(2L) == "{}", "closed here")
+        }
       }
-      2 => {
-        let _ = host.hear([asked(2L, "mesh.closed", c), asked(3L, "mesh.nextVia", c), asked(4L, "mesh.acceptBi", c), Ask::Cancel(2L), Ask::Cancel(3L), Ask::Cancel(4L)], now)
-        lost()
-        hold(answered(0L) == "", "who gave up is not told")
-      }
-      3 => {
-        let _ = host.hear([asked(2L, "mesh.closed", c), asked(3L, "mesh.acceptBi", c)], now)
-        lost()
-        hold(answered(3L) == "{\"end\":true}" && answered(2L) == "{\"reason\":\"closed by peer: bye (code 3)\"}", "why, to who waited")
-      }
-      4 => {
-        lost()
-        let _ = host.hear([asked(2L, "mesh.openBi", c)], now)
-        hold(answered(2L) == "!connection closed: closed by peer: bye (code 3)", "why, to who asks for a stream")
-      }
-      _ => {
-        let _ = host.hear([asked(2L, "mesh.close", c)], now)
-        hold(answered(2L) == "{}", "closed here")
-      }
+      now = now + late_us / 10L
+      host.passes(now)
+      let kept = if i < 9 { i + 1 } else { 9 }
+      hold(host.items.length() == least + kept && e.late.length() == kept, "those of the last minute alone, each once")
     }
-    now = now + late_us / 10L
-    host.passes(now)
-    let kept = if i < 9 { i + 1 } else { 9 }
-    hold(host.items.length() == least + kept && e.late.length() == kept, "those of the last minute alone, each once")
-  }
-  host.passes(now + late_us)
-  hold(host.items.length() == least && e.late.length() == 0 && e.conns.length() == 0, "and then none")
-  the_gate.set_open(false)
-  e.free()
-  c_free(host.port.io)
-}
-
-test "mesh in Pion: what is over is told until its minute ends and not from then on, though nothing had the driver turn before" {
-  for past in [-1L, 0L, 1L] {
-    let there = past < 0L
-    let now = 5000000L
-    let at = now + late_us + past
-    for op in ["mesh.closed", "mesh.openBi", "mesh.acceptBi", "mesh.nextVia", "mesh.close"] {
-      let (host, e) = bound([])
-      let c = joined(host, e, 1UL, now)
-      host.event(e, iroh_endpoint::Event::Closed(1UL, 0UL, ""), now)
-      let _ = host.hear([asked(2L, op, c), asked(3L, op, c)], at)
-      let none = "!no handle " + c.to_string()
-      let said = match op {
-        "mesh.closed" => "{\"reason\":\"timed out\"}"
-        "mesh.openBi" => "!connection closed: timed out"
-        "mesh.acceptBi" => "{\"end\":true}"
-        "mesh.nextVia" => "{\"via\":null,\"closed\":true}"
-        _ => "{}"
-      }
-      let want = if there || op == "mesh.close" { said } else { none }
-      hold(answered(2L) == want && answered(3L) == want, op + " " + past.to_string() + " us past the minute")
-      the_gate.set_open(false)
-      e.free()
-      c_free(host.port.io)
-    }
-    // A socket nobody waited for, and a stream reset and stopped with nobody told.
-    let (host, e) = bound([])
-    let c = joined(host, e, 1UL, now)
-    host.items.set(500L, Item::K(Carried::{ handle: 500L, ep: e.handle, over: false, waiting: [] }))
-    host.salix_said(e, [SalixSaid::Closed(500L)], now)
-    let _ = host.hear([asked(2L, "mesh.acceptBi", c)], now)
-    host.event(e, iroh_endpoint::Event::StreamData(1UL, 1UL, Bytes::new(0), false), now)
-    let s = match json::parse(answered(2L)).unwrap_or(json::Json::Null).get("id") {
-      Some(json::Json::Int(n)) => n
-      _ => panic("no stream")
-    }
-    host.event(e, iroh_endpoint::Event::StreamReset(1UL, 1UL, 9UL), now)
-    host.event(e, iroh_endpoint::Event::StopSending(1UL, 1UL, 4UL), now)
-    let _ = host.hear([asked(3L, "mesh.carried", 500L), asked(4L, "mesh.read", s)], at)
-    hold(answered(3L) == (if there { "{}" } else { "!no handle 500" }), "a socket " + past.to_string() + " us past the minute")
-    hold(answered(4L) == (if there { "!stream reset by peer: error 9" } else { "!no handle " + s.to_string() }), "a stream " + past.to_string() + " us past the minute")
+    host.passes(now + late_us)
+    hold(host.items.length() == least && e.late.length() == 0 && e.conns.length() == 0, "and then none")
     the_gate.set_open(false)
     e.free()
-    c_free(host.port.io)
-  }
+    host.end()
+  })
 }
 
-test "mesh in Pion: an endpoint that closes takes all that was its, and nothing of another's" {
-  let (host, e) = bound([])
-  let now = 1000000L
-  let other = match host.bind(mesh_bind_args([], false, "", false), peer(3), now) {
-    Ok((h, _)) => h
-    Err(e) => panic(e)
-  }
-  let _ = joined(host, e, 2UL, now)
-  let _ = joined(host, e, 3UL, now)
-  host.event(e, iroh_endpoint::Event::Closed(3UL, 0UL, ""), now)
-  host.items.set(900L, Item::K(Carried::{ handle: 900L, ep: e.handle, over: false, waiting: [8L] }))
-  let _ = host.hear([asked(7L, "mesh.endpointClose", e.handle)], now)
-  let _ = host.turn(e, now + farewell_us)
-  hold(answered(8L) == "{}", "a socket's wait for its close ends")
-  hold(answered(7L) == "{}", "the endpoint is closed")
-  hold(host.items.length() == 1 && host.ep_of(other) is Some(_), "the other alone is left")
-  match host.ep_of(other) {
-    Some(o) => host.forget(o)
-    None => ()
-  }
-  hold(host.items.length() == 0, "and none after it")
-  the_gate.set_open(false)
-  c_free(host.port.io)
-}
-
-test "mesh in Pion: a socket through Salix that closed with nobody waiting goes; one asked of in time is told" {
-  let (host, e) = bound([])
-  let least = host.items.length()
-  let closes = fn(socket : Int64, now : Int64) -> Unit {
-    host.items.set(socket, Item::K(Carried::{ handle: socket, ep: e.handle, over: false, waiting: [] }))
-    host.salix_said(e, [SalixSaid::Closed(socket)], now)
-  }
-  closes(500L, 0L)
-  host.passes(late_us - 1L)
-  host.ask(1L, "mesh.carried", 500L, late_us - 1L)
-  hold(answered(1L) == "{}" && host.items.length() == least, "told, and gone")
-  for i in 0..<50 { closes(600L + i.to_int64(), late_us) }
-  hold(host.items.length() == least + 50, "kept for who asks")
-  host.passes(late_us + late_us)
-  hold(host.items.length() == least && e.late.length() == 0, "and then gone")
-  the_gate.set_open(false)
-  e.free()
-  c_free(host.port.io)
-}
-
-test "mesh in Pion: a stream its peer reset or stopped goes once its other half is over, and who holds it is told first" {
-  let (host, e) = bound([])
-  let c = joined(host, e, 1UL, 0L)
-  let conn = match host.conn_of(c) {
-    Some(c) => c
-    None => panic("no connection")
-  }
-  let least = host.items.length()
-  // (a stream of the peer's: the engine's ids for those a server opens both ways)
-  let opened = fn(sid : UInt64) -> Int64 {
-    host.ask(2L, "mesh.acceptBi", c, 0L)
-    host.event(e, iroh_endpoint::Event::StreamData(1UL, sid, "hello".to_bytes(), false), 0L)
-    match json::parse(answered(2L)).unwrap_or(json::Json::Null).get("id") {
-      Some(json::Json::Int(n)) => n
-      _ => panic("no stream")
+test "mesh: what is over is told until its minute ends and not from then on, though nothing had the driver turn before" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    for past in [-1L, 0L, 1L] {
+      let there = past < 0L
+      let now = 5000000L
+      let at = now + late_us + past
+      for op in ["mesh.closed", "mesh.openBi", "mesh.acceptBi", "mesh.nextVia", "mesh.close"] {
+        let (host, e) = bound(s, [])
+        let c = joined(host, e, 1UL, now)
+        host.event(e, iroh_endpoint::Event::Closed(1UL, 0UL, ""), now)
+        let _ = host.hear([asked(2L, op, c), asked(3L, op, c)], at)
+        let none = "!no handle " + c.to_string()
+        let said = match op {
+          "mesh.closed" => "{\"reason\":\"timed out\"}"
+          "mesh.openBi" => "!connection closed: timed out"
+          "mesh.acceptBi" => "{\"end\":true}"
+          "mesh.nextVia" => "{\"via\":null,\"closed\":true}"
+          _ => "{}"
+        }
+        let want = if there || op == "mesh.close" { said } else { none }
+        hold(answered(2L) == want && answered(3L) == want, op + " " + past.to_string() + " us past the minute")
+        the_gate.set_open(false)
+        e.free()
+        host.end()
+      }
+      // A socket nobody waited for, and a stream reset and stopped with nobody told.
+      let (host, e) = bound(s, [])
+      let c = joined(host, e, 1UL, now)
+      host.items.set(500L, Item::K(Carried::{ handle: 500L, ep: e.handle, over: false, waiting: [] }))
+      host.salix_said(e, [SalixSaid::Closed(500L)], now)
+      let _ = host.hear([asked(2L, "mesh.acceptBi", c)], now)
+      host.event(e, iroh_endpoint::Event::StreamData(1UL, 1UL, Bytes::new(0), false), now)
+      let s = match json::parse(answered(2L)).unwrap_or(json::Json::Null).get("id") {
+        Some(json::Json::Int(n)) => n
+        _ => panic("no stream")
+      }
+      host.event(e, iroh_endpoint::Event::StreamReset(1UL, 1UL, 9UL), now)
+      host.event(e, iroh_endpoint::Event::StopSending(1UL, 1UL, 4UL), now)
+      let _ = host.hear([asked(3L, "mesh.carried", 500L), asked(4L, "mesh.read", s)], at)
+      hold(answered(3L) == (if there { "{}" } else { "!no handle 500" }), "a socket " + past.to_string() + " us past the minute")
+      hold(answered(4L) == (if there { "!stream reset by peer: error 9" } else { "!no handle " + s.to_string() }), "a stream " + past.to_string() + " us past the minute")
+      the_gate.set_open(false)
+      e.free()
+      host.end()
     }
-  }
-  let reset = fn(h : UInt64, sid : UInt64, code : UInt64) -> iroh_endpoint::Event { iroh_endpoint::Event::StreamReset(h, sid, code) }
-  let stop = fn(h : UInt64, sid : UInt64, code : UInt64) -> iroh_endpoint::Event { iroh_endpoint::Event::StopSending(h, sid, code) }
-  let gone = fn(what : String) -> Unit { hold(host.items.length() == least && conn.streams.length() == 0, what) }
-  // Reset, and read of; then the peer stops reading.
-  let a = opened(1UL)
-  host.event(e, reset(1UL, 1UL, 9UL), 0L)
-  host.ask(3L, "mesh.read", a, 0L)
-  hold(answered(3L) == "!stream reset by peer: error 9", "the reader is told")
-  host.ask(3L, "mesh.read", a, 0L)
-  hold(answered(3L) == "!stream reset by peer: error 9", "and told again while this side may write")
-  host.event(e, stop(1UL, 1UL, 4UL), 0L)
-  host.ask(3L, "mesh.write", a, 0L)
-  hold(answered(3L) == "!sending stopped by peer: error 4", "so is the writer")
-  gone("both halves over and told: gone at once")
-  // Stopped with nobody writing, and read to its end.
-  let b = opened(5UL)
-  host.event(e, stop(1UL, 5UL, 4UL), 0L)
-  host.event(e, iroh_endpoint::Event::StreamData(1UL, 5UL, Bytes::new(0), true), 0L)
-  host.ask(3L, "mesh.read", b, 0L)
-  hold(answered(3L) == "{}", "what came is read")
-  host.ask(3L, "mesh.read", b, 0L)
-  hold(answered(3L) == "{\"end\":true}", "to its end")
-  host.passes(late_us - 1L)
-  hold(host.items.length() == least + 1, "it is kept for a late writer")
-  host.passes(late_us)
-  gone("and then goes")
-  // Reset after this side stopped reading, with a write under way when the peer stops.
-  let d = opened(9UL)
-  host.ask(3L, "mesh.stop", d, 0L)
-  hold(answered(3L) == "{}", "it reads no more")
-  host.ask(4L, "mesh.write", d, 0L)
-  host.event(e, stop(1UL, 9UL, 4UL), 0L)
-  hold(answered(4L) == "!sending stopped by peer: error 4", "the write under way fails")
-  gone("nothing is left to tell")
-  // Never taken, reset and stopped.
-  for i in 0..<50 {
-    let sid = (13 + 4 * i).to_int64().to_uint64()
-    host.event(e, iroh_endpoint::Event::StreamData(1UL, sid, "hello".to_bytes(), false), 0L)
-    host.event(e, reset(1UL, sid, 9UL), 0L)
-    host.event(e, stop(1UL, sid, 4UL), 0L)
-  }
-  gone("no handle")
-  hold(conn.incoming.length() == 0, "and none waits to be taken")
-  the_gate.set_open(false)
-  e.free()
-  c_free(host.port.io)
+  })
 }
 
-// (what a process's own environment has it start: e2e/run.sh)
-test "which mesh: `pion` alone is the one in Pion; no name, or any other, is the library's" {
-  hold(asks_pion(Some("pion")), "pion")
-  hold(!asks_pion(None), "not set")
-  for name in ["", "native", "Pion", "PION", " pion", "pion ", "pion2", "builtin", "other"] {
-    hold(!asks_pion(Some(name)), "'" + name + "'")
+test "mesh: an endpoint that closes takes all that was its, and nothing of another's" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let (host, e) = bound(s, [])
+    let now = 1000000L
+    let other = match host.bind(mesh_bind_args([], false, "", false), peer(3), now) {
+      Ok((h, _)) => h
+      Err(e) => panic(e)
+    }
+    let _ = joined(host, e, 2UL, now)
+    let _ = joined(host, e, 3UL, now)
+    host.event(e, iroh_endpoint::Event::Closed(3UL, 0UL, ""), now)
+    host.items.set(900L, Item::K(Carried::{ handle: 900L, ep: e.handle, over: false, waiting: [8L] }))
+    let _ = host.hear([asked(7L, "mesh.endpointClose", e.handle)], now)
+    let _ = host.turn(e, now + farewell_us)
+    hold(answered(8L) == "{}", "a socket's wait for its close ends")
+    hold(answered(7L) == "{}", "the endpoint is closed")
+    hold(host.items.length() == 1 && host.ep_of(other) is Some(_), "the other alone is left")
+    hold(host.endpoints.length() == 1 && host.endpoints[0].handle == other, "and it alone has turns")
+    match host.ep_of(other) {
+      Some(o) => host.forget(o)
+      None => ()
+    }
+    hold(host.items.length() == 0 && host.endpoints.length() == 0, "and none after it")
+    the_gate.set_open(false)
+    host.end()
+  })
+}
+
+test "mesh: a socket through Salix that closed with nobody waiting goes; one asked of in time is told" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let (host, e) = bound(s, [])
+    let least = host.items.length()
+    let closes = fn(socket : Int64, now : Int64) -> Unit {
+      host.items.set(socket, Item::K(Carried::{ handle: socket, ep: e.handle, over: false, waiting: [] }))
+      host.salix_said(e, [SalixSaid::Closed(socket)], now)
+    }
+    closes(500L, 0L)
+    host.passes(late_us - 1L)
+    host.ask(1L, "mesh.carried", 500L, late_us - 1L)
+    hold(answered(1L) == "{}" && host.items.length() == least, "told, and gone")
+    for i in 0..<50 { closes(600L + i.to_int64(), late_us) }
+    hold(host.items.length() == least + 50, "kept for who asks")
+    host.passes(late_us + late_us)
+    hold(host.items.length() == least && e.late.length() == 0, "and then gone")
+    the_gate.set_open(false)
+    e.free()
+    host.end()
+  })
+}
+
+test "mesh: a stream its peer reset or stopped goes once its other half is over, and who holds it is told first" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let (host, e) = bound(s, [])
+    let c = joined(host, e, 1UL, 0L)
+    let conn = match host.conn_of(c) {
+      Some(c) => c
+      None => panic("no connection")
+    }
+    let least = host.items.length()
+    // (a stream of the peer's: the engine's ids for those a server opens both ways)
+    let opened = fn(sid : UInt64) -> Int64 {
+      host.ask(2L, "mesh.acceptBi", c, 0L)
+      host.event(e, iroh_endpoint::Event::StreamData(1UL, sid, "hello".to_bytes(), false), 0L)
+      match json::parse(answered(2L)).unwrap_or(json::Json::Null).get("id") {
+        Some(json::Json::Int(n)) => n
+        _ => panic("no stream")
+      }
+    }
+    let reset = fn(h : UInt64, sid : UInt64, code : UInt64) -> iroh_endpoint::Event { iroh_endpoint::Event::StreamReset(h, sid, code) }
+    let stop = fn(h : UInt64, sid : UInt64, code : UInt64) -> iroh_endpoint::Event { iroh_endpoint::Event::StopSending(h, sid, code) }
+    let gone = fn(what : String) -> Unit { hold(host.items.length() == least && conn.streams.length() == 0, what) }
+    // Reset, and read of; then the peer stops reading.
+    let a = opened(1UL)
+    host.event(e, reset(1UL, 1UL, 9UL), 0L)
+    host.ask(3L, "mesh.read", a, 0L)
+    hold(answered(3L) == "!stream reset by peer: error 9", "the reader is told")
+    host.ask(3L, "mesh.read", a, 0L)
+    hold(answered(3L) == "!stream reset by peer: error 9", "and told again while this side may write")
+    host.event(e, stop(1UL, 1UL, 4UL), 0L)
+    host.ask(3L, "mesh.write", a, 0L)
+    hold(answered(3L) == "!sending stopped by peer: error 4", "so is the writer")
+    gone("both halves over and told: gone at once")
+    // Stopped with nobody writing, and read to its end.
+    let b = opened(5UL)
+    host.event(e, stop(1UL, 5UL, 4UL), 0L)
+    host.event(e, iroh_endpoint::Event::StreamData(1UL, 5UL, Bytes::new(0), true), 0L)
+    host.ask(3L, "mesh.read", b, 0L)
+    hold(answered(3L) == "{}", "what came is read")
+    host.ask(3L, "mesh.read", b, 0L)
+    hold(answered(3L) == "{\"end\":true}", "to its end")
+    host.passes(late_us - 1L)
+    hold(host.items.length() == least + 1, "it is kept for a late writer")
+    host.passes(late_us)
+    gone("and then goes")
+    // Reset after this side stopped reading, with a write under way when the peer stops.
+    let d = opened(9UL)
+    host.ask(3L, "mesh.stop", d, 0L)
+    hold(answered(3L) == "{}", "it reads no more")
+    host.ask(4L, "mesh.write", d, 0L)
+    host.event(e, stop(1UL, 9UL, 4UL), 0L)
+    hold(answered(4L) == "!sending stopped by peer: error 4", "the write under way fails")
+    gone("nothing is left to tell")
+    // Never taken, reset and stopped.
+    for i in 0..<50 {
+      let sid = (13 + 4 * i).to_int64().to_uint64()
+      host.event(e, iroh_endpoint::Event::StreamData(1UL, sid, "hello".to_bytes(), false), 0L)
+      host.event(e, reset(1UL, sid, 9UL), 0L)
+      host.event(e, stop(1UL, sid, 4UL), 0L)
+    }
+    gone("no handle")
+    hold(conn.incoming.length() == 0, "and none waits to be taken")
+    the_gate.set_open(false)
+    e.free()
+    host.end()
+  })
+}
+
+test "the endpoints hear of the network only when it is another one, or the computer slept" {
+  let a = netwatch::NetworkState::fake()
+  let gone = netwatch::NetworkState::from_interfaces([], None)
+  let seen = NetSeen::{ state: Some(a), wall: 0L }
+  if seen.moved(Some(netwatch::NetworkState::fake())) { panic("the same network") }
+  if !seen.moved(Some(gone)) { panic("no interface is left") }
+  if seen.moved(Some(gone)) { panic("still none") }
+  if !seen.moved(Some(a)) { panic("back again") }
+  if !(seen.moved(None) && seen.moved(Some(a))) { panic("one that cannot be read") }
+  if seen.slept(15100000L) { panic("the usual look") }
+  if !seen.slept(60000000L) { panic("the computer slept") }
+  if seen.slept(60200000L) { panic("told once") }
+}
+
+test "the mesh opens, watches the network and closes, again and again" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    for _ in 0..<3 {
+      if !mesh_open(w, s) { panic("opens") }
+      mesh_close()
+    }
+  })
+}
+
+test "two threads that open and close the mesh at once leave no thread of it behind" (w : World) {
+  for _ in 0..<8 {
+    // (it ends only once every thread of the mesh has, whoever started it and whoever closed it)
+    scope(w, fn(s : Scope) -> Unit {
+      for _ in 0..<2 {
+        spawn(s, fn() -> Unit {
+          let ok = mesh_open(w, s)
+          mesh_close()
+          if !ok { panic("opens") }
+        })
+      }
+    })
   }
 }

@@ -58,7 +58,6 @@ import {
   sleepGuardBinaryName,
   sleepGuardDistPath,
   skydiveHostDistPath,
-  skydiveRtcDistPath,
   synchBinaryName,
   synchBinaryPath,
 } from "./native-paths";
@@ -112,7 +111,6 @@ const fetchSkydiveScript = resolve(
   "clients/scripts/fetch-skydive-release.mjs"
 );
 const skydiveHostOutput = skydiveHostDistPath(appDir, platform, arch);
-const skydiveRtcOutput = skydiveRtcDistPath(appDir, platform, arch);
 const skydiveHostOnly = process.argv.includes("--skydive-host-only");
 const macAppsPackageDir = resolve(appDir, "native/macos/MacAppsHost");
 const sleepGuardDir = resolve(appDir, "native/macos/SleepGuard");
@@ -367,8 +365,8 @@ async function buildWindowsQuickChat() {
 }
 
 /**
- * Fetches the pinned prebuilt SkydiveHost + skydive_rtc release artifacts (or copies
- * `COMMA_SKYDIVE_HOST` / `COMMA_SKYDIVE_RTC` overrides) via the unified fail-closed script.
+ * Fetches the pinned prebuilt standalone SkydiveHost release binary (or copies
+ * `COMMA_SKYDIVE_HOST` override) via the unified fail-closed script.
  */
 async function fetchSkydive() {
   const required =
@@ -376,16 +374,15 @@ async function fetchSkydive() {
     process.env.NODE_ENV === "production" ||
     process.env.COMMA_REQUIRE_SKYDIVE_HOST === "1";
   const hostOverride = process.env.COMMA_SKYDIVE_HOST?.trim() ?? "";
-  const rtcOverride = process.env.COMMA_SKYDIVE_RTC?.trim() ?? "";
   const cache = installCache(
     "skydive-host",
     {
       fetcher: snapshotPaths([fetchSkydiveScript]),
-      ...(hostOverride && rtcOverride
-        ? { override: snapshotPaths([hostOverride, rtcOverride]) }
+      ...(hostOverride
+        ? { override: snapshotPaths([hostOverride]) }
         : { platform, arch }),
     },
-    [skydiveHostOutput, skydiveRtcOutput]
+    [skydiveHostOutput]
   );
   if (cache.reuse()) {
     say("Native SkydiveHost unchanged.");
@@ -401,7 +398,6 @@ async function fetchSkydive() {
     platformOutputDir,
   ];
   if (hostOverride) args.push("--host", hostOverride);
-  if (rtcOverride) args.push("--rtc", rtcOverride);
   try {
     await run(process.execPath, args, repoRoot);
   } catch (error) {
@@ -411,7 +407,6 @@ async function fetchSkydive() {
     );
     return;
   }
-  assertFile(skydiveRtcOutput, "Native skydive_rtc library");
   assertFile(skydiveHostOutput, "Native SkydiveHost");
   cache.save();
   say(`Native SkydiveHost ready for ${platform}/${arch}.`);
@@ -1075,9 +1070,7 @@ async function buildNative() {
     platform === "darwin" &&
     (process.env.NODE_ENV === "production" ||
       process.env.COMMA_REQUIRE_SKYDIVE_HOST === "1" ||
-      Boolean(
-        process.env.COMMA_SKYDIVE_HOST?.trim() && process.env.COMMA_SKYDIVE_RTC?.trim()
-      ));
+      Boolean(process.env.COMMA_SKYDIVE_HOST?.trim()));
   const snapshot =
     platform === "darwin" && !incremental && !process.argv.includes("--force")
       ? restoreHelpers(repoRoot, nativeDistRoot(appDir), includeSkydive)

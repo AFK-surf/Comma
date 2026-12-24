@@ -1,4 +1,4 @@
-// The mesh in Pion: the `mesh.*` operations of the clients' library (clients/packages/mesh/native/src/lib.rs) on
+// The mesh: the `mesh.*` operations of the phones' library (clients/packages/mesh/native/src/lib.rs) on
 // pion-packages' `iroh_endpoint`, answered as it answers them. One thread holds everything here: what the others ask
 // reaches it by its inbox (`Port`), and its answers wait in the gate (`gate.pion`).
 
@@ -9,12 +9,14 @@ import "json"
 import "netaddr"
 import "netwatch"
 import "quic"
+import "tcp"
+import "udp"
 
-/// The most sent to a peer and not acknowledged. Far away it bounds the rate. A peer whose round trip is under `near_us`
-/// (the quickest in `near_for_us`) gets `near_most`, some 90 datagrams: it fills a gigabit all the same, and is less
-/// than the 128 things a task of the Rust iroh does in a turn, past which that one drops what it was to send.
+/// The most sent to a peer and not acknowledged. Far away it bounds the rate. A peer reached directly whose round trip is under
+/// `near_us` (the quickest in `near_for_us`) gets `near_most`: a task of the Rust iroh drops what it was to send past 128 things
+/// in a turn, so it is given no more than it needs; with much less a Mac's loopback is slower than between two of those.
 let far_most : Int = 4194304
-let near_most : Int = 131072
+let near_most : Int = 1048576
 let near_us : Int64 = 1500L
 let near_for_us : Int64 = 3000000L
 /// Paths a connection may hold at once.
@@ -47,16 +49,15 @@ enum Ask {
 
 struct Inbox {
   mut asks : Array[Ask]
-  /// The bell rang for what is here, and the driver has not looked yet.
+  /// The driver was woken for what is here, and has not looked yet.
   mut rung : Bool
   mut over : Bool
 }
 
-/// The way to the driver, for any thread. The bell is rung under the inbox's lock, and never once `over`: the set of
-/// sockets it belongs to may be gone then.
+/// The way to the driver, for any thread.
 struct Port {
   inbox : Mutex[Inbox]
-  io : Int64
+  waker : udp::UdpWaker
 }
 
 /// Whether the driver will hear it.
@@ -66,60 +67,68 @@ fn Port::post(self : Port, a : Ask) -> Bool {
     if !b.over {
       b.asks.push(a)
       taken = true
-      if !b.rung { b.rung = c_ring(self.io) != 0 }
+      if !b.rung { b.rung = self.waker.wake() is Ok(_) }
     }
   })
   taken
 }
 
-enum Job {
-  Drive(Port)
-  Watch(netwatch::NetMonitor, Port)
+/// How often the watcher looks whether the computer slept, as the Rust iroh does.
+let sleep_look_ms : Int = 15000
+
+/// The network as it was last seen, and the wall clock then.
+struct NetSeen {
+  mut state : Option[netwatch::NetworkState]
+  mut wall : Int64
 }
 
-/// Jobs whose threads have started and not taken one yet: which thread takes which does not matter.
-let jobs : Mutex[Array[(Job, Channel[Bool])]] = Mutex::new([])
-
-/// Starts a thread that does `job`; the channel is closed once it is done.
-fn start_thread(job : Job) -> Channel[Bool] {
-  let over : Channel[Bool] = Channel::new(1)
-  jobs.with_lock(fn(q : Array[(Job, Channel[Bool])]) -> Unit {
-    q.push((job, over))
-    c_spawn()
-  })
-  over
+/// Whether the computer slept since the watcher last looked: it looks every `sleep_look_ms`.
+fn NetSeen::slept(self : NetSeen, wall : Int64) -> Bool {
+  let was = self.wall
+  self.wall = wall
+  wall - was > sleep_look_ms.to_int64() * 1500L
 }
 
-extern "C" fn mesh_thread() -> Unit = "pion_comma_mesh_thread" {
-  let mut mine : Option[(Job, Channel[Bool])] = None
-  jobs.with_lock(fn(q : Array[(Job, Channel[Bool])]) -> Unit { mine = q.pop() })
-  match mine {
-    Some((job, over)) => {
-      match job {
-        Job::Drive(port) => drive_mesh(port)
-        Job::Watch(monitor, port) => watch_network(monitor, port)
-      }
-      over.close()
-    }
-    None => ()
+/// Whether the endpoints have to hear of `fresh`. The system also tells of what changes nothing for them (a route's
+/// timer, a neighbour, an interface nobody sends on), and to move for that stalls what is on its way. A network that
+/// cannot be read counts as another one.
+fn NetSeen::moved(self : NetSeen, fresh : Option[netwatch::NetworkState]) -> Bool {
+  let was = self.state
+  self.state = fresh
+  match (was, fresh) {
+    (Some(a), Some(b)) => b.is_major_change(a)
+    _ => true
+  }
+}
+
+fn network_now() -> Option[netwatch::NetworkState] {
+  match netwatch::snapshot() {
+    Ok(n) => Some(n)
+    Err(_) => None
   }
 }
 
 /// Tells of the network's changes until the monitor is closed. A change comes as a burst (an interface down, up, its
 /// addresses one by one): the relays' connections are looked at at once, the rest waits for its end.
-fn watch_network(monitor : netwatch::NetMonitor, port : Port) -> Unit {
-  while monitor.poll_status(-1) >= 0 {
-    while true {
-      let _ = port.post(Ask::NetworkMoves)
-      let more = monitor.poll_status(netwatch::DEBOUNCE_MS)
-      if more < 0 {
+fn watch_network(monitor : netwatch::NetMonitor, port : Port, began : Channel[Bool]) -> Unit {
+  let seen = NetSeen::{ state: network_now(), wall: wall_us() }
+  began.close()
+  while true {
+    let mut told = monitor.poll_status(sleep_look_ms)
+    let slept = seen.slept(wall_us())
+    if told == 0 && !slept {
+      continue
+    }
+    while told != 0 {
+      if told < 0 {
         return
       }
-      if more == 0 {
-        break
-      }
+      let _ = port.post(Ask::NetworkMoves)
+      told = monitor.poll_status(netwatch::DEBOUNCE_MS)
     }
-    let _ = port.post(Ask::NetworkChanged)
+    if seen.moved(network_now()) || slept {
+      let _ = port.post(Ask::NetworkChanged)
+    }
   }
 }
 
@@ -132,47 +141,59 @@ struct Running {
   watcher : Option[Channel[Bool]]
 }
 
-struct Mesh {
-  mut running : Option[Running]
-}
-
-let the_mesh : Mutex[Mesh] = Mutex::new(Mesh::{ running: None })
+let the_mesh : Mutex[Option[Running]] = Mutex::new(None)
 let the_gate : Gate = Gate::new()
 
-/// Starts the mesh in Pion, one for the process: whether it runs.
-fn pion_mesh_open() -> Bool {
-  let mut ok = true
-  the_mesh.with_lock(fn(m : Mesh) -> Unit {
-    if m.running is Some(_) {
-      return
-    }
-    let io = c_open()
-    if io == 0L {
-      ok = false
-      return
-    }
-    let port = Port::{ inbox: Mutex::new(Inbox::{ asks: [], rung: false, over: false }), io }
-    the_gate.set_open(true)
-    let driver = start_thread(Job::Drive(port))
-    let monitor = match netwatch::NetMonitor::open() {
-      Ok(n) => Some(n)
-      Err(_) => None
-    }
-    let watcher = match monitor {
-      Some(n) => Some(start_thread(Job::Watch(n, port)))
-      None => None
-    }
-    m.running = Some(Running::{ port, driver, monitor, watcher })
+///|
+/// Starts the mesh, one for the process: whether it runs. Its threads are `s`'s: `mesh_close` before `s` ends, which
+/// waits for them.
+pub fn mesh_open(w : World, s : Scope) -> Bool {
+  if the_mesh.lock() is Some(_) {
+    the_mesh.unlock()
+    return true
+  }
+  let way : Channel[Port] = Channel::new(1)
+  let driver : Channel[Bool] = Channel::new(1)
+  the_gate.set_open(true)
+  spawn(s, fn() -> Unit {
+    scope(w, fn(own : Scope) -> Unit { drive_mesh(own, way) })
+    driver.close()
   })
-  ok
+  let port = match way.recv() {
+    Some(p) => p
+    None => {
+      the_gate.set_open(false)
+      the_mesh.unlock()
+      return false
+    }
+  }
+  let monitor = match netwatch::NetMonitor::open() {
+    Ok(n) => Some(n)
+    Err(_) => None
+  }
+  let watcher = match monitor {
+    Some(n) => {
+      // (seen once the monitor is open and before an endpoint is bound: no change falls in between)
+      let began : Channel[Bool] = Channel::new(1)
+      let over : Channel[Bool] = Channel::new(1)
+      spawn(s, fn() -> Unit {
+        watch_network(n, port, began)
+        over.close()
+      })
+      let _ = began.recv()
+      Some(over)
+    }
+    None => None
+  }
+  the_mesh.unlock(Some(Running::{ port, driver, monitor, watcher }))
+  true
 }
 
-fn pion_mesh_close() -> Unit {
-  let mut was : Option[Running] = None
-  the_mesh.with_lock(fn(m : Mesh) -> Unit {
-    was = m.running
-    m.running = None
-  })
+///|
+/// Stops the mesh: every endpoint, connection and stream goes, and what was under way is never answered.
+pub fn mesh_close() -> Unit {
+  let was = the_mesh.lock()
+  the_mesh.unlock(None)
   match was {
     Some(r) => {
       the_gate.set_open(false)
@@ -192,23 +213,25 @@ fn pion_mesh_close() -> Unit {
 }
 
 /// Asks the running mesh; without one, `a` is never answered.
-fn pion_mesh_post(a : Ask) -> Unit {
-  let mut port : Option[Port] = None
-  the_mesh.with_lock(fn(m : Mesh) -> Unit {
-    match m.running {
-      Some(r) => port = Some(r.port)
-      None => ()
-    }
-  })
-  match port {
-    Some(p) => { let _ = p.post(a) }
+fn mesh_post(a : Ask) -> Unit {
+  let running = the_mesh.lock()
+  the_mesh.unlock()
+  match running {
+    Some(r) => { let _ = r.port.post(a) }
     None => ()
   }
 }
 
 // ── What the driver holds ──
 
-/// A write or a finish of a stream, not all taken by the engine yet.
+/// A stream asked for, with what it says first, and whether that is all.
+struct Opening {
+  op : Int64
+  data : Bytes
+  fin : Bool
+}
+
+/// A write or a finish of a stream, not all taken by the engine yet; `op` is 0 for what the stream was opened with.
 struct Sending {
   op : Int64
   data : Bytes
@@ -246,7 +269,7 @@ struct Conn {
   /// Streams the peer opened that nobody took, and the operations waiting for one.
   mut incoming : Array[St]
   mut accepts : Array[Int64]
-  mut opens : Array[Int64]
+  mut opens : Array[Opening]
   mut closed : Array[Int64]
   mut vias : Array[(Int64, String)]
   /// The quickest round trip of late by the path that is sent on, and when it was; whether the peer is held near.
@@ -284,7 +307,7 @@ struct Dial {
 
 struct Ep {
   handle : Int64
-  io : Int64
+  tcp : TcpWaiter
   ep : iroh_endpoint::IrohEndpoint
   udp : UdpPort
   roots : Roots
@@ -330,19 +353,31 @@ enum Wait {
 
 struct Host {
   port : Port
+  waiter : Waiter
   items : Map[Int64, Item]
+  /// The endpoints among them.
+  mut endpoints : Array[Ep]
   mut next : Int64
   waits : Map[Int64, Wait]
 }
 
-fn drive_mesh(port : Port) -> Unit {
-  let host = Host::{ port, items: Map::new(), next: 1L, waits: Map::new() }
+fn drive_mesh(s : Scope, way : Channel[Port]) -> Unit {
+  let waiter = match Waiter::new(s) {
+    Ok(w) => w
+    Err(_) => {
+      way.close()
+      return
+    }
+  }
+  let port = Port::{ inbox: Mutex::new(Inbox::{ asks: [], rung: false, over: false }), waker: waiter.poller.waker() }
+  let _ = way.send(port)
+  let host = Host::{ port, waiter, items: Map::new(), endpoints: [], next: 1L, waits: Map::new() }
   host.run()
   port.inbox.with_lock(fn(b : Inbox) -> Unit {
     b.over = true
     b.asks = []
   })
-  c_free(port.io)
+  waiter.close()
 }
 
 // ── Answers ──
@@ -442,6 +477,9 @@ fn Host::forget(self : Host, e : Ep) -> Unit {
     }
     if its == e.handle { self.items.remove(handle) }
   }
+  let rest : Array[Ep] = []
+  for o in self.endpoints { if o.handle != e.handle { rest.push(o) } }
+  self.endpoints = rest
 }
 
 // ── Turns ──
@@ -461,26 +499,26 @@ fn Host::run(self : Host) -> Unit {
       return
     }
     let mut at = -1L
-    for e in self.eps() { at = sooner(at, self.turn(e, now)) }
+    for e in self.endpoints { at = sooner(at, self.turn(e, now)) }
     let wait = if at < 0L {
       -1L
     } else {
       let left = at - now_us()
       if left < 0L { 0L } else if left > 3600000000L { 3600000000L } else { left }
     }
-    c_wait(self.port.io, wait)
+    self.waiter.wait(wait)
   }
 }
 
 /// Does what is asked, what was over for long enough gone first: false once it is to stop.
 fn Host::hear(self : Host, asks : Array[Ask], now : Int64) -> Bool {
-  for e in self.eps() { self.sweep(e, now) }
+  for e in self.endpoints { self.sweep(e, now) }
   for a in asks {
     match a {
       Ask::Run(id, op, args, cell) => self.start(id, op, args, cell, now)
       Ask::Cancel(id) => self.cancel(id, now)
-      Ask::NetworkMoves => { for e in self.eps() { for r in e.relays { r.nudge(now) } } }
-      Ask::NetworkChanged => { for e in self.eps() { e.network_changed(now) } }
+      Ask::NetworkMoves => { for e in self.endpoints { for r in e.relays { r.nudge(now) } } }
+      Ask::NetworkChanged => { for e in self.endpoints { e.network_changed(now) } }
       Ask::Stop => {
         self.stop(now)
         return false
@@ -490,19 +528,8 @@ fn Host::hear(self : Host, asks : Array[Ask], now : Int64) -> Bool {
   true
 }
 
-fn Host::eps(self : Host) -> Array[Ep] {
-  let out : Array[Ep] = []
-  for k in self.items.keys() {
-    match self.items.get(k) {
-      Some(Item::E(e)) => out.push(e)
-      _ => ()
-    }
-  }
-  out
-}
-
 fn Host::stop(self : Host, now : Int64) -> Unit {
-  for e in self.eps() {
+  for e in self.endpoints {
     self.shut(e, now)
     let _ = self.turn(e, now)
     // (one that was closing may be gone by now)
@@ -514,8 +541,8 @@ fn Host::stop(self : Host, now : Int64) -> Unit {
 /// something to do again, or -1.
 fn Host::turn(self : Host, e : Ep, now : Int64) -> Int64 {
   e.udp.send_stuck()
-  if (c_ready(e.io, e.udp.slot) & readable) != 0 {
-    let _ = e.udp.take_in(e.ep, now)
+  if e.udp.heard.take() {
+    e.udp.take_in(e.ep, now)
   }
   let kept : Array[Relay] = []
   for r in e.relays {
@@ -539,6 +566,7 @@ fn Host::turn(self : Host, e : Ep, now : Int64) -> Int64 {
     self.turn_writes(e, now)
     e.ep.flush(now)
     more = self.outputs(e, now)
+    e.udp.flush()
   }
   self.turn_vias(e)
   e.udp.flush()
@@ -707,7 +735,7 @@ fn Host::start(self : Host, id : Int64, op : String, text : String, cell : Optio
       }
       _ => self.done(id)
     }
-    "mesh.openBi" | "mesh.acceptBi" | "mesh.closed" | "mesh.close" | "mesh.nextVia" => self.on_conn(id, op, on, args, now)
+    "mesh.openBi" | "mesh.acceptBi" | "mesh.closed" | "mesh.close" | "mesh.nextVia" => self.on_conn(id, op, on, args, bytes, now)
     "mesh.read" | "mesh.write" | "mesh.finish" | "mesh.stop" | "mesh.reset" => match item {
       Some(Item::S(s)) => self.on_stream(id, op, s, args, bytes, now)
       _ if op == "mesh.reset" => self.done(id)
@@ -742,7 +770,7 @@ fn Host::start(self : Host, id : Int64, op : String, text : String, cell : Optio
 
 /// What the endpoint speaks: iroh 1.x's own (raw keys, X25519, multipath). A path that is silent for 3 s is left for
 /// another; a connection is given up after 10 minutes of silence, as the library's.
-fn mesh_endpoint_config(secret : iroh_endpoint::SecretKey, home : Option[String], route_policy : String) -> iroh_endpoint::EndpointConfig {
+fn mesh_endpoint_config(secret : iroh_endpoint::SecretKey, home : Option[String], route_policy : String, lot : Int) -> iroh_endpoint::EndpointConfig {
   iroh_endpoint::EndpointConfig::{
     ..iroh_endpoint::EndpointConfig::new(secret, [MESH_ALPN]),
     relay_url: home,
@@ -760,6 +788,9 @@ fn mesh_endpoint_config(secret : iroh_endpoint::SecretKey, home : Option[String]
     mtu_discovery_limit: 1452,
     defer_receive_credit: true,
     custom_before_relay: route_policy != "relay-first",
+    // (as the stations and the Rust iroh of the clients)
+    bbr3: Some(quic::Bbr3Config::default()),
+    max_transmit_datagrams: lot,
   }
 }
 
@@ -774,33 +805,39 @@ fn Host::bind(self : Host, args : json::Json, key : Bytes, now : Int64) -> Resul
   let homes : Array[(String, LinkTarget)] = []
   for u in strs_arg(args, "relayUrls") { homes.push(relay_name(u)?) }
   let home = if homes.length() > 0 { Some(homes[0].0) } else { None }
-  let ep = match iroh_endpoint::IrohEndpoint::new(mesh_endpoint_config(secret, home, str_arg(args, "routePolicy").unwrap_or("")), OsEntropy::{ unused: 0 }) {
+  let udp = UdpPort::open(self.waiter, false)?
+  let ep = match iroh_endpoint::IrohEndpoint::new(mesh_endpoint_config(secret, home, str_arg(args, "routePolicy").unwrap_or(""), udp.lot), OsEntropy::{ unused: 0 }) {
     Ok(ep) => ep
-    Err(e) => return Err(e.to_string())
+    Err(e) => {
+      udp.close()
+      return Err(e.to_string())
+    }
   }
   let salix = bool_arg(args, "salixRelay")
   if salix {
     let _ = ep.add_custom_transport(salix_transport_id)
   }
-  let io = self.port.io
-  let udp = UdpPort::open(io, false)?
+  let tcp = self.waiter.tcp
   let roots = Roots::{ store: None }
   let id = secret.public()
   let relays : Array[Relay] = []
   // (the home relay is kept; another is dialled for a station that is on it)
   if homes.length() > 0 {
-    relays.push(Relay::new(io, roots, homes[0].0, homes[0].1, key, true, now))
+    relays.push(Relay::new(tcp, roots, homes[0].0, homes[0].1, key, true, now))
   }
   let handle = self.keep(fn(handle : Int64) -> Item {
     Item::E(Ep::{
-      handle, io, ep, udp, roots, seed: key, relays, relayed: homes.length() > 0,
-      carriers: if salix { Some(SalixCarriers::new(io, roots, key)) } else { None },
-      lookup: if homes.length() > 0 { Some(Lookup::new(io, id.to_bytes(), bool_arg(args, "lookup"), now)) } else { None },
+      handle, tcp, ep, udp, roots, seed: key, relays, relayed: homes.length() > 0,
+      carriers: if salix { Some(SalixCarriers::new(tcp, roots, key)) } else { None },
+      lookup: if homes.length() > 0 { Some(Lookup::new(self.waiter, id.to_bytes(), bool_arg(args, "lookup"), now)) } else { None },
       conns: Map::new(), dials: [], said: [], late: [], closing: None, until: 0L,
     })
   })
   match self.ep_of(handle) {
-    Some(e) => e.networks(now)
+    Some(e) => {
+      self.endpoints.push(e)
+      e.networks(now)
+    }
     None => ()
   }
   Ok((handle, id.to_hex()))
@@ -837,19 +874,22 @@ fn Host::cancel(self : Host, op : Int64, now : Int64) -> Unit {
   }
   self.waits.remove(op)
   match at {
-    Wait::Dial(k) => match self.ep_of(k) {
-      Some(e) => {
-        let rest : Array[Dial] = []
-        for d in e.dials {
-          if d.op != op {
-            rest.push(d)
-          } else if d.h != 0UL {
-            e.ep.close(now, d.h, 0UL, "")
+    Wait::Dial(k) => {
+      match self.ep_of(k) {
+        Some(e) => {
+          let rest : Array[Dial] = []
+          for d in e.dials {
+            if d.op != op {
+              rest.push(d)
+            } else if d.h != 0UL {
+              e.ep.close(now, d.h, 0UL, "")
+            }
           }
+          e.dials = rest
         }
-        e.dials = rest
+        None => ()
       }
-      None => ()
+      self.fail(op, "cancelled")
     }
     Wait::Carry(k) => match self.ep_of(k) {
       Some(e) => match e.carriers {
@@ -861,7 +901,9 @@ fn Host::cancel(self : Host, op : Int64, now : Int64) -> Unit {
     Wait::Conn(k) => match self.conn_of(k) {
       Some(c) => {
         c.accepts = without(c.accepts, op)
-        c.opens = without(c.opens, op)
+        let opens : Array[Opening] = []
+        for o in c.opens { if o.op != op { opens.push(o) } }
+        c.opens = opens
         c.closed = without(c.closed, op)
         let rest : Array[(Int64, String)] = []
         for v in c.vias { if v.0 != op { rest.push(v) } }
@@ -916,7 +958,8 @@ fn Ep::dial(self : Ep, op : Int64, args : json::Json, alpn : String, now : Int64
   if alpn != MESH_ALPN {
     return Err("the mesh speaks " + MESH_ALPN + " alone")
   }
-  let peer = match iroh_endpoint::endpoint_id_from_bytes(id) {
+  // Whether it is a key at all the engine looks once, as it dials; twice would cost every dial.
+  let peer = match iroh_relay::EndpointId::from_bytes(id) {
     Some(p) => p
     None => return Err("the id is no endpoint's")
   }
@@ -945,6 +988,10 @@ fn Ep::dial(self : Ep, op : Int64, args : json::Json, alpn : String, now : Int64
       let known : Array[Found] = []
       l.ask_lan(id, now, known)
       for f in known { self.found(f, now) ; d.learn(self, f, now) }
+      // Nowhere to dial yet, so the engine has not looked: nobody publishes for what is no key.
+      if !d.has_way() && iroh_endpoint::endpoint_id_from_bytes(id) is None {
+        return Err("the id is no endpoint's")
+      }
     }
     None => if !d.has_way() {
       return Err("no address of the station is known")
@@ -961,7 +1008,7 @@ fn Dial::has_way(self : Dial) -> Bool {
 /// The relay by that name, dialled if it is not there yet.
 fn Ep::relay_to(self : Ep, name : String, target : LinkTarget, now : Int64) -> Unit {
   for r in self.relays { if r.url == name { return } }
-  self.relays.push(Relay::new(self.io, self.roots, name, target, self.seed, false, now))
+  self.relays.push(Relay::new(self.tcp, self.roots, name, target, self.seed, false, now))
 }
 
 /// Has the engine dial, once there is a way to the station.
@@ -1304,14 +1351,14 @@ fn Host::conn_over(self : Host, e : Ep, c : Conn, why : String, now : Int64) -> 
     }
   }
   for op in c.accepts { self.ended(op) }
-  for op in c.opens { self.fail(op, why) }
+  for o in c.opens { self.fail(o.op, why) }
   for op in c.closed { self.say(op, [("reason", json::Json::Str(why))]) }
   for v in c.vias { self.say(v.0, [("via", json::Json::Null), ("closed", json::Json::Bool(true))]) }
 }
 
 // ── Connections ──
 
-fn Host::on_conn(self : Host, id : Int64, op : String, on : Int64, args : json::Json, now : Int64) -> Unit {
+fn Host::on_conn(self : Host, id : Int64, op : String, on : Int64, args : json::Json, bytes : Bytes, now : Int64) -> Unit {
   let c = match self.items.get(on) {
     Some(Item::C(c)) => c
     Some(Item::G(g)) => {
@@ -1346,7 +1393,7 @@ fn Host::on_conn(self : Host, id : Int64, op : String, on : Int64, args : json::
   self.waits.set(id, Wait::Conn(on))
   match op {
     "mesh.openBi" => {
-      c.opens.push(id)
+      c.opens.push(Opening::{ op: id, data: bytes, fin: bool_arg(args, "finish") })
       self.open_streams(e, c)
     }
     "mesh.acceptBi" => {
@@ -1363,7 +1410,7 @@ fn new_stream(conn : Int64, sid : UInt64) -> St {
   St::{ handle: 0L, conn, sid, chunks: [], fin: false, rx_error: "", tx_error: "", ended: false, finished: false, rx_told: false, tx_told: false, late: false, readers: [], sends: [] }
 }
 
-/// Opens the streams asked for, as many as the peer lets be open.
+/// Opens the streams asked for, as many as the peer lets be open; what they say first goes in this turn.
 fn Host::open_streams(self : Host, e : Ep, c : Conn) -> Unit {
   while c.opens.length() > 0 {
     match e.ep.open_stream(c.h, true) {
@@ -1371,10 +1418,12 @@ fn Host::open_streams(self : Host, e : Ep, c : Conn) -> Unit {
         let s = new_stream(c.handle, sid)
         s.handle = self.keep(fn(_ : Int64) -> Item { Item::S(s) })
         c.streams.set(sid, s)
-        self.named(c.opens.remove(0), s.handle)
+        let o = c.opens.remove(0)
+        if o.data.length() > 0 || o.fin { s.sends.push(Sending::{ op: 0L, data: o.data, off: 0, fin: o.fin }) }
+        self.named(o.op, s.handle)
       }
       Err(iroh_endpoint::EndpointError::Quic("stream limit")) => return
-      Err(why) => self.fail(c.opens.remove(0), why.to_string())
+      Err(why) => self.fail(c.opens.remove(0).op, why.to_string())
     }
   }
 }
@@ -1598,8 +1647,12 @@ fn Host::sends_over(self : Host, s : St, why : String) -> Unit {
   if s.tx_error == "" { s.tx_error = why }
   let sends = s.sends
   s.sends = []
-  if sends.length() > 0 { s.tx_told = true }
-  for w in sends { self.fail(w.op, s.tx_error) }
+  for w in sends {
+    if w.op != 0L {
+      s.tx_told = true
+      self.fail(w.op, s.tx_error)
+    }
+  }
 }
 
 /// Hands the engine what waits to be written, as far as it takes it, each stream's in its order.
@@ -1642,7 +1695,7 @@ fn Host::write_stream(self : Host, e : Ep, c : Conn, s : St, now : Int64) -> Uni
           self.sends_over(s, "closed stream")
           self.stream_done(e, c.h, s, now)
         }
-        self.done(w.op)
+        if w.op != 0L { self.done(w.op) }
       }
       Err(why) => {
         self.sends_over(s, why.to_string())
@@ -1667,7 +1720,7 @@ fn Ep::hold_near(self : Ep, c : Conn, now : Int64) -> Unit {
         c.quickest = rtt
         c.quickest_at = now
       }
-      let near = c.quickest < near_us
+      let near = kind is iroh_endpoint::PathKind::Direct(_) && c.quickest < near_us
       if near != c.near && self.ep.set_send_buffer_limit(c.h, if near { near_most } else { far_most }) is Ok(_) {
         c.near = near
       }

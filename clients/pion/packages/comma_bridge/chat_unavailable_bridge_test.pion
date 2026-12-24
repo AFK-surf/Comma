@@ -1,0 +1,578 @@
+// P-431 R1 fixes: concurrent per-surface chat_errors (healthy route + unavailable floating Home / sidebar Task),
+// RouterThreads unavailable send_failed clearing AppState busy + restoring draft, and local_models_wire preserving
+// staged local files, text draft (without overwriting newer text), and reply_to when target turns unavailable.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+test "chat unavailable bridge: healthy route keeps empty error while floating Home and sidebar Task report cannot-open independently" {
+  let r = signed_in()
+  // Load healthy conv_A on main route.
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("conv_A"))))
+  debug_assert(r.app.host.respond("GET", "/v1/comma/groups/g_demo/conversations/conv_A", 200, "{\"id\":\"conv_A\",\"group_id\":\"g_demo\",\"title\":\"A\",\"status\":\"active\",\"kind\":\"agent_task\",\"messages\":[]}"), "conv_A loaded")
+  // Resolve Home (r-demo) and make it 404 (twice if DemoApp already loaded its snapshot).
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterToggle))
+  r.app.settle()
+  r.b.sync()
+  let r_ev = "/v1/comma/groups/g_demo/conversations/r-demo/events"
+  debug_assert(r.app.host.stream_accept(r_ev, 404, "{\"error\":\"not_found\"}"), "Home 404 #1")
+  if !r.app.host.core.is_conv_unavailable("r-demo") {
+    r.app.host.advance(1300L)
+    debug_assert(r.app.host.stream_accept(r_ev, 404, "{\"error\":\"not_found\"}"), "Home 404 #2")
+  }
+  debug_assert(r.app.host.core.is_conv_unavailable("r-demo"), "r-demo is unavailable")
+  // Open sidebar Task side-1 and make it 403.
+  r.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenTask("side-1")))
+  r.b.sync()
+  debug_assert(r.app.host.respond("GET", "/v1/comma/groups/g_demo/conversations/side-1", 403, "{\"error\":\"forbidden\"}"), "side-1 403")
+  r.b.sync()
+
+  debug_assert(r.b.model.chat_error_for("conv_A") == "", "healthy main route stays available")
+  debug_assert(r.b.model.chat_error_for("home") == "cannot-open", "floating Home marked cannot-open")
+  debug_assert(r.b.model.chat_error_for("r-demo") == "cannot-open", "Home conv id marked cannot-open")
+  debug_assert(r.b.model.chat_error_for("side-1") == "cannot-open", "sidebar Task marked cannot-open")
+
+  // Sending on unavailable sidebar Task via Effect::SendMessage must not overwrite its composer.
+  (r.b.ports.dispatch)(comma_core::CoreCmd::SetComposer("side-1", "keep side draft"))
+  r.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::SendTask("side-1", "should drop")))
+  r.app.settle()
+  debug_assert(match r.app.host.core.chat_view("side-1") { Some(v) => v.composer == "keep side draft"; None => false }, "unavailable side task draft untouched")
+}
+
+test "chat unavailable bridge: router thread refusal clears AppState sending busy and restores draft" {
+  let root = rtb_msg("u-1", 1, "user", "Plan", summary=rtb_sum("u-1", 1, "a-2", 2))
+  let r = rtb_home([root])
+  rtb_open(r, "u-1", root, [rtb_msg("a-2", 2, "agent", "Sure", root="u-1")], rtb_sum("u-1", 1, "a-2", 2))
+  let ev = "/v1/comma/groups/g_demo/conversations/r-demo/events"
+  debug_assert(r.app.host.stream_accept(ev, 403, "{\"error\":\"forbidden\"}"), "first refusal")
+  r.app.host.advance(1300L)
+  let _ = r.app.host.stream_accept(ev, 403, "{\"error\":\"forbidden\"}")
+  r.app.settle()
+  r.b.sync()
+  r.b.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Send("restore my reply")))
+  r.app.settle()
+  r.b.sync()
+  debug_assert(!r.b.model.rt.sending.get().contains("u-1"), "busy cleared on unavailable refusal")
+  debug_assert(match r.b.model.rt.pane.get() { Some(p) => p.draft == "restore my reply"; None => false }, "draft restored on unavailable refusal")
+}
+
+fn cub_answer_detail(h : comma_core::FakeHost, path : String, status : Int, body : String) -> Bool {
+  for req in h.waiting() {
+    if req.req.method == "GET" && (req.req.path == path || req.req.path.starts_with(path + "?")) {
+      h.answer_id(req.id, status, [], body.to_bytes())
+      return true
+    }
+  }
+  false
+}
+
+test "chat unavailable bridge: local_models_wire restores files, draft (without overwriting new text), and reply_to when target turns unavailable mid-registration" {
+  let r = signed_in()
+  let sent_local : Array[(Int, String, String, String)] = []
+  r.b.on_local_files_send(
+    fn(_ws : String) -> Bool { true },
+    fn(req_id : Int, ws : String, conv : String, text : String, _files : Array[(String, String, String)]) {
+      sent_local.push((req_id, ws, conv, text))
+    },
+  )
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-loc"))))
+  let detail = "/v1/comma/groups/g_demo/conversations/t-loc"
+  debug_assert(cub_answer_detail(r.app.host, detail, 200, "{\"id\":\"t-loc\",\"group_id\":\"g_demo\",\"title\":\"Loc\",\"status\":\"active\",\"kind\":\"agent_task\",\"messages\":[{\"message_id\":\"m-p\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"}]}]}"), "t-loc loaded")
+  r.b.attach_paths("t-loc", [("lp_1", "doc.pdf", "/Users/alice/doc.pdf", 128L)])
+  debug_assert(r.b.try_send_staged_local_files("t-loc", "orig words", reply_to=Some("m-p")), "in-flight registration started")
+  debug_assert(sent_local.length() == 1, "local host invoked")
+
+  // Target turns 403 while registration is in flight (loaded task requires two consecutive refusals).
+  (r.b.ports.dispatch)(comma_core::CoreCmd::RefreshChat("t-loc"))
+  debug_assert(cub_answer_detail(r.app.host, detail, 403, "{\"error\":\"forbidden\"}"), "first 403")
+  if !r.app.host.core.is_conv_unavailable("t-loc") {
+    r.app.host.advance(1300L)
+    debug_assert(cub_answer_detail(r.app.host, detail, 403, "{\"error\":\"forbidden\"}"), "second 403")
+  }
+  r.b.sync()
+  debug_assert(r.app.host.core.is_conv_unavailable("t-loc"), "t-loc is unavailable")
+  // Empty draft -> original words, staged file, and reply_to restored; zero HTTP POST.
+  r.b.send_local_files(sent_local[0].0, "t-loc", "orig words", [("lfi1_abc", "doc.pdf", "application/pdf", 128L)])
+  r.b.sync()
+  debug_assert(r.b.model.draft_for("t-loc") == "orig words", "draft restored: " + r.b.model.draft_for("t-loc"))
+  debug_assert(r.b.model.pasted_for("t-loc").items.length() == 1 && r.b.model.pasted_for("t-loc").items[0].status == comma_app_state::AttachmentStatus::LocalStaged, "local file restored")
+  debug_assert(match r.app.host.core.chat_view("t-loc") { Some(v) => v.reply_to == Some("m-p"); None => false }, "reply_to restored")
+  debug_assert(sent(r, "SendLocalFiles") == 0, "zero SendLocalFiles dispatched")
+
+  // When already unavailable, try_send_staged_local_files returns false and keeps staged files.
+  debug_assert(!r.b.try_send_staged_local_files("t-loc", "blocked"), "pre-check rejects unavailable target")
+  debug_assert(r.b.model.pasted_for("t-loc").items.length() == 1, "staged file kept")
+
+  // Recover via a fresh OpenChat + 200 detail, start another registration, user types newer draft, target turns 404 again -> must not overwrite new draft, nor pollute it with old file or reply_to!
+  (r.b.ports.dispatch)(comma_core::CoreCmd::OpenChat("g_demo", "t-loc"))
+  debug_assert(cub_answer_detail(r.app.host, detail, 200, "{\"id\":\"t-loc\",\"group_id\":\"g_demo\",\"title\":\"Loc\",\"status\":\"active\",\"kind\":\"agent_task\",\"messages\":[]}"), "recovered")
+  r.b.sync()
+  (r.b.ports.dispatch)(comma_core::CoreCmd::SetReplyTo("t-loc", None))
+  debug_assert(r.b.try_send_staged_local_files("t-loc", "old words", reply_to=Some("m-old")), "second registration started")
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("t-loc", "newer user draft"))))
+  (r.b.ports.dispatch)(comma_core::CoreCmd::RefreshChat("t-loc"))
+  debug_assert(cub_answer_detail(r.app.host, detail, 404, "{\"error\":\"not_found\"}"), "first 404")
+  if !r.app.host.core.is_conv_unavailable("t-loc") {
+    r.app.host.advance(1300L)
+    debug_assert(cub_answer_detail(r.app.host, detail, 404, "{\"error\":\"not_found\"}"), "second 404")
+  }
+  debug_assert(r.app.host.core.is_conv_unavailable("t-loc"), "t-loc is unavailable again")
+  r.b.send_local_files(sent_local[1].0, "t-loc", "old words", [("lfi1_def", "doc.pdf", "application/pdf", 128L)])
+  debug_assert(r.b.model.draft_for("t-loc") == "newer user draft", "newer draft preserved: " + r.b.model.draft_for("t-loc"))
+  debug_assert(r.b.model.pasted_for("t-loc").items.length() == 0, "old local file not mixed into newer draft")
+  debug_assert(match r.app.host.core.chat_view("t-loc") { Some(v) => v.reply_to is None; None => false }, "old reply_to not mixed into newer draft")
+}
+
+test "chat unavailable bridge: mixed local PDF + cloud PNG restores both in order when target turns 403 mid-upload and posts once on recovery" {
+  let ref_pdf = "lfi1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  let ref_pdf2 = "lfi1_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+  let r2 = mixed_attach_run()
+  let sent_mixed : Array[(Int, String, String, String, Int)] = []
+  r2.b.on_local_files_send(
+    fn(_ws : String) -> Bool { true },
+    fn(req_id : Int, ws : String, conv : String, text : String, files : Array[(String, String, String)]) {
+      sent_mixed.push((req_id, ws, conv, text, files.length()))
+    },
+  )
+  r2.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterToggle))
+  let t2 = ui::Tester::tree(fn(root : view::View) { render_app(root, r2.b); install_keys(root, r2.b) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t2.run_shown(450.0)
+  t2.click(view::Role::TextField, label=comma_app::msg("chat_composer_placeholder"))
+  t2.frame()
+  t2.type_text("mixed send")
+  t2.frame()
+  r2.b.attach_paths("home", [("lp_mixed", "mixed-doc.pdf", "/Users/alice/private-vault/mixed-doc.pdf", 4096L)])
+  r2.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Attach("home", [("img_1", "photo.png", "PNG-BYTES".to_bytes())], true))))
+  t2.frame()
+  t2.key(ui::key_enter)
+  t2.frame()
+  debug_assert(sent_mixed.length() == 1 && r2.b.extra.local_models.mixed_sends.length() == 1, "mixed send started")
+  let conv2 = sent_mixed[0].2
+  let msg_path = "/v1/comma/groups/g_demo/conversations/" + conv2 + "/messages"
+  let before_posts = asked(r2, "POST", msg_path)
+
+  // Home turns 403 while cloud PNG is still uploading.
+  let ev = "/v1/comma/groups/g_demo/conversations/" + conv2 + "/events"
+  debug_assert(r2.app.host.stream_accept(ev, 403, "{\"error\":\"forbidden\"}"), "Home 403 #1")
+  if !r2.app.host.core.is_conv_unavailable(conv2) {
+    r2.app.host.advance(1300L)
+    debug_assert(r2.app.host.stream_accept(ev, 403, "{\"error\":\"forbidden\"}"), "Home 403 #2")
+  }
+  debug_assert(r2.app.host.core.is_conv_unavailable(conv2), "Home unavailable")
+  r2.b.send_local_files(sent_mixed[0].0, conv2, sent_mixed[0].3, [(ref_pdf, "mixed-doc.pdf", "application/pdf", 4096L)])
+  r2.b.sync()
+  debug_assert(asked(r2, "POST", msg_path) == before_posts, "still waiting on cloud upload, zero POST")
+
+  // Cloud PNG upload finishes -> refused with zero POST, BOTH local PDF and ready cloud PNG restored in order.
+  attach_answer(r2, 201, "{\"path\":\"/uploads/photo.png\",\"name\":\"photo.png\",\"size\":9}")
+  debug_assert(asked(r2, "POST", msg_path) == before_posts, "refused mixed send posts zero HTTP")
+  debug_assert(r2.b.model.draft_for("home") == "mixed send", "mixed draft restored: " + r2.b.model.draft_for("home"))
+  let restored = signals::untracked(fn() { r2.b.model.pasted_for("home").items })
+  debug_assert(
+    restored.length() == 2 &&
+    restored[0].name == "mixed-doc.pdf" && restored[0].status == comma_app_state::AttachmentStatus::LocalStaged &&
+    restored[1].name == "photo.png" && restored[1].status == comma_app_state::AttachmentStatus::Uploaded("/uploads/photo.png"),
+    "both local PDF and uploaded cloud PNG restored in order: len=\{restored.length()}",
+  )
+
+  // Recover Home -> resend from composer -> exactly one POST with text, PDF ref, and exactly one PNG path.
+  (r2.b.ports.dispatch)(comma_core::CoreCmd::OpenHomeChat)
+  debug_assert(r2.app.host.stream_accept(ev, 200, ""), "Home stream reopened")
+  debug_assert(r2.app.host.stream_push(ev, "data: {\"type\":\"snapshot\",\"messages\":[]}\n\n"), "Home snapshot pushed")
+  r2.b.sync()
+  debug_assert(r2.b.model.chat_error_for("home") == "", "Home recovered in UI model")
+  t2.run_shown(200.0)
+  t2.click(view::Role::TextField, label=comma_app::msg("chat_composer_placeholder"))
+  t2.frame()
+  t2.key(ui::key_enter)
+  t2.frame()
+  debug_assert(sent_mixed.length() == 2, "resubmitted mixed send with local PDF")
+  r2.b.send_local_files(sent_mixed[1].0, conv2, sent_mixed[1].3, [(ref_pdf2, "mixed-doc.pdf", "application/pdf", 4096L)])
+  r2.b.sync()
+  debug_assert(asked(r2, "POST", msg_path) == before_posts + 1, "exactly one POST after recovery")
+  let mut mixed_body = ""
+  for s in r2.app.host.sent {
+    if s.req.method == "POST" && s.req.path.starts_with(msg_path) {
+      mixed_body = s.req.body.unwrap_or("")
+    }
+  }
+  let png_marker = "photo.png (workspace file: /uploads/photo.png)"
+  let first_png = mixed_body.index_of(png_marker)
+  debug_assert(mixed_body.contains("mixed send") && mixed_body.contains(ref_pdf2) && first_png >= 0, "POST has text, PDF ref, and PNG: " + mixed_body)
+  debug_assert(!mixed_body.slice(first_png + png_marker.length(), mixed_body.length()).contains(png_marker), "PNG path appears exactly once: " + mixed_body)
+  debug_assert(!mixed_body.contains("/Users/alice") && !mixed_body.contains("private-vault"), "zero host path leaked: " + mixed_body)
+  t2.dispose()
+
+  // New-draft isolation on mixed send: if user already typed a different draft before callback, neither file nor reply_to mixes in.
+  let r3 = mixed_attach_run()
+  let sent3 : Array[(Int, String, String, String)] = []
+  r3.b.on_local_files_send(
+    fn(_ws : String) -> Bool { true },
+    fn(req_id : Int, ws : String, conv : String, text : String, _files : Array[(String, String, String)]) {
+      sent3.push((req_id, ws, conv, text))
+    },
+  )
+  r3.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterToggle))
+  r3.app.settle()
+  r3.b.sync()
+  r3.b.attach_paths("home", [("lp_iso", "iso.pdf", "/Users/alice/iso.pdf", 256L)])
+  r3.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Attach("home", [("img_iso", "iso.png", "PNG-BYTES".to_bytes())], true))))
+  debug_assert(r3.b.try_send_mixed_local_files("home", "old mixed", [("iso.png", "img_iso")], reply_to=Some("m-old-mix")), "mixed iso started")
+  // Mirror composer Enter clearing the submitted cloud chip so only restore could re-introduce it.
+  r3.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RemoveAttachment("img_iso"))))
+  let conv3 = sent3[0].2
+  let ev3 = "/v1/comma/groups/g_demo/conversations/" + conv3 + "/events"
+  debug_assert(r3.app.host.stream_accept(ev3, 403, "{\"error\":\"forbidden\"}"), "r3 403 #1")
+  if !r3.app.host.core.is_conv_unavailable(conv3) {
+    r3.app.host.advance(1300L)
+    debug_assert(r3.app.host.stream_accept(ev3, 403, "{\"error\":\"forbidden\"}"), "r3 403 #2")
+  }
+  r3.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("home", "brand new draft"))))
+  r3.b.send_local_files(sent3[0].0, conv3, "old mixed", [(ref_pdf, "iso.pdf", "application/pdf", 256L)])
+  attach_answer(r3, 201, "{\"path\":\"/uploads/iso.png\",\"name\":\"iso.png\",\"size\":9}")
+  debug_assert(r3.b.model.draft_for("home") == "brand new draft", "new draft untouched")
+  debug_assert(r3.b.model.pasted_for("home").items.length() == 0, "neither old PDF nor old PNG mixed into new draft")
+  debug_assert(match r3.app.host.core.chat_view(conv3) { Some(v) => v.reply_to is None; None => false }, "old reply_to not mixed into new draft")
+}
+
+test "chat unavailable bridge: SendReply is blocked in AppState and Bridge without consuming draft, reply target, or attachments" {
+  let r = signed_in()
+  let sent_local : Array[Int] = []
+  r.b.on_local_files_send(
+    fn(_ws : String) -> Bool { true },
+    fn(req_id : Int, _ws : String, _conv : String, _text : String, _files : Array[(String, String, String)]) {
+      sent_local.push(req_id)
+    },
+  )
+  let detail = "/v1/comma/groups/g_demo/conversations/t-rep"
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-rep"))))
+  debug_assert(cub_answer_detail(r.app.host, detail, 200, "{\"id\":\"t-rep\",\"group_id\":\"g_demo\",\"title\":\"Rep\",\"status\":\"active\",\"kind\":\"agent_task\",\"messages\":[{\"message_id\":\"m-existing\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"}]}]}"), "t-rep loaded")
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("t-rep", "keep reply draft"))))
+  r.b.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{ message_id: "m-existing", thread: "t-rep", from: "Worker", excerpt: "keep" }))
+  (r.b.ports.dispatch)(comma_core::CoreCmd::SetComposer("t-rep", "keep core draft"))
+  (r.b.ports.dispatch)(comma_core::CoreCmd::SetReplyTo("t-rep", Some("m-existing")))
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Picked(comma_app_state::PickFor::PickAttach, [comma_app_state::PickedFile::{ name: "keep.txt", size: 12L }])))
+  let aid = r.b.model.attachments_for("t-rep")[0].id
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AttachmentSaid(aid, comma_app_state::AttachStage::Attached("/ws/keep.txt"))))
+  r.b.attach_paths("t-rep", [("lp_rep", "keep.pdf", "/Users/alice/keep.pdf", 64L)])
+
+  // Turn t-rep 403.
+  (r.b.ports.dispatch)(comma_core::CoreCmd::RefreshChat("t-rep"))
+  debug_assert(cub_answer_detail(r.app.host, detail, 403, "{\"error\":\"forbidden\"}"), "t-rep 403 #1")
+  if !r.app.host.core.is_conv_unavailable("t-rep") {
+    r.app.host.advance(1300L)
+    debug_assert(cub_answer_detail(r.app.host, detail, 403, "{\"error\":\"forbidden\"}"), "t-rep 403 #2")
+  }
+  r.b.sync()
+  debug_assert(r.b.model.chat_error_for("t-rep") == "cannot-open", "t-rep marked cannot-open")
+
+  let msg_path = detail + "/messages"
+  let before_posts = asked(r, "POST", msg_path)
+  // AppState SendTo and SidebarAct::SendTask both return zero effects without consuming attachments or reply_target.
+  let fx1 = r.b.model.dispatch(comma_app_state::AppAction::SendTo("t-rep", "should drop"))
+  let fx2 = r.b.model.dispatch(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::SendTask("t-rep", "should drop")))
+  debug_assert(fx1.length() == 0 && fx2.length() == 0, "AppState blocked SendTo and SendTask")
+  debug_assert(r.b.model.draft_for("t-rep") == "keep reply draft", "model draft untouched")
+  debug_assert(match r.b.model.reply_target.get() { Some(t) => t.message_id == "m-existing"; None => false }, "model reply_target untouched")
+  debug_assert(r.b.model.attachments_for("t-rep").length() == 1, "model ui attachment untouched")
+
+  // Direct Bridge followups_effect(SendReply) also stops before local_models_wire fallback touches composer or reply_to.
+  r.b.followups_effect(comma_app_state::Effect::SendReply("t-rep", "should drop", "m-override"))
+  debug_assert(sent_local.length() == 0, "local host not invoked")
+  debug_assert(asked(r, "POST", msg_path) == before_posts, "zero HTTP POST")
+  debug_assert(match r.app.host.core.chat_view("t-rep") { Some(v) => v.composer == "keep core draft" && v.reply_to == Some("m-existing"); None => false }, "core composer and reply_to untouched")
+  debug_assert(r.b.model.pasted_for("t-rep").items.length() == 1, "staged local attachment untouched")
+}
+
+test "chat unavailable bridge: Quick Chat SendMessageAfterUploads real path preserves file snapshot and clears wait state on 403" {
+  // Hold UploadGroupFileIn pending (as Quick Chat uploads do in production) instead of letting DemoApp auto-answer it.
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let cmds : Array[String] = []
+  let opened : Array[String] = []
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      cmds.push(cmd_name(c))
+      match c {
+        comma_core::CoreCmd::UploadGroupFileIn(_, _, _, _)
+        | comma_core::CoreCmd::QuickChatSendAfterUploads(_, _, _, _)
+        | comma_core::CoreCmd::CancelGroupUpload(_) => {
+          app.host.cmd(c)
+          let _ = app.signals.apply(app.host.core)
+        }
+        _ => app.dispatch(c)
+      }
+    },
+    open_url: fn(u : String) { opened.push(u) },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  let r = Run::{ app, b, cmds, opened }
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterToggle))
+  r.app.settle()
+  r.b.sync()
+  let msg_path = "/v1/comma/groups/g_demo/conversations/r-demo/messages"
+  let before_posts = asked(r, "POST", msg_path)
+  // Start a genuinely in-flight upload on the Quick Chat thread, then submit via SendMessageAfterUploads.
+  r.b.attach(comma_app_state::quick_chat_thread_for("ws_demo"), [("k-qc-real", "spec.png", "PNG-BYTES".to_bytes())], false)
+  r.b.quick_chat_effect(comma_app_state::QuickChatFx::SendMessageAfterUploads(
+    "ws_demo",
+    "qc-real",
+    "qc real body",
+    [comma_app_state::QuickChatAttachment::{ name: "spec.png", upload_key: "k-qc-real", ready_path: "" }],
+  ))
+  let ev = "/v1/comma/groups/g_demo/conversations/r-demo/events"
+  debug_assert(r.app.host.stream_accept(ev, 403, "{\"error\":\"forbidden\"}"), "r-demo 403 #1")
+  if !r.app.host.core.is_conv_unavailable("r-demo") {
+    r.app.host.advance(1300L)
+    debug_assert(r.app.host.stream_accept(ev, 403, "{\"error\":\"forbidden\"}"), "r-demo 403 #2")
+  }
+  // Upload finishes while Home is 403 -> release_held refuses without posting, preserves snapshot, clears reply wait.
+  attach_answer(r, 201, "{\"path\":\"files/spec.png\",\"name\":\"spec.png\",\"size\":9}")
+  debug_assert(asked(r, "POST", msg_path) == before_posts, "zero POST for refused Quick Chat upload")
+  debug_assert(match r.app.host.core.chat_view("r-demo") { Some(v) => v.reply_wait == comma_core::ReplyWait::NotAwaited; None => false }, "reply_wait cleared immediately")
+  debug_assert(r.b.qc.pending_sends.get("qc-real") is None, "bridge settled pending Quick Chat send")
+
+  // Reopen Home and retry the failed row -> body + uploaded attachment posted exactly once (proving held_files survived).
+  (r.b.ports.dispatch)(comma_core::CoreCmd::OpenHomeChat)
+  debug_assert(r.app.host.stream_accept(ev, 200, ""), "r-demo stream reopened")
+  debug_assert(r.app.host.stream_push(ev, "data: {\"type\":\"snapshot\",\"messages\":[]}\n\n"), "r-demo snapshot pushed")
+  (r.b.ports.dispatch)(comma_core::CoreCmd::RetrySend("r-demo", "qc-real"))
+  let mut retry_body = ""
+  for s in r.app.host.sent {
+    if s.req.method == "POST" && s.req.path.starts_with(msg_path) {
+      retry_body = s.req.body.unwrap_or("")
+    }
+  }
+  let first_f = retry_body.index_of("files/spec.png")
+  debug_assert(asked(r, "POST", msg_path) == before_posts + 1 && retry_body.contains("qc real body") && first_f >= 0, "retry posts body + attachment: " + retry_body)
+  debug_assert(!retry_body.slice(first_f + 14, retry_body.length()).contains("files/spec.png"), "attachment appears once: " + retry_body)
+}
+
+test "chat unavailable bridge: new attachment isolates unavailable restore, cloud_failed, and local_files_failed; interleaved PNG->PDF->PNG order is preserved" {
+  let ref_pdf = "lfi1_CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+  let ref_pdf2 = "lfi1_DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD"
+
+  // (a) No text typed, but user added a new attachment before 403 callback -> old PDF, PNG, text, and reply_to must NOT mix in.
+  let rA = mixed_attach_run()
+  let sentA : Array[(Int, String, String, String)] = []
+  rA.b.on_local_files_send(
+    fn(_ws : String) -> Bool { true },
+    fn(req_id : Int, ws : String, conv : String, text : String, _files : Array[(String, String, String)]) {
+      sentA.push((req_id, ws, conv, text))
+    },
+  )
+  rA.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterToggle))
+  rA.app.settle()
+  rA.b.sync()
+  rA.b.attach_paths("home", [("lp_a", "old.pdf", "/Users/alice/old.pdf", 256L)])
+  rA.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Attach("home", [("img_a", "old.png", "PNG-BYTES".to_bytes())], true))))
+  debug_assert(rA.b.try_send_mixed_local_files("home", "old words", [("old.png", "img_a")], reply_to=Some("m-old-a")), "mixed A started")
+  rA.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RemoveAttachment("img_a"))))
+  // User adds a brand-new attachment with empty draft text before target turns 403.
+  rA.b.attach_paths("home", [("lp_new", "new-draft.pdf", "/Users/alice/new-draft.pdf", 512L)])
+  let convA = sentA[0].2
+  let evA = "/v1/comma/groups/g_demo/conversations/" + convA + "/events"
+  debug_assert(rA.app.host.stream_accept(evA, 403, "{\"error\":\"forbidden\"}"), "rA 403 #1")
+  if !rA.app.host.core.is_conv_unavailable(convA) {
+    rA.app.host.advance(1300L)
+    debug_assert(rA.app.host.stream_accept(evA, 403, "{\"error\":\"forbidden\"}"), "rA 403 #2")
+  }
+  rA.b.send_local_files(sentA[0].0, convA, "old words", [(ref_pdf, "old.pdf", "application/pdf", 256L)])
+  attach_answer(rA, 201, "{\"path\":\"/uploads/old.png\",\"name\":\"old.png\",\"size\":9}")
+  let itemsA = signals::untracked(fn() { rA.b.model.pasted_for("home").items })
+  debug_assert(rA.b.model.draft_for("home") == "", "old text not restored into new-attachment draft")
+  debug_assert(itemsA.length() == 1 && itemsA[0].key == "lp_new" && itemsA[0].status == comma_app_state::AttachmentStatus::LocalStaged, "only new attachment kept, old placeholder cleared: len=\{itemsA.length()}")
+  debug_assert(match rA.app.host.core.chat_view(convA) { Some(v) => v.reply_to is None; None => false }, "old reply_to not mixed into new-attachment draft")
+
+  // (b1) New draft text under cloud_failed: old PDF must NOT return as LocalStaged, stale Uploading placeholder cleared.
+  let rB1 = mixed_attach_run()
+  let sentB1 : Array[(Int, String, String, String)] = []
+  rB1.b.on_local_files_send(
+    fn(_ws : String) -> Bool { true },
+    fn(req_id : Int, ws : String, conv : String, text : String, _files : Array[(String, String, String)]) {
+      sentB1.push((req_id, ws, conv, text))
+    },
+  )
+  rB1.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterToggle))
+  rB1.app.settle()
+  rB1.b.sync()
+  rB1.b.attach_paths("home", [("lp_b1", "b1.pdf", "/Users/alice/b1.pdf", 256L)])
+  rB1.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Attach("home", [("img_b1", "b1.png", "PNG-BYTES".to_bytes())], true))))
+  debug_assert(rB1.b.try_send_mixed_local_files("home", "old b1", [("b1.png", "img_b1")]), "mixed B1 started")
+  rB1.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RemoveAttachment("img_b1"))))
+  rB1.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("home", "new draft b1"))))
+  attach_answer(rB1, 500, "{\"error\":\"server_error\"}")
+  debug_assert(rB1.b.model.draft_for("home") == "new draft b1", "new draft b1 kept")
+  debug_assert(rB1.b.model.pasted_for("home").items.length() == 0, "cloud_failed cleared stale placeholder without restoring old PDF")
+  debug_assert(rB1.b.extra.local_models.staged_local_files.get("home") is None, "cloud_failed did not restage old PDF")
+
+  // (b2) New draft text under local_files_failed (pure local and mixed): old PDF not restaged, stale placeholder cleared.
+  let rB2 = signed_in()
+  let sentB2 : Array[(Int, String, String, String)] = []
+  rB2.b.on_local_files_send(
+    fn(_ws : String) -> Bool { true },
+    fn(req_id : Int, ws : String, conv : String, text : String, _files : Array[(String, String, String)]) {
+      sentB2.push((req_id, ws, conv, text))
+    },
+  )
+  rB2.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-b2"))))
+  debug_assert(cub_answer_detail(rB2.app.host, "/v1/comma/groups/g_demo/conversations/t-b2", 200, "{\"id\":\"t-b2\",\"group_id\":\"g_demo\",\"title\":\"B2\",\"status\":\"active\",\"kind\":\"agent_task\",\"messages\":[]}"), "t-b2 loaded")
+  rB2.b.attach_paths("t-b2", [("lp_b2", "b2.pdf", "/Users/alice/b2.pdf", 256L)])
+  debug_assert(rB2.b.try_send_staged_local_files("t-b2", "old b2"), "local B2 started")
+  rB2.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("t-b2", "new draft b2"))))
+  rB2.b.local_files_failed(sentB2[0].0, "t-b2", "snapshot_read_error")
+  debug_assert(rB2.b.model.draft_for("t-b2") == "new draft b2", "new draft b2 kept")
+  debug_assert(rB2.b.model.pasted_for("t-b2").items.length() == 0, "local_files_failed cleared stale placeholder")
+  debug_assert(rB2.b.extra.local_models.staged_local_files.get("t-b2") is None, "local_files_failed did not restage old PDF")
+
+  // (c) Interleaved order: add first.png -> middle.pdf -> last.png; turn 403 mid-upload; verify restored list and attachment_order stay PNG1 < PDF < PNG2.
+  let rC = mixed_attach_run()
+  let sentC : Array[(Int, String, String, String)] = []
+  rC.b.on_local_files_send(
+    fn(_ws : String) -> Bool { true },
+    fn(req_id : Int, ws : String, conv : String, text : String, _files : Array[(String, String, String)]) {
+      sentC.push((req_id, ws, conv, text))
+    },
+  )
+  rC.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterToggle))
+  let tC = ui::Tester::tree(fn(root : view::View) { render_app(root, rC.b); install_keys(root, rC.b) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  tC.run_shown(450.0)
+  tC.click(view::Role::TextField, label=comma_app::msg("chat_composer_placeholder"))
+  tC.frame()
+  tC.type_text("ordered mixed")
+  tC.frame()
+  rC.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Attach("home", [("c_png1", "first.png", "PNG-1".to_bytes())], true))))
+  rC.b.attach_paths("home", [("c_pdf", "middle.pdf", "/Users/alice/middle.pdf", 1024L)])
+  rC.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Attach("home", [("c_png2", "last.png", "PNG-2".to_bytes())], true))))
+  tC.frame()
+  tC.key(ui::key_enter)
+  tC.frame()
+  debug_assert(sentC.length() == 1, "interleaved mixed send started")
+  let convC = sentC[0].2
+  let msgC = "/v1/comma/groups/g_demo/conversations/" + convC + "/messages"
+  let beforeC = asked(rC, "POST", msgC)
+  let evC = "/v1/comma/groups/g_demo/conversations/" + convC + "/events"
+  debug_assert(rC.app.host.stream_accept(evC, 403, "{\"error\":\"forbidden\"}"), "rC 403 #1")
+  if !rC.app.host.core.is_conv_unavailable(convC) {
+    rC.app.host.advance(1300L)
+    debug_assert(rC.app.host.stream_accept(evC, 403, "{\"error\":\"forbidden\"}"), "rC 403 #2")
+  }
+  rC.b.send_local_files(sentC[0].0, convC, sentC[0].3, [(ref_pdf, "middle.pdf", "application/pdf", 1024L)])
+  attach_answer(rC, 201, "{\"path\":\"/uploads/first.png\",\"name\":\"first.png\",\"size\":5}")
+  attach_answer(rC, 201, "{\"path\":\"/uploads/last.png\",\"name\":\"last.png\",\"size\":5}")
+  debug_assert(asked(rC, "POST", msgC) == beforeC, "zero POST while refused")
+  let restoredC = signals::untracked(fn() { rC.b.model.pasted_for("home").items })
+  debug_assert(
+    restoredC.length() == 3 &&
+    restoredC[0].name == "first.png" && restoredC[0].status == comma_app_state::AttachmentStatus::Uploaded("/uploads/first.png") &&
+    restoredC[1].name == "middle.pdf" && restoredC[1].status == comma_app_state::AttachmentStatus::LocalStaged &&
+    restoredC[2].name == "last.png" && restoredC[2].status == comma_app_state::AttachmentStatus::Uploaded("/uploads/last.png"),
+    "restored list keeps exact interleaved order PNG1 -> PDF -> PNG2: len=\{restoredC.length()}",
+  )
+  let o1 = rC.b.model.attachment_order_of(restoredC[0].key)
+  let o2 = rC.b.model.attachment_order_of(restoredC[1].key)
+  let o3 = rC.b.model.attachment_order_of(restoredC[2].key)
+  debug_assert(o1 < o2 && o2 < o3, "attachment_order strictly preserved: \{o1} < \{o2} < \{o3}")
+
+  // Recover and resend -> single POST preserves first.png before last.png.
+  (rC.b.ports.dispatch)(comma_core::CoreCmd::OpenHomeChat)
+  debug_assert(rC.app.host.stream_accept(evC, 200, ""), "rC stream reopened")
+  debug_assert(rC.app.host.stream_push(evC, "data: {\"type\":\"snapshot\",\"messages\":[]}\n\n"), "rC snapshot pushed")
+  rC.b.sync()
+  tC.run_shown(200.0)
+  tC.click(view::Role::TextField, label=comma_app::msg("chat_composer_placeholder"))
+  tC.frame()
+  tC.key(ui::key_enter)
+  tC.frame()
+  debug_assert(sentC.length() == 2, "interleaved resend started")
+  rC.b.send_local_files(sentC[1].0, convC, sentC[1].3, [(ref_pdf2, "middle.pdf", "application/pdf", 1024L)])
+  rC.b.sync()
+  debug_assert(asked(rC, "POST", msgC) == beforeC + 1, "exactly one POST on recovery")
+  let mut bodyC = ""
+  for s in rC.app.host.sent {
+    if s.req.method == "POST" && s.req.path.starts_with(msgC) {
+      bodyC = s.req.body.unwrap_or("")
+    }
+  }
+  let idx_first = bodyC.index_of("/uploads/first.png")
+  let idx_last = bodyC.index_of("/uploads/last.png")
+  debug_assert(idx_first >= 0 && idx_last > idx_first && bodyC.contains(ref_pdf2), "POST preserves first.png before last.png with PDF ref: " + bodyC)
+  tC.dispose()
+}
+
+test "chat unavailable bridge: AppState-only SetReplyTarget isolates pure local and mixed local_files_failed without restoring old PDF" {
+  // Pure local Task: reply switched to m-b only in AppState (no Core SetReplyTo, no text, no new file).
+  let r = signed_in()
+  let sent : Array[(Int, String, String, String)] = []
+  r.b.on_local_files_send(
+    fn(_ws : String) -> Bool { true },
+    fn(req_id : Int, ws : String, conv : String, text : String, _files : Array[(String, String, String)]) {
+      sent.push((req_id, ws, conv, text))
+    },
+  )
+  let detail = "/v1/comma/groups/g_demo/conversations/t-rp"
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-rp"))))
+  debug_assert(cub_answer_detail(r.app.host, detail, 200, "{\"id\":\"t-rp\",\"group_id\":\"g_demo\",\"title\":\"Rp\",\"status\":\"active\",\"kind\":\"agent_task\",\"messages\":[{\"message_id\":\"m-b\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"content\":[{\"type\":\"text\",\"text\":\"B\"}]}]}"), "t-rp loaded")
+  r.b.attach_paths("t-rp", [("lp_rp1", "rp1.pdf", "/Users/alice/rp1.pdf", 256L)])
+  debug_assert(r.b.try_send_staged_local_files("t-rp", "old rp1"), "pure local started")
+  r.b.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{ message_id: "m-b", thread: "t-rp", from: "Worker", excerpt: "B" }))
+  debug_assert(match r.app.host.core.chat_view("t-rp") { Some(v) => v.reply_to is None; None => false }, "core reply_to still None")
+  r.b.local_files_failed(sent[0].0, "t-rp", "snapshot_read_error")
+  debug_assert(match r.b.model.reply_target.get() { Some(t) => t.message_id == "m-b"; None => false }, "AppState reply target B kept")
+  debug_assert(r.b.model.pasted_for("t-rp").items.length() == 0, "pure local stale placeholder cleared")
+  debug_assert(r.b.extra.local_models.staged_local_files.get("t-rp") is None, "pure local PDF not restaged")
+  r.b.act(comma_app_state::AppAction::SendTo("t-rp", "reply to B"))
+  debug_assert(sent.length() == 1, "reply to B does not trigger file registration")
+  let mut post_body = ""
+  for s in r.app.host.sent {
+    if s.req.method == "POST" && s.req.path.starts_with(detail + "/messages") {
+      post_body = s.req.body.unwrap_or("")
+    }
+  }
+  debug_assert(post_body.contains("\"reply_to_message_id\":\"m-b\"") && post_body.contains("reply to B") && !post_body.contains("rp1.pdf") && !post_body.contains("lfi1_"), "reply POST clean: " + post_body)
+
+  // Mixed Task: same AppState-only reply switch to m-b during local_files_failed.
+  let r2 = mixed_attach_run()
+  let sent2 : Array[(Int, String, String, String)] = []
+  r2.b.on_local_files_send(
+    fn(_ws : String) -> Bool { true },
+    fn(req_id : Int, ws : String, conv : String, text : String, _files : Array[(String, String, String)]) {
+      sent2.push((req_id, ws, conv, text))
+    },
+  )
+  let detail2 = "/v1/comma/groups/g_demo/conversations/t-rpm"
+  r2.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-rpm"))))
+  debug_assert(cub_answer_detail(r2.app.host, detail2, 200, "{\"id\":\"t-rpm\",\"group_id\":\"g_demo\",\"title\":\"Rpm\",\"status\":\"active\",\"kind\":\"agent_task\",\"messages\":[{\"message_id\":\"m-b\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"content\":[{\"type\":\"text\",\"text\":\"B\"}]}]}"), "t-rpm loaded")
+  r2.b.attach_paths("t-rpm", [("lp_rpm", "rpm.pdf", "/Users/alice/rpm.pdf", 256L)])
+  r2.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Attach("t-rpm", [("img_rpm", "rpm.png", "PNG-BYTES".to_bytes())], true))))
+  debug_assert(r2.b.try_send_mixed_local_files("t-rpm", "old rpm", [("rpm.png", "img_rpm")]), "mixed started")
+  r2.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RemoveAttachment("img_rpm"))))
+  r2.b.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{ message_id: "m-b", thread: "t-rpm", from: "Worker", excerpt: "B" }))
+  debug_assert(match r2.app.host.core.chat_view("t-rpm") { Some(v) => v.reply_to is None; None => false }, "mixed core reply_to still None")
+  r2.b.local_files_failed(sent2[0].0, "t-rpm", "snapshot_read_error")
+  debug_assert(match r2.b.model.reply_target.get() { Some(t) => t.message_id == "m-b"; None => false }, "mixed AppState reply target B kept")
+  debug_assert(r2.b.model.pasted_for("t-rpm").items.length() == 0, "mixed stale placeholder cleared")
+  debug_assert(r2.b.extra.local_models.staged_local_files.get("t-rpm") is None, "mixed PDF not restaged")
+  r2.b.act(comma_app_state::AppAction::SendTo("t-rpm", "reply mix B"))
+  debug_assert(sent2.length() == 1, "mixed reply to B does not trigger file registration")
+  let mut post_body2 = ""
+  for s in r2.app.host.sent {
+    if s.req.method == "POST" && s.req.path.starts_with(detail2 + "/messages") {
+      post_body2 = s.req.body.unwrap_or("")
+    }
+  }
+  debug_assert(post_body2.contains("\"reply_to_message_id\":\"m-b\"") && post_body2.contains("reply mix B") && !post_body2.contains("rpm.pdf") && !post_body2.contains("rpm.png") && !post_body2.contains("lfi1_"), "mixed reply POST clean: " + post_body2)
+}

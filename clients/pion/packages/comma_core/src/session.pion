@@ -276,6 +276,9 @@ fn pending_has_foreign(pending : Array[PendingRevocation], origin : String) -> B
 
 fn Core::on_probe(self : Core, epoch : Int, ref_ : String, r : HttpResult) -> Unit {
   if epoch != self.epoch {
+    if !self.guest_handoff_in_flight {
+      self.resume_held_after_probe()
+    }
     return
   }
   if self.is_web_cookie() {
@@ -287,7 +290,10 @@ fn Core::on_probe(self : Core, epoch : Int, ref_ : String, r : HttpResult) -> Un
       Ok(p) =>
       match p.credential {
         // A probe's answer must never carry a credential.
-        Some(_) => self.publish_problem(comma_protocol::ProblemCode::ProtocolMismatch, comma_protocol::ProblemOperation::Reconcile)
+        Some(_) => {
+          self.publish_problem(comma_protocol::ProblemCode::ProtocolMismatch, comma_protocol::ProblemOperation::Reconcile)
+          self.resume_held_after_probe()
+        }
         None =>
         if self.is_web_cookie() {
           self.reprobe_idx = 0
@@ -295,6 +301,7 @@ fn Core::on_probe(self : Core, epoch : Int, ref_ : String, r : HttpResult) -> Un
           if !p.guest {
             self.redeem_guest_import()
           }
+          self.resume_held_after_probe()
         } else {
           self.vault_change(
             VaultChange::Adopt(ref_, p.session_id, p.user_id, p.email, p.expires_at),
@@ -302,7 +309,10 @@ fn Core::on_probe(self : Core, epoch : Int, ref_ : String, r : HttpResult) -> Un
           )
         }
       }
-      Err(_) => self.publish_problem(comma_protocol::ProblemCode::ProtocolMismatch, comma_protocol::ProblemOperation::Reconcile)
+      Err(_) => {
+        self.publish_problem(comma_protocol::ProblemCode::ProtocolMismatch, comma_protocol::ProblemOperation::Reconcile)
+        self.resume_held_after_probe()
+      }
     }
     Err(e) =>
     if e.unauthorized {
@@ -322,13 +332,16 @@ fn Core::on_probe(self : Core, epoch : Int, ref_ : String, r : HttpResult) -> Un
       }
     } else {
       match e.error {
-        comma_protocol::OpError::ProtocolMismatchErr =>
-        self.publish_problem(comma_protocol::ProblemCode::ProtocolMismatch, comma_protocol::ProblemOperation::Reconcile)
+        comma_protocol::OpError::ProtocolMismatchErr => {
+          self.publish_problem(comma_protocol::ProblemCode::ProtocolMismatch, comma_protocol::ProblemOperation::Reconcile)
+          self.resume_held_after_probe()
+        }
         _ =>
         if self.lease().is_some() {
           // Shown signed in from the store: a temporary outage does not end it; probe again in the background.
           self.schedule_reprobe(epoch, self.reprobe_idx)
           self.reprobe_idx = self.reprobe_idx + 1
+          self.resume_held_after_probe()
         } else {
           self.publish_problem(comma_protocol::ProblemCode::SessionProbeUnavailable, comma_protocol::ProblemOperation::Reconcile)
         }
@@ -399,6 +412,9 @@ fn Core::reconcile_web_session(self : Core) -> Unit {
 
 fn Core::on_web_reconcile(self : Core, epoch : Int, r : HttpResult) -> Unit {
   if epoch != self.epoch {
+    if !self.guest_handoff_in_flight {
+      self.resume_held_after_probe()
+    }
     return
   }
   self.web_cookie_reconcile_in_flight = false
@@ -411,8 +427,9 @@ fn Core::on_web_reconcile(self : Core, epoch : Int, r : HttpResult) -> Unit {
           if !p.guest {
             self.redeem_guest_import()
           }
+          self.resume_held_after_probe()
         }
-        _ => ()
+        _ => self.resume_held_after_probe()
       }
     Err(e) =>
       if e.unauthorized {
@@ -423,8 +440,10 @@ fn Core::on_web_reconcile(self : Core, epoch : Int, r : HttpResult) -> Unit {
           self.publish_signed_out(comma_protocol::SignedOutReason::Unauthorized)
           self.check_guest_availability()
         }
+      } else {
+        // Non-401 network jitter / 5xx / offline: ignore silently, never disrupt SignedIn or gate_open.
+        self.resume_held_after_probe()
       }
-      // Non-401 network jitter / 5xx / offline: ignore silently, never disrupt SignedIn or gate_open.
   }
 }
 
@@ -1155,10 +1174,14 @@ fn Core::on_vault_changed(self : Core, id : Int, a : VaultAnswer) -> Unit {
           self.took(v)
           self.reprobe_idx = 0
           self.publish_signed_in(proj)
+          self.resume_held_after_probe()
           self.start_drain()
         }
-        VaultAnswer::Unchanged => ()
-        _ => self.publish_problem(comma_protocol::ProblemCode::CredentialMutationUncertain, comma_protocol::ProblemOperation::Reconcile)
+        VaultAnswer::Unchanged => self.resume_held_after_probe()
+        _ => {
+          self.publish_problem(comma_protocol::ProblemCode::CredentialMutationUncertain, comma_protocol::ProblemOperation::Reconcile)
+          self.resume_held_after_probe()
+        }
       }
     }
     VaultPending::Invalidate(epoch, reason) => {
@@ -1757,6 +1780,7 @@ fn Core::on_guest_handoff(self : Core, epoch : Int, r : HttpResult) -> Unit {
           "unknown"
         }
         self.told_auth_error(code)
+        self.resume_held_after_probe()
       }
     }
   }

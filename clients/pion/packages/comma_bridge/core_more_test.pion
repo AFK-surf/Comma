@@ -129,12 +129,15 @@ test "bridge attachments: a pasted image and dropped files go to the workspace's
   r.b.attach("home", [("p1", "shot.png", "PNG".to_bytes()), ("d1", "plan.txt", "plan".to_bytes()), ("d2", "empty.txt", "".to_bytes())], false)
   debug_assert(sent(r, "UploadGroupFile") == 2, "each once; an empty one refused")
   let a = r.b.attachments().of("home")
-  debug_assert(a.items.length() == 2 && a.refused == Some("empty"), "two kept, the refusal said")
-  debug_assert(a.ready() && a.paths().length() == 2, "uploaded: ready to send")
+  debug_assert(a.items.length() == 3 && a.items[2].name == "empty.txt" && !a.ready(), "empty file retained, send blocked")
+  r.b.remove_attachment(a.items[2].key)
+  let ready = r.b.attachments().of("home")
+  debug_assert(ready.ready() && ready.paths().length() == 2, "uploaded: ready after removal")
   r.b.clear_attachments()
   debug_assert(r.b.attachments().of("home").items.length() == 0, "sent: let go")
   // (another workspace, or another account: none of them carried over)
-  r.b.attach("home", [("p2", "next.png", "PNG".to_bytes())], true)
+  r.b.attach("home", [("p2", "next.png", "PNG".to_bytes()), ("p-empty", "empty", Bytes::new(0))], true)
+  debug_assert(!r.b.attachments().of("home").ready(), "failure before workspace switch")
   r.b.team(comma_core::TeamCmd::CreateTeam("Smoke Team", ""))
   debug_assert(r.b.attachments().by.length() == 0, "a workspace switch lets them go")
   r.b.attach("home", [("p3", "again.png", "PNG".to_bytes())], true)
@@ -199,4 +202,68 @@ fn members_of(o : Option[comma_protocol::TeamMemberPage]) -> Int {
     Some(p) => p.members.length()
     None => -1
   }
+}
+
+test "P-491 direct account switch clears rejected attachments even with the same workspace id" {
+  let hold = Hold::{ on: false }
+  let r = rtb_home([rtb_msg("u-1", 1, "user", "Hi")], seed=11L, hold~)
+  let m = r.b.model
+  let first = m.user_id.get()
+  let ws = m.rt.workspace.get()
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("home", "first draft"))))
+  r.b.attach("home", [("drop-empty", "empty.txt", Bytes::new(0))], false)
+  debug_assert(m.draft_for("home") == "first draft" && m.pasted_for("home").items.length() == 1 && !m.pasted_for("home").ready(), "first account holds the refusal")
+  hold.on = true
+  r.app.host.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::AddAccount))
+  r.app.host.cmd(comma_core::CoreCmd::RequestEmailCode("kai@example.com"))
+  let _ = r.app.host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_kai\"}")
+  r.app.host.cmd(comma_core::CoreCmd::VerifyEmailCode("123456"))
+  let _ = r.app.host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_kai\",\"token\":\"bearer-kai\",\"user\":{\"id\":\"u_kai\",\"email\":\"kai@example.com\",\"name\":\"Kai\"}}")
+  r.app.settle()
+  let _ = r.app.host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_kai\",\"email\":\"kai@example.com\",\"name\":\"Kai\",\"locale\":\"en\"}")
+  let _ = r.app.host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_demo\",\"id\":\"" + ws + "\",\"name\":\"Kai's workspace\",\"status\":\"ready\"}]}")
+  let _ = r.app.host.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_demo\",\"id\":\"" + ws + "\",\"name\":\"Kai's workspace\"}}")
+  r.app.settle()
+  hold.on = false
+  r.app.settle()
+  debug_assert(m.user_id.get() != "" && m.user_id.get() != first, "another account: \{first} -> \{m.user_id.get()}")
+  debug_assert(m.draft_for("home") == "" && m.pasted_for("home").items.length() == 0 && r.b.attachments().by.length() == 0, "new account starts clean")
+}
+
+test "P-491 direct Home send preserves a ready picked file while an intake failure remains" {
+  let (r, home) = attach_run()
+  r.b.picked(comma_app_state::PickFor::PickAttach, [("ready.txt", "ready".to_bytes())])
+  attach_answer(r, 201, "{\"path\":\"/uploads/ready.txt\",\"name\":\"ready.txt\",\"size\":5}")
+  r.b.refuse_attachments("home", [("empty.txt", "empty")])
+  r.b.act(comma_app_state::AppAction::SendTo("home", "Read"))
+  debug_assert(home.length() == 0 && r.b.model.attachments_for("home").length() == 1, "no partial direct send")
+  let key = r.b.model.pasted_for("home").items[0].key
+  attach_do(r, comma_app_state::MoreCmd::RemoveAttachment(key))
+  r.b.act(comma_app_state::AppAction::SendTo("home", "Read"))
+  debug_assert(home.length() == 1 && home[0].contains("/uploads/ready.txt"), "accepted file sent once")
+}
+
+test "P-491 phones and question cards never get non-removable intake errors" {
+  let info = test_info()
+  let app = DemoApp::new({ ..info, client_kind: comma_protocol::ClientKind::Ios }, fn(_s : comma_core::Settings) { () })
+  let phone = Bridge::new(app.ports(fn(_) { () }, comma_app_state::Platform::Linux, false))
+  phone.attach("home", [("paste-1", "empty.png", Bytes::new(0))], true)
+  debug_assert(phone.attachments().of("home").items.length() == 0, "no hidden phone gate")
+  let r = signed_in()
+  r.b.picked(comma_app_state::PickFor::PickCardImages("q"), [("empty.png", Bytes::new(0))])
+  debug_assert(r.b.model.card_images("q").items.length() == 0, "no dead retry")
+}
+
+test "P-491 a failed row does not consume the final local restore slot" {
+  let r = signed_in()
+  r.b.refuse_attachments("home", [("bad.txt", "empty")])
+  let files : Array[(String, String, String, String, Int64)] = []
+  for i in 0..<comma_app_state::ATTACHMENTS_MAX {
+    let name = "note-" + i.to_string() + ".txt"
+    files.push((name, "/fixture/" + name, name, "text/plain", 4L))
+  }
+  r.b.restore_local_items("home", files)
+  let draft = r.b.attachments().of("home")
+  debug_assert(draft.attachment_count() == comma_app_state::ATTACHMENTS_MAX && draft.attachment_count(include_local=false) == 0, "all local receipts restored")
+  debug_assert(draft.items.length() == comma_app_state::ATTACHMENTS_MAX + 1 && !draft.ready(), "unresolved failure still gates send")
 }

@@ -1,0 +1,140 @@
+// The driver handles relay streams. A second thread waits on their TCP poller and wakes the UDP poller.
+
+import "tcp"
+import "udp"
+
+struct TcpNotices {
+  mut parked : Bool
+  mut failed : Bool
+  ready : Map[Int, Int]
+}
+
+enum TcpRetry {
+  Unregistered
+  Interest
+}
+
+struct TcpWaiter {
+  poller : Mutex[tcp::TcpPoller]
+  waker : tcp::TcpWaker
+  notices : Mutex[TcpNotices]
+  armed : Channel[Bool]
+  /// Accessed only by the driver.
+  retry : Map[Int, TcpRetry]
+  mut next : Int
+}
+
+fn TcpWaiter::new() -> Result[TcpWaiter, tcp::TcpError] {
+  let poller = tcp::TcpPoller::new()?
+  Ok(TcpWaiter::{
+    waker: poller.waker(), poller: Mutex::new(poller),
+    notices: Mutex::new(TcpNotices::{ parked: true, failed: false, ready: Map::new() }),
+    armed: Channel::new(1), retry: Map::new(), next: 0,
+  })
+}
+
+/// One TCP wait per arm. The driver edits only after waking an active wait, and it alone can arm again.
+fn listen_aside(poller : Mutex[tcp::TcpPoller], notices : Mutex[TcpNotices], armed : Channel[Bool], udp_waker : udp::UdpWaker) -> Unit {
+  let events : Array[tcp::TcpEvent] = []
+  while armed.recv() is Some(_) {
+    let mut failed = false
+    poller.with_lock(fn(p : tcp::TcpPoller) -> Unit {
+      failed = p.wait_into(events, -1) is Err(_)
+      notices.with_lock(fn(n : TcpNotices) -> Unit {
+        for e in events {
+          if e.token >= 0 { n.ready.set(e.token, n.ready.get(e.token).unwrap_or(0) | e.events) }
+        }
+        n.parked = true
+        n.failed = failed
+      })
+    })
+    let _ = udp_waker.wake()
+    if failed { return }
+  }
+}
+
+fn TcpWaiter::arm(self : TcpWaiter) -> Bool {
+  let mut start = false
+  let mut failed = false
+  self.notices.with_lock(fn(n : TcpNotices) -> Unit {
+    failed = n.failed
+    start = n.parked && !failed
+    if start { n.parked = false }
+  })
+  if start { let _ = self.armed.try_send(true) }
+  failed || self.retry.length() > 0
+}
+
+fn TcpWaiter::interrupt(self : TcpWaiter) -> Unit {
+  let mut waiting = false
+  self.notices.with_lock(fn(n : TcpNotices) -> Unit { waiting = !n.parked })
+  if waiting { let _ = self.waker.wake() }
+}
+
+fn TcpWaiter::add(self : TcpWaiter, stream : tcp::TcpStream) -> Result[Int, tcp::TcpError] {
+  let token = self.next
+  self.next = self.next + 1
+  self.interrupt()
+  let mut result : Result[Unit, tcp::TcpError] = Ok(())
+  self.poller.with_lock(fn(p : tcp::TcpPoller) -> Unit { result = p.add(stream, token, tcp::EVENT_READ) })
+  match result {
+    Ok(_) => Ok(token)
+    // The previous driver could wait on more than the upstream poller's 64 streams.
+    // Keep the extra streams usable with the same backoff as a failed interest edit.
+    Err(tcp::TcpError::TableFull) => {
+      self.retry.set(token, TcpRetry::Unregistered)
+      Ok(token)
+    }
+    Err(e) => Err(e)
+  }
+}
+
+fn TcpWaiter::drop(self : TcpWaiter, stream : tcp::TcpStream, token : Int) -> Unit {
+  if !(self.retry.get(token) is Some(TcpRetry::Unregistered)) {
+    self.interrupt()
+    self.poller.with_lock(fn(p : tcp::TcpPoller) -> Unit { let _ = p.remove(stream) })
+  }
+  self.notices.with_lock(fn(n : TcpNotices) -> Unit { n.ready.remove(token) })
+  self.retry.remove(token)
+  let _ = stream.close()
+}
+
+fn TcpWaiter::take(self : TcpWaiter, token : Int) -> Int {
+  let mut bits = 0
+  self.notices.with_lock(fn(n : TcpNotices) -> Unit {
+    bits = if n.failed { tcp::EVENT_READ } else { n.ready.get(token).unwrap_or(0) }
+    n.ready.remove(token)
+  })
+  if self.retry.get(token) is Some(_) { bits | tcp::EVENT_READ } else { bits }
+}
+
+fn TcpWaiter::interest_is_current(self : TcpWaiter, token : Int) -> Unit {
+  if self.retry.get(token) is Some(TcpRetry::Interest) { self.retry.remove(token) }
+}
+
+fn TcpWaiter::want(self : TcpWaiter, stream : tcp::TcpStream, token : Int, writable : Bool) -> Bool {
+  if self.retry.get(token) is Some(TcpRetry::Unregistered) { return false }
+  self.interrupt()
+  let mut changed = false
+  let mask = tcp::EVENT_READ | (if writable { tcp::EVENT_WRITE } else { 0 })
+  self.poller.with_lock(fn(p : tcp::TcpPoller) -> Unit { changed = p.modify(stream, mask) is Ok(_) })
+  if changed { self.retry.remove(token) } else { self.retry.set(token, TcpRetry::Interest) }
+  changed
+}
+
+fn TcpWaiter::start(self : TcpWaiter, s : Scope, waker : udp::UdpWaker) -> Channel[Bool] {
+  let over : Channel[Bool] = Channel::new(1)
+  let (poller, notices, armed) = (self.poller, self.notices, self.armed)
+  spawn(s, fn() -> Unit {
+    listen_aside(poller, notices, armed, waker)
+    over.close()
+  })
+  over
+}
+
+fn TcpWaiter::stop(self : TcpWaiter, over : Channel[Bool]) -> Unit {
+  self.armed.close()
+  let _ = self.waker.wake()
+  let _ = over.recv()
+  self.poller.with_lock(fn(p : tcp::TcpPoller) -> Unit { p.close() })
+}

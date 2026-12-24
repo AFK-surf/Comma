@@ -85,8 +85,8 @@ test "palette: while it leaves it keeps the search's rows and the hit's preview,
     m.act(comma_app_state::AppAction::OpenPalette)
     t.run_for(300.0)
     m.act(comma_app_state::AppAction::PaletteType("numbers"))
-    let hit = comma_app_state::TaskHit::{ id: "t-b", title: "Beta", title_marks: [], excerpt: "The quarterly numbers are in.", excerpt_marks: [(14, 21)], message: "m-7", updated_ms: comma_app_state::fixture_now_ms }
-    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(Some(comma_app_state::PaletteFound::{ query: "numbers", status: "ready", hits: [hit], files: [] })))))
+    let hit = comma_app_state::TaskHit::{ id: "t-b", group: "", title: "Beta", title_marks: [], excerpt: "The quarterly numbers are in.", excerpt_marks: [(14, 21)], message: "m-7", updated_ms: comma_app_state::fixture_now_ms }
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(Some(comma_app_state::PaletteFound::{ query: "numbers", group: "", status: "ready", hits: [hit], files: [] })))))
     t.run_for(400.0)
     debug_assert(t.all(view::Role::Region, label="Beta").length() == 1, "the hit previewed")
     debug_assert(t.all(view::Role::Region, label="Alpha").length() == 0, "not the newest Task")
@@ -111,7 +111,7 @@ test "palette: while it leaves it keeps the search's rows and the hit's preview,
   leaves("Escape", under)
   let _ = found()
   // (the hit chosen: its Task opened under the palette as it leaves, the page's own words changing)
-  m.act(comma_app_state::AppAction::PaletteChoose(comma_app_state::PaletteEntry::PaletteHit("t-b")))
+  m.act(comma_app_state::AppAction::PaletteChoose(comma_app_state::PaletteEntry::PaletteHit("t-b", "", "m-7")))
   leaves("the hit chosen", -1)
   t.dispose()
 }

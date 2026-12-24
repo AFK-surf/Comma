@@ -452,3 +452,320 @@ test "session_history_preview signal updates, clears immediately, and resets on 
   m.more.forget(false)
   debug_assert(m.more.session_history_preview.get() is None, "forget clears preview")
 }
+
+test "session_history P-424: unknown timestamps and unmeasured model ids" {
+  let tc = SessionHistoryToolCall::{
+    id: "c_syn",
+    name: "fs.read_file",
+    summary: "read",
+    operation: "a.pion",
+    dest_id: "",
+    dest_name: "",
+    action: "Read",
+  }
+  let r_undated_user = mk_sh_rec("u0", "user", "input", 0L, summary="missing ts")
+  let r_undated_model = mk_sh_rec("m0", "assistant", "model", 0L, summary="no exec", tool_calls=[tc])
+  let r_wrong_lane = mk_sh_rec("m1", "assistant", "model", 1000L, summary="tool exec on model", execution=Some(SessionHistoryExecution::{
+    id: "ex1",
+    lane: "tool",
+    started_at_ms: 1000L,
+    first_token_at_ms: None,
+    observed_at_ms: 1200L,
+    completed_at_ms: Some(1200L),
+    duration_ms: 200L,
+    live: false,
+  }))
+  let r_thinking = mk_sh_rec("th1", "system", "thinking", 1300L, summary="thought")
+  let r_measured = mk_sh_rec("m2", "assistant", "model", 1400L, summary="ok", execution=Some(SessionHistoryExecution::{
+    id: "ex2",
+    lane: "model",
+    started_at_ms: 1400L,
+    first_token_at_ms: Some(1500L),
+    observed_at_ms: 2000L,
+    completed_at_ms: Some(2000L),
+    duration_ms: 600L,
+    live: false,
+  }))
+  let recs = [r_undated_user, r_undated_model, r_wrong_lane, r_thinking, r_measured]
+  let entries = project_session_history_entries(recs)
+  let tl = session_timeline(entries, 3000L)
+  // Synthetic tool entry created from assistant tool_call (entry.tool && rec.kind == "assistant") must NOT be counted as unknown.
+  // `project_session_history_entries` sorts undated entries by entry id ("m0" before "u0").
+  debug_assert(tl.unknown.length() == 2, "expected 2 unknown entries, got " + tl.unknown.length().to_string())
+  debug_assert(tl.unknown[0] == "m0" && tl.unknown[1] == "u0", "unknown ids preserve ledger order: " + tl.unknown.join(","))
+  let unmeasured = session_unmeasured_model_ids(recs)
+  debug_assert(unmeasured.length() == 3, "expected 3 unmeasured model records, got " + unmeasured.length().to_string())
+  debug_assert(unmeasured[0] == "m0" && unmeasured[1] == "m1" && unmeasured[2] == "th1", "unmeasured ids match Electron predicate")
+  // All-undated feed keeps unknown entries when spans is empty.
+  let empty_tl = session_timeline(project_session_history_entries([r_undated_user]), 1000L)
+  debug_assert(empty_tl.spans.length() == 0 && empty_tl.unknown.length() == 1 && empty_tl.unknown[0] == "u0", "empty spans still keeps unknown")
+  let mini = session_mini_timeline(entries, 3000L)
+  debug_assert(mini.unknown.length() == 0, "mini timeline omits unknown list")
+}
+
+test "session_history P-425: request phase marker layout, clamping, narrow bars, and zoom recalculation" {
+  let exec = SessionHistoryExecution::{
+    id: "m1",
+    lane: "model",
+    started_at_ms: 1000L,
+    first_token_at_ms: Some(1250L),
+    observed_at_ms: 2000L,
+    completed_at_ms: Some(2000L),
+    duration_ms: 1000L,
+    live: false,
+  }
+  let r_model = mk_sh_rec("1", "assistant", "model", 1000L, execution=Some(exec))
+  let r_tool = mk_sh_rec("2", "tool", "success", 2000L, call_id="t1", is_tool_event=true, execution=Some(SessionHistoryExecution::{
+    id: "t1",
+    lane: "tool",
+    started_at_ms: 2000L,
+    first_token_at_ms: None,
+    observed_at_ms: 2500L,
+    completed_at_ms: Some(2500L),
+    duration_ms: 500L,
+    live: false,
+  }))
+  let entries = project_session_history_entries([r_model, r_tool])
+  let tl = session_timeline(entries, 3000L)
+  let base = session_timeline_axis(tl)
+  let m_span = tl.spans[0]
+  let t_span = tl.spans[1]
+  // Non-model span returns None.
+  debug_assert(session_request_phase_layout(t_span, exec, base, tl.start_ms, tl.end_ms, 100.0) is None, "tool lane ignored")
+  let tool_exec = SessionHistoryExecution::{ ..exec, lane: "tool" }
+  debug_assert(session_request_phase_layout(m_span, tool_exec, base, tl.start_ms, tl.end_ms, 100.0) is None, "non-model exec ignored")
+  // Unzoomed full bar (width 100px): start at 0, ttft at 25px, end at 98px.
+  guard session_request_phase_layout(m_span, exec, base, tl.start_ms, tl.end_ms, 100.0) is Some(full) else {
+    debug_assert(false, "expected phase layout")
+    return
+  }
+  debug_assert(full.start_visible && full.end_visible, "both endpoints visible")
+  debug_assert(full.start_x == Some(0.0) && full.end_x == Some(98.0), "start/end edges")
+  match (full.first_token_share, full.ttft_x) {
+    (Some(sh), Some(tx)) => {
+      debug_assert((sh - 0.25).abs() < 0.0001, "ttft share 0.25")
+      debug_assert((tx - 25.0).abs() < 0.01, "ttft x 25px")
+    }
+    _ => debug_assert(false, "expected ttft share and x")
+  }
+  // Open span hides end marker.
+  let open_exec = SessionHistoryExecution::{ ..exec, completed_at_ms: None }
+  guard session_request_phase_layout(m_span, open_exec, base, tl.start_ms, tl.end_ms, 100.0) is Some(op) else {
+    debug_assert(false, "expected open layout")
+    return
+  }
+  debug_assert(op.start_visible && !op.end_visible && op.end_x is None, "open hides end marker")
+  // Narrow bar anti-overlap: 4px drops ttft, 6px packs start/ttft/end cleanly with zero overlap.
+  guard session_request_phase_layout(m_span, exec, base, tl.start_ms, tl.end_ms, 4.0) is Some(n4) else {
+    debug_assert(false, "expected 4px layout")
+    return
+  }
+  debug_assert(n4.start_x == Some(0.0) && n4.ttft_x is None && n4.end_x == Some(2.0), "4px omits colliding ttft")
+  guard session_request_phase_layout(m_span, exec, base, tl.start_ms, tl.end_ms, 6.0) is Some(n6) else {
+    debug_assert(false, "expected 6px layout")
+    return
+  }
+  debug_assert(n6.start_x == Some(0.0) && n6.ttft_x == Some(2.0) && n6.end_x == Some(4.0), "6px packs all 3 ticks")
+  // Zoomed inside [1100, 1900]: hides start/end, keeps full-span folded firstTokenShare (1250 - 1000) / 1000 = 0.25 (Electron parity).
+  let zoomed = session_zoom_axis(base, 1100.0, 1900.0)
+  guard session_request_phase_layout(m_span, exec, zoomed, 1100.0, 1900.0, 160.0) is Some(z_in) else {
+    debug_assert(false, "expected zoomed layout")
+    return
+  }
+  debug_assert(!z_in.start_visible && !z_in.end_visible && z_in.start_x is None && z_in.end_x is None, "clipped endpoints hidden")
+  match (z_in.first_token_share, z_in.ttft_x) {
+    (Some(sh), Some(tx)) => {
+      debug_assert((sh - 0.25).abs() < 0.0001, "zoomed ttft share 0.25")
+      debug_assert((tx - 40.0).abs() < 0.01, "zoomed ttft x 40px")
+    }
+    _ => debug_assert(false, "expected zoomed ttft")
+  }
+  // Zoomed past ttft [1400, 1900]: hides ttft too.
+  let zoomed_past = session_zoom_axis(base, 1400.0, 1900.0)
+  guard session_request_phase_layout(m_span, exec, zoomed_past, 1400.0, 1900.0, 100.0) is Some(z_past) else {
+    debug_assert(false, "expected past layout")
+    return
+  }
+  debug_assert(z_past.first_token_share is None && z_past.ttft_x is None, "clipped ttft hidden")
+}
+
+test "session_history P-425: idle marker intervals aggregate within 48px and remap under zoom" {
+  let r1 = mk_sh_rec("1", "assistant", "model", 1000L, execution=Some(SessionHistoryExecution::{
+    id: "m1",
+    lane: "model",
+    started_at_ms: 1000L,
+    first_token_at_ms: None,
+    observed_at_ms: 2000L,
+    completed_at_ms: Some(2000L),
+    duration_ms: 1000L,
+    live: false,
+  }))
+  let r2 = mk_sh_rec("2", "user", "input", 7000L, summary="after 5s")
+  let r3 = mk_sh_rec("3", "assistant", "model", 7050L, execution=Some(SessionHistoryExecution::{
+    id: "m2",
+    lane: "model",
+    started_at_ms: 7050L,
+    first_token_at_ms: None,
+    observed_at_ms: 7100L,
+    completed_at_ms: Some(7100L),
+    duration_ms: 50L,
+    live: false,
+  }))
+  let r4 = mk_sh_rec("4", "user", "input", 13100L, summary="after 6s")
+  let entries = project_session_history_entries([r1, r2, r3, r4])
+  let tl = session_timeline(entries, 14000L)
+  let base = session_timeline_axis(tl)
+  let tight = session_idle_markers(base, 200.0)
+  debug_assert(tight.length() == 1 && tight[0].count == 2 && tight[0].intervals.length() == 2, "two close gaps aggregated with both intervals")
+  let wide = session_idle_markers(base, 2000.0)
+  debug_assert(wide.length() == 2 && wide[0].intervals.length() == 1 && wide[1].intervals.length() == 1, "wide track keeps separate markers")
+  // Zoom to [1500, 7080]: includes first fold only, remapped into [0, 1].
+  let zoomed = session_zoom_axis(base, 1500.0, 7080.0)
+  let zm = session_idle_markers(zoomed, 400.0)
+  debug_assert(zm.length() == 1 && zm[0].intervals.length() == 1, "zoomed marker keeps only visible interval")
+  debug_assert(zm[0].intervals[0].left >= 0.0 && zm[0].intervals[0].right <= 1.0, "zoomed interval clamped to [0, 1]")
+  debug_assert((zm[0].intervals[0].left - zm[0].position).abs() < 0.0001, "collapsed interval matches marker position")
+}
+
+test "session_history P-425 R2 [P1-2]: zoom strictly intersects idle gaps and truncates visible duration" {
+  let r1 = mk_sh_rec("1", "assistant", "model", 1000L, execution=Some(SessionHistoryExecution::{
+    id: "m1",
+    lane: "model",
+    started_at_ms: 1000L,
+    first_token_at_ms: None,
+    observed_at_ms: 2000L,
+    completed_at_ms: Some(2000L),
+    duration_ms: 1000L,
+    live: false,
+  }))
+  let r2 = mk_sh_rec("2", "user", "input", 7000L, summary="after 5s gap")
+  let r3 = mk_sh_rec("3", "assistant", "model", 7000L, execution=Some(SessionHistoryExecution::{
+    id: "m2",
+    lane: "model",
+    started_at_ms: 7000L,
+    first_token_at_ms: None,
+    observed_at_ms: 7080L,
+    completed_at_ms: Some(7080L),
+    duration_ms: 80L,
+    live: false,
+  }))
+  let entries = project_session_history_entries([r1, r2, r3])
+  let tl = session_timeline(entries, 8000L)
+  let base = session_timeline_axis(tl)
+  // Exact boundary [7000, 7080]: gap [2000, 7000] does NOT strictly intersect.
+  let z_after = session_zoom_axis(base, 7000.0, 7080.0)
+  debug_assert(session_idle_markers(z_after, 400.0).length() == 0, "exact right boundary excludes gap")
+  // Partial overlap [5000, 7080]: only [5000, 7000] (2000ms) is visible.
+  let z_right = session_zoom_axis(base, 5000.0, 7080.0)
+  let mr = session_idle_markers(z_right, 400.0)
+  debug_assert(mr.length() == 1, "partial right overlap yields 1 marker")
+  debug_assert(mr[0].start_ms == 5000.0 && mr[0].end_ms == 7000.0 && mr[0].duration_ms == 2000.0, "right overlap truncates duration to 2000ms")
+  debug_assert(mr[0].intervals[0].start_ms == 5000.0 && mr[0].intervals[0].end_ms == 7000.0, "right overlap interval truncated")
+  // Partial overlap [1000, 4000]: only [2000, 4000] (2000ms) is visible.
+  let z_left = session_zoom_axis(base, 1000.0, 4000.0)
+  let ml = session_idle_markers(z_left, 400.0)
+  debug_assert(ml.length() == 1, "partial left overlap yields 1 marker")
+  debug_assert(ml[0].start_ms == 2000.0 && ml[0].end_ms == 4000.0 && ml[0].duration_ms == 2000.0, "left overlap truncates duration to 2000ms")
+}
+
+test "session_history P-425 R2 [P2-2]: zoomed first_token_share uses full-span folded ratio like Electron" {
+  let exec = SessionHistoryExecution::{
+    id: "m1",
+    lane: "model",
+    started_at_ms: 1000L,
+    first_token_at_ms: Some(1060L),
+    observed_at_ms: 1100L,
+    completed_at_ms: Some(1100L),
+    duration_ms: 100L,
+    live: false,
+  }
+  let r_model = mk_sh_rec("1", "assistant", "model", 1000L, execution=Some(exec))
+  let tl = session_timeline(project_session_history_entries([r_model]), 2000L)
+  let base = session_timeline_axis(tl)
+  let sp = tl.spans[0]
+  // Window [1050, 1100]: span [1000, 1100] is clipped on the left, but firstTokenShare remains (1060-1000)/(1100-1000) = 0.6.
+  let zoomed = session_zoom_axis(base, 1050.0, 1100.0)
+  guard session_request_phase_layout(sp, exec, zoomed, 1050.0, 1100.0, 100.0) is Some(ph) else {
+    debug_assert(false, "expected zoomed layout")
+    return
+  }
+  debug_assert(!ph.start_visible && ph.end_visible, "left clipped, right visible")
+  match (ph.first_token_share, ph.ttft_x) {
+    (Some(sh), Some(tx)) => {
+      debug_assert((sh - 0.6).abs() < 0.0001, "expected full-span share 0.6, got " + sh.to_string())
+      debug_assert((tx - 60.0).abs() < 0.01, "expected ttft_x 60.0, got " + tx.to_string())
+    }
+    _ => debug_assert(false, "expected ttft share and x")
+  }
+}
+
+test "session_history P-425 R2 [P3]: merges 100 close idle intervals in place" {
+  let recs : Array[SessionHistoryRichRecord] = []
+  let mut t = 1000L
+  for i in 0..<101 {
+    let idx = i.to_string()
+    if i > 0 {
+      recs.push(mk_sh_rec("u" + idx, "user", "input", t, summary="gap"))
+    }
+    recs.push(mk_sh_rec("m" + idx, "assistant", "model", t, execution=Some(SessionHistoryExecution::{
+      id: "ex" + idx,
+      lane: "model",
+      started_at_ms: t,
+      first_token_at_ms: None,
+      observed_at_ms: t + 10L,
+      completed_at_ms: Some(t + 10L),
+      duration_ms: 10L,
+      live: false,
+    })))
+    t = t + 2010L
+  }
+  let tl = session_timeline(project_session_history_entries(recs), t)
+  let base = session_timeline_axis(tl)
+  let merged = session_idle_markers(base, 40.0)
+  debug_assert(merged.length() == 1 && merged[0].count == 100 && merged[0].intervals.length() == 100, "100 close gaps merged cleanly")
+}
+
+test "session_history P-425 R3 [P2-2]: wide bars keep unclamped TTFT ratio while narrow bars prevent overlap" {
+  let exec_hi = SessionHistoryExecution::{
+    id: "m_hi",
+    lane: "model",
+    started_at_ms: 1000L,
+    first_token_at_ms: Some(1990L),
+    observed_at_ms: 2000L,
+    completed_at_ms: Some(2000L),
+    duration_ms: 1000L,
+    live: false,
+  }
+  let tl_hi = session_timeline(project_session_history_entries([mk_sh_rec("hi", "assistant", "model", 1000L, execution=Some(exec_hi))]), 2000L)
+  let base_hi = session_timeline_axis(tl_hi)
+  guard session_request_phase_layout(tl_hi.spans[0], exec_hi, base_hi, tl_hi.start_ms, tl_hi.end_ms, 100.0) is Some(ph_hi) else {
+    debug_assert(false, "expected wide 99% layout")
+    return
+  }
+  match ph_hi.ttft_x {
+    Some(tx) => debug_assert((tx - 99.0).abs() < 0.01, "expected unclamped 99px, got " + tx.to_string())
+    None => debug_assert(false, "expected 99% ttft_x")
+  }
+  let exec_lo = SessionHistoryExecution::{ ..exec_hi, id: "m_lo", first_token_at_ms: Some(1010L) }
+  let tl_lo = session_timeline(project_session_history_entries([mk_sh_rec("lo", "assistant", "model", 1000L, execution=Some(exec_lo))]), 2000L)
+  let base_lo = session_timeline_axis(tl_lo)
+  guard session_request_phase_layout(tl_lo.spans[0], exec_lo, base_lo, tl_lo.start_ms, tl_lo.end_ms, 100.0) is Some(ph_lo) else {
+    debug_assert(false, "expected wide 1% layout")
+    return
+  }
+  match ph_lo.ttft_x {
+    Some(tx) => debug_assert((tx - 1.0).abs() < 0.01, "expected unclamped 1px, got " + tx.to_string())
+    None => debug_assert(false, "expected 1% ttft_x")
+  }
+  // Narrow bars retain anti-overlap handling.
+  guard session_request_phase_layout(tl_hi.spans[0], exec_hi, base_hi, tl_hi.start_ms, tl_hi.end_ms, 4.0) is Some(n4) else {
+    debug_assert(false, "expected 4px layout")
+    return
+  }
+  debug_assert(n4.start_x == Some(0.0) && n4.ttft_x is None && n4.end_x == Some(2.0), "4px omits colliding ttft")
+  guard session_request_phase_layout(tl_hi.spans[0], exec_hi, base_hi, tl_hi.start_ms, tl_hi.end_ms, 6.0) is Some(n6) else {
+    debug_assert(false, "expected 6px layout")
+    return
+  }
+  debug_assert(n6.start_x == Some(0.0) && n6.ttft_x == Some(2.0) && n6.end_x == Some(4.0), "6px packs all 3 ticks")
+}

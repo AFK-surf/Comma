@@ -91,9 +91,9 @@ fn cua_step_icon(parent : view::View, s : comma_app_state::QuickCuaStep) -> Unit
   }
 }
 
-fn cua_bubble(parent : view::View, s : comma_app_state::QuickCuaStep, fade : Double, ui_ : comma_app_state::QuickCuaUi, fresh : Bool, hit : (view::View) -> Unit, skydive : () -> Bool, original : () -> String) -> Unit {
+fn cua_bubble(parent : view::View, s : comma_app_state::QuickCuaStep, prompt : Bool, fade : Double, ui_ : comma_app_state::QuickCuaUi, fresh : Bool, hit : (view::View) -> Unit, skydive : () -> Bool, original : () -> String) -> Unit {
   let words = if s.said != "" { msg(s.said) } else { s.text }
-  let failed = s.state == comma_app_state::QuickCuaStepState::CuaFailed && words != ""
+  let failed = !prompt && s.state == comma_app_state::QuickCuaStepState::CuaFailed && words != ""
   let role = if failed { view::Role::Button } else { view::Role::Status }
   let _ = parent.box(fn(b : view::View) -> Unit {
     hit(b)
@@ -272,7 +272,7 @@ pub fn quick_cua_node(parent : view::View, over : () -> comma_app_state::QuickCu
       }
     }
     mounted.v = alive
-    if signals::untracked(fn() { over().skydive }) { hit_rects(rects) }
+    if signals::untracked(fn() { over().skydive || over().actions.length() > 0 }) { hit_rects(rects) }
   }
   let hit = fn(v : view::View) {
     let active = signals::ref_new(true)
@@ -315,7 +315,8 @@ pub fn quick_cua_node(parent : view::View, over : () -> comma_app_state::QuickCu
         .lines_up(view::Live::Is(Some(view::Along::Middle)))
         .padding(view::Live::Is((CUA_MARGIN, CUA_MARGIN, CUA_MARGIN, comma_tokens::space_4xl)))
         let _ = stack.on_layout(fn(_x, _y, _w, h) { stack_h.v = h; report() })
-        stack.switch_by(fn() { over().steps }, fn(col : view::View, steps : Array[comma_app_state::QuickCuaStep]) -> Unit {
+        stack.switch_by(fn() { (over().steps, over().actions) }, fn(col : view::View, state : (Array[comma_app_state::QuickCuaStep], Array[comma_app_state::QuickCuaAction])) -> Unit {
+          let (steps, actions) = state
           let _ = col
           .lines_up(view::Live::Is(Some(view::Along::Middle)))
           .gap(view::Live::Is(comma_tokens::space_md))
@@ -330,9 +331,21 @@ pub fn quick_cua_node(parent : view::View, over : () -> comma_app_state::QuickCu
                 fresh = false
               }
             }
-            cua_bubble(col, s, if back == 0 { 1.0 } else if back == 1 { 0.9 } else { 0.7 }, ui_, fresh && back == 0, hit, fn() { over().skydive }, fn() {
+            cua_bubble(col, s, actions.length() > 0, if back == 0 { 1.0 } else if back == 1 { 0.9 } else { 0.7 }, ui_, fresh && back == 0, hit, fn() { over().skydive }, fn() {
               let copies = over().step_copies
               if i < copies.length() { copies[i] } else { "" }
+            })
+          }
+          if actions.length() > 0 {
+            let _ = col.box(fn(row : view::View) {
+              let mut width = 0.0
+              for a in actions { width += label_width(a.label) + comma_tokens::space_md }
+              let _ = row.row(view::Live::Is(width <= CUA_BUBBLE_W))
+                .gap(view::Live::Is(comma_tokens::space_md))
+                .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              for a in actions {
+                cua_control(row, a.label, "", fn() { (ui_.action)(a.id) }, secondary=!a.primary, hit~)
+              }
             })
           }
         })
@@ -683,8 +696,9 @@ fn controls_width(o : comma_app_state::QuickCuaOverlay) -> Double {
     (if o.paused { label_width("skydive_resume") + comma_tokens::space_xs } else { 0.0 })
 }
 
-fn cua_control(row : view::View, key : String, icon : String, click : () -> Unit, secondary~ : Bool = false) -> Unit {
+fn cua_control(row : view::View, key : String, icon : String, click : () -> Unit, secondary~ : Bool = false, hit~ : (view::View) -> Unit = fn(_v : view::View) { () }) -> Unit {
   headless::button(row, fn() { msg(key) }, fn(_) { click() }, fn(b : view::View, _button : headless::Button) {
+    hit(b)
     let _ = b.width(view::Live::Is(Some(if icon == "" { label_width(key) } else { CUA_BUTTON })))
       .height(view::Live::Is(Some(CUA_BUTTON))).radius(view::Live::Is(CUA_BUTTON / 2.0))
       .lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))

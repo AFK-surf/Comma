@@ -1,7 +1,7 @@
 defmodule SalixAgent.Tools.DynamicUI do
   @moduledoc "Agent-authored, immutable Conversation UI attachments."
   alias SalixAgent.StorageAuthorization
-  alias SalixAgent.Tools.DynamicUIView
+  alias SalixStore.DynamicUIView
   @limit 256 * 1024
   # The data contract of the client card templates (comma.card), generated from
   # clients/packages/chat-contract/src/dynamic-ui/cardContract.ts: a JSON Schema

@@ -2576,23 +2576,11 @@ fn AppModel::briefing_credit_notice(self : AppModel, f : RoutinesFeed) -> Unit {
 }
 
 ///|
-/// The message a send into `thread` replies to, taken as it is sent (ConversationView.tsx's send, replyThread.ts
-/// `replyThreadSendTarget`): the message picked, once; then, where the conversation shows its reply thread
-/// (`AppAction::ReplyThreadLayer`: the thread stays open over it), its newest committed message (its root where it
-/// holds none) while that thread is open; none where no reply thread is open on it. A composer with no such layer (the
-/// compact window's) sends one reply, and plain ones after it.
-pub fn AppModel::take_reply_to(self : AppModel, thread : String) -> Option[String] {
+/// Read-only equivalent of `AppModel::take_reply_to`: returns the message id a send into `thread` would reply to
+/// without clearing `reply_target` or `reply_thread`.
+pub fn AppModel::peek_reply_to(self : AppModel, thread : String) -> Option[String] {
   match signals::untracked(fn() { self.reply_target.get() }) {
-    Some(t) if t.thread == thread => {
-      signals::batch(fn() {
-        self.reply_target.set(None)
-        // (where no layer shows the thread, nothing would say it is still open, nor close it: the reply is one send's)
-        if self.reply_layers.untracked().get(thread).unwrap_or(0) == 0 {
-          self.reply_thread.set(None)
-        }
-      })
-      return Some(t.message_id)
-    }
+    Some(t) if t.thread == thread => return Some(t.message_id)
     _ => ()
   }
   match signals::untracked(fn() { self.reply_thread.get() }) {
@@ -2613,6 +2601,29 @@ pub fn AppModel::take_reply_to(self : AppModel, thread : String) -> Option[Strin
     }
     _ => None
   }
+}
+
+///|
+/// The message a send into `thread` replies to, taken as it is sent (ConversationView.tsx's send, replyThread.ts
+/// `replyThreadSendTarget`): the message picked, once; then, where the conversation shows its reply thread
+/// (`AppAction::ReplyThreadLayer`: the thread stays open over it), its newest committed message (its root where it
+/// holds none) while that thread is open; none where no reply thread is open on it. A composer with no such layer (the
+/// compact window's) sends one reply, and plain ones after it.
+pub fn AppModel::take_reply_to(self : AppModel, thread : String) -> Option[String] {
+  match signals::untracked(fn() { self.reply_target.get() }) {
+    Some(t) if t.thread == thread => {
+      signals::batch(fn() {
+        self.reply_target.set(None)
+        // (where no layer shows the thread, nothing would say it is still open, nor close it: the reply is one send's)
+        if self.reply_layers.untracked().get(thread).unwrap_or(0) == 0 {
+          self.reply_thread.set(None)
+        }
+      })
+      return Some(t.message_id)
+    }
+    _ => ()
+  }
+  self.peek_reply_to(thread)
 }
 
 ///|

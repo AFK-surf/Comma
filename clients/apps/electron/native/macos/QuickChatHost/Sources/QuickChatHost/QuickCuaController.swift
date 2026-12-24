@@ -1070,6 +1070,11 @@ final class QuickCuaController {
             return
         }
         guard let bubble = bubbles.first(where: { $0.layer.frame.contains(inStack) }) else { return }
+        if !model.actions.isEmpty, bubble === bubbles.last {
+            let point = bubble.layer.convert(inStack, from: stack)
+            if let id = bubble.action(at: point) { emit(.cuaAction(epoch: epoch, action: id)) }
+            return
+        }
         if skydive, bubble.step.state == .failed {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(bubble.step.copyText ?? bubble.step.text, forType: .string)
@@ -1120,15 +1125,16 @@ final class QuickCuaController {
         var pool = bubbles
         var next: [QuickCuaBubble] = []
         var entering: [QuickCuaBubble] = []
-        for step in steps {
+        for (i, step) in steps.enumerated() {
+            let actions = i == steps.count - 1 ? model.actions : []
             let index = pool.firstIndex { $0.step.text == step.text }
                 ?? pool.firstIndex { $0.step.text == strings.working && $0.step.state == .working }
             if let index {
                 let reused = pool.remove(at: index)
-                reused.show(step, palette: palette, scale: scale)
+                reused.show(step, actions: actions, palette: palette, scale: scale)
                 next.append(reused)
             } else {
-                let bubble = QuickCuaBubble(step, palette: palette, scale: scale)
+                let bubble = QuickCuaBubble(step, actions: actions, palette: palette, scale: scale)
                 // Without the stack's own cross-fade, which would show its old picture over the moving bubbles.
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)

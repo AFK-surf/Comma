@@ -80,15 +80,18 @@ defmodule StreamingCopyMemoryDemo do
         [src_event]
       )
 
-      base_ctx = %{
-        tenant_id: tenant_id,
-        group_id: group_id,
-        agent_id: agent_id,
-        session_id: SalixStore.Ids.new_session_id(),
-        role: "worker",
-        runtime_kind: :external,
-        plugin_projection: runtime_plugin_projection!(group_id)
-      }
+      identity = %{tenant_id: tenant_id, group_id: group_id, agent_id: agent_id}
+      {policies, _privacy_scope} = SalixAgent.PolicyDecoder.resolve_agent_policies(identity)
+
+      base_ctx =
+        identity
+        |> Map.merge(policies)
+        |> Map.merge(%{
+          session_id: SalixStore.Ids.new_session_id(),
+          role: "worker",
+          runtime_kind: :external,
+          plugin_projection: runtime_plugin_projection!(group_id)
+        })
 
       ctx =
         Map.put(

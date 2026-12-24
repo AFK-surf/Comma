@@ -141,25 +141,7 @@ pub fn SalixMessage::verification_codes(self : SalixMessage) -> Array[MessageCod
 
 // One spelling for a service's name (its width, blanks and case aside), to tell its newer code from an older one.
 fn code_service_key(service : String) -> String {
-  let sb = StringBuilder::new()
-  let mut blank = false
-  let mut i = 0
-  while i < service.length() {
-    let (ch, len) = strs::decode_scalar(service, i)
-    let c = ch.to_int()
-    if (c == 0xFFFD && len == 1) || ecma_string::is_white_space(c) {
-      blank = true
-    } else {
-      if blank && !sb.is_empty() {
-        sb.write_string(" ")
-      }
-      blank = false
-      // (fullwidth ASCII is ASCII in NFKC)
-      if c >= 0xFF01 && c <= 0xFF5E { sb.write_byte((c - 0xFEE0).to_byte()) } else { sb.write_char(ch) }
-    }
-    i = i + len
-  }
-  ecma_string::to_lower_case(sb.to_string())
+  unicode_lower(split_es_whitespace(normalize_nfkc(service)).join(" "))
 }
 
 ///|

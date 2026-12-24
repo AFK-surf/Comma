@@ -7,7 +7,14 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
 
   alias Comma.{Accounts, MemberSourceItems, Recommendations, Repo, TelegramLinks}
   alias Comma.Data.MemberSourceItem
-  alias CommaWeb.{HomeMail, ProactiveCheck, ProactiveDirectHome, ProactiveUnreadFallback}
+
+  alias CommaWeb.{
+    HomeMail,
+    Proactive,
+    ProactiveCheck,
+    ProactiveDirectHome,
+    ProactiveUnreadFallback
+  }
 
   alias SalixIM.{
     ConversationQuestion,
@@ -136,21 +143,8 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
     }
   end
 
-  describe "unit: shorten_link_label/2 and build/1" do
-    test "shortens long titles cleanly and falls back when blank" do
-      assert ProactiveDirectHome.shorten_link_label("  Short   title  ", "GitHub") ==
-               "Short title"
-
-      long = String.duplicate("a", 60)
-      short = ProactiveDirectHome.shorten_link_label(long, "GitHub")
-      assert String.length(short) == 48
-      assert String.ends_with?(short, "…")
-
-      assert ProactiveDirectHome.shorten_link_label("   ", "Slack") == "Slack"
-      assert ProactiveDirectHome.shorten_link_label(nil, nil) == "Source"
-    end
-
-    test "builds localized ordinary direct_home with humanized link, no Notebook footer, grounded sandbox_pr card, and compact router_context" do
+  describe "unit: build/1" do
+    test "builds localized ordinary direct_home with a PR link, no Notebook footer, grounded sandbox_pr card, and compact router_context" do
       item = %{
         "sourceId" => "src_gh",
         "toolkit" => "github",
@@ -220,10 +214,12 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
 
       assert [text_block | _] = payload["content"]
       assert text_block["type"] == "text"
-      assert text_block["text"] =~ "zanwei 请你评审 PR #7650。"
 
-      assert text_block["text"] =~
-               "[Fix @Alice timeout on proactive check](https://github.com/AFK-surf/Cue/pull/7650)"
+      assert text_block["text"] ==
+               "zanwei 请你评审 PR #7650。 [PR #7650](https://github.com/AFK-surf/Cue/pull/7650)"
+
+      assert ProactiveDirectHome.source_message(item, "请评审。", "zh") ==
+               "请评审。 [PR #7650](https://github.com/AFK-surf/Cue/pull/7650)"
 
       refute text_block["text"] =~ "Notebook.md"
 
@@ -691,15 +687,8 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
         assert is_nil(ConversationQuestion.question_block(restricted_payload["content"]))
       end
 
-      # shorten_link_label strips Slack angle-bracket links/mentions before slicing (no `<h…` leaks),
-      # Slack direct_home falls back to `#channel` if uninlined, and inlined primary URLs emit zero trailing reference.
       slack_title =
         "已定位并修复 Windows 更新卡死 / 更新不上去的 4 个根因，PR #871 (<https://github.com/AFK-surf/zan/pull/871|github.com/AFK-surf/zan/pull/871>)"
-
-      clean_label = ProactiveDirectHome.shorten_link_label(slack_title, "Slack")
-      refute clean_label =~ "<http"
-      refute clean_label =~ "<h"
-      assert clean_label =~ "PR #871"
 
       slack_url = "https://afk-ai.slack.com/archives/C0FARVIEW/p1797697387000100"
 
@@ -730,7 +719,10 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
         })
 
       [%{"text" => uninlined_text} | _] = uninlined_slack["content"]
-      assert uninlined_text =~ "\n\n[#farview](#{slack_url})"
+
+      assert uninlined_text ==
+               "[PR #871](https://github.com/AFK-surf/zan/pull/871) merged a Windows updater fix. [#farview](#{slack_url})"
+
       refute uninlined_text =~ "<h"
 
       inlined_slack =
@@ -785,24 +777,10 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
       [%{"text" => dm_text} | _] = dm_payload["content"]
 
       assert dm_text =~
-               "\n\n[PR #871](https://afk-ai.slack.com/archives/D01234567/p1797697387000200)"
+               "PR #871 merged a Windows updater fix. [Slack](#{dm_item["url"]})"
 
       refute dm_text =~ "<http"
       refute dm_text =~ "<h"
-
-      # Truncated mid-label with spaces inside `<url|multi word label…` also strips cleanly.
-      truncated_label_title =
-        String.slice(
-          "PR #871 (<https://e.test/x|Windows update crash " <> String.duplicate("a", 120) <> ">)",
-          0,
-          120
-        )
-
-      clean_truncated_label =
-        ProactiveDirectHome.shorten_link_label(truncated_label_title, "Slack")
-
-      assert clean_truncated_label == "PR #871"
-      refute clean_truncated_label =~ "<http"
 
       # Proactive.message/3 matches complete URL targets (no prefix/extension collision on
       # /pull/87 vs /pull/871 or /pull/87.patch, no duplicate on CJK colon prefix `原文：https://…`,
@@ -814,7 +792,8 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
           "https://github.com/AFK-surf/zan/pull/87"
         )
 
-      assert prefix_msg =~ "\n\n[PR #87](https://github.com/AFK-surf/zan/pull/87)"
+      assert prefix_msg ==
+               "See [PR #871](https://github.com/AFK-surf/zan/pull/871) for details. [PR #87](https://github.com/AFK-surf/zan/pull/87)"
 
       patch_msg =
         CommaWeb.Proactive.message(
@@ -823,7 +802,8 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
           "https://github.com/AFK-surf/zan/pull/87"
         )
 
-      assert patch_msg =~ "\n\n[PR #87](https://github.com/AFK-surf/zan/pull/87)"
+      assert patch_msg ==
+               "See [patch](https://github.com/AFK-surf/zan/pull/87.patch) for details. [PR #87](https://github.com/AFK-surf/zan/pull/87)"
 
       cjk_colon_msg =
         CommaWeb.Proactive.message("原文：https://e.test/a", "Source", "https://e.test/a")
@@ -841,6 +821,160 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
       assert encoded_msg =~ "[Build](https://e.test/a%28b%29c)"
       refute encoded_msg =~ "\n\n["
       assert length(String.split(encoded_msg, "https://e.test/a%28b%29c")) == 2
+    end
+  end
+
+  describe "primary source links" do
+    test "a short source link follows the original wording in any language" do
+      for {url, label} <- [
+            {"https://github.com/org/repo/pull/87", "PR #87"},
+            {"https://github.com/org/repo/issues/87", "Issue #87"},
+            {"https://linear.app/team/issue/APP-17", "Linear"},
+            {"https://calendar.google.com/event?eid=abc", "Meeting"},
+            {"https://mail.google.com/mail/u/0/#inbox/abc", "Email"},
+            {"https://team.slack.com/archives/D123", "Slack"}
+          ],
+          body <- [
+            "团队站会将在 12 分钟后开始，看看 PR #871。",
+            "Team sync starts in 5 min. Issue **#87** or PR #87?",
+            "À vérifier 👋🏽 `APP-17` [diff](https://example.com/diff)"
+          ] do
+        linked = Proactive.message(body, "Issue #123 (old)", url)
+        assert linked == body <> " [#{label}](#{url})"
+        assert Proactive.message(linked, "Another title", url) == linked
+      end
+    end
+
+    test "keeps the source separate from Markdown blocks and escapes brackets once" do
+      assert Proactive.message("# Alert", "[CI]: failed", "https://s") ==
+               ~S|[\[CI\]\: failed](https://s)| <> "\n\n# Alert"
+
+      assert Proactive.message("Ready.", "Build (CI) [stage]", "https://s") ==
+               ~S|Ready. [Build (CI) \[stage\]](https://s)|
+
+      for body <- ["# Build", "- Build", "~~~\nBuild", "    Build", "X | Y\n---|---\na|b"] do
+        assert Proactive.message(body, "Build", "https://s") == "[Build](https://s)\n\n" <> body
+      end
+
+      assert Proactive.message("Ready.", "```comma:meta", "https://s") ==
+               "Ready. [Source](https://s)"
+    end
+
+    test "subject links keep comparisons in the original title" do
+      assert Proactive.link("Version (a < b)", "https://s/a") ==
+               "[Version (a < b)](https://s/a)"
+    end
+
+    test "reuses complete targets with punctuation or encoded parentheses" do
+      for body <- [
+            "<https://s/a>",
+            "https://s/a。后续",
+            "https://s/a！",
+            "[other](https://s/a)",
+            "https://s/a!"
+          ] do
+        assert Proactive.message(body, "Build", "https://s/a") == body
+        assert Proactive.message(body, "Build", "https://s/b") == body <> " [Build](https://s/b)"
+      end
+
+      assert Proactive.message("更新", "文档", "https://s/文档") == "更新 [文档](https://s/文档)"
+
+      existing = "See [Build](https://e.test/a(b)c)"
+      assert Proactive.message(existing, "Build", "https://e.test/a%28b%29c") == existing
+    end
+
+    test "rejects unsafe source links for ordinary and code reminders" do
+      for url <- [
+            "javascript:alert(1)",
+            "data:text/plain,secret",
+            "http://s/a",
+            "https://bad host/",
+            "https://alice:secret@s/a",
+            "https://s/a?token=secret",
+            "https://s/owner's?token=secret",
+            "https://s/a?access%5Ftoken=secret",
+            "https://s/a#token=secret",
+            "https://s/a#/login?token=secret",
+            "https://s/a?x=a&amp;token=secret",
+            "https://s/a#/login?code=123456",
+            "https://s/a?otp=123456"
+          ] do
+        assert Proactive.message("Build", "Build", url) == "Build"
+        assert Proactive.inline_source_link("code", url, "en") == "code"
+        assert Proactive.link("Build", url) == "Build"
+      end
+
+      for mark <- ["\r", "\n", "\t", <<0>>, "<", ">"] do
+        assert Proactive.message("Build", "Build", "https://s/a" <> mark) == "Build"
+        assert Proactive.inline_source_link("code", "https://s/a" <> mark, "en") == "code"
+      end
+    end
+
+    test "screening removes credential URLs even when the source supplied them" do
+      url = "https://s/a?token=secret"
+
+      for body <- ["[See](#{url})", "See <#{url}>", "See #{url}"] do
+        assert ProactiveCheck.sanitize_message_links(body, %{"url" => url}) == "See"
+      end
+    end
+
+    test "screening checks the visible URL when it removes a Markdown target" do
+      url = "https://s/a?token=secret"
+      assert ProactiveCheck.sanitize_message_links("[#{url}](#{url})", %{"url" => url}) == ""
+
+      assert ProactiveCheck.sanitize_message_links("See [#{url}](https://s/a)", %{
+               "url" => "https://s/a"
+             }) == ""
+
+      assert ProactiveCheck.sanitize_message_links("[See https://s/a](#{url})", %{
+               "url" => "https://s/a"
+             }) == "See https://s/a"
+    end
+
+    test "an apostrophe inside the path never hides credential parameters" do
+      path = "https://s/owner's"
+      url = path <> "?token=secret"
+      assert ProactiveCheck.sanitize_message_links("See #{url}", %{"url" => url}) == "See"
+      assert ProactiveCheck.sanitize_message_links("See #{url}", %{"excerpt" => url}) == "See"
+      assert ProactiveCheck.sanitize_message_links(path, %{"excerpt" => path}) == path
+    end
+
+    test "a longer Unicode target cannot stand in for its prefix" do
+      for body <- ["https://s/a中文", "[other](https://s/a中文)"] do
+        assert Proactive.message(body, "Source", "https://s/a") ==
+                 body <> " [Source](https://s/a)"
+      end
+    end
+
+    test "a URL inside a code fence does not replace a clickable source" do
+      for body <- ["~~~\nhttps://s/a", "```txt\n[code](https://s/a)\n```"] do
+        linked = Proactive.message(body, "Source", "https://s/a")
+        assert linked == "[Source](https://s/a)\n\n" <> body
+        assert Proactive.message(linked, "Source", "https://s/a") == linked
+      end
+    end
+
+    @tag timeout: 2_000
+    test "trims thousands of unmatched closing parentheses without removing a balanced pair" do
+      for url <- ["https://x.test/", "https://x.test/a(b)"] do
+        body = url <> String.duplicate(")", 4000)
+        for _ <- 1..20, do: assert(Proactive.message(body, "Build", url) == body)
+      end
+    end
+
+    test "the Router never copies a code from the subject into a source label" do
+      item = %{
+        "pool" => "code",
+        "decision" => "ask",
+        "title" => "Your code is 482910",
+        "url" => "https://s"
+      }
+
+      assert ProactiveDirectHome.source_message(item, "Check your inbox.", "en") ==
+               "Check your inbox. [Original email](https://s)"
+
+      assert ProactiveDirectHome.source_message(item, "请查收。", "zh-CN") ==
+               "请查收。 [原邮件](https://s)"
     end
   end
 
@@ -1128,8 +1262,7 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
       assert :ok = ProactiveUnreadFallback.perform(job)
       settle_receive({:telegram_sent, %{"chat_id" => "43001", "text" => sent_text}})
       assert sent_text =~ "Alex 在 #release 请你确认发版。"
-      assert sent_text =~ "Deploy freeze sign-off"
-      assert sent_text =~ "https://team.slack.com/archives/C1/p1"
+      assert sent_text =~ ~s|<a href="#{item["url"]}">Slack</a>|
       refute sent_text =~ "Notebook.md"
       refute sent_text =~ "先不用"
     end
@@ -1288,10 +1421,12 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
 
       signal_payload = Jason.decode!(signal_json)
       assert is_nil(signal_payload["execution"])
+
+      assert signal_payload["suggested_text"] ==
+               "PR #8409 有进展。 [PR #8409](https://github.com/AFK-surf/Cue/pull/8409)"
     end
 
-    test "pre-handoff live re-check escalates when a screened PR merges, stays direct when unchanged, and tolerates transient errors",
-         c do
+    defp github_profile(c) do
       Req.Test.set_req_test_to_shared()
       prev_http = SystemsRuntime.get_env(:comma_web, :recommendation_oauth_http_options)
 
@@ -1330,7 +1465,130 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
         "enabled" => true
       }
 
-      profile = %{c.profile | sources: [gh_source]}
+      %{c.profile | sources: [gh_source]}
+    end
+
+    test "delivery reads only the missing issue when the first two excerpts have been removed",
+         c do
+      profile = github_profile(c)
+      parent = self()
+
+      Req.Test.stub(__MODULE__, fn conn ->
+        send(parent, {:request, conn.request_path})
+
+        case conn.request_path do
+          "/repos/acme/api/issues/44" ->
+            Req.Test.json(conn, %{
+              "title" => "Ready",
+              "number" => 44,
+              "html_url" => "https://github.com/acme/api/issues/44",
+              "state" => "open",
+              "comments" => 0
+            })
+
+          "/repos/acme/api/issues/44/comments" ->
+            Req.Test.json(conn, [])
+
+          _ ->
+            Plug.Conn.send_resp(conn, 403, "")
+        end
+      end)
+
+      prior = [%{"source" => "memory", "query" => "other", "matches" => []}]
+
+      item = %{
+        "toolkit" => "github",
+        "decision" => "interrupt",
+        "role" => "act",
+        "url" => "https://github.com/acme/api/issues/42",
+        "title" => "Release",
+        "research" => prior,
+        "queryOutcomes" => [
+          ["github_issue", "acme/api#42", "ok"],
+          ["github_issue", "acme/api#43", "ok"]
+        ]
+      }
+
+      evidence = %{
+        "research" => prior,
+        "linked" => [
+          %{"url" => "https://github.com/acme/api/issues/43"},
+          %{"url" => "https://github.com/acme/api/issues/44"}
+        ]
+      }
+
+      snap = %{memory_docs: [], pool_docs: [], station_docs: [], slack_grant: nil}
+
+      {_, result} =
+        CommaWeb.ProactiveBriefing.enrich(c.workspace, %{}, profile, item, "Ready?", evidence,
+          owner_ctx: %{research_snapshot: snap},
+          brief_fn: fn _, _, _ -> {:error, :skip} end
+        )
+
+      assert_received {:request, "/repos/acme/api/issues/44"}
+      refute_received {:request, "/repos/acme/api/issues/42" <> _}
+      refute_received {:request, "/repos/acme/api/issues/43" <> _}
+      assert Enum.any?(result["research"], &(&1["query"] == "acme/api#44"))
+    end
+
+    test "missing pull details or discussion makes GitHub research partial", c do
+      profile = github_profile(c)
+
+      Req.Test.stub(__MODULE__, fn conn ->
+        case conn.request_path do
+          "/repos/acme/api/issues/" <> id when id in ["41", "42", "43"] ->
+            Req.Test.json(conn, %{
+              "html_url" => "https://github.com/acme/api/pull/#{id}",
+              "number" => String.to_integer(id),
+              "title" => "Review",
+              "state" => "open",
+              "pull_request" => %{},
+              "comments" => 1
+            })
+
+          "/repos/acme/api/issues/41/comments" ->
+            Req.Test.json(conn, [%{"body" => "Needs review"}])
+
+          "/repos/acme/api/issues/43/comments" ->
+            Req.Test.json(conn, [])
+
+          "/repos/acme/api/pulls/43" ->
+            Req.Test.json(conn, %{
+              "html_url" => "https://github.com/acme/api/pull/43",
+              "merged" => false,
+              "state" => "open",
+              "comments" => 1
+            })
+
+          "/repos/acme/api/pulls/42" ->
+            Req.Test.json(conn, %{
+              "html_url" => "https://github.com/acme/api/pull/42",
+              "state" => "open",
+              "comments" => 1
+            })
+
+          _ ->
+            Plug.Conn.send_resp(conn, 403, "")
+        end
+      end)
+
+      snap = %{memory_docs: [], pool_docs: [], station_docs: [], slack_grant: nil}
+      env = CommaWeb.ProactiveResearch.from_runtime(c.workspace, %{}, profile, nil, snap)
+
+      for number <- [41, 42, 43] do
+        queries = [%{"source" => "github_issue", "query" => "acme/api##{number}"}]
+
+        assert [%{"matches" => [match], "status" => "partial"}] =
+                 CommaWeb.ProactiveResearch.run(queries, env)
+
+        if number == 41, do: assert(is_nil(match["merged"]))
+      end
+    end
+
+    test "pre-handoff live re-check escalates when a screened PR merges, stays direct when unchanged, and tolerates transient errors",
+         c do
+      profile = github_profile(c)
+      group = c.workspace["default_group_id"]
       now_ms = SystemsClock.system_time(:millisecond)
 
       pr_url = fn n -> "https://github.com/AFK-surf/zan/pull/#{n}" end
@@ -2565,6 +2823,105 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
   end
 
   describe "concurrency serialization and non-regressive deferral" do
+    test "a pending mail leaves the retry queue only after another copy commits", c do
+      group = c.workspace["default_group_id"]
+
+      attrs = %{
+        "title" => "Quarterly renewal notice",
+        "facts" => %{"sender" => "billing@a.test"},
+        "context" => %{"text" => "body: Renew contract A"},
+        "decision" => "interrupt",
+        "urgency" => "high",
+        "role" => "act",
+        "reason" => "Renewal required",
+        "assessment" => %{"role" => "act", "link" => "named", "reversible" => true}
+      }
+
+      first =
+        insert_pending_item!(c.profile, "gmail", "https://mail.google.com/mail/#inbox/1", attrs)
+
+      [second, third, later] =
+        insert_pending_items!(
+          Repo.reload!(c.profile),
+          "outlook",
+          for(n <- 2..4, do: {"https://outlook.office.com/mail/id/#{n}", attrs})
+        )
+
+      pending = fn item ->
+        key = CommaWeb.ProactiveCheck.Closure.item_key(item)
+        ref = CommaWeb.ProactiveCheck.Closure.reference(item)
+
+        {key,
+         %{
+           "owner_id" => c.profile.user_id,
+           "key" => key,
+           "account_id" => item["sourceId"],
+           "source_ref" => ref["source_ref"],
+           "message_id" => ref["observation_id"],
+           "generation" => 1,
+           "state" => "presented",
+           "pending" => %{"command" => %{"action" => "present", "request_id" => "other-req"}}
+         }}
+      end
+
+      set_entries = fn entries ->
+        {:ok, _} =
+          ConversationServer.update_group_conversation_metadata_key(
+            group,
+            c.home,
+            "mail_interactions",
+            entries
+          )
+      end
+
+      route = fn items ->
+        {:ok, conv} = Conversations.get_group_conversation_record(group, c.home)
+
+        screened =
+          for item <- items, do: {item, {:ok, {:handoff, item, "Renew contract A."}}}
+
+        ProactiveCheck.route_screened(
+          c.workspace,
+          c.ctx,
+          c.home,
+          Repo.reload!(c.profile),
+          conv,
+          screened,
+          SystemsClock.system_time(:millisecond),
+          1
+        )
+      end
+
+      set_entries.(Map.new([first, second], pending))
+      assert {:error, :mail_operation_pending} = route.([first, second])
+      assert is_nil(Repo.reload!(first["record"]).attention)
+      assert is_nil(Repo.reload!(second["record"]).attention)
+
+      set_entries.(Map.new([first], pending))
+      assert {:ok, :routed} = route.([first, second, third])
+      assert Repo.reload!(second["record"]).attention["outcome"] == "routed"
+      winner = CommaWeb.ProactiveCheck.Closure.item_key(second)
+
+      for item <- [first, third] do
+        assert %{"outcome" => "duplicate", "of" => ^winner} =
+                 Repo.reload!(item["record"]).attention
+      end
+
+      assert {:ok, :quiet} = route.([second, later])
+
+      assert %{"outcome" => "duplicate", "of" => ^winner} =
+               Repo.reload!(later["record"]).attention
+
+      assert [] == MemberSourceItems.pending(c.profile.id, 10)
+
+      key = CommaWeb.ProactiveCheck.Closure.item_key(first)
+      {:ok, latest} = Conversations.get_group_conversation_record(group, c.home)
+      set_entries.(Map.delete(MailInteraction.entries(latest), key))
+      assert {:ok, :withdrawn} = route.([first])
+      {:ok, after_retry} = Conversations.get_group_conversation_record(group, c.home)
+      refute Map.has_key?(MailInteraction.entries(after_retry), key)
+    end
+
     test "two fresh executing jobs serialize without mutual livelock, enforce token-scoped release, and allow expired lease takeover",
          c do
       now_dt = SystemsClock.utc_now()
@@ -3157,6 +3514,124 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
   end
 
   describe "direct-home grounded question cards" do
+    defp build_card(item, execution, locale) do
+      ProactiveDirectHome.build(%{
+        home: "cnv1_home",
+        item:
+          Map.merge(
+            %{"sourceId" => "s1", "title" => "Alert", "url" => "https://example.test/1"},
+            item
+          ),
+        message: "DeepSeek 余额低于 1000。",
+        evidence: %{"execution" => execution},
+        profile: %{locale: locale, timezone: "Asia/Shanghai"},
+        read_recipe: %{"tool" => "recommendation.read", "arguments" => %{}},
+        channel: nil,
+        continues: nil,
+        snapshot_tail_seq: 1
+      })
+    end
+
+    defp reply_question(action, locale) do
+      item = %{
+        "toolkit" => if(action["kind"] == "draft_gmail", do: "gmail", else: "slack"),
+        "decision" => "interrupt",
+        "role" => "act"
+      }
+
+      execution = %{"actionable" => true, "suggested_actions" => [action]}
+      payload = build_card(item, execution, locale)
+      assert payload["router_context"]["execution"] == execution
+      assert :ok = ConversationQuestion.validate_blocks(payload["content"])
+      ConversationQuestion.question_block(payload["content"])
+    end
+
+    defp gmail(body) do
+      %{
+        "kind" => "draft_gmail",
+        "to" => "alex@example.com",
+        "subject" => "Re: Alert",
+        "body" => body
+      }
+    end
+
+    defp assert_preview(body, locale, expected) do
+      question = reply_question(gmail(body), locale)
+
+      assert [
+               %{"id" => "action_1", "recommended" => true, "description" => description},
+               %{"id" => "dismiss", "action" => "close"}
+             ] = question["choices"]
+
+      assert String.valid?(description)
+      assert byte_size(description) <= 1000
+      assert description == expected
+    end
+
+    test "Gmail previews show the full trimmed draft through the 1000-byte description limit" do
+      for length <- [141, 241, 500, 983] do
+        body = String.duplicate("a", length - 3) <> "End"
+        assert_preview("  #{body}\n", "en", ~s(Draft preview: "#{body}"))
+      end
+
+      body = String.duplicate("好", 300)
+      assert_preview(body, "zh-CN", "草稿预览：「#{body}」")
+    end
+
+    test "Gmail excerpts reserve space for the marker and closing quote without splitting graphemes" do
+      for length <- [350, 400] do
+        assert_preview(
+          String.duplicate("好", length),
+          "zh-CN",
+          "草稿节选：「#{String.duplicate("好", 325)}…」"
+        )
+      end
+
+      for length <- [984, 2000] do
+        assert_preview(
+          String.duplicate("a", length),
+          "en",
+          ~s(Draft excerpt: "#{String.duplicate("a", 980)}…")
+        )
+      end
+
+      for {grapheme, count} <- [{"👨‍👩‍👧‍👦", 39}, {"e" <> <<0x301::utf8>>, 326}] do
+        body = String.duplicate(grapheme, 400)
+        kept = String.duplicate(grapheme, count)
+        assert_preview(body, "en", ~s(Draft excerpt: "#{kept}…"))
+      end
+    end
+
+    test "Gmail omits drafts without a body, recipient or subject" do
+      for action <- [
+            gmail(" \n "),
+            gmail(nil),
+            Map.delete(gmail("ok"), "to"),
+            Map.delete(gmail("ok"), "subject")
+          ] do
+        assert is_nil(reply_question(action, "en"))
+      end
+    end
+
+    test "Slack offers only a verbatim reply of at most 180 characters" do
+      body = String.duplicate("好", 180)
+
+      slack = %{
+        "kind" => "reply_slack",
+        "channel_id" => "C01234567",
+        "thread_ts" => "1795000000.000100",
+        "body" => body
+      }
+
+      assert [choice, %{"id" => "dismiss"}] = reply_question(slack, "en")["choices"]
+      assert choice["id"] == "action_1"
+      assert choice["label"] == "Send draft reply on Slack"
+      assert choice["description"] == ~s("#{body}")
+      refute choice["recommended"]
+      assert is_nil(reply_question(%{slack | "body" => body <> "!"}, "en"))
+      assert is_nil(reply_question(%{slack | "body" => String.duplicate("👨‍👩‍👧‍👦", 41)}, "en"))
+    end
+
     test "card_allowed?/1 and build/1 enforce containment, ignore unsolicited model cards, and render grounded execution targets cleanly" do
       base = %{
         "toolkit" => "gmail",
@@ -3221,23 +3696,7 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
         ]
       }
 
-      build_with = fn item, execution, locale ->
-        ProactiveDirectHome.build(%{
-          home: "cnv1_home",
-          item:
-            Map.merge(
-              %{"sourceId" => "s1", "title" => "Alert", "url" => "https://example.test/1"},
-              item
-            ),
-          message: "DeepSeek 余额低于 1000。",
-          evidence: %{"execution" => execution},
-          profile: %{locale: locale, timezone: "Asia/Shanghai"},
-          read_recipe: %{"tool" => "recommendation.read", "arguments" => %{}},
-          channel: nil,
-          continues: nil,
-          snapshot_tail_seq: 1
-        })
-      end
+      build_with = &build_card/3
 
       blocked = [
         Map.put(base, "decision", "signal"),
@@ -3910,6 +4369,14 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
         assert entry_of.(key_1)["state"] == "active"
       end
 
+      {:ok, untrusted} = Conversations.get_group_conversation_record(group, c.home)
+
+      assert MailInteraction.card_feedback(
+               untrusted,
+               c.user["id"],
+               SystemsClock.system_time(:millisecond)
+             ) == []
+
       # 3. Disabling the automatic-message switch still allows the owner to dismiss an existing card.
       assert {:ok, _} =
                ConversationServer.configure_proactive(
@@ -4062,6 +4529,9 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
       assert handled_2["resolution"]["dismissed"] == true
       assert handled_2["resolution"]["kind"] == "card_skipped"
 
+      {:ok, home} = Conversations.get_group_conversation_record(group, c.home)
+      assert_evicted_feedback(c, home, key_1, key_2, handled_2)
+
       # 7. Action choice tap (action_1) keeps matter active, and task-linked / stale-qid / station_task calls are no-ops.
       {card_3, key_3} = route_card.("c3", "Vendor renewal quote", now_ms + 120_000)
 
@@ -4209,6 +4679,16 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
                )
 
       assert entry_of.(st_key)["state"] == "active"
+      {:ok, after_task} = Conversations.get_group_conversation_record(group, c.home)
+
+      assert MapSet.new(
+               MailInteraction.card_feedback(
+                 after_task,
+                 c.user["id"],
+                 SystemsClock.system_time(:millisecond)
+               ),
+               & &1["key"]
+             ) == MapSet.new([key_1, key_2])
 
       # 8. Unverified callers cannot occupy the canonical `client_request:question-answer:<qid>`
       # slot for a non-station-task proactive card (neither question_answer nor plain text),
@@ -5803,6 +6283,241 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
                  DateTime.add(now_dt, 120, :second)
                )
     end
+  end
+
+  test "a verified skip checks the full sensitive subject before and after Home eviction", c do
+    for prefix <- [116, 125] do
+      {home, item, at} = skipped_slack_card(c, String.duplicate("a", prefix) <> "银行账单已生成")
+      ms = DateTime.to_unix(at, :millisecond)
+      full = evict_cards(c, home, ms)
+      assert map_size(MailInteraction.entries(full)) == 128
+      refute MailInteraction.raw_entry(full, ProactiveCheck.Closure.item_key(item))
+
+      signals = fn conversation ->
+        CommaWeb.MemberPortrait.feedback_signals(
+          c.profile,
+          [],
+          MailInteraction.entries(conversation),
+          [],
+          ms,
+          conversation: conversation
+        )
+        |> CommaWeb.MemberPortrait.filter_feedback_signals_with_jev(%{})
+      end
+
+      assert {signals.(home), signals.(full)} == {[], []}
+      assert [] == signals.(update_in(home, ["metadata"], &Map.delete(&1, "proactive")))
+
+      assert [%{"action" => "skipped"} = receipt] =
+               MailInteraction.card_feedback(full, c.user["id"], ms)
+
+      refute Map.has_key?(receipt, "subject")
+      refute Map.has_key?(receipt, "source_url")
+      refute Map.has_key?(receipt, "channel")
+    end
+  end
+
+  test "screening recognizes a migrated Slack observation after Home eviction", c do
+    {home, item, at} = skipped_slack_card(c, "Review request")
+    full = evict_cards(c, home, DateTime.to_unix(at, :millisecond))
+    refute MailInteraction.raw_entry(full, ProactiveCheck.Closure.item_key(item))
+    assert ProactiveCheck.already_routed?(MailInteraction.entries(home), MapSet.new(), item)
+
+    context =
+      CommaWeb.ProactiveOwnerContext.load(c.workspace, c.ctx, c.home, c.profile, full, at)
+      |> CommaWeb.ProactiveOwnerContext.to_pipeline_ctx([])
+
+    screen = feedback_screen(at)
+    {system, prefix, prior} = screen.(item, Map.delete(context, :card_feedback))
+    assert {^system, ^prefix, ^prior} = screen.(%{item | "sourceId" => "another"}, context)
+
+    changed = %{
+      item
+      | "excerpt" => "The deadline moved to today.",
+        "sourceVersion" => "v4:changed",
+        "record" => %MemberSourceItem{provider_ids: %{}}
+    }
+
+    refute ProactiveCheck.already_routed?(MailInteraction.entries(home), MapSet.new(), changed)
+    assert {^system, ^prefix, newer} = screen.(changed, context)
+    assert newer["homeCard"]["sameObservation"] == false
+
+    reply = %{
+      item
+      | "url" =>
+          "https://acme.slack.com/archives/C0BEVT4QPC7/p1795000005000200?thread_ts=1795000000.000100&cid=C0BEVT4QPC7"
+    }
+
+    assert ProactiveCheck.Closure.item_key(reply) == ProactiveCheck.Closure.item_key(item)
+    refute ProactiveCheck.already_routed?(MailInteraction.entries(home), MapSet.new(), reply)
+    assert {^system, ^prefix, other} = screen.(reply, context)
+    assert other["homeCard"]["sameObservation"] == false
+
+    assert {^system, ^prefix, migrated} = screen.(item, context)
+    assert migrated["homeCard"]["sameObservation"] == true
+  end
+
+  defp skipped_slack_card(c, subject) do
+    at = SystemsClock.utc_now()
+    ms = DateTime.to_unix(at, :millisecond)
+
+    item = %{
+      "id" => "mention",
+      "toolkit" => "slack",
+      "sourceId" => "src_slack",
+      "url" => "https://acme.slack.com/archives/C0BEVT4QPC7/p1795000000000100",
+      "sourceVersion" => "v3:sample",
+      "record" => %MemberSourceItem{provider_ids: %{"_prior_fps" => ["v2:sample"]}},
+      "relationship" => "mentioned_you",
+      "title" => subject,
+      "excerpt" => "Please approve the release.",
+      "arrivedAt" => at
+    }
+
+    key = ProactiveCheck.Closure.item_key(item)
+
+    active = %{
+      "owner_id" => c.user["id"],
+      "state" => "active",
+      "automatic" => true,
+      "account_id" => item["sourceId"],
+      "message_id" => "v2:sample",
+      "source_url" => item["url"],
+      "subject" => subject,
+      "channel" => "review",
+      "generation" => 1,
+      "home_message_id" => "q1",
+      "assessment" => %{"reversible" => true},
+      "pool" => "ordinary"
+    }
+
+    command = %{
+      "action" => "handled",
+      "key" => key,
+      "request_id" => "card-dismiss:q1",
+      "generation" => 1,
+      "resolution" => %{"kind" => "card_skipped", "dismissed" => true}
+    }
+
+    home = MailInteraction.commit(%{}, key, active, "t", ms)
+    pending = MailInteraction.reserve(home, c.user["id"], command, ms, "t", verified_card: true)
+    final = MailInteraction.raw_entry(pending, key) |> Map.delete("pending")
+    {MailInteraction.commit(pending, key, final, "t", ms), item, at}
+  end
+
+  defp evict_cards(c, home, ms) do
+    Enum.reduce(1..128, home, fn n, conv ->
+      key = MailInteraction.key("other", "thread-#{n}")
+      active = %{"owner_id" => c.user["id"], "state" => "active", "changed_at" => ms}
+      MailInteraction.commit(conv, key, active, "t", ms)
+    end)
+  end
+
+  defp feedback_screen(at) do
+    ms = DateTime.to_unix(at, :millisecond)
+    parent = self()
+
+    ports = %{
+      clock: %{now_ms: ms, at: at, monotonic_ms: fn -> 1_000 end},
+      llm: fn input, _opts ->
+        [system, prefix, %{runtime_trailing: true, content: tail}] =
+          CommaWeb.RecommendationRenderer.attention_messages(input, "en", "UTC", at)
+
+        [candidate] = Jason.decode!(tail)["candidates"]
+        send(parent, {:screen, system, prefix, candidate["priorAttention"]})
+
+        {:ok,
+         %{
+           "id" => candidate["id"],
+           "decision" => "interrupt",
+           "role" => "act",
+           "link" => "named",
+           "code" => false,
+           "cost" => "Release blocked",
+           "due" => nil,
+           "reversible" => false,
+           "repeats" => false,
+           "reason" => "New risk",
+           "message" => "Please approve now."
+         }}
+      end
+    }
+
+    fn candidate, ctx ->
+      result = ProactiveCheck.Pipeline.run([candidate], ctx, ports)
+      assert [{_, {:ok, {:handoff, _, _}}}] = result.screened
+      assert_received {:screen, system, prefix, prior}
+      {system, prefix, prior}
+    end
+  end
+
+  defp assert_evicted_feedback(c, home, closed_key, skipped_key, skipped) do
+    at = DateTime.add(SystemsClock.utc_now(), 60, :second)
+    ms = DateTime.to_unix(at, :millisecond)
+
+    full = evict_cards(c, home, ms)
+    entries = MailInteraction.entries(full)
+    assert MailInteraction.interaction_receipts(full, c.user["id"], ms) == []
+    assert MailInteraction.active_scope_rules(full, c.user["id"]) == %{}
+    assert map_size(entries) == 128
+    refute entries[closed_key] || entries[skipped_key]
+
+    subjects = fn conversation ->
+      CommaWeb.MemberPortrait.feedback_signals(
+        c.profile,
+        [],
+        MailInteraction.entries(conversation),
+        [],
+        ms,
+        conversation: conversation
+      )
+      |> Enum.filter(&(&1["signal"] == "dismissed_card"))
+      |> Enum.map(& &1["subject"])
+      |> Enum.sort()
+    end
+
+    feedback = subjects.(full)
+
+    context =
+      CommaWeb.ProactiveOwnerContext.load(c.workspace, c.ctx, c.home, c.profile, full, at)
+      |> CommaWeb.ProactiveOwnerContext.to_pipeline_ctx([])
+
+    item = %{
+      "id" => "review",
+      "toolkit" => "github",
+      "sourceId" => skipped["account_id"],
+      "url" => skipped["source_url"],
+      "sourceVersion" => "new-risk",
+      "relationship" => "mentioned_you",
+      "title" => "Approval needed now",
+      "excerpt" => "Release blocked. Please approve.",
+      "priorAttention" => %{"wakeReason" => "due_wakeup"},
+      "arrivedAt" => at
+    }
+
+    assert ProactiveCheck.Closure.item_key(item) == skipped_key
+    screen = feedback_screen(at)
+    {system, prefix, prior} = screen.(item, Map.delete(context, :card_feedback))
+    assert {^system, ^prefix, ^prior} = screen.(%{item | "sourceId" => "other"}, context)
+    assert {^system, ^prefix, ^prior} = screen.(%{item | "url" => item["url"] <> "0"}, context)
+    assert {^system, ^prefix, matched} = screen.(item, context)
+    assert Map.delete(matched, "homeCard") == prior
+
+    assert {^system, ^prefix, repeat} =
+             screen.(%{item | "sourceVersion" => skipped["message_id"]}, context)
+
+    assert repeat["homeCard"]["sameObservation"] == true
+
+    assert {feedback, matched["homeCard"]} ==
+             {["Partner newsletter", "Weekly digest approval"],
+              %{
+                "action" => "skipped",
+                "at" => skipped["changed_at"],
+                "sameObservation" => false,
+                "appliesTo" => "repeat_only"
+              }}
+
+    assert subjects.(home) == feedback
   end
 
   defp insert_pending_item!(profile, toolkit, url, attrs) do

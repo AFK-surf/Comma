@@ -5,6 +5,7 @@
 // command into the client core's (comma_bridge: `CoreCmd::Extra`); the model shows a change at once where the React
 // pages do (a toggle, a dropdown, a row taken off its list) and the core's answer replaces it.
 
+import "comma_protocol"
 import "dmath"
 import "signals"
 
@@ -167,6 +168,8 @@ pub struct LabelProposalRow {
   pub id : String
   pub op : String
   pub names : Array[String]
+  pub descriptions : Array[String]
+  pub description : String
   pub task_title : String
   pub summary : String
   // Where it stands (pending | approved) and how its Task took it (`application_status`: pending | applied | conflict,
@@ -1090,6 +1093,8 @@ pub enum SettingsCmd {
   EnterInvite(String)
   AcceptEntered
   ClearInvite
+  // Clear only the entered invite preview and its `invite:enter` error, keeping any created invite link intact.
+  ClearEnteredInvite
   // An invite someone nearby sent: read in a workspace (token, workspace), accepted (token, the workspace it gives them
   // back, "" none), put away.
   NearbyRead(String, String)
@@ -1386,6 +1391,8 @@ pub enum SettingsAction {
   // This computer's data not yet this app's this launch: the station's code and Drive's (local_hold.pion), "" each that
   // runs, and when the host said it.
   LocalHold(String, String, String)
+  // Commits a pending 2-key `app:` shortcut sequence once its timeout expires.
+  CommitShortcutSequence(String)
 }
 
 ///|
@@ -1798,6 +1805,7 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
       none
     }
     SettingsAction::Dialog(d) => {
+      self.clear_shortcut_seq()
       let prev = signals::untracked(fn() { self.settings_dialog.get() })
       match self.devices_dialog(prev, d) {
         Some(fx) => return fx
@@ -1831,6 +1839,7 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
         _ => none
       }
     }
+    SettingsAction::CommitShortcutSequence(target) => self.commit_shortcut_sequence(target)
     SettingsAction::ModelsPage(p) => self.set_models_page(p)
     SettingsAction::AvatarPicked(name, bytes) =>
       if avatar_accepted(name, bytes) {
@@ -2006,15 +2015,15 @@ pub fn settings_keywords(t : SettingsTab) -> Array[String] {
 /// Whether a category whose label reads `label` answers the search `query` (case and spaces ignored; an empty search
 /// keeps every one).
 pub fn settings_matches(t : SettingsTab, label : String, query : String) -> Bool {
-  let q = ascii_lower(query).trim(" ").to_string()
+  let q = comma_protocol::normalize_nfkd_lower(comma_protocol::trim_es_whitespace(query))
   if q == "" {
     return true
   }
-  if ascii_lower(label).contains(q) || t.id().contains(q) {
+  if comma_protocol::normalize_nfkd_lower(label).contains(q) || t.id().contains(q) {
     return true
   }
   for k in settings_keywords(t) {
-    if ascii_lower(k).contains(q) {
+    if comma_protocol::normalize_nfkd_lower(k).contains(q) {
       return true
     }
   }
@@ -2200,26 +2209,9 @@ pub struct SettingsItem {
   pub keywords : Array[String]
 }
 
-// (settingsRegistry.ts `normalizeSearchText`: lower case, runs of space one, trimmed)
+// (settingsRegistry.ts `normalizeSearchText`: NFKD lower case, runs of whitespace one, trimmed)
 fn search_text(s : String) -> String {
-  let low = ascii_lower(s)
-  let b = StringBuilder::new()
-  let mut space = false
-  let mut i = 0
-  while i < low.length() {
-    let ch = low.code_unit_at(i)
-    if ch == 0x20 || ch == 0x09 || ch == 0x0A || ch == 0x0D {
-      space = true
-    } else {
-      if space && b.to_string() != "" {
-        b.write_string(" ")
-      }
-      space = false
-      b.write_string(low.view(i, i + 1).to_string())
-    }
-    i += 1
-  }
-  b.to_string()
+  comma_protocol::split_es_whitespace(comma_protocol::normalize_nfkd_lower(s)).join(" ")
 }
 
 fn split_words(q : String) -> Array[String] {
@@ -2573,22 +2565,141 @@ pub fn AppModel::point_to_ask_shortcut(self : AppModel) -> String {
 }
 
 ///|
-/// A key pressed while a shortcut's keys are recorded (SettingsShortcut.tsx `onChange`): Escape stops; a chord (a
-/// letter, digit, `,`, `[` or `]` with ⌘, ⌃ or ⌥; global commands also allow Space) another command does not take
-/// becomes the shortcut's keys, kept on this device; one taken says so under the row and the recording goes on.
+/// The plain keys recorded so far for an `app:` shortcut sequence (`(target, codes)`), `("", [])` when none.
+pub fn AppModel::shortcut_seq(self : AppModel) -> (String, Array[String]) {
+  let cur = self.shortcut_seq_state.get()
+  match self.settings_dialog.get() {
+    SettingsDialog::Recording(t) if cur.0 == t && self.settings.get() != None => cur
+    _ => ("", [])
+  }
+}
+
+fn AppModel::clear_shortcut_seq(self : AppModel) -> Unit {
+  if signals::untracked(fn() { self.shortcut_seq_state.get().0 != "" || self.shortcut_seq_state.get().1.length() > 0 }) {
+    self.shortcut_seq_state.set(("", []))
+  }
+}
+
+fn is_modifier_code(code : String) -> Bool {
+  code == "MetaLeft" || code == "MetaRight" || code == "ControlLeft" || code == "ControlRight" || code == "AltLeft" || code == "AltRight" || code == "ShiftLeft" || code == "ShiftRight"
+}
+
+fn modifier_keycap_count(k : KeyPress) -> Int {
+  (if k.control { 1 } else { 0 }) + (if k.alt { 1 } else { 0 }) + (if k.shift { 1 } else { 0 }) + (if k.meta { 1 } else { 0 })
+}
+
+fn AppModel::commit_app_binding(self : AppModel, target : String, binding : Binding) -> Array[Effect] {
+  let none : Array[Effect] = []
+  let table = self.shortcut_table()
+  let refuse = fn() { self.settings_dialog.set(SettingsDialog::ShortcutError(target, "conflict")); none }
+  let slug = target.slice(4, target.length()).to_string()
+  for s in shortcuts() {
+    if s.slug() == slug {
+      if binding_conflict(table, s, binding) != None {
+        return refuse()
+      }
+      match binding {
+        Binding::Chord(press) => {
+          let accel = accel_of(press)
+          let active_pa = self.point_to_ask_shortcut()
+          // (taken by a global shortcut: AppSettingsRoute.tsx `conflictsWithOpenComma`)
+          if accel == self.quick_cua_shortcut() ||
+            accel == self.pref(open_comma_pref, open_comma_default) ||
+            accel == self.quick_chat_shortcut() ||
+            (active_pa != "" && accel == active_pa) {
+            return refuse()
+          }
+        }
+        _ => ()
+      }
+      let next : Array[(Shortcut, Binding)] = []
+      for e in table {
+        next.push(if e.0 == s { (s, binding) } else { e })
+      }
+      self.settings_dialog.set(SettingsDialog::NoDialog)
+      return self.apply_settings(SettingsAction::Do(SettingsCmd::SetPref(shortcuts_pref, shortcuts_saved(next, self.platform))))
+    }
+  }
+  none
+}
+
+fn AppModel::commit_shortcut_sequence(self : AppModel, target : String) -> Array[Effect] {
+  let none : Array[Effect] = []
+  if !target.starts_with("app:") || signals::untracked(fn() { self.settings_dialog.get() }) != SettingsDialog::Recording(target) {
+    return none
+  }
+  let cur = signals::untracked(fn() { self.shortcut_seq_state.get() })
+  if cur.0 != target || cur.1.length() < 2 {
+    return none
+  }
+  let binding = if cur.1.length() >= 3 {
+    Binding::Sequence(cur.1[0], cur.1[1], cur.1[2])
+  } else {
+    Binding::Sequence(cur.1[0], cur.1[1], "")
+  }
+  self.clear_shortcut_seq()
+  self.commit_app_binding(target, binding)
+}
+
+///|
+/// A key pressed while a shortcut's keys are recorded (SettingsShortcut.tsx / AppKeybindingShortcut.tsx `onChange`):
+/// Escape stops; Backspace/Delete alone clears; an `app:` shortcut records either a chord (up to 3 keycaps) or a
+/// 2–3 key plain sequence; global shortcuts require a modifier chord (also allowing Space). Conflicts stay under the row.
 pub fn AppModel::record_key(self : AppModel, target : String, press : KeyPress) -> Array[Effect] {
   let none : Array[Effect] = []
   if press.code == "Escape" {
+    self.clear_shortcut_seq()
     self.settings_dialog.set(SettingsDialog::NoDialog)
     return none
   }
   // (Backspace or Delete alone clears it, as its Clear shortcut does: SettingsShortcut.tsx `handleKeyDown`)
   if (press.code == "Backspace" || press.code == "Delete") && !press.meta && !press.control && !press.alt && !press.shift {
+    self.clear_shortcut_seq()
     return self.clear_shortcut(target)
   }
-  let code_ok = bindable_code(press.code) || (!target.starts_with("app:") && press.code == "Space")
-  if !code_ok || !(press.meta || press.control || press.alt) {
+  if is_modifier_code(press.code) {
     return none
+  }
+  let is_app = target.starts_with("app:")
+  let has_mod = press.meta || press.control || press.alt
+  if !has_mod {
+    if !is_app || press.shift || !bindable_code(press.code) {
+      self.clear_shortcut_seq()
+      return none
+    }
+    let cur = signals::untracked(fn() { self.shortcut_seq_state.get() })
+    let cur_dialog = signals::untracked(fn() { self.settings_dialog.get() })
+    let next : Array[String] = []
+    if cur_dialog == SettingsDialog::Recording(target) && cur.0 == target {
+      for c in cur.1 {
+        next.push(c)
+      }
+    }
+    next.push(press.code)
+    if next.length() > 3 {
+      self.clear_shortcut_seq()
+      return none
+    }
+    if next.length() == 3 {
+      self.clear_shortcut_seq()
+      return self.commit_app_binding(target, Binding::Sequence(next[0], next[1], next[2]))
+    }
+    if signals::untracked(fn() { self.settings_dialog.get() }) != SettingsDialog::Recording(target) {
+      self.settings_dialog.set(SettingsDialog::Recording(target))
+    }
+    self.shortcut_seq_state.set((target, next))
+    return none
+  }
+  self.clear_shortcut_seq()
+  let code_ok = bindable_code(press.code) || (!is_app && press.code == "Space")
+  if !code_ok {
+    return none
+  }
+  if is_app {
+    if modifier_keycap_count(press) + 1 > 3 {
+      return none
+    }
+    return self.commit_app_binding(target, Binding::Chord(press))
   }
   let table = self.shortcut_table()
   let chord = Binding::Chord(press)
@@ -2598,27 +2709,6 @@ pub fn AppModel::record_key(self : AppModel, target : String, press : KeyPress) 
     return refuse()
   }
   let active_pa = self.point_to_ask_shortcut()
-  if target.starts_with("app:") {
-    let slug = target.slice(4, target.length()).to_string()
-    for s in shortcuts() {
-      if s.slug() == slug {
-        // (taken by another shortcut, or by a global one: AppSettingsRoute.tsx `conflictsWithOpenComma`)
-        if binding_conflict(table, s, chord) != None ||
-          accel == self.pref(open_comma_pref, open_comma_default) ||
-          accel == self.quick_chat_shortcut() ||
-          (active_pa != "" && accel == active_pa) {
-          return refuse()
-        }
-        let next : Array[(Shortcut, Binding)] = []
-        for e in table {
-          next.push(if e.0 == s { (s, chord) } else { e })
-        }
-        self.settings_dialog.set(SettingsDialog::NoDialog)
-        return self.apply_settings(SettingsAction::Do(SettingsCmd::SetPref(shortcuts_pref, shortcuts_saved(next, self.platform))))
-      }
-    }
-    return none
-  }
   // (a global shortcut: not one of the app's, nor another global shortcut)
   for e in table {
     if bindings_conflict(e.1, chord) {
@@ -2687,6 +2777,7 @@ pub fn AppModel::clear_shortcut(self : AppModel, target : String) -> Array[Effec
   if !self.shortcut_clearable(target) {
     return none
   }
+  self.clear_shortcut_seq()
   self.settings_dialog.set(SettingsDialog::NoDialog)
   if target == "quick_cua" {
     return self.apply_settings(SettingsAction::Do(SettingsCmd::SetPref(quick_cua_shortcut_pref, "")))

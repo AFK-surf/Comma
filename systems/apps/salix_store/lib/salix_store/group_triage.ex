@@ -1278,7 +1278,13 @@ defmodule SalixStore.GroupTriage do
         opts \\ []
       ) do
     t = family(opts)
-    reason_codes = Keyword.get(opts, :reason_codes, ["operator_wake", "cmft_router"])
+
+    reason_codes =
+      Keyword.get(opts, :reason_codes, [
+        "operator_wake",
+        "operator_fork_escalate",
+        "cmft_router"
+      ])
 
     fork_clause =
       if "operator_wake" in reason_codes,

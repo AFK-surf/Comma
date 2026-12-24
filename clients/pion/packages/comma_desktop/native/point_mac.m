@@ -2162,15 +2162,13 @@ static NSArray<NSDictionary<NSString *, NSData *> *> *pt_snapshot_clipboard(
   }
   return saved;
 }
-static BOOL pt_yield_self_non_activating_panels_on_main(int gen) {
-  if (pt_fill_abort_reason(gen) != NULL) return NO;
-  // Two-phase yield prevents A->B->A key ping-pong across multiple non-activating panels.
+// Two-phase yield prevents A->B->A key ping-pong across multiple non-activating panels: every one that has or takes the
+// keys is ordered out first, then `pt_order_back` shows them again. `gen`: the fill-back that may be aborted, or NULL.
+static void pt_order_out_key_panels(const int *gen, NSMutableArray<NSWindow *> *yieldedWins, NSMutableArray<NSNumber *> *yieldedBehaviors) {
   NSUInteger maxPasses = [NSApp windows].count;
   if (maxPasses < 4) maxPasses = 4;
-  NSMutableArray<NSWindow *> *yieldedWins = [NSMutableArray array];
-  NSMutableArray<NSNumber *> *yieldedBehaviors = [NSMutableArray array];
   for (NSUInteger pass = 0; pass < maxPasses; ++pass) {
-    if (pt_fill_abort_reason(gen) != NULL) break;
+    if (gen && pt_fill_abort_reason(*gen) != NULL) break;
     NSWindow *kw = [NSApp keyWindow];
     if (!kw || [yieldedWins containsObject:kw]) break;
     int isNonActivating = (([kw styleMask] & NSWindowStyleMaskNonactivatingPanel) != 0) ? 1 : 0;
@@ -2183,9 +2181,11 @@ static BOOL pt_yield_self_non_activating_panels_on_main(int gen) {
     [kw setAnimationBehavior:NSWindowAnimationBehaviorNone];
     [kw orderOut:nil];
   }
-  BOOL aborted = (pt_fill_abort_reason(gen) != NULL);
+}
+static void pt_order_back(BOOL aborted, NSArray<NSWindow *> *yieldedWins, NSArray<NSNumber *> *yieldedBehaviors) {
   NSArray<NSWindow *> *liveWindows = [NSApp windows];
-  for (NSUInteger i = 0; i < yieldedWins.count; ++i) {
+  // (the last one out first: the panel that had the keys ends up in front, as it was)
+  for (NSUInteger i = yieldedWins.count; i-- > 0;) {
     NSWindow *w = yieldedWins[i];
     // Point-to-Ask dismisses panels by hiding rather than closing (they remain in liveWindows).
     // On abort, skip re-showing yieldedWins[0] (the Point-to-Ask panel that initiated yield) while
@@ -2195,12 +2195,48 @@ static BOOL pt_yield_self_non_activating_panels_on_main(int gen) {
       [w setAnimationBehavior:(NSWindowAnimationBehavior)[yieldedBehaviors[i] integerValue]];
     }
   }
+}
+static BOOL pt_yield_self_non_activating_panels_on_main(int gen) {
+  if (pt_fill_abort_reason(gen) != NULL) return NO;
+  NSMutableArray<NSWindow *> *yieldedWins = [NSMutableArray array];
+  NSMutableArray<NSNumber *> *yieldedBehaviors = [NSMutableArray array];
+  pt_order_out_key_panels(&gen, yieldedWins, yieldedBehaviors);
+  BOOL aborted = (pt_fill_abort_reason(gen) != NULL);
+  pt_order_back(aborted, yieldedWins, yieldedBehaviors);
   if (aborted) return NO;
   NSWindow *kw = [NSApp keyWindow];
   if (!kw) return YES;
   int kwNonActivating = (([kw styleMask] & NSWindowStyleMaskNonactivatingPanel) != 0) ? 1 : 0;
   return !pt_should_yield_self_key_window_for_external_fill(
       [kw isVisible] ? 1 : 0, [kw isKeyWindow] ? 1 : 0, kwNonActivating);
+}
+// Point to Ask gives the keys back to the app below, and stays in sight for its way out: a non-activating panel keeps the
+// keys for as long as it is ordered in. The selection overlay beside it lets every click through, and is ordered out
+// before it: AppKit never gives the overlay the keys, so no blur of it comes late to end the next selection, which
+// takes the same window.
+void comma_point_release_key(void) {
+  if (![NSThread isMainThread]) return;
+  NSWindow *key = [NSApp keyWindow];
+  NSMutableArray<NSWindow *> *beside = [NSMutableArray array];
+  NSMutableArray<NSNumber *> *besideBehaviors = [NSMutableArray array];
+  if (key && ([key styleMask] & NSWindowStyleMaskNonactivatingPanel) != 0) {
+    for (NSWindow *w in [NSArray arrayWithArray:[NSApp windows]]) {
+      if (w == key || ![w isVisible] || ![w ignoresMouseEvents] || ![w canBecomeKeyWindow] || [w level] != [key level] ||
+          ([w styleMask] & NSWindowStyleMaskNonactivatingPanel) == 0) {
+        continue;
+      }
+      [beside addObject:w];
+      [besideBehaviors addObject:@((NSInteger)[w animationBehavior])];
+      [w setAnimationBehavior:NSWindowAnimationBehaviorNone];
+      [w orderOut:nil];
+    }
+  }
+  NSMutableArray<NSWindow *> *wins = [NSMutableArray array];
+  NSMutableArray<NSNumber *> *behaviors = [NSMutableArray array];
+  pt_order_out_key_panels(NULL, wins, behaviors);
+  // (those beside it first: the panel that had the keys ends up in front, as it was)
+  pt_order_back(NO, beside, besideBehaviors);
+  pt_order_back(NO, wins, behaviors);
 }
 static BOOL pt_activate_self_window_on_main(CGWindowID wid, int gen) {
   if (pt_fill_abort_reason(gen) != NULL) return NO;

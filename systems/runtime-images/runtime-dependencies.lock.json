@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
   "baseImages": {
-    "go": "golang:1.26.11-bookworm@sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c6d018310feb93cd98fc0",
+    "go": "golang:1.26.12-bookworm@sha256:d82c8c8dab5c865232fec0667bc1d1e7796800739ec1cac0c9ba88dd744adeb0",
     "station": "node:24.22.1-bookworm-slim@sha256:1681862882da07ee5476fee047bcf34138833f1df42633bb25bcb0f438d5bf3d",
     "codingSandbox": "node:24.22.1-trixie-slim@sha256:43b9ba1142b8dcf33fa8f922ca1be85714adc444e0586c7cf7726daaeabc1bea"
   },
-  "packageSnapshot": "20261209T101944Z",
+  "packageSnapshot": "20261221T134724Z",
   "npm": {
     "package": "npm",
     "version": "11.19.0",
@@ -20,6 +20,13 @@
       "license": "MIT",
       "tarball": "https://registry.npmjs.org/brace-expansion/-/brace-expansion-5.0.11.tgz",
       "integrity": "sha512-awigjhi6cLTh90bdw6+QJ9CtmJmyYhEIi70iCbc8Rozn04Fw9FeQIBjv/E22FFGuCGx1bLJyUfB64x/szUSXUg=="
+    },
+    "httpCacheSemantics": {
+      "package": "http-cache-semantics",
+      "version": "4.3.0",
+      "license": "BSD-2-Clause",
+      "tarball": "https://registry.npmjs.org/http-cache-semantics/-/http-cache-semantics-4.3.0.tgz",
+      "integrity": "sha512-M5t5LlJpS1UHMjvwRQVdFHvPISGeLAxNcrWuJkeGh0KxsqCHZ1O3NXZU/8x7cD0BDcGW8kapxMKTvwlqrNkHkA=="
     },
     "ipAddress": {
       "package": "ip-address",
@@ -45,20 +52,20 @@
   },
   "codex": {
     "package": "@openai/codex",
-    "version": "0.163.0",
+    "version": "0.180.0",
     "license": "Apache-2.0",
-    "tarball": "https://registry.npmjs.org/@openai/codex/-/codex-0.163.0.tgz",
-    "integrity": "sha512-HNd7vR9oTK6M2ikxFnvNDCdYUgAsyo9VVnd5KnEd2ON0GYI++7MiX9XNPUkhtdgGKFPsWS+CEppQ1UU63uVhUw=="
+    "tarball": "https://registry.npmjs.org/@openai/codex/-/codex-0.180.0.tgz",
+    "integrity": "sha512-zzTQhaseqFwVMeOSQmZEsNfdB/WfNwntpu2AQ9LBpolgdCPJswsdPSbjqT4e4jzrUjM/bcNyCtzoVEfk3UUNXA=="
   },
   "claude": {
     "package": "@anthropic-ai/claude-code",
-    "version": "2.1.308",
+    "version": "2.1.358",
     "license": "SEE LICENSE IN README.md",
-    "tarball": "https://registry.npmjs.org/@anthropic-ai/claude-code/-/claude-code-2.1.308.tgz",
-    "integrity": "sha512-b2HnszgyN73wRTFP+IYPDJNn9ADXnG6jr26ibL+w03HSKqfb6GqE8Jnfr4mz37Zv4AT/NP+B5/3c1F89WTdWSA==",
+    "tarball": "https://registry.npmjs.org/@anthropic-ai/claude-code/-/claude-code-2.1.358.tgz",
+    "integrity": "sha512-vOhjx8df1dHH0dG1bIX7ww+xQaYmbZYbAgwHYNZzLPq78/iDfGthO9tBUbtu2sSuLacgtzAUTRrjlXWq/KfX6A==",
     "platformPackage": "@anthropic-ai/claude-code-linux-arm64",
-    "platformTarball": "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-arm64/-/claude-code-linux-arm64-2.1.308.tgz",
-    "platformIntegrity": "sha512-xtT2Cd7n+yZN9PiWbWHaZf9w25YflV+7VOX5IBPB/IWErKZFhsst2/Ay1tSgq/Mzp1vp56xwFRqPa6UAI9BZIw=="
+    "platformTarball": "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-arm64/-/claude-code-linux-arm64-2.1.358.tgz",
+    "platformIntegrity": "sha512-Ygp6cwBQruDgABJMGuNqU9vzBke06TY2XnS6TWr+7LgQfiKSBwqrrTFmKCICdVQRZIw1+Z8OToxAMqvUq+caEg=="
   },
   "pi": {
     "package": "@earendil-works/pi-coding-agent",
@@ -69,13 +76,13 @@
   },
   "meetnative": {
     "repository": "https://github.com/afk-surf/meetnative.git",
-    "revision": "1bd0d8199384b5fb1732a7771d455bf1079cdd78"
+    "revision": "accab51010871f84d903e2eb9c14bf4b09ca5a46"
   },
   "claudeAmd64": {
     "package": "@anthropic-ai/claude-code-linux-x64",
-    "version": "2.1.308",
-    "tarball": "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.308.tgz",
-    "integrity": "sha512-ffUryevpH7POStPJ/xpUI5R1ozYbH9o/Dbh/xPSmyVJehELnRMZmRnejdQmq0TejOW/SbNnJFhCGMgwIsOqFTQ=="
+    "version": "2.1.358",
+    "tarball": "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.358.tgz",
+    "integrity": "sha512-hJzq7K+oWwLZAe6VlpCAvk2WE3ZQKybzSveBE3a+9VD5ICQHkoc+J5wu1aiabJuTafMImHES9i9CQYI6LfF1KA=="
   },
   "silkV3Decoder": {
     "repository": "https://github.com/kn007/silk-v3-decoder",

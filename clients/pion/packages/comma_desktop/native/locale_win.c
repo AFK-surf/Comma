@@ -3,6 +3,7 @@
  * - Calendar permission status (not gated by OS on Windows: returns 0 Unsupported) */
 #include <windows.h>
 #include <objbase.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -170,3 +171,70 @@ int comma_os_bonjour_start(const char *name, const char *regtype, int port, cons
 }
 
 int comma_os_bonjour_stop(void) { return 1; }
+
+/* Dynamic ICU C API from Windows 10 1903+/11 system icu.dll (no extra link lib in pion.toml). */
+typedef void *CommaUCalendar;
+typedef int32_t (*CommaUcalGetCanonicalFn)(const wchar_t *id, int32_t len, wchar_t *result, int32_t cap, int8_t *is_system, int32_t *status);
+typedef CommaUCalendar (*CommaUcalOpenFn)(const wchar_t *zone_id, int32_t len, const char *locale, int32_t type, int32_t *status);
+typedef void (*CommaUcalSetMillisFn)(CommaUCalendar cal, double date_time, int32_t *status);
+typedef int32_t (*CommaUcalGetFn)(const CommaUCalendar cal, int32_t field, int32_t *status);
+typedef void (*CommaUcalCloseFn)(CommaUCalendar cal);
+
+int comma_os_tz_offset_sec(const char *tz, int64_t instant_ms, int *out_sec) {
+  if (!tz || !tz[0] || !out_sec) return 0;
+  if (strcmp(tz, "UTC") == 0 || strcmp(tz, "Etc/UTC") == 0 || strcmp(tz, "Etc/GMT") == 0) {
+    *out_sec = 0;
+    return 1;
+  }
+  wchar_t tz_w[129];
+  size_t len = 0;
+  for (const unsigned char *p = (const unsigned char *)tz; *p; p++) {
+    unsigned char c = *p;
+    if (len >= 128) return 0;
+    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+          c == '_' || c == '+' || c == '-' || c == '.' || c == '/')) {
+      return 0;
+    }
+    tz_w[len++] = (wchar_t)c;
+  }
+  tz_w[len] = L'\0';
+
+  HMODULE icu = LoadLibraryW(L"icu.dll");
+  if (!icu) return 0;
+  CommaUcalGetCanonicalFn fn_canon = (CommaUcalGetCanonicalFn)GetProcAddress(icu, "ucal_getCanonicalTimeZoneID");
+  CommaUcalOpenFn fn_open = (CommaUcalOpenFn)GetProcAddress(icu, "ucal_open");
+  CommaUcalSetMillisFn fn_set = (CommaUcalSetMillisFn)GetProcAddress(icu, "ucal_setMillis");
+  CommaUcalGetFn fn_get = (CommaUcalGetFn)GetProcAddress(icu, "ucal_get");
+  CommaUcalCloseFn fn_close = (CommaUcalCloseFn)GetProcAddress(icu, "ucal_close");
+
+  int ok = 0;
+  if (fn_canon && fn_open && fn_set && fn_get && fn_close) {
+    wchar_t canon[129];
+    int8_t is_system = 0;
+    int32_t status = 0;
+    int32_t clen = fn_canon(tz_w, -1, canon, 128, &is_system, &status);
+    if (status <= 0 && clen > 0 && clen < 129 && is_system != 0) {
+      canon[clen] = L'\0';
+      if (_wcsicmp(canon, L"Etc/Unknown") != 0) {
+        status = 0;
+        /* UCAL_GREGORIAN = 1 */
+        CommaUCalendar cal = fn_open(tz_w, -1, "en_US", 1, &status);
+        if (status <= 0 && cal) {
+          fn_set(cal, (double)instant_ms, &status);
+          if (status <= 0) {
+            /* UCAL_ZONE_OFFSET = 15, UCAL_DST_OFFSET = 16 */
+            int32_t zone_ms = fn_get(cal, 15, &status);
+            int32_t dst_ms = fn_get(cal, 16, &status);
+            if (status <= 0) {
+              *out_sec = (int)((zone_ms + dst_ms) / 1000);
+              ok = 1;
+            }
+          }
+          fn_close(cal);
+        }
+      }
+    }
+  }
+  FreeLibrary(icu);
+  return ok;
+}

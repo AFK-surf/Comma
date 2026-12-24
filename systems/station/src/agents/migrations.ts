@@ -34,6 +34,7 @@ export const NOTES: [number, string][] = [
   [27, "Coding session Git instructions are defaults that explicit user instructions override, including leaving changes uncommitted, using another branch, or force-pushing. Prefer --force-with-lease for requested force pushes. Report push failures and any uncommitted or unpushed work that may be lost when the sandbox stops."],
   [28, "Salix Tasks, including Coding tasks, accept chat_post files and automatically attach local files referenced by Markdown links or images. Correct missing paths or duplicate file names before posting. Other station hosts still reject files, and Task posts do not accept cards."],
   [29, "New runtime processes expose MCP tools under comma (mcp__comma__…), and the commands, skills and variables are named comma-station, comma-job, comma-show and COMMA_STATION_*. A handed-over process may still expose stillfail: use its available tools."],
+  [30, "In Salix Tasks, messages people read (chat_post and need_human) must use plain human words and keep internal role labels (\"Router\", \"Worker\") out of user-facing updates."],
 ];
 
 /// The latest note's number: what a session that knows everything has been told.

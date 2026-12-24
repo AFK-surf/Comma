@@ -25,6 +25,7 @@ defmodule CommaWeb.ProactiveCheck do
     HomeMail,
     ProactiveAttentionSource,
     ProactiveDirectHome,
+    ProactiveMorningBrief,
     ProactiveOtpFastPath,
     ProactiveOwnerContext,
     ProactiveSourceError
@@ -87,6 +88,26 @@ defmodule CommaWeb.ProactiveCheck do
 
       true ->
         resume_or_enqueue_normal(profile_id, now, now_ms)
+    end
+  end
+
+  @doc false
+  def enqueue_due_threads(profile, bypass_billing?) do
+    now = SystemsClock.utc_now()
+
+    if is_nil(
+         quiet_hours_until_ms(
+           profile.timezone,
+           %{},
+           "ordinary",
+           DateTime.to_unix(now, :millisecond)
+         )
+       ) and
+         (bypass_billing? or not billing_cooldown_active?(profile.id, now)) and
+         not provider_cooldown_active?(profile.id, now) do
+      %{"profile_id" => profile.id, "due_threads" => true}
+      |> new(priority: 3)
+      |> then(&Oban.insert(Comma.Oban, &1))
     end
   end
 
@@ -414,11 +435,15 @@ defmodule CommaWeb.ProactiveCheck do
       end
 
       explicit_otp_only? = match?(%{"otp_only" => true}, job.args)
+      due_threads? = job.args["due_threads"] == true
 
       cond do
         cooling_down? and not recovered? ->
           notify.("billing", billing.since_at)
           mark_job_skipped(job, :billing_cooldown)
+
+        due_threads? and provider_cooling? and not provider_recovered? ->
+          mark_job_skipped(job, :provider_cooldown)
 
         explicit_otp_only? or (provider_cooling? and not provider_recovered?) ->
           if provider_cooling? and not provider_recovered? do
@@ -491,7 +516,9 @@ defmodule CommaWeb.ProactiveCheck do
             |> Enum.filter(&(is_binary(&1) and &1 != ""))
             |> Enum.uniq()
 
-          case consume_with_meta(workspace, ctx, home, profile,
+          consume = if due_threads?, do: &consume_due_threads/5, else: &consume_with_meta/5
+
+          case consume.(workspace, ctx, home, profile,
                  bypass_billing_cooldown: recovered?,
                  exclude_fallback_models: exclude_fallback_models,
                  job_deadline_ms: job_deadline_ms
@@ -520,7 +547,7 @@ defmodule CommaWeb.ProactiveCheck do
                   })
               end
 
-              if outcome != :off do
+              if outcome != :off and not due_threads? do
                 schedule_wakeup(
                   profile.id,
                   SystemsClock.system_time(:millisecond),
@@ -847,6 +874,146 @@ defmodule CommaWeb.ProactiveCheck do
       {:error, reason} -> {:error, reason}
     end
   end
+
+  defp consume_due_threads(workspace, ctx, home, profile, opts) do
+    now = SystemsClock.utc_now()
+    locale = Comma.Accounts.locale(profile.user_id)
+
+    with nil <-
+           quiet_hours_until_ms(
+             profile.timezone,
+             %{},
+             "ordinary",
+             DateTime.to_unix(now, :millisecond)
+           ),
+         {:ok,
+          %{
+            threads: [_ | _] = threads,
+            today: today,
+            profile: current,
+            conversation: conversation
+          }} <-
+           ProactiveMorningBrief.review_due_threads(workspace, profile, locale,
+             screen_limit: @handoffs_per_check
+           ),
+         at = SystemsClock.system_time(:millisecond),
+         nil <-
+           quiet_hours_until_ms(current.timezone, %{}, "ordinary", at,
+             conversation: conversation,
+             owner_id: current.user_id
+           ) do
+      matters = Enum.map(threads, &due_matter(&1, current, today))
+
+      result =
+        screen_and_route(
+          workspace,
+          ctx,
+          home,
+          current,
+          conversation,
+          matters,
+          at,
+          @handoffs_per_check,
+          opts[:exclude_fallback_models],
+          opts[:job_deadline_ms]
+        )
+
+      if elem(result, 0) == :error do
+        Comma.OpenThreads.retry_review(
+          current.id,
+          Enum.map(threads, & &1["_version"]),
+          Date.to_iso8601(today)
+        )
+      end
+
+      result
+    else
+      {:error, _} = error -> error
+      _ -> {:ok, :quiet}
+    end
+  end
+
+  @doc false
+  def due_matter(thread, profile, today) do
+    day = Date.to_iso8601(today)
+    version = thread["_version"]
+    days = Date.diff(today, Date.from_iso8601!(thread["due_on"]))
+    source = Enum.find(profile.sources, &(&1["connectionId"] == thread["source_id"]))
+
+    stamp =
+      trusted_source(profile.id, thread["source_id"], thread["url"], thread["_evidence_at_dt"])
+
+    facts = Map.take(thread, ~w(due_on counterpart evidence_at))
+
+    %{
+      "id" => thread["id"],
+      "due_thread" => %{profile_id: profile.id, version: version, day: day, source: stamp},
+      "sourceId" => thread["source_id"],
+      "sourceVersion" => "due:" <> day <> ":" <> version,
+      "toolkit" => source["toolkit"],
+      "app" => source["appName"] || source["appId"],
+      "title" => thread["summary"],
+      "excerpt" => thread["summary"],
+      "url" => thread["url"],
+      "arrivedAt" => thread["_evidence_at_dt"],
+      "relationship" => thread["kind"],
+      "facts" => if(stamp, do: facts, else: Map.put(facts, "trust", "untrusted")),
+      "priorAttention" => %{
+        "dueStatus" => if(days == 0, do: "due_today", else: "overdue"),
+        "daysOverdue" => days,
+        "review" => "No verified closure in recent activity or handled Home entries.",
+        "decisionNeeded" => thread["summary"]
+      }
+    }
+  end
+
+  defp trusted_source(id, source_id, url, at) when is_binary(url) and is_struct(at, DateTime) do
+    rows =
+      Repo.all(
+        from(i in Comma.Data.MemberSourceItem,
+          where: i.profile_id == ^id and i.source_id == ^source_id and i.url == ^url,
+          limit: 2
+        )
+      )
+
+    with [row] <- rows,
+         true <- DateTime.compare(row.first_seen_at, at) != :gt,
+         true <- DateTime.compare(row.changed_at, at) != :gt,
+         false <- CommaWeb.ProactiveTrust.untrusted?(row) do
+      {row.id, row.changed_at, row.fingerprint}
+    else
+      _ -> nil
+    end
+  end
+
+  defp trusted_source(_, _, _, _), do: nil
+
+  @doc false
+  def current_source?(%{"due_thread" => %{profile_id: id, source: stamp}} = item)
+      when not is_nil(stamp) do
+    stamp == trusted_source(id, item["sourceId"], item["url"], item["arrivedAt"])
+  end
+
+  def current_source?(_), do: false
+
+  defp guard_due_reads(%{sources: %{research_env: env} = sources} = ports) do
+    external = CommaWeb.ProactiveResearch.allowed_sources() -- ~w(memory pool)
+
+    guarded = fn item ->
+      Map.new(env.(item), fn {key, read} ->
+        if is_function(read, 1) and to_string(key) in external do
+          {key,
+           fn query -> if current_source?(item), do: read.(query), else: {:error, :no_grant} end}
+        else
+          {key, read}
+        end
+      end)
+    end
+
+    %{ports | sources: %{sources | research_env: guarded}}
+  end
+
+  defp guard_due_reads(ports), do: ports
 
   defp consume_with_meta(workspace, ctx, home, profile, opts) do
     owner = profile.user_id
@@ -1379,6 +1546,7 @@ defmodule CommaWeb.ProactiveCheck do
         )
         |> CommaWeb.ProactiveCheck.Pipeline.enrich_batch_context(matters)
 
+      due? = match?([%{"due_thread" => _} | _], matters)
       tenant_id = workspace["salix_tenant_id"]
 
       {effective_model, attempted_ids, preflight_primary_reason} =
@@ -1418,6 +1586,14 @@ defmodule CommaWeb.ProactiveCheck do
               _ ->
                 :not_advised
             end,
+            screening_plan: fn item, timeout ->
+              if due? and not current_source?(item) do
+                {CommaWeb.ProactiveBriefing.verification_queries(item), []}
+              else
+                CommaWeb.ProactiveBriefing.screening_plan(item, workspace, profile, timeout)
+              end
+            end,
+            run_research: &CommaWeb.ProactiveBriefing.run_research/3,
             research_env: fn matter ->
               CommaWeb.ProactiveResearch.from_runtime(
                 workspace,
@@ -1438,7 +1614,7 @@ defmodule CommaWeb.ProactiveCheck do
               Keyword.put_new(opts, :locale, pipeline_ctx[:locale])
             )
           end,
-          evidence_limit: @evidence_limit,
+          evidence_limit: if(due?, do: 0, else: @evidence_limit),
           screen_concurrency: @screen_concurrency,
           screen_timeout_ms: @judge_timeout_ms * 2 + 18_000,
           call_timeout_ms: @judge_timeout_ms,
@@ -1520,6 +1696,26 @@ defmodule CommaWeb.ProactiveCheck do
     end
   end
 
+  defp screen_batch(matters, context, ports) do
+    ports =
+      if match?([%{"due_thread" => _} | _], matters), do: guard_due_reads(ports), else: ports
+
+    {results, meta} = CommaWeb.ProactiveCheck.Pipeline.screen_batch(matters, context, ports)
+
+    case matters do
+      [%{"due_thread" => _} | _] ->
+        Enum.zip_with(results, meta, fn {matter, result}, trace ->
+          if match?({:ok, _}, result) and
+               Enum.any?(trace[:query_outcomes] || %{}, fn {_, status} -> status != :ok end),
+             do: {matter, {:ok, :unclear}},
+             else: {matter, result}
+        end)
+
+      _ ->
+        results
+    end
+  end
+
   @doc false
   def screen_batch_with_fallback(
         matters,
@@ -1531,8 +1727,8 @@ defmodule CommaWeb.ProactiveCheck do
       ) do
     pipeline_ctx = CommaWeb.ProactiveCheck.Pipeline.enrich_batch_context(pipeline_ctx, matters)
 
-    {screened, _meta} =
-      CommaWeb.ProactiveCheck.Pipeline.screen_batch(
+    screened =
+      screen_batch(
         matters,
         pipeline_ctx,
         ports_builder.(effective_model)
@@ -1579,8 +1775,8 @@ defmodule CommaWeb.ProactiveCheck do
                       Map.put(sources, :with_evidence, & &1)
                     end)
 
-                  {res, _meta} =
-                    CommaWeb.ProactiveCheck.Pipeline.screen_batch(
+                  res =
+                    screen_batch(
                       failed_matters,
                       pipeline_ctx,
                       failed_ports
@@ -1608,8 +1804,8 @@ defmodule CommaWeb.ProactiveCheck do
                   true ->
                     aborted_matters = Enum.map(aborted_entries, fn {{m, _res}, _idx} -> m end)
 
-                    {res, _meta} =
-                      CommaWeb.ProactiveCheck.Pipeline.screen_batch(
+                    res =
+                      screen_batch(
                         aborted_matters,
                         pipeline_ctx,
                         ports_builder.(fallback_model)

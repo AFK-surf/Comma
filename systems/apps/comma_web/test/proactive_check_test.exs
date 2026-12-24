@@ -87,114 +87,155 @@ defmodule CommaWeb.ProactiveCheckTest do
              ProactiveCheck.decide(answer, item, @now, [], member_identity: identity)
   end
 
-  test "dedupe_cross_mailbox_handoffs collapses cross-mailbox identical mail within 10 minutes without touching distinct or short subjects" do
-    t0 = ~U[2026-12-08 10:46:40Z]
-
-    outlook_item = %{
-      "id" => "m1",
-      "sourceId" => "ca_outlook",
-      "toolkit" => "outlook",
-      "title" => "App Store Connect: Comma 1.0.5 is Ready for Distribution",
-      "url" => "https://outlook.office.com/mail/id/1",
-      "facts" => %{"messageTimestamp" => DateTime.to_iso8601(t0)},
-      "arrivedAt" => t0,
-      "urgency" => "normal",
-      "assessment" => %{"signal" => true}
+  defp renewal(toolkit, seconds) do
+    %{
+      "id" => toolkit,
+      "sourceId" => "ca_" <> toolkit,
+      "toolkit" => toolkit,
+      "title" => "季度服务到期续费通知",
+      "url" => "https://#{toolkit}.example.test/inbox/1",
+      "facts" => %{"sender" => "billing@a.test"},
+      "context" => %{"scope" => "record_excerpt", "text" => "messageText: Renew contract A"},
+      "arrivedAt" => DateTime.add(@now, seconds, :second)
     }
-
-    gmail_dup = %{
-      "id" => "m2",
-      "sourceId" => "ca_gmail",
-      "toolkit" => "gmail",
-      "title" => "Fwd:  App Store Connect: Comma 1.0.5 is Ready for Distribution ",
-      "url" => "https://mail.google.com/mail/u/0/#inbox/2",
-      "facts" => %{"messageTimestamp" => DateTime.to_iso8601(DateTime.add(t0, 45, :second))},
-      "arrivedAt" => DateTime.add(t0, 45, :second),
-      "urgency" => "normal",
-      "assessment" => %{"signal" => true}
-    }
-
-    gmail_late = %{
-      gmail_dup
-      | "id" => "m3",
-        "url" => "https://mail.google.com/mail/u/0/#inbox/3",
-        "facts" => %{"messageTimestamp" => DateTime.to_iso8601(DateTime.add(t0, 900, :second))},
-        "arrivedAt" => DateTime.add(t0, 900, :second)
-    }
-
-    same_mailbox = %{outlook_item | "id" => "m4", "url" => "https://outlook.office.com/mail/id/4"}
-
-    short_sub_a = %{outlook_item | "id" => "s1", "title" => "Hello"}
-    short_sub_b = %{gmail_dup | "id" => "s2", "title" => "Hello"}
-
-    code_outlook = %{
-      outlook_item
-      | "id" => "c1",
-        "title" => "Your login verification code",
-        "urgency" => "high",
-        "assessment" => %{"code" => true, "role" => "act"}
-    }
-
-    code_gmail = %{
-      gmail_dup
-      | "id" => "c2",
-        "title" => "Your login verification code",
-        "urgency" => "high",
-        "assessment" => %{"code" => true, "role" => "act"}
-    }
-
-    handoffs = [
-      {outlook_item, "Outlook msg"},
-      {gmail_dup, "Gmail dup"},
-      {gmail_late, "Gmail late"},
-      {same_mailbox, "Same mailbox"},
-      {short_sub_a, "Short A"},
-      {short_sub_b, "Short B"},
-      {code_outlook, "Code 111111"},
-      {code_gmail, "Code 222222"}
-    ]
-
-    {kept, dups} = ProactiveCheck.dedupe_cross_mailbox_handoffs(handoffs)
-
-    assert Enum.map(kept, fn {item, _} -> item["id"] end) == [
-             "m1",
-             "m3",
-             "m4",
-             "s1",
-             "s2",
-             "c1",
-             "c2"
-           ]
-
-    assert [{%{"id" => "m2"}, kept_key}] = dups
-    assert kept_key =~ "ca_outlook"
   end
 
-  test "dedupe_cross_mailbox_handoffs collapses cross-source GitHub PR copies and same-mailbox burst duplicates" do
+  defp assert_separate(first, second) do
+    entries = [{first, "First"}, {second, "Second"}]
+    assert {^entries, []} = ProactiveCheck.dedupe_cross_mailbox_handoffs(entries)
+  end
+
+  defp assert_copy(first, second) do
+    assert {[{^first, "First"}], [{^second, key}]} =
+             ProactiveCheck.dedupe_cross_mailbox_handoffs([{first, "First"}, {second, "Copy"}])
+
+    assert key == CommaWeb.ProactiveCheck.Closure.item_key(first)
+  end
+
+  test "matching subjects five minutes apart do not identify a mail event" do
+    gmail = renewal("gmail", 0)
+    outlook = renewal("outlook", 300)
+    other_sender = put_in(outlook, ["facts", "sender"], "billing@b.test")
+    other_body = put_in(outlook, ["context", "text"], "body: Renew contract B")
+
+    assert_separate(gmail, %{other_sender | "context" => other_body["context"]})
+    assert_separate(gmail, other_sender)
+    assert_separate(gmail, other_body)
+
+    assert_copy(gmail, %{
+      outlook
+      | "title" => "Fwd: " <> outlook["title"],
+        "context" => %{"text" => "body: Renew contract A"}
+    })
+
+    assert_separate(gmail, renewal("outlook", 900))
+    assert_separate(gmail, put_in(outlook, ["facts", "trust"], "untrusted"))
+    assert_separate(gmail, Map.put(outlook, "members", [outlook, other_body]))
+    assert_separate(gmail, put_in(outlook, ["context", "text"], "body: Renew contract a"))
+    assert_separate(gmail, %{outlook | "title" => "Quarterly maintenance"})
+    assert_separate(%{gmail | "title" => "Hi"}, %{outlook | "title" => "Hi", "context" => nil})
+  end
+
+  test "preview, truncated, unread and missing mail bodies cannot prove a copy" do
+    for context <- [
+          nil,
+          %{"text" => "body: "},
+          %{"text" => "snippet: Renew contract A"},
+          %{"text" => "messageText: Renew contract A", "truncated" => true},
+          %{"text" => "body: Renew contract A", "attachments" => "unread"},
+          %{"text" => "body: Renew contract A", "scope" => "snippet"}
+        ] do
+      attrs = %{"context" => context, "excerpt" => "Renew contract A", "messageId" => "local-1"}
+
+      assert_separate(
+        Map.merge(renewal("gmail", 0), attrs),
+        Map.merge(renewal("outlook", 300), attrs)
+      )
+    end
+  end
+
+  test "full mail needs a real body and all attachment contents to identify a copy" do
+    read = fn toolkit, offset, body, name, type, bytes ->
+      item =
+        renewal(toolkit, offset)
+        |> Map.merge(%{
+          "messageId" => toolkit,
+          "title" => "Bill",
+          "context" => %{"attachments" => "unread"}
+        })
+
+      files =
+        CommaWeb.ProactiveMailAttachments.read([{name, type, byte_size(bytes), bytes}], & &1)
+
+      assert {:ok, merged} =
+               ProactiveCheck.merge_full_mail(item, %{
+                 "messages" => [%{"message_id" => toolkit, "body" => body}],
+                 "attachments_read" => true,
+                 "attachments" => files
+               })
+
+      merged
+    end
+
+    for body <- ["", "See invoice"] do
+      assert_separate(
+        read.("gmail", 0, body, "bill.pdf", "application/pdf", "PDF A"),
+        read.("outlook", 300, body, "bill.pdf", "application/pdf", "PDF B")
+      )
+    end
+
+    pair = fn body ->
+      {read.("gmail", 0, body, "bill.txt", "text/plain", "Invoice A"),
+       read.("outlook", 300, body, "bill.txt", "text/plain", "Invoice A")}
+    end
+
+    {gmail, outlook} = pair.(" ")
+    assert_separate(gmail, outlook)
+    {gmail, outlook} = pair.("See invoice")
+    assert_copy(gmail, outlook)
+  end
+
+  test "identical complete mail stays separate across profiles and on code or recheck paths" do
+    gmail = renewal("gmail", 0)
+    outlook = renewal("outlook", 300)
+
+    assert_separate(
+      Map.put(gmail, "record", %MemberSourceItem{profile_id: "a"}),
+      Map.put(outlook, "record", %MemberSourceItem{profile_id: "b"})
+    )
+
+    for attrs <- [
+          %{"assessment" => %{"code" => true}},
+          %{"trigger" => "due_wakeup"},
+          %{"priorAttention" => %{"wakeReason" => "waiting_recheck"}},
+          %{"due_thread" => %{}}
+        ] do
+      assert_separate(Map.merge(gmail, attrs), Map.merge(outlook, attrs))
+    end
+  end
+
+  test "GitHub copies require the same resource and the same comment event" do
+    url = "https://github.com/AFK-surf/Cue/pull/12541"
+    gh = %{"id" => "gh", "toolkit" => "github", "sourceId" => "ca_gh", "url" => url}
+    other = %{gh | "id" => "other", "sourceId" => "ca_other"}
+    comment = %{gh | "url" => url <> "#issuecomment-123"}
+    assert_separate(gh, other)
+    assert_separate(comment, %{other | "url" => url <> "#issuecomment-124"})
+    assert_separate(comment, %{other | "url" => url <> "2#issuecomment-123"})
+    copy = %{other | "url" => comment["url"]}
+    assert_copy(comment, copy)
+    assert_separate(comment, Map.put(copy, "facts", %{"trust" => "untrusted"}))
+
+    assert_separate(
+      Map.put(comment, "facts", %{"updated_at" => "2026-12-18T07:00:00Z"}),
+      Map.put(copy, "facts", %{"updated_at" => "2026-12-18T07:05:00Z"})
+    )
+
+    assert_separate(gh, Map.put(renewal("gmail", 0), "excerpt", "See " <> url))
+  end
+
+  test "same-mailbox bursts need complete body evidence" do
     t0 = ~U[2026-12-18 07:00:00Z]
-
-    gh_item = %{
-      "id" => "gh1",
-      "sourceId" => "ca_github",
-      "toolkit" => "github",
-      "title" => "Fix Windows installer path (#12541)",
-      "url" => "https://github.com/AFK-surf/Cue/pull/12541",
-      "arrivedAt" => t0,
-      "urgency" => "normal",
-      "assessment" => %{"signal" => true}
-    }
-
-    slack_copy = %{
-      "id" => "sl1",
-      "sourceId" => "ca_slack",
-      "toolkit" => "slack",
-      "title" => "PR #12541 ready for review",
-      "url" => "https://afk-ai.slack.com/archives/C01234567/p1797500001000100",
-      "excerpt" => "Please check https://github.com/AFK-surf/Cue/pull/12541/files",
-      "arrivedAt" => DateTime.add(t0, 60, :second),
-      "urgency" => "normal",
-      "assessment" => %{"signal" => true}
-    }
 
     burst_a = %{
       "id" => "b1",
@@ -202,7 +243,7 @@ defmodule CommaWeb.ProactiveCheckTest do
       "toolkit" => "gmail",
       "title" => "Alert: DeepSeek balance below threshold",
       "url" => "https://mail.google.com/mail/u/0/#inbox/burst1",
-      "excerpt" => "Current balance is 994.8 CNY on production account.",
+      "context" => %{"text" => "messageText: Current balance is 994.8 CNY on production account."},
       "facts" => %{
         "sender" => "alerts@company.test",
         "messageTimestamp" => DateTime.to_iso8601(t0)
@@ -223,24 +264,24 @@ defmodule CommaWeb.ProactiveCheckTest do
         "arrivedAt" => DateTime.add(t0, 120, :second)
     }
 
-    burst_diff_excerpt = %{
+    burst_diff_body = %{
       burst_b
       | "id" => "b3",
         "url" => "https://mail.google.com/mail/u/0/#inbox/burst3",
-        "excerpt" => "Current balance dropped to 100.0 CNY on production account."
+        "context" => %{
+          "text" => "messageText: Current balance dropped to 100.0 CNY on production account."
+        }
     }
 
     {kept, dups} =
       ProactiveCheck.dedupe_cross_mailbox_handoffs([
-        {gh_item, "GH msg"},
-        {slack_copy, "Slack copy"},
         {burst_a, "Burst A"},
         {burst_b, "Burst B"},
-        {burst_diff_excerpt, "Burst C"}
+        {burst_diff_body, "Burst C"}
       ])
 
-    assert Enum.map(kept, fn {item, _} -> item["id"] end) == ["gh1", "b1", "b3"]
-    assert Enum.map(dups, fn {item, _} -> item["id"] end) == ["sl1", "b2"]
+    assert Enum.map(kept, fn {item, _} -> item["id"] end) == ["b1", "b3"]
+    assert Enum.map(dups, fn {item, _} -> item["id"] end) == ["b2"]
 
     # R2 regressions:
     # 1. Same-mailbox emails with identical title where excerpt == title (real Gmail/Outlook selection
@@ -531,7 +572,10 @@ defmodule CommaWeb.ProactiveCheckTest do
       [
         %{"text" => "关于你 · 名字与账号: kai, kai@example.com · 2026-11-24"},
         %{"text" => "关于你 · 职责: 维护 3D 勋章应用 Medalsmith · 2026-11-24"},
-        %{"text" => "关于你 · 进行中: 测试 Comma 1.0.4 Usage 订阅与积分包 · 2026-11-24"}
+        %{
+          "text" =>
+            "关于你 · 进行中: 测试 Comma 1.0.4 Usage 订阅与积分包 · 2026-11-24 · source: https://acme.slack.com/archives/C1/p1795000000000001"
+        }
       ] ++
         for(i <- 1..12, do: %{"text" => "关于你 · 常在: 频道 ##{i} · 2026-11-24"}) ++
         [
@@ -570,7 +614,7 @@ defmodule CommaWeb.ProactiveCheckTest do
            ]
   end
 
-  test "pregate_request carries passive repo relationship and passes Decide validation" do
+  test "pregate_request asks only for a decision and preserves the passive repo relationship" do
     statements = [%{"text" => "About you · duty: Maintains AFK-surf/Cue · 2026-12-20"}]
 
     for rel <- ~w(failed_in_your_repo open_in_your_repo) do
@@ -588,9 +632,10 @@ defmodule CommaWeb.ProactiveCheckTest do
 
       assert :ok == SalixAgent.Decide.validate(req)
       assert req["state"]["relationship"] == rel
-      assert Map.has_key?(req["questions"]["gate"]["criteria"], "quiet")
-      assert Map.has_key?(req["questions"]["gate"]["criteria"], "escalate")
-      assert Map.has_key?(req["questions"]["decision"]["criteria"], "briefing")
+      assert Map.keys(req["questions"]) == ["decision"]
+
+      assert Enum.sort(Map.keys(req["questions"]["decision"]["criteria"])) ==
+               ~w(ask briefing interrupt resolved signal unclear)
     end
   end
 
@@ -742,7 +787,10 @@ defmodule CommaWeb.ProactiveCheckTest do
       for(i <- 1..12, do: %{"text" => "关于你 · 兴趣: 兴趣项 #{i} · 2026-11-26"}) ++
         [
           %{"text" => "关于你 · 职责: 维护核心支付服务 · 2026-11-26"},
-          %{"text" => "关于你 · 进行中: 上线 1.0.5 计费修复 · 2026-11-26"},
+          %{
+            "text" =>
+              "关于你 · 进行中: 上线 1.0.5 计费修复 · 2026-11-26 · source: https://acme.slack.com/archives/C1/p1795000000000001"
+          },
           %{"text" => "关于你 · 不归你: 财务报销审批 · 2026-11-26"},
           %{"text" => "关于你 · 偏好: 生产事故必须立刻提醒 · 2026-11-26"}
         ]
@@ -767,7 +815,10 @@ defmodule CommaWeb.ProactiveCheckTest do
     statements =
       for(
         i <- 1..10,
-        do: %{"text" => "关于你 · 进行中: 旧项目跟进 #{i} · 2026-11-0#{rem(i, 9) + 1}"}
+        do: %{
+          "text" =>
+            "关于你 · 进行中: 旧项目跟进 #{i} · 2026-11-0#{rem(i, 9) + 1} · source: https://acme.slack.com/archives/C1/p1795000000000001"
+        }
       ) ++
         for(
           i <- 1..4,
@@ -3781,5 +3832,324 @@ defmodule CommaWeb.ProactiveCacheStickinessTest do
     # Every distinct prompt family must have a distinct cache key so they never evict each other.
     distinct_keys = [att1, meeting_key, brief_key, portrait_key, morning_key, audit_key]
     assert length(Enum.uniq(distinct_keys)) == length(distinct_keys)
+  end
+end
+
+defmodule CommaWeb.ProactiveCheckAttributionTest do
+  use SystemsClock.Case, async: true
+  @moduletag :portrait_attribution
+
+  alias CommaWeb.{
+    ProactiveBriefing,
+    ProactiveCheck,
+    ProactiveDirectHome,
+    ProactiveEvidence
+  }
+
+  alias CommaWeb.ProactiveCheck.Pipeline
+
+  @now ~U[2026-12-22 02:40:15Z]
+
+  @url "https://acme.slack.com/archives/C01234567/p1795000001000001?thread_ts=1795000000.000001"
+
+  defp slack_item do
+    %{
+      "id" => "p1",
+      "url" => @url,
+      "toolkit" => "slack",
+      "title" => "PionRelay rollout",
+      "recipient" => "U1",
+      "relationship" => "posted_where_your_work_is",
+      "matchedPortraitTerms" => ["PionRelay"],
+      "facts" => %{"ts" => "1795000001.000001"},
+      "excerpt" => passive_pr()["url"]
+    }
+  end
+
+  defp thread_page(messages), do: {:ok, %{"ok" => true, "messages" => messages}}
+
+  for mode <- [:failed, :grouped, :attachment] do
+    test "Slack preserves the signal without owner text in the primary thread (#{mode})",
+      do: check_thread(unquote(mode))
+  end
+
+  defp check_thread(mode) do
+    current = slack_item()
+
+    old = %{
+      current
+      | "id" => "p2",
+        "url" => String.replace(@url, "1795", "1794"),
+        "facts" => %{"ts" => "1794000001.000001"}
+    }
+
+    [matter] =
+      CommaWeb.ProactiveMatters.group(if(mode == :grouped, do: [current, old], else: [current]))
+
+    assert matter["url"] == @url
+
+    owner = %{
+      "user" => "U1",
+      "ts" => "1795000001.000001",
+      "text" => "",
+      "files" => [%{"mimetype" => "image/png"}]
+    }
+
+    request = "请验证新方案"
+    messages = [%{"user" => "U2", "ts" => "1795000000.000001", "text" => request}]
+    messages = if mode == :attachment, do: messages ++ [owner], else: messages
+
+    linked =
+      ProactiveEvidence.read(ProactiveEvidence.targets(matter), fn
+        :slack, url ->
+          cond do
+            mode == :failed ->
+              {:error, :timeout}
+
+            String.contains?(url, "1794") ->
+              thread_page([%{"user" => "U1", "text" => request, "ts" => "1794000000.000001"}])
+
+            true ->
+              thread_page(messages)
+          end
+
+        :github, _ ->
+          {:ok, %{"html_url" => passive_pr()["url"], "merged" => false, "state" => "open"}}
+      end)
+
+    if mode == :grouped, do: assert(Enum.count(linked, &(&1["kind"] == "slack_thread")) == 2)
+
+    {_, research} =
+      if mode == :attachment,
+        do:
+          ProactiveBriefing.screening_plan(
+            Map.put(current, "excerpt", "https://github.com/acme/client/blob/main/check.ex"),
+            5000,
+            fn _ -> thread_page(messages) end
+          ),
+        else: {[], []}
+
+    if mode == :attachment, do: assert(research != [])
+
+    refute Enum.any?(linked, &(&1[:owner_thread] == @url))
+    update = "PionRelay needs validation. [Thread](#{@url})"
+
+    assert {:ok, {:handoff, _, ^update}} =
+             ProactiveCheck.decide(
+               signal("portrait", update),
+               Map.put(matter, "linked", linked),
+               @now,
+               [],
+               research: research
+             )
+  end
+
+  test "a short owner acknowledgment counts as participation without a text match" do
+    item = Map.delete(slack_item(), "excerpt")
+
+    linked =
+      ProactiveEvidence.read(ProactiveEvidence.targets(item), fn :slack, _ ->
+        thread_page([%{"user" => "U1", "ts" => "1795000000.000001", "text" => "收到"}])
+      end)
+
+    update = "The rollout is ready for validation."
+
+    assert {:ok, {:handoff, _, ^update}} =
+             ProactiveCheck.decide(
+               signal("portrait", update),
+               Map.put(item, "linked", linked),
+               @now,
+               []
+             )
+  end
+
+  test "the model receives only the display fields from a linked thread" do
+    item = slack_item() |> Map.delete("excerpt")
+    targets = ProactiveEvidence.targets(item)
+
+    [thread] =
+      ProactiveEvidence.read(targets, fn :slack, _ ->
+        thread_page([%{"user" => "U1", "ts" => "1795000000.000001", "text" => "Rollout"}])
+      end)
+
+    input = ProactiveCheck.attention_input([Map.put(item, "linked", [thread])], [], [], @now)
+
+    assert hd(input["candidates"])["linked"] == [
+             Map.take(
+               thread,
+               ~w(kind replies owner_replied owner_in_thread human_participants latest starter)
+             )
+           ]
+  end
+
+  defp signal(link, message) do
+    %{
+      "id" => "p1",
+      "decision" => "signal",
+      "link" => link,
+      "role" => "reference",
+      "reason" => message,
+      "message" => message,
+      "cost" => "",
+      "code" => false
+    }
+  end
+
+  defp passive_pr do
+    %{
+      "id" => "p1",
+      "toolkit" => "github",
+      "relationship" => "open_in_your_repo",
+      "url" => "https://github.com/acme/client/pull/42",
+      "title" => "Use PionRelay for mesh",
+      "facts" => %{"number" => 42}
+    }
+  end
+
+  for link <- ~w(portrait named) do
+    test "a passive PR signal with link=#{link} reaches Home with the model update" do
+      pr = passive_pr()
+      update = "The PionRelay change [closed](#{pr["url"]}) before rollout."
+
+      linked = [
+        %{"kind" => "github_pull_request", "url" => pr["url"] <> "1", "merged" => true},
+        %{"kind" => "github_pull_request", "url" => pr["url"], "state" => "closed"}
+      ]
+
+      ports = %{clock: %{at: @now}, llm: fn _, _ -> {:ok, signal(unquote(link), update)} end}
+
+      assert {{_, {:ok, {:handoff, item, message}}}, %{rounds: 1}} =
+               Pipeline.screen_one(
+                 Map.put(pr, "linked", linked),
+                 %{locale: "en"},
+                 ports,
+                 ["PionRelay"]
+               )
+
+      payload =
+        ProactiveDirectHome.build(%{
+          home: "home",
+          item: Map.put(item, "pool", "signal"),
+          message: message,
+          evidence: %{"linked" => linked},
+          locale: "en",
+          profile: %{},
+          read_recipe: nil,
+          channel: nil,
+          continues: nil,
+          snapshot_tail_seq: 1
+        })
+
+      assert [%{"type" => "text", "text" => visible}] = payload["content"]
+      assert visible == update
+      assert item["reason"] == update
+      assert item["assessment"]["link"] == unquote(link)
+    end
+  end
+
+  test "owner relationships and action requests keep their messages" do
+    text = "Review the migration plan."
+
+    for rel <- ~w(authored_by_you review_requested_from_you mentioned_you assigned_to_you) do
+      assert {:ok, {:handoff, _, ^text}} =
+               ProactiveCheck.decide(
+                 signal("named", text),
+                 Map.put(passive_pr(), "relationship", rel),
+                 @now,
+                 []
+               )
+    end
+
+    action = %{signal("named", text) | "role" => "act", "decision" => "ask"}
+    assert {:ok, {:handoff, _, ^text}} = ProactiveCheck.decide(action, passive_pr(), @now, [])
+  end
+
+  test "a signal keeps the assessed role, deadline and earlier matter" do
+    prior = %{"id" => "m1", "key" => "rollout", "subject" => "PionRelay"}
+    due = "2026-12-23T09:00:00Z"
+
+    answer =
+      signal("conversation", "QA will check the rollout tomorrow.")
+      |> Map.merge(%{
+        "role" => "waiting",
+        "cost" => "Release delay",
+        "due" => due,
+        "continues" => "m1"
+      })
+
+    for matter <- [passive_pr(), slack_item()] do
+      assert {:ok, {:handoff, item, _}} = ProactiveCheck.decide(answer, matter, @now, [prior])
+      assert item["role"] == "waiting"
+
+      assert %{
+               "role" => "waiting",
+               "link" => "conversation",
+               "cost" => "Release delay",
+               "due" => ^due,
+               "continues" => %{"key" => "rollout"}
+             } = item["assessment"]
+    end
+  end
+
+  test "thread speakers use verified Slack identity even without names" do
+    messages =
+      for {user, i} <- Enum.with_index(["U1", "U2", "U3", nil]),
+          do: %{"user" => user, "ts" => "#{i}.000001", "text" => "Check #{i}"}
+
+    formatted =
+      ProactiveBriefing.format_thread_messages(messages, %{"recipient" => "U1"})
+
+    assert Enum.map(formatted, & &1["speaker"]) == ~w(owner other other unknown)
+    assert Enum.uniq_by(formatted, & &1["author"]) == formatted
+
+    assert Enum.all?(
+             ProactiveBriefing.format_thread_messages(messages, %{}),
+             &(&1["speaker"] == "unknown")
+           )
+  end
+
+  test "an unattributed thread stays one excerpt and cannot establish owner participation" do
+    item =
+      slack_item()
+      |> Map.delete("recipient")
+      |> Map.put("excerpt", "https://github.com/acme/client/blob/main/check.ex")
+
+    messages = [
+      %{"user" => "U1", "ts" => "1795000000.000001", "text" => "Please verify"},
+      %{"user" => "U2", "ts" => "1795000001.000001", "text" => "Release cleared"}
+    ]
+
+    {_, findings} =
+      ProactiveBriefing.screening_plan(item, 5000, fn _ -> thread_page(messages) end)
+
+    assert [%{"matches" => [%{"speaker" => "unknown", "snippet" => excerpt}]}] = findings
+    assert excerpt =~ "Please verify"
+    assert excerpt =~ "Release cleared"
+  end
+
+  test "linked and researched Slack replies identify the speaker independently of the request" do
+    matter =
+      Map.put(slack_item(), "excerpt", "https://github.com/acme/client/blob/main/check.ex")
+
+    request = "最好能模拟验证一下"
+
+    for {user, body, speaker, owner_thread} <- [
+          {"U1", request, "owner", @url},
+          {"U2", request, "other", nil},
+          {"U1", String.duplicate("Context ", 60) <> request, "owner", @url}
+        ] do
+      page =
+        thread_page([
+          %{"user" => "U2", "ts" => "1795000000.000001", "text" => "Rollout"},
+          %{"user" => user, "ts" => "1795000001.000001", "text" => body}
+        ])
+
+      targets = ProactiveEvidence.targets(matter)
+      [thread] = ProactiveEvidence.read(targets, fn :slack, _ -> page end)
+      assert thread[:owner_thread] == owner_thread
+
+      {_, findings} = ProactiveBriefing.screening_plan(matter, 5000, fn _ -> page end)
+      assert List.last(hd(findings)["matches"])["speaker"] == speaker
+    end
   end
 end

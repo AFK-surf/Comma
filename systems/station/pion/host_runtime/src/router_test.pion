@@ -1,0 +1,244 @@
+test "route_request guards host and origin and routes business paths" {
+  let req = "GET /host HTTP/1.1\r\nHost: 127.0.0.1:4760\r\n\r\n"
+  match route_request(req, "4760") {
+    RouteKind::Host => ()
+    _ => debug_assert(false, "expected Host route")
+  }
+  match route_request("GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n", "4760") {
+    RouteKind::Health => ()
+    _ => debug_assert(false, "expected Health route")
+  }
+  match route_request("GET /memory?view=all HTTP/1.1\r\nHost: [::1]:4760\r\nOrigin: http://[::1]:4760\r\n\r\n", "4760") {
+    RouteKind::Memory => ()
+    _ => debug_assert(false, "expected Memory route")
+  }
+  match route_request("GET /footprint HTTP/1.1\r\nHost: localhost:4760\r\n\r\n", "4760") {
+    RouteKind::Footprint => ()
+    _ => debug_assert(false, "expected Footprint route")
+  }
+  match route_request("GET /unknown HTTP/1.1\r\nHost: localhost\r\n\r\n", "4760") {
+    RouteKind::Direct(r) => {
+      debug_assert(r.status == 404, "expected 404")
+      debug_assert(r.body == "{\"error\":\"no route GET /unknown\"}", "expected exact 404 JSON")
+      debug_assert(r.content_type == "application/json; charset=utf-8", "expected utf-8 JSON content type")
+    }
+    _ => debug_assert(false, "expected Direct 404")
+  }
+  match route_request("POST /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n", "4760") {
+    RouteKind::Direct(r) => {
+      debug_assert(r.status == 404, "POST /healthz should 404")
+      debug_assert(r.body == "{\"error\":\"no route POST /healthz\"}", "exact POST 404 JSON")
+    }
+    _ => debug_assert(false, "expected Direct 404 for POST /healthz")
+  }
+  match route_request("GET /host HTTP/1.1\r\nHost: outside.invalid\r\n\r\n", "4760") {
+    RouteKind::Direct(r) => debug_assert(r.status == 403, "expected 403 for foreign Host")
+    _ => debug_assert(false, "expected Direct 403")
+  }
+  match route_request("GET /healthz HTTP/1.1\r\nHost: localhost\r\nHost: localhost\r\n\r\n", "4760") {
+    RouteKind::Direct(r) => debug_assert(r.status == 403, "expected 403 for duplicate Host")
+    _ => debug_assert(false, "expected Direct 403 for duplicate Host")
+  }
+  match route_request("GET /host HTTP/1.1\r\nHost: localhost\r\nOrigin: http://evil.invalid\r\n\r\n", "4760") {
+    RouteKind::Direct(r) => debug_assert(r.status == 403, "expected 403 for cross-origin")
+    _ => debug_assert(false, "expected Direct 403 for cross-origin")
+  }
+  match route_request("BAD\r\n\r\n", "4760") {
+    RouteKind::Direct(r) => debug_assert(r.status == 400, "expected 400 for malformed request")
+    _ => debug_assert(false, "expected Direct 400")
+  }
+  let big = header_too_large_reply()
+  debug_assert(big.status == 431, "expected 431")
+  let wire = format_reply(big)
+  debug_assert(wire.contains("Content-Type: application/json; charset=utf-8\r\n"), "content type header")
+  debug_assert(wire.contains("comma-station-idempotent: 1\r\n"), "comma idempotent header")
+  debug_assert(wire.contains("stillfail-idempotent: 1\r\n"), "stillfail idempotent header")
+  debug_assert(wire.contains("Cache-Control: no-store\r\n"), "no-store header")
+  debug_assert(wire.contains("Connection: close\r\n"), "connection close header")
+}
+
+test "footprint_json matches node retired contract" {
+  let expected = "{\"checkedAt\":null,\"tookMs\":null,\"scanning\":false,\"manage\":false,\"disk\":{\"totalBytes\":0,\"freeBytes\":0},\"parts\":[],\"elsewhere\":[],\"chats\":[],\"unseen\":{\"count\":0,\"bytes\":0},\"memory\":{\"totalBytes\":0,\"usedBytes\":0,\"stationBytes\":0},\"processes\":[]}"
+  debug_assert(footprint_json() == expected, "footprint must match usage.ts RETIRED")
+}
+
+test "host_json and cpu busy math match host.ts contract" {
+  let prev = Option::Some(CpuTicks::{ busy: 100L, total: 1000L, at_ms: 1000L })
+  let now = CpuTicks::{ busy: 225L, total: 1500L, at_ms: 2000L }
+  debug_assert(compute_cpu_busy_pct100(prev, now) == Option::Some(25), "cpu busy 25%")
+  let stale = Option::Some(CpuTicks::{ busy: 100L, total: 1000L, at_ms: 1000L })
+  let later = CpuTicks::{ busy: 200L, total: 1500L, at_ms: 61001L }
+  debug_assert(compute_cpu_busy_pct100(stale, later) == Option::None, "stale ticks ignored")
+
+  let sample = HostSample::{
+    hostname: "box-1",
+    os: "Linux 6.8",
+    arch: "x64",
+    cpus: 8,
+    cpu_model: "Ryzen \"X\"",
+    load_pct100: 125L,
+    cpu_busy_pct100: Option::Some(5),
+    uptime_sec: 420L,
+    mem_total_bytes: 1000L,
+    mem_used_bytes: 400L,
+    swap_used_bytes: Option::Some(10L),
+    disk_path: "/data",
+    disk_total_bytes: 5000L,
+    disk_free_bytes: 3000L,
+    rss_bytes: 123456L,
+    checked_at_ms: 1700000000000L,
+  }
+  let body = host_json(sample)
+  debug_assert(body.contains("\"hostname\":\"box-1\""), "hostname")
+  debug_assert(body.contains("\"cpuModel\":\"Ryzen \\\"X\\\"\""), "escaped cpuModel")
+  debug_assert(body.contains("\"load\":1.25"), "load decimal")
+  debug_assert(body.contains("\"cpuBusy\":0.05"), "cpuBusy leading zero decimal")
+  debug_assert(body.contains("\"swapUsedBytes\":10"), "swap int")
+  debug_assert(body.contains("\"emberRssBytes\":123456"), "rss")
+  debug_assert(body.contains("\"checkedAt\":1700000000000"), "checkedAt")
+
+  let win_sample = HostSample::{
+    ..sample,
+    cpu_busy_pct100: Option::None,
+    load_pct100: 0L,
+    swap_used_bytes: Option::None,
+  }
+  let win_body = host_json(win_sample)
+  debug_assert(win_body.contains("\"load\":0,"), "zero load")
+  debug_assert(win_body.contains("\"cpuBusy\":null"), "null cpuBusy")
+  debug_assert(win_body.contains("\"swapUsedBytes\":null"), "null swap")
+}
+
+test "resolve_agent_home_parts blocks path traversal" {
+  match resolve_agent_home_parts("") {
+    Ok(p) => debug_assert(p.length() == 1 && p[0] == "agent", "default agent")
+    Err(_) => debug_assert(false, "empty config defaults")
+  }
+  match resolve_agent_home_parts("{\"agentHome\":\"custom/sub\"}") {
+    Ok(p) => debug_assert(p.length() == 2 && p[0] == "custom" && p[1] == "sub", "relative sub")
+    Err(_) => debug_assert(false, "relative sub ok")
+  }
+  match resolve_agent_home_parts("{\"agentHome\":\".\"}") {
+    Ok(p) => debug_assert(p.length() == 0, "dot stays at data root")
+    Err(_) => debug_assert(false, "dot ok")
+  }
+  for bad in [
+    "{\"agentHome\":\"../escape\"}",
+    "{\"agentHome\":\"a/../../b\"}",
+    "{\"agentHome\":\"/etc\"}",
+    "{\"agentHome\":\"C:\\\\Windows\"}",
+    "{\"agentHome\":\"a\\\\..\\\\b\"}",
+    "{\"agentHome\":\"bad\\u0000name\"}"
+  ] {
+    match resolve_agent_home_parts(bad) {
+      Ok(_) => debug_assert(false, "must reject traversal: " + bad)
+      Err(_) => ()
+    }
+  }
+}
+
+test "memory_json parses frontmatter sorts skills and encodes host sharing" {
+  let skills = [
+    MemorySkillInput::{
+      name: "comma-jobs",
+      text: "---\ndescription: builtin job\n---\nbody",
+      share: Option::None,
+    },
+    MemorySkillInput::{
+      name: "zeta",
+      text: "---\r\ndescription: \"plain skill\"\r\n---\r\nbody",
+      share: Option::None,
+    },
+    MemorySkillInput::{
+      name: "proj-b",
+      text: "---\ndescription: 项目记忆：B\n---\n# B",
+      share: Option::Some(SkillShareInfo::{
+        id: "sh-1",
+        role: "host",
+        host: "st-1",
+        allow: Option::Some(["a@example.com"]),
+        conflicts: ["SKILL.conflict-s1.md"],
+      }),
+    },
+    MemorySkillInput::{
+      name: "proj-a",
+      text: "---\ndescription: 项目记忆：A\n---\n# A",
+      share: Option::None,
+    }
+  ]
+  let out = memory_json("/d/agent/MEMORY.md", "hello\n世界", skills)
+  debug_assert(out.contains("\"global\":{\"path\":\"/d/agent/MEMORY.md\",\"text\":\"hello\\n世界\"}"), "global")
+  let ia = out.index_of("\"name\":\"proj-a\"")
+  let ib = out.index_of("\"name\":\"proj-b\"")
+  let iz = out.index_of("\"name\":\"zeta\"")
+  let ic = out.index_of("\"name\":\"comma-jobs\"")
+  debug_assert(ia >= 0 && ia < ib && ib < iz && iz < ic, "sort order: non-builtin project, non-project, builtin")
+  debug_assert(out.contains("\"share\":{\"id\":\"sh-1\",\"role\":\"host\",\"host\":\"st-1\",\"allow\":[\"a@example.com\"],\"conflicts\":[\"SKILL.conflict-s1.md\"]}"), "host share")
+  debug_assert(is_conflict_file("SKILL.conflict-abc.md"), "conflict match")
+  debug_assert(!is_conflict_file("SKILL.md"), "non-conflict")
+  debug_assert(is_valid_utf8("hello 世界".to_bytes()), "valid utf8")
+  let bad_bytes = Bytes::new(2)
+  bad_bytes[0] = 0xC3.to_byte()
+  bad_bytes[1] = 0x28.to_byte()
+  debug_assert(!is_valid_utf8(bad_bytes), "reject invalid utf8")
+}
+
+test "host cache and cpu busy recovery handle expired and zero-delta samples" {
+  let cache = Option::Some(HostCache::{ at_ms: 10000L, body: "{}" })
+  debug_assert(host_cache_fresh(cache, 10000L), "cache fresh at exact timestamp")
+  debug_assert(host_cache_fresh(cache, 19999L), "cache fresh under 10s")
+  debug_assert(!host_cache_fresh(cache, 20000L), "cache expired at 10s")
+  debug_assert(!host_cache_fresh(cache, 9999L), "cache invalidated on clock rollback")
+  debug_assert(!host_cache_fresh(Option::None, 10000L), "empty cache not fresh")
+
+  // Expired (>60s) baseline triggers Retry with new baseline, then recovers valid cpuBusy.
+  let stale = Option::Some(CpuTicks::{ busy: 100L, total: 1000L, at_ms: 1000L })
+  let after_idle = CpuTicks::{ busy: 5000L, total: 10000L, at_ms: 70000L }
+  let baseline = match resolve_cpu_sample(stale, after_idle, 0L) {
+    CpuSampleOutcome::Retry(b) => b
+    _ => {
+      debug_assert(false, "expired sample must request resample instead of sticking at null")
+      after_idle
+    }
+  }
+  debug_assert(baseline.at_ms == 70000L && baseline.total == 10000L, "resample baseline updated")
+  let after_wait = CpuTicks::{ busy: 5030L, total: 10100L, at_ms: 70100L }
+  match resolve_cpu_sample(Option::Some(baseline), after_wait, 100L) {
+    CpuSampleOutcome::Ready(pct, next) => {
+      debug_assert(pct == 30, "expired sample recovers 30%")
+      debug_assert(next.total == 10100L, "advances ticks")
+    }
+    _ => debug_assert(false, "second sample after expiry must produce Ready")
+  }
+
+  // Zero-delta sample triggers Retry, then recovers valid cpuBusy when ticks move.
+  let same_prev = Option::Some(CpuTicks::{ busy: 500L, total: 2000L, at_ms: 5000L })
+  let same_now = CpuTicks::{ busy: 500L, total: 2000L, at_ms: 5005L }
+  let z_base = match resolve_cpu_sample(same_prev, same_now, 0L) {
+    CpuSampleOutcome::Retry(b) => b
+    _ => {
+      debug_assert(false, "zero-delta sample must request resample")
+      same_now
+    }
+  }
+  let moved = CpuTicks::{ busy: 515L, total: 2050L, at_ms: 5105L }
+  match resolve_cpu_sample(Option::Some(z_base), moved, 100L) {
+    CpuSampleOutcome::Ready(pct, _) => debug_assert(pct == 30, "zero-delta recovers 30%")
+    _ => debug_assert(false, "second sample after zero-delta must produce Ready")
+  }
+
+  // Exhausted (>=2000ms without movement) falls back cleanly.
+  match resolve_cpu_sample(same_prev, same_now, 2000L) {
+    CpuSampleOutcome::Exhausted(b) => debug_assert(b.total == 2000L, "exhausted returns latest ticks")
+    _ => debug_assert(false, "expected Exhausted at 2000ms")
+  }
+
+  // Two-slot baseline selector falls back to older slot when latest has zero delta.
+  let prev_slot = Option::Some(CpuTicks::{ busy: 100L, total: 1000L, at_ms: 1000L })
+  let last_slot = Option::Some(CpuTicks::{ busy: 200L, total: 2000L, at_ms: 6000L })
+  let probe_now = CpuTicks::{ busy: 200L, total: 2000L, at_ms: 6002L }
+  match select_cpu_baseline(prev_slot, last_slot, probe_now) {
+    Option::Some(chosen) => debug_assert(chosen.total == 1000L, "falls back to prev slot with positive delta")
+    Option::None => debug_assert(false, "expected fallback baseline")
+  }
+}

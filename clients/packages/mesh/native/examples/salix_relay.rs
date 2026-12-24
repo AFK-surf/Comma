@@ -162,6 +162,8 @@ fn main() {
         let mut n = 0u64;
         while let Ok((stream, _)) = listener.accept().await {
             n += 1;
+            // As Salix's own server has it: small frames are not held for the peer's delayed ACK.
+            let _ = stream.set_nodelay(true);
             tokio::spawn(serve(stream, relay.clone(), n));
         }
     });

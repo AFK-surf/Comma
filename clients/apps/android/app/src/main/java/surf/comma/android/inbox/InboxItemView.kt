@@ -3,6 +3,7 @@ package surf.comma.android.inbox
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.drawable.Drawable
@@ -362,8 +363,10 @@ internal class InboxAvatarView(context: Context) : FrameLayout(context) {
  */
 class OriginDisc(context: Context) : View(context) {
     private val disc = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val clipPath = Path()
     private var mark: Drawable? = null
     private var markDp = 18
+    private var fullBleed = false
 
     /** The origin's key as shown, for tests: null for Comma. */
     var key: String? = null
@@ -375,8 +378,9 @@ class OriginDisc(context: Context) : View(context) {
         // Comma's own mark is the page's ink inverted: dark on light, light on dark.
         disc.color = brand?.color ?: context.getColor(R.color.token_fg_primary)
         markDp = brand?.sizeDp ?: 18
+        fullBleed = brand?.fullBleed ?: false
         mark = context.getDrawable(brand?.mark ?: R.drawable.inbox_origin_comma)?.mutate()?.apply {
-            // A logo in colour becomes a white silhouette on its brand's disc; the station mark is white on dark already.
+            // A logo in colour becomes a white silhouette on its brand's disc; full-colour marks keep their artwork.
             when {
                 brand == null -> setTint(context.getColor(R.color.token_bg_primary))
                 !brand.keepsColour -> setTint(android.graphics.Color.WHITE)
@@ -387,13 +391,29 @@ class OriginDisc(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         val r = minOf(width, height) / 2f
-        canvas.drawCircle(width / 2f, height / 2f, r, disc)
-        val half = context.dp(markDp) / 2
-        mark?.setBounds(width / 2 - half, height / 2 - half, width / 2 + half, height / 2 + half)
-        mark?.draw(canvas)
+        if (fullBleed) {
+            clipPath.rewind()
+            clipPath.addCircle(width / 2f, height / 2f, r, Path.Direction.CW)
+            val saved = canvas.save()
+            canvas.clipPath(clipPath)
+            mark?.setBounds(0, 0, width, height)
+            mark?.draw(canvas)
+            canvas.restoreToCount(saved)
+        } else {
+            canvas.drawCircle(width / 2f, height / 2f, r, disc)
+            val half = context.dp(markDp) / 2
+            mark?.setBounds(width / 2 - half, height / 2 - half, width / 2 + half, height / 2 + half)
+            mark?.draw(canvas)
+        }
     }
 
-    private class Brand(val color: Int, val mark: Int, val sizeDp: Int = 18, val keepsColour: Boolean = false)
+    private class Brand(
+        val color: Int,
+        val mark: Int,
+        val sizeDp: Int = 18,
+        val keepsColour: Boolean = false,
+        val fullBleed: Boolean = false,
+    )
 
     companion object {
         /** The apps' brand colours, from their brand guidelines, as the desktop's `InboxOriginAvatar` draws them. */
@@ -405,7 +425,7 @@ class OriginDisc(context: Context) : View(context) {
             "signal" to Brand(0xFF3B45FD.toInt(), R.drawable.provider_signal),
             "feishu" to Brand(0xFF3370FF.toInt(), R.drawable.provider_feishu),
             "lark" to Brand(0xFF3370FF.toInt(), R.drawable.provider_lark),
-            "imessage" to Brand(0xFF34C759.toInt(), R.drawable.inbox_origin_imessage),
+            "imessage" to Brand(0xFF34C759.toInt(), R.drawable.provider_imessage, keepsColour = true, fullBleed = true),
             "wecom" to Brand(0xFF0082EF.toInt(), R.drawable.provider_wecom),
             "monoid" to Brand(0xFF1C1D20.toInt(), R.drawable.provider_stillfail, sizeDp = 20, keepsColour = true),
         )

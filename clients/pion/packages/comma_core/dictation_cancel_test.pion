@@ -1,0 +1,82 @@
+// A dictation given up in the core (dictation.pion `cancel_dictation`): its request stopped with its timeout, its slot
+// free for the next one waiting, a late answer writing nothing.
+
+import "comma_protocol"
+
+let dcc_route : String = "/v1/comma/me/recordings/transcribe?purpose=dictation"
+
+fn dcc_words(t : String) -> String {
+  "event: transcription\ndata: {\"status\":\"ready\",\"result\":{\"transcript\":\"" + t + "\",\"duration_seconds\":1,\"chunks\":[]}}\n\n"
+}
+
+test "dictation core: one given up stops its request and timeout; its late answer writes nothing; its slot is free" {
+  let h = qc_host()
+  let audio = qc_pcm_m4a()
+  let timers = h.timer_count()
+  for i in 0..<5 {
+    let key = "d\{i}"
+    h.cmd(CoreCmd::TranscribeDictation(key, audio))
+    debug_assert(h.core.dictation_transcript(key) == Some(DictationTranscript::Transcribing), "\{key} goes, never busy")
+    let id = match h.find("POST", dcc_route) {
+      Some(r) => r.id
+      None => abort("no transcription asked")
+    }
+    h.cmd(CoreCmd::CancelDictation(key))
+    debug_assert(h.core.dictation_transcript(key) is None && !h.has_request("POST", dcc_route), "\{key} given up, its request stopped")
+    debug_assert(h.timer_count() == timers, "its timeout too")
+    h.answer_id(id, 200, [], dcc_words("late").to_bytes())
+    debug_assert(h.core.dictation_transcript(key) is None, "\{key}'s late answer writes nothing")
+  }
+  h.cmd(CoreCmd::CancelDictation("never asked"))
+}
+
+test "dictation core: a slot given up goes to the clip waiting for one; a waiting clip given up is never sent" {
+  let h = qc_host()
+  let audio = qc_pcm_m4a()
+  h.cmd(CoreCmd::TranscribeDictation("a", audio))
+  h.cmd(CoreCmd::TranscribeDictation("b", audio))
+  h.cmd(CoreCmd::TranscribeDictation("c", audio))
+  h.cmd(CoreCmd::TranscribeQuickChatClip("wait1", audio, true))
+  h.cmd(CoreCmd::TranscribeQuickChatClip("wait2", audio, true))
+  let sent = h.sent.length()
+  h.cmd(CoreCmd::CancelDictation("wait1"))
+  debug_assert(h.sent.length() == sent && h.core.dictation_transcript("wait1") is None, "a waiting one only leaves the queue")
+  h.cmd(CoreCmd::CancelDictation("b"))
+  debug_assert(h.sent.length() == sent + 1, "the next one waiting goes")
+  for t in ["one", "two", "three"] {
+    debug_assert(h.respond("POST", dcc_route, 200, dcc_words(t)), "answered: " + t)
+  }
+  debug_assert(h.core.dictation_transcript("a") == Some(DictationTranscript::Transcribed("one")) && h.core.dictation_transcript("c") == Some(DictationTranscript::Transcribed("two")) && h.core.dictation_transcript("wait2") == Some(DictationTranscript::Transcribed("three")), "each its own words")
+  debug_assert(!h.has_request("POST", dcc_route), "nothing else sent")
+}
+
+// Old behavior: the closed lease's transcriptions stayed `Transcribing` for ever, their answers and timeouts not taken in,
+// and held every slot: the next dictation failed `busy`.
+test "dictation core: the same account in another session (409) ends what was asked in the old one and frees every slot" {
+  let h = nt_home([nt_msg("m_hist", 1, "agent", "History")])
+  let audio = qc_pcm_m4a()
+  for k in ["a", "b", "c"] {
+    h.cmd(CoreCmd::TranscribeDictation(k, audio))
+  }
+  h.cmd(CoreCmd::TranscribeQuickChatClip("wait", audio, true))
+  let old = c409_post_ids(h, dcc_route)
+  debug_assert(old.length() == 3, "three on their way, one waiting")
+  c409_change(h, "u_1", "s_2")
+  for k in ["a", "b", "c", "wait"] {
+    debug_assert(h.core.dictation_transcript(k) == Some(DictationTranscript::TranscribeFailed("signed_out")), k + " ended")
+  }
+  for id in old {
+    debug_assert(h.core.pending.get(id) is None && h.core.timeouts.get(id) is None, "its request and timeout stopped")
+  }
+  debug_assert(c409_post_ids(h, dcc_route).length() == 0, "none left on its way, none sent again")
+  for k in ["d", "e", "f"] {
+    h.cmd(CoreCmd::TranscribeDictation(k, audio))
+    debug_assert(h.core.dictation_transcript(k) == Some(DictationTranscript::Transcribing), k + " goes in the new session, not busy")
+  }
+  for id in old {
+    h.inputs.push(Input::HttpDone(id, HttpResult::Answered(200, [], dcc_words("late").to_bytes())))
+  }
+  h.pump()
+  debug_assert(h.core.dictation_transcript("a") == Some(DictationTranscript::TranscribeFailed("signed_out")), "a late answer writes nothing")
+  debug_assert(h.respond("POST", dcc_route, 200, dcc_words("new")) && h.core.dictation_transcript("d") == Some(DictationTranscript::Transcribed("new")), "the new session's words")
+}

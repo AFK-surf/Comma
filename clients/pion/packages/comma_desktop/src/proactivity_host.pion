@@ -43,6 +43,10 @@ pub let PROPOSAL_PAUSE_MS : Int64 = 1_800_000L
 pub let MAX_PENDING_MUTES : Int = 8
 
 ///|
+/// The muted sites kept at most (`MAX_MUTED_SITE_HOSTS`): one more lets the oldest go.
+pub let MAX_MUTED_SITE_HOSTS : Int = 256
+
+///|
 pub let PROPOSAL_GLANCE_WINDOW_MS : Int64 = 30_000L
 
 ///|
@@ -1308,7 +1312,9 @@ fn ProactivityService::apply_restored_preferences(
   wall_ms : Int64,
   now_ms : Int64,
 ) -> Unit {
+  // (`#applyPersistedPrefs`: once full, a restored site never takes the place of one already here)
   for h in hosts {
+    if self.muted_site_hosts.length() >= MAX_MUTED_SITE_HOSTS { break }
     if normalize_site_host(h) is Some(clean) && !self.muted_site_hosts.contains(clean) {
       self.muted_site_hosts.push(clean)
     }
@@ -1373,11 +1379,18 @@ fn ProactivityService::stop_suggestions(self : ProactivityService, out : Array[P
   self.preempt_proposals(out)
 }
 
+// (`addMutedSiteHost`: `host`, normalized and not yet muted, is the newest; past the cap the oldest goes)
+fn ProactivityService::keep_muted_site(self : ProactivityService, host : String) -> Unit {
+  self.muted_site_hosts.push(host)
+  while self.muted_site_hosts.length() > MAX_MUTED_SITE_HOSTS { let _ = self.muted_site_hosts.remove(0) }
+}
+
+///|
 pub fn ProactivityService::add_muted_site_host(self : ProactivityService, host : String) -> Array[ProactivityEffect] {
   let out : Array[ProactivityEffect] = []
   if normalize_site_host(host) is Some(clean) && !self.muted_site_hosts.contains(clean) {
     let was_muted = self.current_site_muted()
-    self.muted_site_hosts.push(clean)
+    self.keep_muted_site(clean)
     if !was_muted && self.current_site_muted() { self.stop_suggestions(out) }
     out.push(ProactivityEffect::PersistPreferences)
   }
@@ -2992,7 +3005,7 @@ pub fn ProactivityService::on_mute_scope_done(
   if ok {
     // Held: the site joins the confirmed mutes, kept on disk.
     if !self.muted_site_hosts.contains(pending.host) {
-      self.muted_site_hosts.push(pending.host)
+      self.keep_muted_site(pending.host)
       out.push(ProactivityEffect::PersistPreferences)
     }
     return out
@@ -3829,11 +3842,43 @@ pub struct ProactivityLiveGate {
   // `canSend` no longer stands: `ProactivityHost::cli_ask`)
   mut cli_gen : Int
   cli_vetoed : Array[Int]
+  // The API worker's request on the wire (None: none), ended at once when what it runs under moves (`cut_moved`), and
+  // the one draft call the open inline preview waits for (0: none; None: not kept here).
+  mut api_call : Option[ProactivityApiCall]
+  mut inline_call : Option[Int]
+  // The last preview call asked before the preview's own window closed: its draft and lease requests up to this one are
+  // wanted no more (`ProactivityHost::cut_preview_calls`).
+  mut preview_cut : Int
+  // Of those, the ones that run on: loads whose window closed before their revision was known, which only their answer
+  // says (`preview_window_closed`). Each goes once answered.
+  preview_keep : Array[Int]
+}
+
+// A request on the wire: what ends it, the account and workspace it runs under (`AuthEpochFence.signal`), and its id
+// when it streams or refines the inline preview's draft (`InlinePreviewState.abort`), or reads the preview window's
+// draft or renews its lease (`LoadingPreview.controller`).
+struct ProactivityApiCall {
+  intr : comma_tls::Interrupt
+  auth_epoch : Int
+  workspace_id : String
+  draft_call : Option[Int]
+  window_call : Option[Int]
+}
+
+fn ProactivityLiveGate::stands(self : ProactivityLiveGate, call : ProactivityApiCall) -> Bool {
+  !self.closed && self.auth_epoch == call.auth_epoch && self.workspace_id == call.workspace_id &&
+  (match (self.inline_call, call.draft_call) { (Some(want), Some(id)) => want == id; _ => true }) &&
+  (match call.window_call { Some(id) => id > self.preview_cut || self.preview_keep.contains(id); None => true })
+}
+
+// Ends the request on the wire if the host is gone, the account or workspace moved, or its preview closed.
+fn ProactivityLiveGate::cut_moved(self : ProactivityLiveGate) -> Unit {
+  if self.api_call is Some(call) && !self.stands(call) { call.intr.fire() }
 }
 
 ///|
 pub fn proactivity_live_gate() -> Mutex[ProactivityLiveGate] {
-  Mutex::new(ProactivityLiveGate::{ auth_epoch: 0, privacy_epoch: 0, workspace_id: "", proposals_enabled: false, preferences_enabled: false, sse_enabled: false, roots_gen: 0, roots: [], spotlight_id: 0, closed: false, cli_gen: 0, cli_vetoed: [] })
+  Mutex::new(ProactivityLiveGate::{ auth_epoch: 0, privacy_epoch: 0, workspace_id: "", proposals_enabled: false, preferences_enabled: false, sse_enabled: false, roots_gen: 0, roots: [], spotlight_id: 0, closed: false, cli_gen: 0, cli_vetoed: [], api_call: None, inline_call: None, preview_cut: 0, preview_keep: [] })
 }
 
 ///|
@@ -3879,7 +3924,12 @@ pub fn proactivity_api_admits(live : Mutex[ProactivityLiveGate], cmd : Proactivi
       })
     (_, Some(Some(st))) => live_admits(live, st)
     (_, Some(None)) => false
-    (_, None) => true
+    // (the drafts in memory: under the account they were asked for)
+    (ProactivityApiCmd::ListDrafts(_, auth_epoch), _) => live.with_lock(fn(g : ProactivityLiveGate) -> Bool { !g.closed && g.auth_epoch == auth_epoch })
+    // (the preview window's own: while it, or its load's answer, is still wanted)
+    (ProactivityApiCmd::PreviewDraft(id, _, _, _, _), _) | (ProactivityApiCmd::PreviewLease(id, _, _, _, _), _) =>
+      live.with_lock(fn(g : ProactivityLiveGate) -> Bool { !g.closed && (id > g.preview_cut || g.preview_keep.contains(id)) })
+    (_, None) => live.with_lock(fn(g : ProactivityLiveGate) -> Bool { !g.closed })
   }
 }
 
@@ -3896,9 +3946,6 @@ fn trigger_stamp(cmd : ProactivityApiCmd) -> Option[Option[LiveStamp]] {
 
 // (a call let go unsent: an Apply's caller is told it went nowhere, `aborted`, so nothing waits on it)
 fn proactivity_api_dropped(cmd : ProactivityApiCmd, emit : (ProactivityApiEv) -> Unit) -> Unit {
-  if cmd is ProactivityApiCmd::DesktopNoteTrigger(_, _, _, _, _, _, _, _, _) {
-    if interpret_proactivity_api_response(cmd, 0, "") is Some(ev) { emit(ev) }
-  }
   match cmd {
     ProactivityApiCmd::ApplyTask(_, mail_key, _, _, draft_rev, _, auth_epoch, from_row, call) =>
       emit(ProactivityApiEv::ApplyTaskDone(mail_key, draft_rev, auth_epoch, from_row, ApplyTaskResult::Failed("aborted", false, true), call.req_id))
@@ -3908,7 +3955,9 @@ fn proactivity_api_dropped(cmd : ProactivityApiCmd, emit : (ProactivityApiEv) ->
     // (a mute let go: it did not hold)
     ProactivityApiCmd::MuteScope(req, ws_id, scope_key, _, _, st) =>
       emit(ProactivityApiEv::MuteScopeDone(req, ws_id, scope_key, scope_site_host(scope_key), stamp_epoch(st), false))
-    _ => ()
+    ProactivityApiCmd::AnchorTrigger(_, _, _, _, _, _, _, _) => ()
+    // (any other call that has an answer is told it got none)
+    _ => if interpret_proactivity_api_response(cmd, 0, "") is Some(ev) { emit(ev) }
   }
 }
 
@@ -4105,17 +4154,18 @@ pub enum ProactivityApiCmd {
   DiscardDraft(String, String, Int)
   UndoDiscard(String, String, Option[Int], Int)
   // The draft preview window's calls (`PreviewCalls`), each with its request id:
-  // (id, ws, draft_id, expected_draft_rev)
-  PreviewDraft(Int, String, String, Option[Int])
-  // (id, ws, draft_id, draft_rev)
-  PreviewLease(Int, String, String, Int)
+  // (id, ws, draft_id, expected_draft_rev, its timeout: 0 for the usual one)
+  PreviewDraft(Int, String, String, Option[Int], Int64)
+  // (id, ws, draft_id, draft_rev, its timeout: a renewal never outlasts the lease it renews)
+  PreviewLease(Int, String, String, Int, Int64)
   // (id, ws, draft_id, draft_rev)
   PreviewDiscard(Int, String, String, Int)
   // (id, ws, draft_id, row_generation)
   PreviewUndoDiscard(Int, String, String, Int)
   SaveLocalAck(Int, SaveLocalAckInput)
-  // The drafts still in memory for a workspace (`listActiveDrafts`): Settings' ready drafts.
-  ListDrafts(String)
+  // The drafts still in memory for a workspace (`listActiveDrafts`): Settings' ready drafts. (ws, auth_epoch: the
+  // account they are asked for)
+  ListDrafts(String, Int)
   // Ask `CommaComputerUseDaemon --proactivity-accessibility-prompt` off the render thread.
   RequestAccessibility(String)
   // Wave 1b endpoints: SSE draft stream, draft steering, and scope muting.
@@ -4141,8 +4191,8 @@ pub enum ProactivityApiEv {
   PreviewDiscardDone(Int, Result[DiscardAck, PreviewApiError])
   // (undo-discard and save-local acks)
   PreviewAckDone(Int, Result[Unit, PreviewApiError])
-  // (the workspace asked, whether the answer was read, its drafts)
-  DraftsListed(String, Bool, ImmArray[comma_app_state::ProactivityReadyDraft])
+  // (the workspace asked, the auth epoch it was asked under, whether the answer was read, its drafts)
+  DraftsListed(String, Int, Bool, ImmArray[comma_app_state::ProactivityReadyDraft])
   // (whether `/usr/bin/open --args --proactivity-accessibility-prompt` exited 0)
   AccessibilityPromptDone(Bool)
   // A scope mute's answer: (workspace, scope key, the site it mutes if a `site_host:` scope, the auth epoch it was
@@ -4247,14 +4297,14 @@ pub fn encode_proactivity_api_request(cmd : ProactivityApiCmd) -> (String, Strin
         ("row_generation", json::Json::Int(row_gen.to_int64())),
       ])),
     )
-    ProactivityApiCmd::PreviewDraft(_, ws_id, draft_id, rev) => {
+    ProactivityApiCmd::PreviewDraft(_, ws_id, draft_id, rev, _) => {
       let q = match rev {
         Some(r) => "&expected_draft_rev=" + r.to_string()
         None => ""
       }
       ("GET", preview_path(ws_id, draft_id) + q, "")
     }
-    ProactivityApiCmd::PreviewLease(_, ws_id, draft_id, rev) =>
+    ProactivityApiCmd::PreviewLease(_, ws_id, draft_id, rev, _) =>
       ("GET", preview_path(ws_id, draft_id) + "&expected_draft_rev=" + rev.to_string() + "&lease_only=1", "")
     ProactivityApiCmd::PreviewDiscard(_, ws_id, draft_id, rev) =>
       encode_proactivity_api_request(ProactivityApiCmd::DiscardDraft(ws_id, draft_id, rev))
@@ -4271,7 +4321,7 @@ pub fn encode_proactivity_api_request(cmd : ProactivityApiCmd) -> (String, Strin
         ("burn_after_save", json::Json::Bool(input.burn_after_save)),
       ])),
     )
-    ProactivityApiCmd::ListDrafts(ws_id) => ("GET", PROACTIVE_API_PREFIX + "/drafts?workspace_id=" + ipc_url_encode_segment(ws_id), "")
+    ProactivityApiCmd::ListDrafts(ws_id, _) => ("GET", PROACTIVE_API_PREFIX + "/drafts?workspace_id=" + ipc_url_encode_segment(ws_id), "")
     ProactivityApiCmd::RequestAccessibility(_) => ("", "", "")
     ProactivityApiCmd::StreamDraft(_, ws_id, draft_id, expected_rev, _) => {
       let q = match expected_rev {
@@ -4855,8 +4905,8 @@ pub fn interpret_proactivity_api_response(cmd : ProactivityApiCmd, status : Int,
       }
       Some(ProactivityApiEv::UndoDiscardDone(draft_id, draft_rev, ok))
     }
-    ProactivityApiCmd::PreviewDraft(id, _, _, _) => Some(ProactivityApiEv::PreviewDone(id, preview_reply(status, body, read_preview_wire)))
-    ProactivityApiCmd::PreviewLease(id, _, _, _) =>
+    ProactivityApiCmd::PreviewDraft(id, _, _, _, _) => Some(ProactivityApiEv::PreviewDone(id, preview_reply(status, body, read_preview_wire)))
+    ProactivityApiCmd::PreviewLease(id, _, _, _, _) =>
       Some(ProactivityApiEv::PreviewLeaseDone(id, preview_reply(status, body, fn(v : json::Json) {
         if json_flag(v, "lease_only") == Some(true) && v.get("body_markdown") is None && v.get("image_base64") is None && v.get("demo_html") is None {
           read_preview_lease(v)
@@ -4873,10 +4923,10 @@ pub fn interpret_proactivity_api_response(cmd : ProactivityApiCmd, status : Int,
       })))
     ProactivityApiCmd::PreviewUndoDiscard(id, _, _, _) | ProactivityApiCmd::SaveLocalAck(id, _) =>
       Some(ProactivityApiEv::PreviewAckDone(id, preview_reply(status, body, read_preview_ack)))
-    ProactivityApiCmd::ListDrafts(ws_id) =>
+    ProactivityApiCmd::ListDrafts(ws_id, auth_epoch) =>
       match parse_ready_drafts(status, body) {
-        Some(drafts) => Some(ProactivityApiEv::DraftsListed(ws_id, true, drafts.to_imm()))
-        None => Some(ProactivityApiEv::DraftsListed(ws_id, false, [].to_imm()))
+        Some(drafts) => Some(ProactivityApiEv::DraftsListed(ws_id, auth_epoch, true, drafts.to_imm()))
+        None => Some(ProactivityApiEv::DraftsListed(ws_id, auth_epoch, false, [].to_imm()))
       }
     ProactivityApiCmd::RequestAccessibility(_) => None
     ProactivityApiCmd::StreamDraft(id, _, _, _, _) => {
@@ -4969,8 +5019,83 @@ pub fn proactivity_api_request_bytes(
 }
 
 ///|
-/// Executes one authenticated Proactivity HTTP request off the render thread using `comma_net::exchange_pooled`.
+/// `REQUEST_TIMEOUT_MS` and `INLINE_PREVIEW_TIMEOUT_MS` (tr-orchestrator.ts).
+pub let PROACTIVITY_REQUEST_TIMEOUT_MS : Int64 = 10_000L
+
+///|
+pub let INLINE_PREVIEW_TIMEOUT_MS : Int64 = 90_000L
+
+///|
+/// How long `cmd`'s whole exchange may take, connect to last byte: a draft being written 90 s, a file decision Lane F's
+/// budget, a lease's renewal what is left of the lease, anything else 10 s.
+pub fn proactivity_api_timeout_ms(cmd : ProactivityApiCmd) -> Int64 {
+  match cmd {
+    ProactivityApiCmd::StreamDraft(_, _, _, _, _) | ProactivityApiCmd::SteerDraft(_, _, _, _, _, _, _) => INLINE_PREVIEW_TIMEOUT_MS
+    ProactivityApiCmd::FileDecide(_, _, _) => LANE_F_T1_BUDGET_MS
+    ProactivityApiCmd::PreviewLease(_, _, _, _, timeout_ms) => timeout_ms
+    ProactivityApiCmd::PreviewDraft(_, _, _, _, timeout_ms) if timeout_ms > 0L => timeout_ms
+    _ => PROACTIVITY_REQUEST_TIMEOUT_MS
+  }
+}
+
+// How long a request of `timeout_ms` may take to connect: never over `PROACTIVITY_REQUEST_TIMEOUT_MS`, a draft's too.
+fn proactivity_api_connect_ms(timeout_ms : Int64) -> Int64 {
+  if timeout_ms < PROACTIVITY_REQUEST_TIMEOUT_MS { timeout_ms } else { PROACTIVITY_REQUEST_TIMEOUT_MS }
+}
+
+// Puts `cmd`'s request on the wire as the gate's one call; None when what it was asked under moved already. A call with
+// no stamp of its own goes under `pre_epoch`, the account that stood before its bearer was read: never one account's
+// call with another's bearer.
+fn proactivity_api_begin(live : Mutex[ProactivityLiveGate], cmd : ProactivityApiCmd, pre_epoch : Int) -> Option[comma_tls::Interrupt] {
+  let intr = comma_tls::Interrupt::new()
+  let draft_call = match cmd {
+    ProactivityApiCmd::StreamDraft(id, _, _, _, _) | ProactivityApiCmd::SteerDraft(id, _, _, _, _, _, _) => Some(id)
+    _ => None
+  }
+  let window_call = match cmd {
+    ProactivityApiCmd::PreviewDraft(id, _, _, _, _) | ProactivityApiCmd::PreviewLease(id, _, _, _, _) => Some(id)
+    _ => None
+  }
+  let stamp = trigger_stamp(cmd)
+  live.with_lock(fn(g : ProactivityLiveGate) -> Option[comma_tls::Interrupt] {
+    let (auth_epoch, workspace_id) = match stamp { Some(Some(st)) => (st.auth_epoch, st.workspace_id); _ => (pre_epoch, g.workspace_id) }
+    let call = ProactivityApiCall::{ intr, auth_epoch, workspace_id, draft_call, window_call }
+    if !g.stands(call) { return None }
+    g.api_call = Some(call)
+    Some(intr)
+  })
+}
+
+// One exchange that ends by `timeout_ms` whatever the network does, or at once when `intr` fires: true when the time
+// ran out. The connect (DNS, proxy and TLS too) has its own bound (`proactivity_api_connect_ms`), as firing `intr` cannot
+// end it; so a connection of its own, not the pool's, whose connect has none.
+fn proactivity_api_exchange(
+  w : World,
+  origin : comma_net::Origin,
+  request : String,
+  intr : comma_tls::Interrupt,
+  timeout_ms : Int64,
+  on_response : (comma_net::ResponseEvent) -> Bool,
+) -> Bool {
+  let timed_out = AtomicInt::new(0)
+  let done : Channel[Unit] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      if done.recv_timeout(timeout_ms) is Err(_) {
+        timed_out.store(1)
+        intr.fire()
+      }
+    })
+    let _ = comma_net::exchange(w, origin, request, intr, on_response, connect_timeout_ms=proactivity_api_connect_ms(timeout_ms).to_int())
+    done.close()
+  })
+  timed_out.load() == 1
+}
+
+///|
+/// Executes one authenticated Proactivity HTTP request off the render thread using `comma_net::exchange`.
 /// Bearer token is read from the platform secret store strictly inside the worker thread and never crosses to UI.
+/// It always answers within its timeout (`proactivity_api_timeout_ms`), so the worker goes on to the next call.
 pub fn proactivity_api_step(
   w : World,
   api_base : String,
@@ -4980,6 +5105,7 @@ pub fn proactivity_api_step(
   live : Mutex[ProactivityLiveGate],
   read_identity~ : Option[() -> Option[(String, String, String)]] = None,
   transport~ : Option[(comma_net::Origin, String, (comma_net::ResponseEvent) -> Bool) -> Unit] = None,
+  timeout_ms~ : (ProactivityApiCmd) -> Int64 = proactivity_api_timeout_ms,
 ) -> Unit {
   match cmd {
     ProactivityApiCmd::RequestAccessibility(helper_path) => {
@@ -4990,6 +5116,7 @@ pub fn proactivity_api_step(
   }
   // (a trigger or an Apply queued behind another call is dropped, unsent, once what it was asked under moved: before
   // the secret store is read, and again just before it is posted)
+  let pre_epoch = live.with_lock(fn(g : ProactivityLiveGate) -> Int { g.auth_epoch })
   if !proactivity_api_admits(live, cmd) { return proactivity_api_dropped(cmd, emit) }
   if api_base == "" {
     match interpret_proactivity_api_response(cmd, 0, "") {
@@ -5037,11 +5164,13 @@ pub fn proactivity_api_step(
   }
   // (`MAX_PREVIEW_ANSWER_BYTES` for draft previews and SSE draft streams, which may carry an image; 256 KiB for the rest)
   let cap = match cmd {
-    ProactivityApiCmd::PreviewDraft(_, _, _, _) | ProactivityApiCmd::StreamDraft(_, _, _, _, _) | ProactivityApiCmd::SteerDraft(_, _, _, _, _, _, _) => 3_355_443
+    ProactivityApiCmd::PreviewDraft(_, _, _, _, _) | ProactivityApiCmd::StreamDraft(_, _, _, _, _) | ProactivityApiCmd::SteerDraft(_, _, _, _, _, _, _) => 3_355_443
     _ => 262144
   }
   if !proactivity_api_admits(live, cmd) { return proactivity_api_dropped(cmd, emit) }
+  let intr = match proactivity_api_begin(live, cmd, pre_epoch) { Some(i) => i; None => return proactivity_api_dropped(cmd, emit) }
   let mut status = 0
+  let mut ended = false
   let resp_body = StringBuilder::new()
   let mut resp_bytes = 0
   let mut resp_overflow = false
@@ -5056,13 +5185,25 @@ pub fn proactivity_api_step(
           resp_bytes = resp_bytes + b.length()
         }
       }
-      comma_net::ResponseEvent::End => ()
+      // (a cut connection reads as ended where the answer has no length: that is no end)
+      comma_net::ResponseEvent::End => if !intr.fired() { ended = true }
     }
     true
   }
-  match transport {
-    Some(send) => send(origin, req_bytes, on_response)
-    None => { let _ = comma_net::exchange_pooled(w, origin, req_bytes, comma_tls::Interrupt::new(), on_response) }
+  let timed_out = match transport {
+    Some(send) => { send(origin, req_bytes, on_response); false }
+    None => proactivity_api_exchange(w, origin, req_bytes, intr, timeout_ms(cmd), on_response)
+  }
+  live.with_lock(fn(g : ProactivityLiveGate) -> Unit { g.api_call = None })
+  // (cut before its end, by its timeout or by what it was asked under moving: whatever part came is no answer, and an
+  // Apply may still have been taken)
+  if intr.fired() && !ended {
+    match cmd {
+      ProactivityApiCmd::StreamDraft(id, _, _, _, _) | ProactivityApiCmd::SteerDraft(id, _, _, _, _, _, _) if timed_out =>
+        emit(ProactivityApiEv::PreviewDone(id, Err(PreviewApiError::{ error_code: "timeout", retryable: true })))
+      _ => if interpret_proactivity_api_response(cmd, 0, "") is Some(ev) { emit(ev) }
+    }
+    return
   }
   // (an answer over the cap is never read in part: the call sees no body and fails closed)
   match interpret_proactivity_api_response(cmd, status, if resp_overflow { "" } else { resp_body.to_string() }) {
@@ -5358,11 +5499,11 @@ fn PreviewCalls::take(self : PreviewCalls, id : Int) -> Option[PreviewWait] {
 pub fn PreviewCalls::api(self : PreviewCalls) -> PreviewApi {
   let unavailable = PreviewApiError::{ error_code: "unavailable", retryable: false }
   PreviewApi::{
-    preview: fn(ws : String, did : String, rev : Option[Int], _to : Int64, k : (Result[ProactiveDraftPreview, PreviewApiError]) -> Unit) {
-      self.call(fn(id : Int) { ProactivityApiCmd::PreviewDraft(id, ws, did, rev) }, PreviewWait::Draft(k), fn() { k(Err(unavailable)) })
+    preview: fn(ws : String, did : String, rev : Option[Int], timeout_ms : Int64, k : (Result[ProactiveDraftPreview, PreviewApiError]) -> Unit) {
+      self.call(fn(id : Int) { ProactivityApiCmd::PreviewDraft(id, ws, did, rev, timeout_ms) }, PreviewWait::Draft(k), fn() { k(Err(unavailable)) })
     },
-    preview_lease: fn(ws : String, did : String, rev : Int, _to : Int64, k : (Result[ProactiveDraftPreviewLease, PreviewApiError]) -> Unit) {
-      self.call(fn(id : Int) { ProactivityApiCmd::PreviewLease(id, ws, did, rev) }, PreviewWait::Lease(k), fn() { k(Err(unavailable)) })
+    preview_lease: fn(ws : String, did : String, rev : Int, timeout_ms : Int64, k : (Result[ProactiveDraftPreviewLease, PreviewApiError]) -> Unit) {
+      self.call(fn(id : Int) { ProactivityApiCmd::PreviewLease(id, ws, did, rev, timeout_ms) }, PreviewWait::Lease(k), fn() { k(Err(unavailable)) })
     },
     discard: fn(ws : String, did : String, rev : Int, _to : Int64, k : (Result[DiscardAck, PreviewApiError]) -> Unit) {
       self.call(fn(id : Int) { ProactivityApiCmd::PreviewDiscard(id, ws, did, rev) }, PreviewWait::Discard(k), fn() { k(Err(unavailable)) })
@@ -5542,6 +5683,10 @@ pub struct ProactivityHost {
   mut screenshot_prefix : Option[String]
   // (what the workers check as they work: `ProactivityLiveGate`, kept by `sync_live`)
   pub live : Mutex[ProactivityLiveGate]
+  // (the inline preview's last draft call: its id, its opening's generation and its request)
+  mut inline_ask : (Int, Int, Int)
+  // (the preview window's last load: its call's id)
+  mut window_load : Int
   // (the last realpath ask for each path: `resolve_direct`)
   direct_asks : Map[String, Int]
   mut direct_seq : Int
@@ -5830,6 +5975,8 @@ pub fn ProactivityHost::new(
     spotlight_seq: 0,
     screenshot_prefix: None,
     live,
+    inline_ask: (0, 0, 0),
+    window_load: 0,
     direct_asks: Map::new(),
     direct_seq: 0,
     cli_worker: if supported { local_cli_worker } else { None },
@@ -5958,11 +6105,24 @@ fn ProactivityHost::sync_live(self : ProactivityHost) -> Unit {
   let roots = self.doc_roots_now()
   let (auth, privacy, ws, on, sse_on) = (s.governance.auth_epoch, s.privacy_epoch, s.cfg.workspace_id, s.proposals_enabled() && !s.privacy_vetoed, s.want_sse())
   let prefs_on = s.proposals_configured_enabled()
+  let (call_id, gen, req) = self.inline_ask
+  let inline_call = match s.inline_preview() { Some(p) if p.preview_gen == gen && p.request_id == req => call_id; _ => 0 }
+  let last = self.preview_calls.next_id
   self.live.with_lock(fn(g : ProactivityLiveGate) -> Unit {
+    // (another account or workspace: the preview calls asked so far are wanted no more, queued or kept ones too)
+    if g.auth_epoch != auth || g.workspace_id != ws { g.preview_cut = last; g.preview_keep.clear() }
     g.auth_epoch = auth; g.privacy_epoch = privacy; g.workspace_id = ws; g.proposals_enabled = on; g.sse_enabled = sse_on
     g.preferences_enabled = prefs_on
     if g.roots != roots { g.roots_gen += 1; g.roots.clear(); for r in roots { g.roots.push(r) } }
+    g.inline_call = Some(inline_call)
+    g.cut_moved()
   })
+}
+
+// The inline preview's draft call `id` is about to be sent, for its opening `gen` and request `req`.
+fn ProactivityHost::inline_asked(self : ProactivityHost, id : Int, gen : Int, req : Int) -> Unit {
+  self.inline_ask = (id, gen, req)
+  self.sync_live()
 }
 
 fn ProactivityHost::live_stamp(self : ProactivityHost, docs : Bool) -> LiveStamp {
@@ -6181,6 +6341,8 @@ fn ProactivityHost::sync_auth_epoch_if_changed(self : ProactivityHost) -> Unit {
     self.lane_f_reset_context()
     self.reset_wave3b_state()
     self.reset_wave3c_state()
+    // (Settings' ready drafts belong to the old account: let go, and asked again for this one while the page is open)
+    if self.drafts_ws != "" { self.list_drafts(self.drafts_ws) }
   }
 }
 
@@ -6724,10 +6886,16 @@ pub fn ProactivityHost::open_draft_preview(
   done~ : (PreviewDraftOutcome) -> Unit = fn(_o : PreviewDraftOutcome) { () },
 ) -> Unit {
   let ws_id = if self.service.cfg.workspace_id != "" { self.service.cfg.workspace_id } else { "default" }
+  // (what was loading or renewing before is wanted no more: ended first, as the worker sends one call at a time)
+  let replaces = self.preview_manager.loading is Some(_) ||
+    (match self.preview_manager.open { Some(o) => o.renewing || o.shown.draft_id != draft_id; None => false })
+  if replaces { self.cut_preview_calls() }
+  let asked = self.preview_calls.next_id
   self.preview_manager.preview_draft(ws_id, draft_id, draft_rev=draft_rev, done=fn(res : PreviewDraftOutcome) {
     self.sync_preview_state_to_window(self.preview_manager.state())
     done(res)
   })
+  if self.preview_calls.next_id > asked { self.window_load = self.preview_calls.next_id }
   self.sync_preview_state_to_window(self.preview_manager.state())
 }
 
@@ -6844,7 +7012,7 @@ pub fn ProactivityHost::dispose(self : ProactivityHost) -> Unit {
   if !self.service.supported {
     return
   }
-  self.live.with_lock(fn(g : ProactivityLiveGate) -> Unit { g.closed = true })
+  self.live.with_lock(fn(g : ProactivityLiveGate) -> Unit { g.closed = true; g.preview_keep.clear(); g.cut_moved() })
   self.abort_sse()
   self.reset_wave3b_state()
   self.reset_wave3c_state()
@@ -7036,7 +7204,7 @@ pub fn ProactivityHost::apply_service_effects(self : ProactivityHost, effects : 
         let stamp = Some(self.live_stamp(false))
         let answer = fn(r : Result[ProactiveDraftPreview, PreviewApiError]) { self.apply_service_effects(self.service.on_inline_preview(draft_id, gen, req, epoch, r, (self.now_ms)(), wall_ms=(self.wall_ms)())) }
         self.preview_calls.call(
-          fn(id : Int) { ProactivityApiCmd::StreamDraft(id, ws_id, draft_id, rev, stamp) },
+          fn(id : Int) { self.inline_asked(id, gen, req); ProactivityApiCmd::StreamDraft(id, ws_id, draft_id, rev, stamp) },
           PreviewWait::Draft(answer),
           fn() { answer(Err(PreviewApiError::{ error_code: "unavailable", retryable: false })) },
         )
@@ -7045,7 +7213,7 @@ pub fn ProactivityHost::apply_service_effects(self : ProactivityHost, effects : 
         let stamp = Some(self.live_stamp(false))
         let answer = fn(r : Result[ProactiveDraftPreview, PreviewApiError]) { self.apply_service_effects(self.service.on_inline_preview(draft_id, gen, req, epoch, r, (self.now_ms)(), wall_ms=(self.wall_ms)())) }
         self.preview_calls.call(
-          fn(id : Int) { ProactivityApiCmd::SteerDraft(id, ws_id, draft_id, rev, instruction, true, stamp) },
+          fn(id : Int) { self.inline_asked(id, gen, req); ProactivityApiCmd::SteerDraft(id, ws_id, draft_id, rev, instruction, true, stamp) },
           PreviewWait::Draft(answer),
           fn() { answer(Err(PreviewApiError::{ error_code: "unavailable", retryable: false })) },
         )
@@ -7177,6 +7345,7 @@ pub fn ProactivityHost::drain(self : ProactivityHost) -> Unit {
   match self.api_worker {
     Some(worker) => {
       let _ = worker.drain(fn(ev : ProactivityApiEv) {
+        if ev is ProactivityApiEv::PreviewDone(id, _) { self.let_go_kept_load(id) }
         if self.preview_calls.answer(ev) {
           self.sync_preview_state_to_window(self.preview_manager.state())
           return
@@ -7234,7 +7403,7 @@ pub fn ProactivityHost::drain(self : ProactivityHost) -> Unit {
           ProactivityApiEv::UndoDiscardDone(draft_id, draft_rev, ok) => {
             self.apply_service_effects(self.service.on_undo_discard_result(draft_id, draft_rev, ok, now))
           }
-          ProactivityApiEv::DraftsListed(ws_id, ok, drafts) => self.drafts_listed(ws_id, ok, drafts)
+          ProactivityApiEv::DraftsListed(ws_id, auth_epoch, ok, drafts) => self.drafts_listed(ws_id, auth_epoch, ok, drafts)
           ProactivityApiEv::MuteScopeDone(req, ws_id, _, site_host, auth_epoch, ok) =>
             self.apply_service_effects(self.service.on_mute_scope_done(req, ws_id, site_host, auth_epoch, ok, now))
           ProactivityApiEv::AccessibilityPromptDone(ok) =>

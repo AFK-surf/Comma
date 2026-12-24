@@ -18,29 +18,29 @@ subdir = "packages/base64"
 [[package]]
 name = "causal"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
-rev = "6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
+ref = "rev:cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
+rev = "cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
 subdir = "packages/causal"
 
 [[package]]
 name = "codec"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
-rev = "6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
+ref = "rev:cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
+rev = "cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
 subdir = "packages/codec"
 
 [[package]]
 name = "collections"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
-rev = "6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
+ref = "rev:cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
+rev = "cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
 subdir = "packages/collections"
 
 [[package]]
 name = "color"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
-rev = "6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
+ref = "rev:cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
+rev = "cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
 subdir = "packages/color"
 
 [[package]]
@@ -60,8 +60,8 @@ subdir = "packages/crypto_accel"
 [[package]]
 name = "damage"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
-rev = "6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
+ref = "rev:cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
+rev = "cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
 subdir = "packages/damage"
 
 [[package]]
@@ -95,8 +95,8 @@ subdir = "packages/ecma_string"
 [[package]]
 name = "film"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
-rev = "6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
+ref = "rev:cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
+rev = "cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
 subdir = "packages/film"
 
 [[package]]
@@ -109,57 +109,64 @@ subdir = "packages/flate"
 [[package]]
 name = "flex"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
-rev = "6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
+ref = "rev:cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
+rev = "cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
 subdir = "packages/flex"
 
 [[package]]
 name = "font"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
-rev = "6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
+ref = "rev:cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
+rev = "cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
 subdir = "packages/font"
+
+[[package]]
+name = "fs_ops"
+git = "https://github.com/AFK-surf/pion-native.git"
+ref = "rev:c1682eecf16b6a3b4e0d4e3f1cd039f84f213b10"
+rev = "c1682eecf16b6a3b4e0d4e3f1cd039f84f213b10"
+subdir = "packages/fs_ops"
 
 [[package]]
 name = "halt"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
-rev = "6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
+ref = "rev:cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
+rev = "cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
 subdir = "packages/halt"
 
 [[package]]
 name = "headless"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
-rev = "6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
+ref = "rev:cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
+rev = "cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
 subdir = "packages/headless"
 
 [[package]]
 name = "headless_core"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
-rev = "6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
+ref = "rev:cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
+rev = "cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
 subdir = "packages/headless_core"
 
 [[package]]
 name = "host"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
-rev = "6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
+ref = "rev:cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
+rev = "cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
 subdir = "packages/host"
 
 [[package]]
 name = "host_web"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
-rev = "6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
+ref = "rev:cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
+rev = "cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
 subdir = "packages/host_web"
 
 [[package]]
 name = "hostapi"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
-rev = "6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
+ref = "rev:cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
+rev = "cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
 subdir = "packages/hostapi"
 
 [[package]]
@@ -186,8 +193,8 @@ subdir = "packages/image_probe"
 [[package]]
 name = "iroh_endpoint"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:iroh_endpoint-v0.3.10"
-rev = "2da5ee51f054b3264e31918343653026d842a7be"
+ref = "tag:iroh_endpoint-v0.3.15"
+rev = "ebe5e1788fd8fa4352c89a0cd6057ecddbcc92be"
 subdir = "packages/iroh_endpoint"
 
 [[package]]
@@ -214,8 +221,8 @@ subdir = "packages/json"
 [[package]]
 name = "lg"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
-rev = "6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
+ref = "rev:cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
+rev = "cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
 subdir = "packages/lg"
 
 [[package]]
@@ -235,8 +242,8 @@ subdir = "packages/markdown"
 [[package]]
 name = "mdns"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:mdns-v0.1.0"
-rev = "bad94dd0f5f11c93a735103044de840053e5b74f"
+ref = "tag:mdns-v0.2.0"
+rev = "ebe5e1788fd8fa4352c89a0cd6057ecddbcc92be"
 subdir = "packages/mdns"
 
 [[package]]
@@ -270,8 +277,8 @@ subdir = "packages/mlkem_core"
 [[package]]
 name = "motion"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
-rev = "6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
+ref = "rev:cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
+rev = "cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
 subdir = "packages/motion"
 
 [[package]]
@@ -284,8 +291,8 @@ subdir = "packages/netaddr"
 [[package]]
 name = "netwatch"
 git = "https://github.com/AFK-surf/pion-native.git"
-ref = "tag:netwatch-v0.3.1"
-rev = "bb7b7e3e4138ab0344446a0842bcebd7e3746bb7"
+ref = "rev:c1682eecf16b6a3b4e0d4e3f1cd039f84f213b10"
+rev = "c1682eecf16b6a3b4e0d4e3f1cd039f84f213b10"
 subdir = "packages/netwatch"
 
 [[package]]
@@ -298,22 +305,22 @@ subdir = "packages/ordered_collections"
 [[package]]
 name = "paint"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
-rev = "6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
+ref = "rev:cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
+rev = "cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
 subdir = "packages/paint"
 
 [[package]]
 name = "pixels"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
-rev = "6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
+ref = "rev:cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
+rev = "cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
 subdir = "packages/pixels"
 
 [[package]]
 name = "player"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
-rev = "6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
+ref = "rev:cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
+rev = "cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
 subdir = "packages/player"
 
 [[package]]
@@ -347,15 +354,15 @@ subdir = "packages/qrcode"
 [[package]]
 name = "quic"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:quic-v0.3.20"
-rev = "8be031cd8ff401b4912a91ed5624b2a16bc557c4"
+ref = "rev:7ef42ad35c7c540628cd30805a215405ada1f6f4"
+rev = "7ef42ad35c7c540628cd30805a215405ada1f6f4"
 subdir = "packages/quic"
 
 [[package]]
 name = "redacted"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
-rev = "6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
+ref = "rev:cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
+rev = "cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
 subdir = "packages/redacted"
 
 [[package]]
@@ -368,22 +375,22 @@ subdir = "packages/sha3"
 [[package]]
 name = "shape"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
-rev = "6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
+ref = "rev:cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
+rev = "cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
 subdir = "packages/shape"
 
 [[package]]
 name = "signals"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
-rev = "6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
+ref = "rev:cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
+rev = "cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
 subdir = "packages/signals"
 
 [[package]]
 name = "skia"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
-rev = "6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
+ref = "rev:cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
+rev = "cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
 subdir = "packages/skia"
 
 [[package]]
@@ -417,8 +424,8 @@ subdir = "packages/stun"
 [[package]]
 name = "svg"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
-rev = "6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
+ref = "rev:cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
+rev = "cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
 subdir = "packages/svg"
 
 [[package]]
@@ -429,10 +436,17 @@ rev = "6bd996a4d9250e912b49d37ce1f51661346fc285"
 subdir = "packages/tar"
 
 [[package]]
+name = "tcp"
+git = "https://github.com/AFK-surf/pion-native.git"
+ref = "rev:c1682eecf16b6a3b4e0d4e3f1cd039f84f213b10"
+rev = "c1682eecf16b6a3b4e0d4e3f1cd039f84f213b10"
+subdir = "packages/tcp"
+
+[[package]]
 name = "text"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
-rev = "6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
+ref = "rev:cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
+rev = "cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
 subdir = "packages/text"
 
 [[package]]
@@ -459,36 +473,36 @@ subdir = "packages/tls13"
 [[package]]
 name = "udp"
 git = "https://github.com/AFK-surf/pion-native.git"
-ref = "tag:udp-v0.1.3"
-rev = "b6a3858bf55baf0b35b1f8473639c76f01d88896"
+ref = "rev:c1682eecf16b6a3b4e0d4e3f1cd039f84f213b10"
+rev = "c1682eecf16b6a3b4e0d4e3f1cd039f84f213b10"
 subdir = "packages/udp"
 
 [[package]]
 name = "ui"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
-rev = "6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
+ref = "rev:cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
+rev = "cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
 subdir = "packages/ui"
 
 [[package]]
 name = "ui_effect"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
-rev = "6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
+ref = "rev:cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
+rev = "cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
 subdir = "packages/ui_effect"
 
 [[package]]
 name = "ui_svg"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
-rev = "6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
+ref = "rev:cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
+rev = "cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
 subdir = "packages/ui_svg"
 
 [[package]]
 name = "updater"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
-rev = "6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
+ref = "rev:cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
+rev = "cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
 subdir = "packages/updater"
 
 [[package]]
@@ -522,8 +536,8 @@ subdir = "packages/uuid"
 [[package]]
 name = "view"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
-rev = "6134c5bf6b7ae6f5c151f73d40a7b7d0c58f61fe"
+ref = "rev:cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
+rev = "cee0694f5c07dcc9fe1a11b04f370e70ecb4d29d"
 subdir = "packages/view"
 
 [[package]]

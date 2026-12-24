@@ -296,10 +296,13 @@ pub fn conversation_events_path(
   sb.to_string()
 }
 
-// `streamConversationListEvents` (chat/http.ts:517, router.ex:6382): `?with=station_tasks` subscribes to
-// `station_tasks_invalidated` alongside the conversation list stream.
-pub fn conversation_list_events_path(group : String) -> String {
-  "/v1/comma/groups/" + enc(group) + "/conversations/events?with=station_tasks"
+// `streamConversationListEvents` (tasks.ts:925, chat/http.ts:517, router.ex:6382): always subscribes to
+// `station_tasks,task_requests`, adding `swarm_task_requests` when `swarm` is true and `team_colleagues,team_org` when
+// `team` is true.
+pub fn conversation_list_events_path(group : String, swarm~ : Bool = false, team~ : Bool = false) -> String {
+  "/v1/comma/groups/" + enc(group) + "/conversations/events?with=station_tasks,task_requests" +
+    (if swarm { ",swarm_task_requests" } else { "" }) +
+    (if team { ",team_colleagues,team_org" } else { "" })
 }
 
 // The Task list (tasks.ts:569), `LIMIT` 50, archived included.
@@ -468,6 +471,26 @@ pub fn client_location_json(loc : ClientLocation) -> json::Json {
   jobj(pairs)
 }
 
+pub fn push_send_context(
+  pairs : Array[(String, json::Json)],
+  client_timezone : Option[String],
+  client_location : Option[ClientLocation],
+  client_device_id : Option[String],
+) -> Unit {
+  match client_timezone {
+    Some(tz) => if tz != "" { pairs.push(("client_timezone", jstr(tz))) }
+    None => ()
+  }
+  match client_location {
+    Some(loc) => if loc.read_at != "" { pairs.push(("client_location", client_location_json(loc))) }
+    None => ()
+  }
+  match client_device_id {
+    Some(id) => if id != "" && id.to_bytes().length() <= 256 { pairs.push(("client_device_id", jstr(id))) }
+    None => ()
+  }
+}
+
 // `sendMessage`'s body for a text message (chat/http.ts:466): `{message:{type,text}, client_request_id, ...}`.
 pub fn send_text_body(
   text : String,
@@ -476,6 +499,7 @@ pub fn send_text_body(
   client_timezone : Option[String],
   skills~ : Array[String] = [],
   client_location~ : Option[ClientLocation] = None,
+  client_device_id~ : Option[String] = None,
 ) -> json::Json {
   let pairs : Array[(String, json::Json)] = [
     ("message", jobj([("type", jstr("text")), ("text", jstr(text))])),
@@ -485,14 +509,7 @@ pub fn send_text_body(
     Some(r) => pairs.push(("reply_to_message_id", jstr(r)))
     None => ()
   }
-  match client_timezone {
-    Some(tz) => if tz != "" { pairs.push(("client_timezone", jstr(tz))) }
-    None => ()
-  }
-  match client_location {
-    Some(loc) => if loc.read_at != "" { pairs.push(("client_location", client_location_json(loc))) }
-    None => ()
-  }
+  push_send_context(pairs, client_timezone, client_location, client_device_id)
   // (the skills the words tag, each `{location}`, only where there are some: http.ts:595
   // `...(attrs.skills?.length ? { skills: attrs.skills } : {})`; the server reads `location` alone,
   // skill_mentions.ex:40-43)

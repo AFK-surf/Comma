@@ -1,0 +1,297 @@
+// W28b1 (P-460): Bridge end-to-end tests for pure command palette preview loading,
+// nested `content_match`, closed-palette zero-scan gating, and closed-chat v1 not shadowing v2.
+
+import "comma_app_state"
+import "comma_core"
+import "signals"
+
+let W28B_TWO_WS : String = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"WS A\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"WS B\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+let W28B_ME : String = "{\"user\":{\"id\":\"u_1\"},\"workspaces\":[],\"relay_urls\":[\"https://relay.example.com\"],\"route_policy\":\"relay-first\"}"
+let W28B_KEY : String = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+fn w28b_bridge_has_req(host : comma_core::FakeHost, method : String, path : String) -> Bool {
+  for s in host.sent {
+    if s.req.method == method && s.req.path == path {
+      return true
+    }
+  }
+  false
+}
+
+fn w28b_bridge_answer_exact(host : comma_core::FakeHost, method : String, path : String, code : Int, body : String) -> Bool {
+  let mut id = -1
+  for s in host.sent {
+    if s.req.method == method && s.req.path == path { id = s.id }
+  }
+  if id < 0 { return false }
+  host.answer_id(id, code, [], body.to_bytes())
+  true
+}
+
+test "w28b1 bridge: closed chat lingering in model.threads is omitted from thread_groups so fresh v2 preview is never shadowed" {
+  let (host, b, settle) = signed_in_host(W28B_TWO_WS)
+  let m = b.model
+  debug_assert(w28b_bridge_answer_exact(
+    host,
+    "GET",
+    "/v1/comma/groups/g_1/conversations?archive=include&limit=50",
+    200,
+    "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"t_r4\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Task R4\",\"updated_at\":1719990001},{\"group_id\":\"g_1\",\"id\":\"t_other\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Other\",\"updated_at\":1719990001}],\"next_cursor\":null}",
+  ), "list v1 answered")
+  settle()
+  // Open t_r4 and read v1 live.
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t_r4"))))
+  settle()
+  debug_assert(w28b_bridge_answer_exact(
+    host,
+    "GET",
+    "/v1/comma/groups/g_1/conversations/t_r4",
+    200,
+    "{\"group_id\":\"g_1\",\"id\":\"t_r4\",\"title\":\"Task R4\",\"status\":\"active\",\"kind\":\"agent_task\",\"messages\":[{\"message_id\":\"m_v1\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"created_at\":1719990001,\"content\":[{\"type\":\"text\",\"text\":\"old v1 text\"}]}]}",
+  ), "open t_r4 v1")
+  settle()
+  b.act(comma_app_state::AppAction::OpenPalette)
+  settle()
+  debug_assert(signals::untracked(fn() { m.thread_group_of("t_r4") }) == "g_1", "open t_r4 exposed in thread_groups")
+  b.act(comma_app_state::AppAction::ClosePalette)
+  settle()
+  // Switch to t_other (closes t_r4 in Core while old v1 remains in model.threads).
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t_other"))))
+  settle()
+  debug_assert(w28b_bridge_answer_exact(
+    host,
+    "GET",
+    "/v1/comma/groups/g_1/conversations/t_other",
+    200,
+    "{\"group_id\":\"g_1\",\"id\":\"t_other\",\"title\":\"Other\",\"status\":\"active\",\"kind\":\"agent_task\",\"messages\":[{\"message_id\":\"m_o\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"created_at\":1719990001,\"content\":[{\"type\":\"text\",\"text\":\"other\"}]}]}",
+  ), "open t_other")
+  settle()
+  debug_assert(!host.core.chat_open("t_r4"), "t_r4 closed in core")
+  debug_assert(signals::untracked(fn() { m.thread_messages("t_r4") }).length() == 1, "stale v1 still lingers in model.threads")
+  // Advance 31s, update list to v2, reopen palette and focus t_r4.
+  host.advance(31_000L)
+  host.cmd(comma_core::CoreCmd::RefreshTasks)
+  settle()
+  debug_assert(w28b_bridge_answer_exact(
+    host,
+    "GET",
+    "/v1/comma/groups/g_1/conversations?archive=include&limit=50",
+    200,
+    "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"t_r4\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Task R4\",\"updated_at\":1719990002},{\"group_id\":\"g_1\",\"id\":\"t_other\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Other\",\"updated_at\":1719990001}],\"next_cursor\":null}",
+  ), "list v2 answered")
+  settle()
+  b.act(comma_app_state::AppAction::OpenPalette)
+  settle()
+  debug_assert(signals::untracked(fn() { m.thread_group_of("t_r4") }) == "", "closed t_r4 omitted from thread_groups")
+  debug_assert(signals::untracked(fn() { m.thread_group_of("t_other") }) == "g_1", "active t_other still exposed")
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::FocusTaskPreview(Some(("g_1", "t_r4", "", ""))))))
+  settle()
+  debug_assert(w28b_bridge_has_req(host, "GET", "/v1/comma/groups/g_1/conversations/t_r4/messages?limit=20"), "v2 preview GET issued")
+  debug_assert(w28b_bridge_answer_exact(
+    host,
+    "GET",
+    "/v1/comma/groups/g_1/conversations/t_r4/messages?limit=20",
+    200,
+    "{\"data\":[{\"message_id\":\"m_v2\",\"seq\":2,\"kind\":\"message\",\"actor_type\":\"agent\",\"content\":[{\"type\":\"text\",\"text\":\"fresh v2 text\"}]}]}",
+  ), "v2 preview answered")
+  settle()
+  match signals::untracked(fn() { m.task_preview_slot("g_1", "t_r4", "") }) {
+    (Some(comma_app_state::TaskPreviewState::PreviewReady(txt)), Some(msgs)) =>
+      debug_assert(txt == "fresh v2 text" && msgs.length() == 1 && msgs[0].id == "m_v2", "slot updated to fresh v2")
+    _ => debug_assert(false, "t_r4 preview slot must be Ready v2")
+  }
+}
+
+test "w28b bridge: real OpenPalette -> PaletteType -> nested content_match -> cloud & station preview -> Enter" {
+  let (host, b, settle) = signed_in_host(W28B_TWO_WS)
+  host.core.set_station_mesh(true)
+  let m = b.model
+  // Switch legitimately to ws_2 first, then run real OpenPalette + PaletteType.
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_2")))
+  settle()
+  b.act(comma_app_state::AppAction::OpenPalette)
+  b.act(comma_app_state::AppAction::PaletteType("needle"))
+  settle()
+  host.advance(180L)
+  debug_assert(
+    w28b_bridge_answer_exact(
+      host,
+      "GET",
+      "/v1/comma/groups/g_2/conversations/search?limit=20&q=needle",
+      200,
+      "{\"data\":[{\"conversation_id\":\"t_b\",\"title\":\"Needle doc\",\"snippet\":\"Needle doc\",\"matched_field\":\"title\",\"highlights\":[{\"start\":0,\"end\":6}],\"content_match\":{\"snippet\":\"Found needle in body\",\"highlights\":[{\"start\":6,\"end\":12}],\"message_id\":\"m_b7\"},\"updated_at\":1700000000}]}",
+    ),
+    "g_2 search answered",
+  )
+  debug_assert(w28b_bridge_answer_exact(host, "GET", "/v1/comma/groups/g_2/task-files?limit=20&q=needle", 200, "{\"data\":[],\"next_cursor\":null}"), "g_2 files answered")
+  settle()
+
+  let found = signals::untracked(fn() { m.more.palette_found.get() })
+  match found {
+    Some(f) => debug_assert(f.group == "g_2" && f.hits.length() == 1 && f.hits[0].group == "g_2" && f.hits[0].message == "m_b7", "nested content_match and group preserved")
+    None => debug_assert(false, "PaletteFound synced")
+  }
+  let groups = comma_app_state::palette_groups("needle", [], [], fn(s) { s.title_key() }, found~)
+  let row = groups[0].entries[0]
+  debug_assert(row == comma_app_state::PaletteEntry::PaletteHit("t_b", "g_2", "m_b7"), "hit keeps g_2 and m_b7")
+  let target = row.preview_target()
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::FocusTaskPreview(Some((target.group, target.id, target.reveal, "1700000000000"))))))
+  settle()
+  debug_assert(w28b_bridge_has_req(host, "GET", "/v1/comma/groups/g_2/conversations/t_b/messages/m_b7/context"), "cloud preview hits g_2 context URL")
+  debug_assert(w28b_bridge_answer_exact(host, "GET", "/v1/comma/groups/g_2/conversations/t_b/messages/m_b7/context", 200, "{\"data\":[{\"message_id\":\"m_b7\",\"seq\":7,\"kind\":\"message\",\"actor_type\":\"agent\",\"content\":[{\"type\":\"text\",\"text\":\"Found needle in body\"}]}]}"), "g_2 context answered")
+  settle()
+  match signals::untracked(fn() { m.task_preview_slot("g_2", "t_b", "m_b7") }) {
+    (Some(comma_app_state::TaskPreviewState::PreviewReady(_)), Some(msgs)) => debug_assert(msgs.length() == 1 && msgs[0].id == "m_b7", "exact g_2 context slot synced")
+    _ => debug_assert(false, "g_2 context slot must be Ready")
+  }
+
+  // Station search hit via real PaletteType routes credential to ws_2, resolves Station preview, and opens via Enter.
+  b.act(comma_app_state::AppAction::PaletteType("sthit"))
+  settle()
+  host.advance(180L)
+  debug_assert(
+    w28b_bridge_answer_exact(
+      host,
+      "GET",
+      "/v1/comma/groups/g_2/conversations/search?limit=20&q=sthit",
+      200,
+      "{\"data\":[{\"conversation_id\":\"station:st_b:9\",\"title\":\"Station task\",\"snippet\":\"Station task\",\"matched_field\":\"title\",\"highlights\":[],\"content_match\":{\"snippet\":\"hit on station\",\"highlights\":[{\"start\":0,\"end\":3}],\"message_id\":\"station:st_b:9:10\"},\"updated_at\":1700000000}]}",
+    ),
+    "station search answered",
+  )
+  debug_assert(w28b_bridge_answer_exact(host, "GET", "/v1/comma/groups/g_2/task-files?limit=20&q=sthit", 200, "{\"data\":[],\"next_cursor\":null}"), "station files answered")
+  settle()
+  let st_groups = comma_app_state::palette_groups("sthit", [], [], fn(s) { s.title_key() }, found=signals::untracked(fn() { m.more.palette_found.get() }))
+  let st_row = st_groups[0].entries[0]
+  let st_target = st_row.preview_target()
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::FocusTaskPreview(Some((st_target.group, st_target.id, st_target.reveal, "1700000000000"))))))
+  settle()
+  let _ = w28b_bridge_answer_exact(host, "GET", "/v1/comma/stations/me", 200, W28B_ME)
+  host.mesh_opened(host.mesh_opens[host.mesh_opens.length() - 1].0, Ok(("ep_1", W28B_KEY)))
+  debug_assert(w28b_bridge_has_req(host, "POST", "/v1/comma/workspaces/ws_2/station-credential"), "requests ws_2 credential")
+  debug_assert(!w28b_bridge_has_req(host, "POST", "/v1/comma/workspaces/ws_1/station-credential"), "does not request ws_1 credential")
+  debug_assert(w28b_bridge_answer_exact(host, "POST", "/v1/comma/workspaces/ws_2/station-credential", 200, "{\"credential\":\"cred_ws2\",\"expires_at\":9999999999}"), "ws_2 credential answered")
+  debug_assert(host.mesh_asks.length() > 0, "station mesh preview request issued")
+  let (st_ask_id, st_ask_req) = host.mesh_asks[host.mesh_asks.length() - 1]
+  debug_assert(st_ask_req.credential == "cred_ws2" && st_ask_req.path == "/threads/9/entries?from=1&to=34", "station preview uses ws_2 credential and entry range: " + st_ask_req.path)
+  host.mesh_done(
+    st_ask_id,
+    comma_core::MeshResult::MeshAnswered(
+      200,
+      [],
+      "{\"last\":10,\"entries\":[{\"thread\":9,\"n\":10,\"kind\":\"message\",\"target\":null,\"ts\":\"1010.0\",\"authorKind\":\"agent\",\"author\":\"ag_1\",\"authorName\":\"Worker\",\"text\":\"hit on station\",\"attachments\":[],\"quotes\":[],\"declared\":false,\"at\":1700000010}]}".to_bytes(),
+    ),
+  )
+  settle()
+  match signals::untracked(fn() { m.task_preview_slot("g_2", "station:st_b:9", "station:st_b:9:10") }) {
+    (Some(comma_app_state::TaskPreviewState::PreviewReady(txt)), Some(msgs)) =>
+      debug_assert(txt == "hit on station" && msgs.length() == 1 && msgs[0].id == "station:st_b:9:10", "station preview slot Ready with real text")
+    _ => debug_assert(false, "station preview slot must be Ready")
+  }
+  b.act(comma_app_state::AppAction::PaletteChoose(st_row))
+  settle()
+  debug_assert(signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("station:st_b:9")), "Enter navigated to station task")
+  debug_assert(host.core.chat_open("station:st_b:9"), "station task opened via Enter")
+}
+
+test "w28b bridge: closed palette does not rebuild task_groups or thread_groups on unrelated core syncs" {
+  let (host, b, settle) = signed_in_host(W28B_TWO_WS)
+  let m = b.model
+  settle()
+  debug_assert(signals::untracked(fn() { m.more.task_groups.get() }).length() == 0, "closed initially empty")
+  // Task list arrives while palette is closed: preview_groups_from_core skips scanning!
+  debug_assert(w28b_bridge_answer_exact(
+    host,
+    "GET",
+    "/v1/comma/groups/g_1/conversations?archive=include&limit=50",
+    200,
+    "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"t_idle\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Idle\",\"updated_at\":1719990000}],\"next_cursor\":null}",
+  ), "ws_1 idle task list answered")
+  settle()
+  debug_assert(signals::untracked(fn() { m.more.task_groups.get() }).length() == 0, "task_groups NOT rebuilt while palette closed")
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t_idle"))))
+  settle()
+  debug_assert(w28b_bridge_answer_exact(host, "GET", "/v1/comma/groups/g_1/conversations/t_idle", 200, "{\"group_id\":\"g_1\",\"id\":\"t_idle\",\"title\":\"Idle\",\"status\":\"active\",\"kind\":\"agent_task\",\"messages\":[{\"message_id\":\"m_i\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}]}"), "open t_idle")
+  settle()
+  debug_assert(signals::untracked(fn() { m.more.thread_groups.get() }).length() == 0, "thread_groups NOT rebuilt while palette closed")
+
+  // Opening the palette syncs both immediately!
+  b.act(comma_app_state::AppAction::OpenPalette)
+  settle()
+  debug_assert(signals::untracked(fn() { m.more.task_groups.get() }).length() == 1, "task_groups synced on open")
+  debug_assert(signals::untracked(fn() { m.thread_group_of("t_idle") }) == "g_1", "thread_groups synced on open")
+}
+
+test "w28b1 R6 bridge: Enter on same-workspace task B at width 800 emits CloseChat(A), WatchActiveTaskWorker(B), and OpenTask(B)" {
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let cmds : Array[String] = []
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      match c {
+        comma_core::CoreCmd::CloseChat(id) => cmds.push("CloseChat:" + id)
+        comma_core::CoreCmd::WatchActiveTaskWorker(id) => cmds.push("WatchActiveTaskWorker:" + id)
+        comma_core::CoreCmd::OpenTask(id) => cmds.push("OpenTask:" + id)
+        comma_core::CoreCmd::OpenTaskIn(g, id) => cmds.push("OpenTaskIn:" + g + ":" + id)
+        _ => ()
+      }
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let settle = fn() {
+    let _ = sig.apply(host.core)
+    b.sync()
+  }
+  host.start()
+  settle()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login")
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"tok_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+  settle()
+  debug_assert(host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}"), "profile")
+  debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\",\"status\":\"ready\"}]}"), "workspaces")
+  debug_assert(host.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\"}}"), "bootstrap")
+  settle()
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router")
+  settle()
+  debug_assert(
+    w28b_bridge_answer_exact(
+      host,
+      "GET",
+      "/v1/comma/groups/g_1/conversations?archive=include&limit=50",
+      200,
+      "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"t_b\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Task B\",\"updated_at\":1719990002},{\"group_id\":\"g_1\",\"id\":\"t_a\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Task A\",\"updated_at\":1719990001}],\"next_cursor\":null}",
+    ),
+    "task list answered",
+  )
+  settle()
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t_a"))))
+  settle()
+  debug_assert(w28b_bridge_answer_exact(host, "GET", "/v1/comma/groups/g_1/conversations/t_a", 200, "{\"group_id\":\"g_1\",\"id\":\"t_a\",\"title\":\"Task A\",\"status\":\"active\",\"kind\":\"agent_task\",\"messages\":[{\"message_id\":\"m_a\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"created_at\":1719990001,\"content\":[{\"type\":\"text\",\"text\":\"alpha\"}]}]}"), "open t_a")
+  settle()
+  b.act(comma_app_state::AppAction::Resized(800.0, 600.0, 1.0))
+  settle()
+  cmds.clear()
+  b.act(comma_app_state::AppAction::OpenPalette)
+  settle()
+  let m = b.model
+  let groups = comma_app_state::palette_groups("", signals::untracked(fn() { m.tasks.get() }), [], fn(s) { s.title_key() }, task_groups=signals::untracked(fn() { m.more.task_groups.get() }), current_group=signals::untracked(fn() { m.more.current_group.get() }))
+  let first = groups[0].entries[0]
+  debug_assert(first == comma_app_state::PaletteEntry::PaletteTask("t_b", "g_1"), "first row is t_b in g_1")
+  b.act(comma_app_state::AppAction::PaletteChoose(first))
+  settle()
+  debug_assert(cmds.contains("CloseChat:t_a"), "emitted CloseChat(t_a)")
+  debug_assert(cmds.contains("WatchActiveTaskWorker:t_b"), "emitted WatchActiveTaskWorker(t_b)")
+  debug_assert(cmds.contains("OpenTask:t_b"), "emitted OpenTask(t_b)")
+  debug_assert(!cmds.contains("OpenTaskIn:g_1:t_b"), "did NOT bypass Navigate via OpenTaskIn")
+}

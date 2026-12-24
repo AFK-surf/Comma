@@ -268,7 +268,7 @@ test "session_history gate: renders timeline, merged tool rows, model metrics, d
   debug_assert(saw_json, "raw JSON revealed when stage expanded: " + drawn_words(t).join(" | "))
   debug_assert(saw_escaped, "JSON string with quotes/newlines is properly escaped: " + drawn_words(t).join(" | "))
   // P2-220: clicking interactive idle-gap marker reveals duration readout pill (12s gap between 2550ms and 14550ms)
-  t.click(view::Role::Button, label="idle 12s")
+  t.click(view::Role::Button, label=msg("session_timeline_idle", args=[("duration", "12s")]))
   t.run_for(80.0)
   debug_assert(shows(t, "12s"), "clicking idle-gap marker reveals its duration readout")
   t.dispose()
@@ -317,4 +317,459 @@ test "timeline wheel keeps the pointer time, clamps pans and lets the outer page
   debug_assert(sh_wheel(0.25, 0.75, true, shift) == Some(Some((0.0, 0.5))), "left edge")
   debug_assert(sh_wheel(0.25, 0.75, true, sideways) == Some(Some((0.5, 1.0))), "right edge")
   debug_assert(sh_wheel(0.25, 0.75, true, { ..shift, dy: 25.0 }) == Some(Some((0.375, 0.875))), "pan in visible units")
+}
+
+fn sh_assert_tabular(t : ui::Tester, words : String) -> Unit {
+  let mut found = false
+  for d in t.drawn() {
+    if d.words == words {
+      found = true
+      debug_assert(d.words_look.tabular == Some(true), "expected tabular digits for: " + words)
+      return
+    }
+  }
+  debug_assert(found, "missing drawn text for tabular check: " + words + " | saw: " + drawn_words(t).join(" | "))
+}
+
+fn sh_plain_rec(id : String, kind : String, event_kind : String, ts : Int64, summary : String) -> comma_app_state::SessionHistoryRichRecord {
+  comma_app_state::SessionHistoryRichRecord::{
+    id,
+    kind,
+    event_kind,
+    summary,
+    summary_code: "",
+    input_text: if kind == "user" { summary } else { "" },
+    input_source: None,
+    timestamp_ms: ts,
+    lane: "",
+    duration_ms: 0L,
+    live: false,
+    execution: None,
+    tool_calls: [],
+    call_id: "",
+    is_tool_event: false,
+    tool_name: "",
+    operation: "",
+    action: "",
+    dest_id: "",
+    dest_name: "",
+    metrics: None,
+    raw_json: "{\"id\":\"" + id + "\"}",
+  }
+}
+
+test "P-424 gate: caption shows loaded count, hides zero unknown/unmeasured counts, and shows hint" {
+  let m = comma_app_state::AppModel::new()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SessionHistoryRich(Some(sample_rich_history_feed("t-q4", "worker-q4-real"))))))
+  let tab = comma_app_state::HistoryTab::{ conversation: "t-q4", participant: "worker-q4-real", name: "Kai" }
+  let t = ui::Tester::tree(fn(root) {
+    let _ = root.fill()
+    session_history_view(root, m, tab)
+  }, w=520.0, h=680.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(120.0)
+  let loaded_lbl = msg("session_timeline_loaded", args=[("count", "6")])
+  debug_assert(shows(t, loaded_lbl), "loaded count shown: " + drawn_words(t).join(" | "))
+  debug_assert(!shows(t, msg("session_timeline_unknown", args=[("count", "0")])), "zero unknown count hidden")
+  debug_assert(!shows(t, msg("session_timeline_unmeasured_models", args=[("count", "0")])), "zero unmeasured count hidden")
+  debug_assert(shows(t, msg("session_timeline_hint")), "timeline hint shown when no unknown records or idle highlight")
+  sh_assert_tabular(t, loaded_lbl)
+  sh_assert_tabular(t, "TTFT 320ms")
+  sh_assert_tabular(t, "1.25s")
+  sh_assert_tabular(t, comma_app_state::session_local_time_short(1720000000000L))
+  t.dispose()
+}
+
+test "P-424 gate: missing-timestamp and unmeasured-model counts render clickable buttons that jump to first item" {
+  let recs : Array[comma_app_state::SessionHistoryRichRecord] = [
+    sh_plain_rec("u0", "user", "input", 0L, "Undated diagnostic note"),
+    sh_plain_rec("m0", "assistant", "model", 1720000000100L, "Unmeasured model summary"),
+  ]
+  for i in 0..<28 {
+    recs.push(sh_plain_rec((10 + i).to_string(), "user", "input", 1720000001000L + i.to_int64() * 1000L, "Filler turn " + i.to_string()))
+  }
+  let feed = comma_app_state::SessionHistoryRichFeed::{
+    conversation: "t-p424",
+    participant: "worker-p424",
+    records: recs,
+    recent_records: [],
+    live_records: [],
+    clock_offset_ms: 0L,
+    stream_status: "closed",
+    loading: false,
+    has_more: false,
+    next_before: "",
+    error: "",
+  }
+  let m = comma_app_state::AppModel::new()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SessionHistoryRich(Some(feed)))))
+  let tab = comma_app_state::HistoryTab::{ conversation: "t-p424", participant: "worker-p424", name: "Kai" }
+  let t = ui::Tester::tree(fn(root) {
+    let _ = root.fill()
+    session_history_view(root, m, tab)
+  }, w=520.0, h=680.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(160.0)
+  let loaded_lbl = msg("session_timeline_loaded", args=[("count", "30")])
+  let unknown_lbl = msg("session_timeline_unknown", args=[("count", "1")])
+  let unmeasured_lbl = msg("session_timeline_unmeasured_models", args=[("count", "1")])
+  debug_assert(shows(t, loaded_lbl), "loaded count 30 shown")
+  debug_assert(!shows(t, "Undated diagnostic note"), "oldest undated row starts off-screen")
+  debug_assert(!shows(t, "Unmeasured model summary"), "unmeasured model row starts off-screen")
+  debug_assert(t.query(view::Role::Button, label=unknown_lbl) is Some(_), "unknown count button rendered: " + drawn_words(t).join(" | "))
+  debug_assert(t.query(view::Role::Button, label=unmeasured_lbl) is Some(_), "unmeasured models button rendered: " + drawn_words(t).join(" | "))
+  sh_assert_tabular(t, unknown_lbl)
+  sh_assert_tabular(t, unmeasured_lbl)
+  t.click(view::Role::Button, label=unknown_lbl)
+  t.run_for(200.0)
+  debug_assert(shows(t, "Undated diagnostic note"), "clicking unknown count jumps to first undated row")
+  // Jump to first unmeasured model record as well (after scrolling back or directly from caption button).
+  t.click(view::Role::Button, label=unmeasured_lbl)
+  t.run_for(200.0)
+  debug_assert(shows(t, "Unmeasured model summary"), "clicking unmeasured count jumps to first unmeasured model row")
+  t.dispose()
+
+  // All-undated feed still shows no-time axis label and clickable unknown count.
+  let undated = comma_app_state::SessionHistoryRichFeed::{
+    ..feed,
+    records: [sh_plain_rec("x1", "user", "input", 0L, "Only undated row")],
+  }
+  let m2 = comma_app_state::AppModel::new()
+  m2.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SessionHistoryRich(Some(undated)))))
+  let t2 = ui::Tester::tree(fn(root) {
+    let _ = root.fill()
+    session_history_view(root, m2, tab)
+  }, w=520.0, h=680.0, theme=comma_ui::ui_theme, platform=0)
+  t2.run_for(120.0)
+  debug_assert(shows(t2, msg("session_timeline_no_time")), "all-undated feed displays no-time label")
+  debug_assert(t2.query(view::Role::Button, label=unknown_lbl) is Some(_), "all-undated feed still displays unknown button")
+  t2.dispose()
+}
+
+test "P-425 gate: idle click highlights boundary caption, refresh resets state, and hit targets match Electron" {
+  let base = sample_rich_history_feed("t-q4", "worker-q4-real")
+  let m = comma_app_state::AppModel::new()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SessionHistoryRich(Some(base)))))
+  let tab = comma_app_state::HistoryTab::{ conversation: "t-q4", participant: "worker-q4-real", name: "Kai" }
+  let t = ui::Tester::tree(fn(root) {
+    let _ = root.fill()
+    session_history_view(root, m, tab)
+  }, w=520.0, h=680.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(120.0)
+  let idle_lbl = msg("session_timeline_idle", args=[("duration", "12s")])
+  let idle_btn = t.get(view::Role::Button, label=idle_lbl)
+  debug_assert(idle_btn.rect.2 == 16.0 && idle_btn.rect.3 == 16.0, "idle dot hit target is 16x16")
+  let input_bar = t.get(view::Role::Button, label="record:1")
+  let model_bar = t.get(view::Role::Button, label="record:2")
+  debug_assert(model_bar.rect.3 == 22.0, "span button height is 22px")
+  // P2-4 / R3 [P3]: 16px dedicated idle top band above Input lane (strictly 24+8=32px single-track lanes).
+  debug_assert(input_bar.rect.1 >= idle_btn.rect.1 + 16.0, "input lane sits below 16px idle band")
+  debug_assert(model_bar.rect.1 - input_bar.rect.1 == 32.0, "single-track lane height is strictly 32px (24+8)")
+  debug_assert(model_bar.rect.1 >= idle_btn.rect.1 + 48.0, "model lane offset accounts for 16px idle band + 32px input lane")
+  t.click(view::Role::Button, label=idle_lbl)
+  t.run_for(80.0)
+  let mut saw_status = false
+  let mut status_inside_band = false
+  for node in t.all(view::Role::Status) {
+    if node.label.contains(idle_lbl) && node.label.contains("→") {
+      saw_status = true
+      status_inside_band = node.rect.1 >= idle_btn.rect.1 && node.rect.1 + node.rect.3 <= idle_btn.rect.1 + 16.0
+    }
+  }
+  debug_assert(saw_status, "localized idle status pill with time range shown")
+  debug_assert(status_inside_band, "idle status pill stays strictly inside 16px top band")
+  debug_assert(shows(t, msg("session_timeline_idle_highlight")), "caption switches to idle highlight message")
+  sh_assert_tabular(t, "12s")
+  // Refreshing records clears active idle highlight state cleanly.
+  let next_recs = base.records.copy()
+  next_recs.push(sh_plain_rec("7", "user", "input", 1720000016000L, "Refreshed follow-up"))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SessionHistoryRich(Some(comma_app_state::SessionHistoryRichFeed::{ ..base, records: next_recs })))))
+  t.run_for(120.0)
+  debug_assert(t.all(view::Role::Status).length() == 0, "records refresh clears idle readout pill")
+  debug_assert(!shows(t, msg("session_timeline_idle_highlight")), "records refresh clears idle highlight caption")
+  t.dispose()
+}
+
+test "P-425 R2 [P1-1]: source record refresh preserves active drag origin until pointer up" {
+  let base = sample_rich_history_feed("t-q4", "worker-q4-real")
+  let m = comma_app_state::AppModel::new()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SessionHistoryRich(Some(base)))))
+  let tab = comma_app_state::HistoryTab::{ conversation: "t-q4", participant: "worker-q4-real", name: "Kai" }
+  let t = ui::Tester::tree(fn(root) {
+    let _ = root.fill()
+    session_history_view(root, m, tab)
+  }, w=520.0, h=680.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(120.0)
+  let tools_lbl = drawn_rect(t, msg("session_timeline_tools"))
+  let drag_y = tools_lbl.1 + tools_lbl.3 * 0.5
+  let track_x = 45.0
+  let track_w = 520.0 - track_x
+  let x0 = track_x + track_w * 0.15
+  let x1 = track_x + track_w * 0.50
+  t.press_at(x0, drag_y)
+  t.move_to(x1, drag_y)
+  t.run_for(40.0)
+  debug_assert(t.query(view::Role::Button, label=msg("session_timeline_reset")) is Some(_), "drag range active before refresh")
+  // Live record arrives mid-drag and resets range, but must NOT cancel drag_origin.
+  let next_recs = base.records.copy()
+  next_recs.push(sh_plain_rec("7", "user", "input", 1720000016000L, "Live append mid-drag"))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SessionHistoryRich(Some(comma_app_state::SessionHistoryRichFeed::{ ..base, records: next_recs })))))
+  t.run_for(60.0)
+  t.release(x1, drag_y)
+  t.run_for(80.0)
+  debug_assert(t.query(view::Role::Button, label=msg("session_timeline_reset")) is Some(_), "releasing after mid-drag refresh still commits range")
+  // Clicking without drag clears range cleanly.
+  t.press_at(x0, drag_y)
+  t.release(x0, drag_y)
+  t.run_for(60.0)
+  debug_assert(t.query(view::Role::Button, label=msg("session_timeline_reset")) is None, "short click resets range")
+  t.dispose()
+}
+
+test "P-425 R2 [P2-1]: updating first_token_at_ms in place redraws TTFT phase tick" {
+  let exec_no_ttft = comma_app_state::SessionHistoryExecution::{
+    id: "m_1",
+    lane: "model",
+    started_at_ms: 1720000000000L,
+    first_token_at_ms: None,
+    observed_at_ms: 1720000002000L,
+    completed_at_ms: Some(1720000002000L),
+    duration_ms: 2000L,
+    live: false,
+  }
+  let r0 = comma_app_state::SessionHistoryRichRecord::{
+    id: "m1",
+    kind: "assistant",
+    event_kind: "model",
+    summary: "Streaming response",
+    summary_code: "",
+    input_text: "",
+    input_source: None,
+    timestamp_ms: 1720000000000L,
+    lane: "model",
+    duration_ms: 2000L,
+    live: false,
+    execution: Some(exec_no_ttft),
+    tool_calls: [],
+    call_id: "",
+    is_tool_event: false,
+    tool_name: "",
+    operation: "",
+    action: "",
+    dest_id: "",
+    dest_name: "",
+    metrics: None,
+    raw_json: "{\"id\":\"m1\"}",
+  }
+  let feed0 = comma_app_state::SessionHistoryRichFeed::{
+    conversation: "t-ttft",
+    participant: "w-ttft",
+    records: [r0],
+    recent_records: [],
+    live_records: [],
+    clock_offset_ms: 0L,
+    stream_status: "live",
+    loading: false,
+    has_more: false,
+    next_before: "",
+    error: "",
+  }
+  let m = comma_app_state::AppModel::new()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SessionHistoryRich(Some(feed0)))))
+  let tab = comma_app_state::HistoryTab::{ conversation: "t-ttft", participant: "w-ttft", name: "Kai" }
+  let t = ui::Tester::tree(fn(root) {
+    let _ = root.fill()
+    session_history_view(root, m, tab)
+  }, w=520.0, h=680.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(120.0)
+  let count_ttft_halo = fn(tr : ui::Tester) -> Int {
+    let br = tr.get(view::Role::Button, label="record:m1").rect
+    let mut c = 0
+    for d in tr.drawn() {
+      if (d.w - 4.0).abs() < 0.01 && (d.h - 20.0).abs() < 0.01 && d.x >= br.0 && d.x + d.w <= br.0 + br.2 && d.y >= br.1 && d.y + d.h <= br.1 + br.3 {
+        c += 1
+      }
+    }
+    c
+  }
+  debug_assert(count_ttft_halo(t) == 0, "no TTFT halo before first_token_at_ms arrives")
+  let r1 = comma_app_state::SessionHistoryRichRecord::{
+    ..r0,
+    execution: Some(comma_app_state::SessionHistoryExecution::{
+      ..exec_no_ttft,
+      first_token_at_ms: Some(1720000000600L),
+    }),
+  }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SessionHistoryRich(Some(comma_app_state::SessionHistoryRichFeed::{ ..feed0, records: [r1] })))))
+  t.run_for(120.0)
+  debug_assert(count_ttft_halo(t) == 1, "TTFT halo drawn immediately when first_token_at_ms updates in place")
+  t.dispose()
+}
+
+test "P-425 R2 [P2-3]: narrowing viewport clears stale pinned idle marker when merged" {
+  let mk_m = fn(id : String, s : Int64, e : Int64) -> comma_app_state::SessionHistoryRichRecord {
+    comma_app_state::SessionHistoryRichRecord::{
+      id,
+      kind: "assistant",
+      event_kind: "model",
+      summary: id,
+      summary_code: "",
+      input_text: "",
+      input_source: None,
+      timestamp_ms: s,
+      lane: "model",
+      duration_ms: e - s,
+      live: false,
+      execution: Some(comma_app_state::SessionHistoryExecution::{
+        id: "ex_" + id,
+        lane: "model",
+        started_at_ms: s,
+        first_token_at_ms: None,
+        observed_at_ms: e,
+        completed_at_ms: Some(e),
+        duration_ms: e - s,
+        live: false,
+      }),
+      tool_calls: [],
+      call_id: "",
+      is_tool_event: false,
+      tool_name: "",
+      operation: "",
+      action: "",
+      dest_id: "",
+      dest_name: "",
+      metrics: None,
+      raw_json: "{\"id\":\"" + id + "\"}",
+    }
+  }
+  let feed = comma_app_state::SessionHistoryRichFeed::{
+    conversation: "t-pin",
+    participant: "w-pin",
+    records: [
+      mk_m("1", 1000L, 2000L),
+      sh_plain_rec("u1", "user", "input", 7000L, "after 5s"),
+      mk_m("2", 7000L, 7050L),
+      sh_plain_rec("u2", "user", "input", 14050L, "after 7s"),
+      mk_m("3", 14050L, 15050L),
+    ],
+    recent_records: [],
+    live_records: [],
+    clock_offset_ms: 0L,
+    stream_status: "closed",
+    loading: false,
+    has_more: false,
+    next_before: "",
+    error: "",
+  }
+  let m = comma_app_state::AppModel::new()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SessionHistoryRich(Some(feed)))))
+  let tab = comma_app_state::HistoryTab::{ conversation: "t-pin", participant: "w-pin", name: "Kai" }
+  let t = ui::Tester::tree(fn(root) {
+    let _ = root.fill()
+    session_history_view(root, m, tab)
+  }, w=2400.0, h=680.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(120.0)
+  let gap1_lbl = msg("session_timeline_idle", args=[("duration", "5s")])
+  let gap2_lbl = msg("session_timeline_idle", args=[("duration", "7s")])
+  let grp_lbl = msg("session_timeline_idle_group", args=[("count", "2"), ("duration", "12s")])
+  debug_assert(t.query(view::Role::Button, label=gap2_lbl) is Some(_), "second marker separate at wide viewport")
+  t.click(view::Role::Button, label=gap2_lbl)
+  t.move_to(2.0, 2.0)
+  t.run_for(80.0)
+  debug_assert(shows(t, msg("session_timeline_idle_highlight")), "second marker pinned")
+  // Narrow viewport merges gap2 into gap1 -> gap2 pin becomes invalid and must clear.
+  t.resize(520.0, 680.0)
+  t.run_for(120.0)
+  debug_assert(t.query(view::Role::Button, label=grp_lbl) is Some(_), "grouped localized label rendered at narrow viewport")
+  debug_assert(!shows(t, msg("session_timeline_idle_highlight")), "stale pin cleared when marker merged")
+  debug_assert(t.all(view::Role::Status).length() == 0, "stale status pill cleared when marker merged")
+  // Widening back must not resurrect the cleared stale pin, and hovering gap1 must work.
+  t.resize(2400.0, 680.0)
+  t.run_for(120.0)
+  debug_assert(!shows(t, msg("session_timeline_idle_highlight")), "cleared pin stays cleared after widening back")
+  guard t.query(view::Role::Button, label=gap1_lbl) is Some(gap1_node) else {
+    debug_assert(false, "first marker separate after widening back")
+    t.dispose()
+    return
+  }
+  t.move_to(gap1_node.rect.0 + gap1_node.rect.2 * 0.5, gap1_node.rect.1 + gap1_node.rect.3 * 0.5)
+  t.run_for(80.0)
+  debug_assert(shows(t, msg("session_timeline_idle_highlight")), "hovering first marker works after stale pin cleared")
+  t.dispose()
+}
+
+test "P-425 R3 [P2-1]: zooming onto post-gap boundary hides pre-gap request bar" {
+  let mk_m = fn(id : String, s : Int64, e : Int64) -> comma_app_state::SessionHistoryRichRecord {
+    comma_app_state::SessionHistoryRichRecord::{
+      id,
+      kind: "assistant",
+      event_kind: "model",
+      summary: id,
+      summary_code: "",
+      input_text: "",
+      input_source: None,
+      timestamp_ms: s,
+      lane: "model",
+      duration_ms: e - s,
+      live: false,
+      execution: Some(comma_app_state::SessionHistoryExecution::{
+        id: "ex_" + id,
+        lane: "model",
+        started_at_ms: s,
+        first_token_at_ms: None,
+        observed_at_ms: e,
+        completed_at_ms: Some(e),
+        duration_ms: e - s,
+        live: false,
+      }),
+      tool_calls: [],
+      call_id: "",
+      is_tool_event: false,
+      tool_name: "",
+      operation: "",
+      action: "",
+      dest_id: "",
+      dest_name: "",
+      metrics: None,
+      raw_json: "{\"id\":\"" + id + "\"}",
+    }
+  }
+  // Active time = 1000 + 1000 = 2000ms; folded gap = [2000, 7000] sits at exact fraction 0.5.
+  let feed = comma_app_state::SessionHistoryRichFeed::{
+    conversation: "t-zbound",
+    participant: "w-zbound",
+    records: [
+      mk_m("m1", 1000L, 2000L),
+      sh_plain_rec("u1", "user", "input", 7000L, "after gap"),
+      mk_m("m2", 7000L, 8000L),
+    ],
+    recent_records: [],
+    live_records: [],
+    clock_offset_ms: 0L,
+    stream_status: "closed",
+    loading: false,
+    has_more: false,
+    next_before: "",
+    error: "",
+  }
+  let m = comma_app_state::AppModel::new()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SessionHistoryRich(Some(feed)))))
+  let tab = comma_app_state::HistoryTab::{ conversation: "t-zbound", participant: "w-zbound", name: "Kai" }
+  // Window width 545 -> track_w = 545 - 45 = 500px so 0.5 * 500 = 250.0 exact.
+  let t = ui::Tester::tree(fn(root) {
+    let _ = root.fill()
+    session_history_view(root, m, tab)
+  }, w=545.0, h=680.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(120.0)
+  debug_assert(t.query(view::Role::Button, label="record:m1") is Some(_), "m1 visible before zoom")
+  let tools_lbl = drawn_rect(t, msg("session_timeline_tools"))
+  let drag_y = tools_lbl.1 + tools_lbl.3 * 0.5
+  t.press_at(45.0 + 250.0, drag_y)
+  t.move_to(45.0 + 500.0, drag_y)
+  t.release(45.0 + 500.0, drag_y)
+  t.run_for(80.0)
+  t.click(view::Role::Button, label=msg("session_timeline_zoom_in"))
+  t.run_for(120.0)
+  debug_assert(t.query(view::Role::Button, label="record:u1") is Some(_), "boundary input record at 7000ms kept")
+  debug_assert(t.query(view::Role::Button, label="record:m2") is Some(_), "post-gap model record kept")
+  debug_assert(t.query(view::Role::Button, label="record:m1") is None, "pre-gap model record hidden after zoom to [7000, 8000]")
+  t.dispose()
 }

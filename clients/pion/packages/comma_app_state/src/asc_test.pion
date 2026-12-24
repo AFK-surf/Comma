@@ -84,3 +84,39 @@ test "ASC review action_seq toasts emit once per seq across all four actions and
   let _ = m.dispatch(AppAction::Sidebar(SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..fail, view: "app-review" })))
   debug_assert(qlen() == 5, "failure replay ignored")
 }
+
+test "ASC aso action_seq toasts fire once per seq and skip aso-country" {
+  let m = AppModel::new()
+  let base = comma_protocol::asc_empty("w")
+  let qlen = fn() { signals::untracked(fn() { m.ui.notice_queue.get() }).length() }
+  let cases = [
+    ("aso-saved", "asc_done_saved"),
+    ("aso-replied", "asc_aso_reply_sent"),
+    ("aso-analytics-enabled", "asc_aso_analytics_enabled_done"),
+  ]
+  for i, pair in cases {
+    let seq = i + 1
+    let snap = comma_protocol::AscSnapshot::{ ..base, view: "app-info", action_done: pair.0, action_seq: seq }
+    let _ = m.dispatch(AppAction::Sidebar(SidebarAct::AscFeed(snap)))
+    debug_assert(qlen() == seq, "toast emitted for " + pair.0)
+    let cur = signals::untracked(fn() { m.ui.notice.get() })
+    if seq == 1 {
+      debug_assert(match cur { Some(n) => n.said == pair.1 && n.tone == NoticeTone::NoticeDone; None => false }, "payload")
+    }
+    let _ = m.dispatch(AppAction::Sidebar(SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..snap, view: "aso" })))
+    debug_assert(qlen() == seq, "replay ignored")
+  }
+  let mut seq = 3
+  for op in ["aso-metadata", "aso-reply", "aso-analytics", "aso-keywords"] {
+    seq += 1
+    let _ = m.dispatch(AppAction::Sidebar(SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..base, view: "app-info", failed_action: op, action_seq: seq })))
+    debug_assert(qlen() == seq, "failure toast for " + op)
+  }
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..base, view: "aso", failed_action: "aso-country", action_seq: 8 })))
+  debug_assert(qlen() == 7, "aso-country handled by UI with market name")
+  // Prior aso-saved followed by aso-country failure (with cleared action_done) never replays aso-saved.
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..base, view: "aso", action_done: "aso-saved", action_seq: 9 })))
+  debug_assert(qlen() == 8, "aso-saved seq 9")
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::AscFeed(comma_protocol::AscSnapshot::{ ..base, view: "aso", action_done: "", failed_action: "aso-country", action_seq: 10 })))
+  debug_assert(qlen() == 8, "aso-country seq 10 does not replay aso-saved")
+}

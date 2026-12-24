@@ -7,7 +7,7 @@
 # Shared tools serve the Shell and Station images. `comma-station` also serves
 # the amd64 coding sandbox; `vmm-station` adds the meeting bot and browser.
 # The `meetnative` context contains its locked source revision.
-ARG GO_IMAGE=golang:1.26.11-bookworm
+ARG GO_IMAGE=golang:1.26.12-bookworm
 ARG STATION_IMAGE=node:24.22.1-bookworm-slim
 # The Debian release of STATION_IMAGE (the coding sandbox builds this image on
 # trixie: runtime-images/coding-sandbox/build.sh).
@@ -47,6 +47,9 @@ ARG NPM_BRACE_EXPANSION_INTEGRITY
 ARG NPM_UNDICI_VERSION
 ARG NPM_UNDICI_TARBALL
 ARG NPM_UNDICI_INTEGRITY
+ARG NPM_HTTP_CACHE_SEMANTICS_VERSION
+ARG NPM_HTTP_CACHE_SEMANTICS_TARBALL
+ARG NPM_HTTP_CACHE_SEMANTICS_INTEGRITY
 ARG NPM_IP_ADDRESS_VERSION
 ARG NPM_IP_ADDRESS_TARBALL
 ARG NPM_IP_ADDRESS_INTEGRITY
@@ -84,13 +87,15 @@ RUN --mount=type=bind,source=systems/runtime-images/station/apt-package-recovery
     && fetch "${NPM_BRACE_EXPANSION_TARBALL}" /tmp/npm-brace-expansion.tgz \
     && verify /tmp/npm-brace-expansion.tgz "${NPM_BRACE_EXPANSION_INTEGRITY}" \
     && fetch "${NPM_UNDICI_TARBALL}" /tmp/npm-undici.tgz && verify /tmp/npm-undici.tgz "${NPM_UNDICI_INTEGRITY}" \
+    && fetch "${NPM_HTTP_CACHE_SEMANTICS_TARBALL}" /tmp/npm-http-cache-semantics.tgz \
+    && verify /tmp/npm-http-cache-semantics.tgz "${NPM_HTTP_CACHE_SEMANTICS_INTEGRITY}" \
     && fetch "${NPM_IP_ADDRESS_TARBALL}" /tmp/npm-ip-address.tgz \
     && verify /tmp/npm-ip-address.tgz "${NPM_IP_ADDRESS_INTEGRITY}" \
     && fetch "${NPM_TAR_TARBALL}" /tmp/npm-tar.tgz && verify /tmp/npm-tar.tgz "${NPM_TAR_INTEGRITY}" \
     && npm_config_cache=/tmp/npm-cache npm install --global /tmp/npm.tgz \
     && test "$(npm --version)" = "${NPM_VERSION}" \
     && npm_modules=/usr/local/lib/node_modules/npm/node_modules \
-    && for patch in undici brace-expansion ip-address; do \
+    && for patch in undici brace-expansion http-cache-semantics ip-address; do \
          mkdir -p "/tmp/npm-$patch" \
          && tar -xzf "/tmp/npm-$patch.tgz" -C "/tmp/npm-$patch" --strip-components=1 \
          && rm -rf "$npm_modules/$patch" \
@@ -98,6 +103,7 @@ RUN --mount=type=bind,source=systems/runtime-images/station/apt-package-recovery
        done \
     && sh /tmp/npm-tar-adapter/install.sh /usr/local/lib/node_modules/npm /tmp/npm-tar.tgz \
     && test "$(node -p "require('$npm_modules/brace-expansion/package.json').version")" = "${NPM_BRACE_EXPANSION_VERSION}" \
+    && test "$(node -p "require('$npm_modules/http-cache-semantics/package.json').version")" = "${NPM_HTTP_CACHE_SEMANTICS_VERSION}" \
     && test "$(node -p "require('$npm_modules/ip-address/package.json').version")" = "${NPM_IP_ADDRESS_VERSION}" \
     && test "$(node -p "require('$npm_modules/tar/node_modules/tar/package.json').version")" = "${NPM_TAR_VERSION}" \
     && test "$(node -p "require('$npm_modules/undici/package.json').version")" = "${NPM_UNDICI_VERSION}" \

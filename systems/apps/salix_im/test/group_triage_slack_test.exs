@@ -2619,6 +2619,133 @@ defmodule SalixIM.GroupTriageSlackTest do
       assert {:error, :not_found} = CasRecord.get(handback_key)
     end
 
+    test "internal chat escalate hands off to Router with assigned: false and escalation summary",
+         %{connect: connect, group: group} do
+      owner = SystemsRuntime.Proc.self()
+      msg_ts = ts(60)
+      summary = "Prod billing queue stalled with no owner; needs Router tools or lead escalation."
+
+      :ok = GroupTriage.Slack.observe_slack(connect, event(msg_ts))
+      SlackApi.route("conversations.history", fn _ -> {:ok, [listed(msg_ts)]} end)
+      SlackApi.route("conversations.replies", fn _ -> {:ok, [listed(msg_ts)]} end)
+
+      handoff = fn handed_group, content, _metadata, _source_id, enqueue_opts ->
+        SystemsRuntime.Proc.send(owner, {:router_handoff, handed_group, content, enqueue_opts})
+        {:ok, :queued}
+      end
+
+      fork = fn request, _identity, _opts ->
+        assert request["internal_chat?"] == true
+        {:ok, %{"kind" => "escalate", "summary" => summary}}
+      end
+
+      assert [{id, "applied"}] =
+               run(
+                 voice_port: OperatorVoice,
+                 fork_evaluator: fork,
+                 fork_opts: [billing_context: %{"billing_account_id" => "acct_test"}],
+                 router_handoff: handoff
+               )
+
+      assert_received {:router_handoff, ^group, content, enqueue_opts}
+      assert Keyword.get(enqueue_opts, :assigned) == false
+      assert content =~ summary
+      assert SlackApi.calls("chat.postMessage") == []
+
+      assert [["applied", "delegate", "operator_fork_escalate", nil]] ==
+               Repo.query!(
+                 "SELECT state, decision_kind, reason_code, error_code FROM slack_group_triage_batches WHERE id = $1",
+                 [id]
+               ).rows
+    end
+
+    test "external/mixed chat deterministically rejects escalate decision with zero Router handoff",
+         %{connect: connect} do
+      owner = SystemsRuntime.Proc.self()
+      msg_ts = ts(60)
+
+      :ok = GroupTriage.Slack.observe_slack(connect, event(msg_ts))
+      SlackApi.route("conversations.history", fn _ -> {:ok, [listed(msg_ts)]} end)
+      SlackApi.route("conversations.replies", fn _ -> {:ok, [listed(msg_ts)]} end)
+
+      SlackApi.route("conversations.info", fn _ ->
+        {:ok, %{"id" => @channel, "is_channel" => true, "is_ext_shared" => true}}
+      end)
+
+      handoff = fn _group, _content, _metadata, _source_id, _opts ->
+        SystemsRuntime.Proc.send(owner, :unexpected_handoff)
+        {:ok, :queued}
+      end
+
+      fork = fn request, _identity, _opts ->
+        assert request["internal_chat?"] == false
+        {:ok, %{"kind" => "escalate", "summary" => "must be rejected"}}
+      end
+
+      assert [{id, "failed"}] =
+               run(
+                 voice_port: OperatorVoice,
+                 fork_evaluator: fork,
+                 fork_opts: [billing_context: %{"billing_account_id" => "acct_test"}],
+                 router_handoff: handoff
+               )
+
+      refute_received :unexpected_handoff
+
+      assert [["failed", nil, nil, "invalid_decision"]] ==
+               Repo.query!(
+                 "SELECT state, decision_kind, reason_code, error_code FROM slack_group_triage_batches WHERE id = $1",
+                 [id]
+               ).rows
+    end
+
+    test "internal chat escalate settles stale/audience_changed when chat becomes external before handoff",
+         %{connect: connect} do
+      owner = SystemsRuntime.Proc.self()
+      msg_ts = ts(60)
+      {:ok, ext_flag} = SystemsRuntime.Agent.start_link(fn -> false end)
+
+      :ok = GroupTriage.Slack.observe_slack(connect, event(msg_ts))
+      SlackApi.route("conversations.history", fn _ -> {:ok, [listed(msg_ts)]} end)
+      SlackApi.route("conversations.replies", fn _ -> {:ok, [listed(msg_ts)]} end)
+
+      SlackApi.route("conversations.info", fn _ ->
+        {:ok,
+         %{
+           "id" => @channel,
+           "is_channel" => true,
+           "is_ext_shared" => SystemsRuntime.Agent.get(ext_flag, & &1)
+         }}
+      end)
+
+      handoff = fn _group, _content, _metadata, _source_id, _opts ->
+        SystemsRuntime.Proc.send(owner, :unexpected_handoff)
+        {:ok, :queued}
+      end
+
+      fork = fn request, _identity, _opts ->
+        assert request["internal_chat?"] == true
+        SystemsRuntime.Agent.update(ext_flag, fn _ -> true end)
+        {:ok, %{"kind" => "escalate", "summary" => "needs router help"}}
+      end
+
+      assert [{id, "stale"}] =
+               run(
+                 voice_port: OperatorVoice,
+                 fork_evaluator: fork,
+                 fork_opts: [billing_context: %{"billing_account_id" => "acct_test"}],
+                 router_handoff: handoff
+               )
+
+      refute_received :unexpected_handoff
+
+      assert [["stale", "delegate", "audience_changed", nil]] ==
+               Repo.query!(
+                 "SELECT state, decision_kind, reason_code, error_code FROM slack_group_triage_batches WHERE id = $1",
+                 [id]
+               ).rows
+    end
+
     test "reply fork batch enforces atomic handback claim and consume lifecycle",
          %{connect: connect, group: group, tenant: tenant} do
       start_supervised!(FakeForkDelivery)

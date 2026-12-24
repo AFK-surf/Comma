@@ -22,6 +22,7 @@ pub enum SynchCmd {
   // "halted:<reason>"): the node is "unavailable" with this as its reason, and nothing starts it
   Hold(String)
   Refresh
+  AdoptionDone(Int)
   UploadBytes(String, ImmArray[String], ImmArray[(Int, String, String)]) // (space, folder, [(tid, name, base64)])
   ImportPaths(String, ImmArray[String], ImmArray[String]) // (space, folder, source_paths)
   NewFile(String, ImmArray[String], String, String)
@@ -50,6 +51,8 @@ pub enum SynchCmd {
   Seen(Bool)
   // Drive read again (`drive.refresh`).
   Front
+  // Read one local node file for composer `@` mention attachment: (req_id, file_id, expected_origin, expected_root).
+  ReadFileForAttach(Int, String, String, String)
   // The app closes: what runs given up, the daemon this instance started stopped.
   Close
 }
@@ -66,22 +69,116 @@ pub enum SynchEv {
   SpaceRemoved(String) // (its name)
   KeptOffline(Bool, ImmArray[String], String) // (kept or let go, the names of the files that changed, why one could not)
   KeptVersion(String, String, String, String) // (the file, the version kept, the file's name, why it could not be: "" kept)
+  FileReadForAttach(Int, Result[ImmBytes, String]) // (req_id, bytes or error reason)
+}
+
+// A single scoped consumer runs the commands. Only immutable listing data crosses
+// threads. The owner retains at most the latest plan while a cancelled call exits.
+struct SynchAdoption {
+  bin : String
+  dir : String
+  origin : String
+  plans : ImmArray[(String, Option[ImmArray[SynchListEntry]])]
+  cancel : AtomicInt
+}
+
+fn SynchWorkerState::cancel_adoption(self : SynchWorkerState) -> Unit {
+  self.adopt_cancel.store(1)
+  self.pending_adoption = None
+}
+
+fn SynchWorkerState::plan_adoption(
+  self : SynchWorkerState,
+  listed : Array[(String, Array[SynchListEntry])],
+  newest : Bool,
+) -> Unit {
+  if self.own_origin == "" { return }
+  let plans : Array[(String, Option[ImmArray[SynchListEntry]])] = []
+  let enabled : Map[String, Bool] = Map::new()
+  for sp in self.spaces {
+    if sp.2 != "" && sp.3 {
+      if newest {
+        enabled.set(sp.0, true)
+      } else {
+        plans.push((sp.0, None))
+      }
+    }
+  }
+  if newest {
+    for pair in listed {
+      if enabled.get(pair.0).unwrap_or(false) {
+        let candidates : Array[SynchListEntry] = []
+        for entry in pair.1 {
+          if adopt_candidate(entry, self.own_origin) { candidates.push(entry) }
+        }
+        if !candidates.is_empty() { plans.push((pair.0, Some(candidates.to_imm()))) }
+      }
+    }
+  }
+  if !plans.is_empty() {
+    self.pending_adoption = Some(SynchAdoption::{
+      bin: self.synch_bin, dir: self.data_dir, origin: self.own_origin,
+      plans: plans.to_imm(), cancel: AtomicInt::new(0),
+    })
+  }
+}
+
+fn adopt_candidate(e : SynchListEntry, origin : String) -> Bool {
+  e.kind == "file" && e.versions <= 1 && e.origin != "" && e.origin != origin
+}
+
+fn SynchAdoption::run(self : SynchAdoption, w : World) -> Int {
+  let mut total = 0
+  for plan in self.plans.to_array() {
+    if self.cancel.load() != 0 { break }
+    let (space, cached) = plan
+    let entries = match cached {
+      Some(xs) => xs.to_array()
+      None => {
+        if verify_synch_control_transport(w, self.dir, desktop_os()) is Err(_) {
+          hostapi::log("synchronicity auto-adopt: control unavailable")
+          continue
+        }
+        match synch_mcp_list(w, self.bin, self.dir, [space], "newest", false, SYNCH_MCP_CALL_TIMEOUT_MS, self.cancel) {
+          Ok(rows) => if rows.is_empty() { [] } else { rows[0].1 }
+          Err(_) => {
+            hostapi::log("synchronicity auto-adopt: listing failed")
+            continue
+          }
+        }
+      }
+    }
+    let count = adopt_from_cluster(space, entries, self.origin, fn(args) {
+      if self.cancel.load() != 0 { return Err("cancelled") }
+      if verify_synch_control_transport(w, self.dir, desktop_os()) is Err(_) { return Err("unavailable") }
+      // As for manual adoption, a transfer has no fixed deadline.
+      let timeout = if args[0] == "adopt" { 0L } else { SYNCH_MCP_CALL_TIMEOUT_MS }
+      let r = synch_cli_bounded(w, self.bin, self.dir, args, timeout, Some(self.cancel))
+      if r.code == 0 && !r.aborted && !r.timed_out { Ok(r.out) } else { Err("failed") }
+    }, background=Some(self.cancel))
+    total += count.unwrap_or(0)
+  }
+  total
 }
 
 ///|
 /// Takes into this device's folder, one path at a time, what only other devices of the cluster hold of a space
 /// (drive/index.ts `#adoptFromCluster`), and how many it took: a path the devices disagree about (`versions > 1`), one
 /// this device's origin already holds, or one this device deleted (a tombstone it attests) is left as it is; each other
-/// is adopted by its origin (`adopt path --select origin=<id>`). `run` runs one `synch` command; the first refusal ends
-/// it.
-pub fn adopt_from_cluster(space : String, entries : Array[SynchListEntry], origin : String, run : (Array[String]) -> Result[String, String]) -> Result[Int, String] {
+/// is adopted by its origin (`adopt path --select origin=<id>`). `run` runs one `synch` command; manual sync stops at the first
+/// refusal. Background sync skips failed paths and checks cancellation before each command.
+pub fn adopt_from_cluster(space : String, entries : Array[SynchListEntry], origin : String, run : (Array[String]) -> Result[String, String], background~ : Option[AtomicInt] = None) -> Result[Int, String] {
   let mut adopted = 0
   // (this device's origin not known yet: what is its own cannot be told apart, so nothing is taken)
   if origin == "" {
     return Ok(0)
   }
   for e in entries {
-    if e.kind != "file" || e.versions > 1 || e.origin == "" || e.origin == origin {
+    match background {
+      Some(cancel) => if cancel.load() != 0 { break }
+      None => ()
+    }
+    if !adopt_candidate(e, origin) {
       continue
     }
     let reference = space + "/" + e.rel_path
@@ -97,14 +194,25 @@ pub fn adopt_from_cluster(space : String, entries : Array[SynchListEntry], origi
           }
         }
       }
-      Err(why) => return Err(why)
+      Err(why) => {
+        if background is None { return Err(why) }
+        hostapi::log("synchronicity auto-adopt: status failed")
+        continue
+      }
+    }
+    match background {
+      Some(cancel) => if cancel.load() != 0 { break }
+      None => ()
     }
     if deleted_here {
       continue
     }
     match run(["adopt", "path", "--select", "origin=" + e.origin, reference]) {
-      Ok(_) => adopted += 1
-      Err(why) => return Err(why)
+      Ok(out) => if (background is None) || !out.trim().to_string().starts_with("skipped") { adopted += 1 }
+      Err(why) => {
+        if background is None { return Err(why) }
+        hostapi::log("synchronicity auto-adopt: path failed")
+      }
     }
   }
   Ok(adopted)
@@ -159,6 +267,9 @@ pub struct SynchWorkerState {
   // The node's start, restarts and stop (synch_life.pion), and the app's close (set on the render thread).
   life : SynchLife
   abort : AtomicInt
+  mut adopt_cancel : AtomicInt
+  mut pending_adoption : Option[SynchAdoption]
+  mut adopting : Bool
 }
 
 pub fn SynchWorkerState::new(abort~ : AtomicInt = AtomicInt::new(0)) -> SynchWorkerState {
@@ -191,6 +302,9 @@ pub fn SynchWorkerState::new(abort~ : AtomicInt = AtomicInt::new(0)) -> SynchWor
     staged: StagedImports::new(),
     life: SynchLife::new(),
     abort,
+    adopt_cancel: AtomicInt::new(0),
+    pending_adoption: None,
+    adopting: false,
   }
 }
 
@@ -545,7 +659,10 @@ fn SynchWorkerState::ensure_default_source(self : SynchWorkerState, w : World) -
 ///|
 /// Refreshes daemon status, node identity, trusted peers (devices), operator pins, and per-file
 /// multi-device versions from the live Synchronicity daemon. Strictly fail-closed on errors.
-fn SynchWorkerState::refresh_from_daemon(self : SynchWorkerState, w : World, ensure_default~ : Bool = false) -> Result[Unit, String] {
+fn SynchWorkerState::refresh_from_daemon(self : SynchWorkerState, w : World, ensure_default~ : Bool = false, auto_adopt~ : Bool = true) -> Result[Unit, String] {
+  // A new list replaces only queued work. An adoption can outlast many 20 s
+  // polls. Its own completion re-reads the node without scheduling itself.
+  self.pending_adoption = None
   if self.synch_bin == "" || !fs_exists(w, self.synch_bin) || fs_is_dir(w, self.synch_bin) {
     self.node_status = "unavailable"
     self.node_reason = "synch binary not found"
@@ -691,6 +808,9 @@ fn SynchWorkerState::refresh_from_daemon(self : SynchWorkerState, w : World, ens
     self.listed_files.push(pair)
   }
   self.listed_said = next_said
+  if auto_adopt && (!self.adopting || self.adopt_cancel.load() != 0) {
+    self.plan_adoption(listed, policy == "newest" && !strict_view)
+  }
   self.node_status = "ready"
   self.node_reason = ""
   Ok(())
@@ -920,11 +1040,16 @@ fn parse_local_space_seq(space_id : String) -> Int {
 /// from the settings, no folder made, no file written, no `synch` run.
 fn synch_held_step(st : SynchWorkerState, w : World, cmd : SynchCmd, emit : (SynchEv) -> Unit) -> Unit {
   match cmd {
+    SynchCmd::AdoptionDone(_) => { st.adopting = false; return }
     SynchCmd::Hold(why) => st.held = why
     SynchCmd::UploadBytes(_, _, items) => {
       for it in items.to_array() {
         emit(SynchEv::TransferResult(it.0, false, st.held))
       }
+    }
+    SynchCmd::ReadFileForAttach(req_id, _, _, _) => {
+      emit(SynchEv::FileReadForAttach(req_id, Err(st.held)))
+      return
     }
     SynchCmd::ImportPaths(_, _, _) | SynchCmd::NewFile(_, _, _, _) | SynchCmd::NewFolder(_, _, _) | SynchCmd::Rename(_, _) |
     SynchCmd::Move(_, _) | SynchCmd::Delete(_) | SynchCmd::KeepOffline(_, _) | SynchCmd::SetSpacesSynced(_) |
@@ -941,6 +1066,106 @@ fn synch_held_step(st : SynchWorkerState, w : World, cmd : SynchCmd, emit : (Syn
 }
 
 ///|
+/// Reads one local node `synch:<space>:<path>` file for composer attachment after verifying that the selected version
+/// belongs to this device (refusing remote origins, peer-filtered views, and changed content roots before touching
+/// local disk), using root containment, anti-symlink checks, and `fs_read_range_nofollow` reads bounded by `max_bytes`
+/// (default `DRIVE_HOSTED_READ_MAX`, 50 MB). Re-checks path containment, file kind, and byte length after reading
+/// (not atomic against same-length overwrites).
+pub fn read_local_synch_file_for_attach(
+  w : World,
+  st : SynchWorkerState,
+  file_id : String,
+  os : DesktopOs,
+  max_bytes~ : Int64 = comma_protocol::DRIVE_HOSTED_READ_MAX.to_int64(),
+  expected_origin~ : String = "",
+  expected_root~ : String = "",
+) -> Result[ImmBytes, String] {
+  let (space, rel) = match SynchWorkerState::parse_file_id(file_id) {
+    Some(p) => p
+    None => return Err("invalid_path")
+  }
+  let (listed_origin, listed_root) = st.listed_said.get(file_id).unwrap_or(("", ""))
+  if expected_origin != "" && (st.own_origin == "" || expected_origin != st.own_origin) {
+    return Err("remote_version_unsupported")
+  }
+  if listed_origin != "" && (st.own_origin == "" || listed_origin != st.own_origin) {
+    return Err("remote_version_unsupported")
+  }
+  if st.origin != "" && st.origin != st.own_origin {
+    return Err("remote_version_unsupported")
+  }
+  if expected_root != "" && (listed_root == "" || expected_root != listed_root) {
+    return Err("version_changed")
+  }
+  let root = match st.space_root(space) {
+    Some(r) => r
+    None => return Err("unavailable")
+  }
+  let abs = match verify_existing_local_path(w, root, rel, os) {
+    Ok(p) => p
+    Err(why) => return Err(why)
+  }
+  let (kind, size) = match fs_lstat(w, abs) {
+    Ok(stat) => {
+      let parts = stat.split("|")
+      (
+        if parts.length() > 0 { parts[0].to_string() } else { "" },
+        if parts.length() > 1 { parts[1].to_string().to_int64().unwrap_or(-1L) } else { -1L },
+      )
+    }
+    Err(_) => return Err("not_found")
+  }
+  if kind != "file" {
+    return Err("invalid_path")
+  }
+  if size < 0L {
+    return Err("unavailable")
+  }
+  if max_bytes < 0L || size > max_bytes {
+    return Err("too_large")
+  }
+  if size == 0L {
+    return Ok(Bytes::new(0).to_imm())
+  }
+  let total = size.to_int()
+  let out = Bytes::new(total)
+  let mut offset = 0
+  let chunk_max = 10000000
+  while offset < total {
+    let left = total - offset
+    let want = if left < chunk_max { left } else { chunk_max }
+    match fs_read_range_nofollow(w, abs, offset.to_int64(), want, size) {
+      Ok(part) => {
+        if part.length() != want {
+          return Err("read_failed")
+        }
+        for i in 0..<part.length() {
+          out[offset + i] = part[i]
+        }
+        offset = offset + part.length()
+      }
+      Err(why) => return Err(why)
+    }
+  }
+  match verify_existing_local_path(w, root, rel, os) {
+    Ok(abs_after) if abs_after == abs => ()
+    _ => return Err("read_failed")
+  }
+  match fs_lstat(w, abs) {
+    Ok(stat) => {
+      let parts = stat.split("|")
+      let kind_after = if parts.length() > 0 { parts[0].to_string() } else { "" }
+      let size_after = if parts.length() > 1 { parts[1].to_string().to_int64().unwrap_or(-1L) } else { -1L }
+      if kind_after != "file" || size_after != size {
+        return Err("read_failed")
+      }
+    }
+    Err(_) => return Err("read_failed")
+  }
+  Ok(out.to_imm())
+}
+
+///|
 /// Background worker step for all Synchronicity local Drive operations.
 pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit : (SynchEv) -> Unit) -> Unit {
   let os = desktop_os()
@@ -951,6 +1176,12 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
       _ => return
     }
   }
+  match cmd {
+    SynchCmd::Configure(_, _, _) | SynchCmd::Hold(_) | SynchCmd::Close | SynchCmd::Seen(false) |
+    SynchCmd::SetDomain(_) | SynchCmd::Restart | SynchCmd::SetSpacesSynced(_) | SynchCmd::RemoveSpace(_) |
+    SynchCmd::Delete(_) | SynchCmd::KeepVersion(_, _) => st.cancel_adoption()
+    _ => ()
+  }
   // (held this launch, electron_handoff.pion: every command stops here, the one place, before anything reads the
   // settings, makes a folder, writes a file or runs the daemon; what waits for an answer gets one, with the reason)
   if st.held != "" {
@@ -958,7 +1189,20 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
     return
   }
   match cmd {
+    SynchCmd::AdoptionDone(count) => {
+      if !st.adopting { return }
+      st.adopting = false
+      if count > 0 && st.adopt_cancel.load() == 0 && st.node_status == "ready" {
+        // This read only reflects what was adopted. A still-remote row must
+        // wait for the next ordinary refresh instead of waking itself forever.
+        let _ = st.refresh_from_daemon(w, auto_adopt=false)
+        emit(SynchEv::Snapshot(st.encode_snapshot(w)))
+      }
+    }
     SynchCmd::Configure(data_dir, local_root, synch_bin) => {
+      st.own_origin = ""
+      st.origin = ""
+      st.domain = ""
       st.data_dir = data_dir
       st.synch_bin = synch_bin
       st.device_name = local_device_name(w, os)
@@ -995,6 +1239,8 @@ pub fn synch_worker_step(w : World, st : SynchWorkerState, cmd : SynchCmd, emit 
     SynchCmd::Start => st.life.boot(st.ports(w, emit))
     SynchCmd::Seen(on) => st.life.seen(st.ports(w, emit), on)
     SynchCmd::Front => st.life.front(st.ports(w, emit))
+    SynchCmd::ReadFileForAttach(req_id, file_id, expected_origin, expected_root) =>
+      emit(SynchEv::FileReadForAttach(req_id, read_local_synch_file_for_attach(w, st, file_id, os, expected_origin~, expected_root~)))
     SynchCmd::Close => st.life.close(st.ports(w, emit))
     SynchCmd::Refresh => {
       match st.control_run(w, ["source", "scan"]) {
@@ -1637,7 +1883,27 @@ pub fn SynchLink::close(self : SynchLink, abort : AtomicInt) -> Unit {
 /// The synch worker thread: each command as it comes; between them, the node's timers when they are due
 /// (`SynchLife::next_due`), on this thread's clock. Ends when the link is closed.
 pub fn synch_run_loop(w : World, st : SynchWorkerState, link : SynchLink) -> Unit {
-  let emit = fn(ev : SynchEv) { link.events.emit(ev) }
+  synch_commands(w, st, link, fn(ev : SynchEv) { link.events.emit(ev) })
+}
+
+fn synch_commands(w : World, st : SynchWorkerState, link : SynchLink, emit : (SynchEv) -> Unit) -> Unit {
+  let jobs : Channel[SynchAdoption] = Channel::new(0)
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      while true {
+        match jobs.recv() {
+          None => break
+          Some(job) => link.send(SynchCmd::AdoptionDone(job.run(w)))
+        }
+      }
+    })
+    synch_dispatch(w, st, link, emit, jobs)
+    st.cancel_adoption()
+    jobs.close()
+  })
+}
+
+fn synch_dispatch(w : World, st : SynchWorkerState, link : SynchLink, emit : (SynchEv) -> Unit, jobs : Channel[SynchAdoption]) -> Unit {
   while true {
     let due = st.life.next_due()
     let got : Result[Option[SynchCmd], Unit] = if due == 0L {
@@ -1658,6 +1924,18 @@ pub fn synch_run_loop(w : World, st : SynchWorkerState, link : SynchLink) -> Uni
       }
       Ok(None) => break
       Err(_) => if st.abort.load() == 0 && st.held == "" { st.life.tick(st.ports(w, emit)) }
+    }
+    // Every command (or timer) has already published its snapshot. An older
+    // completion frees the slot but cannot refresh a newer generation.
+    if !st.adopting && st.abort.load() == 0 && st.held == "" && st.node_status == "ready" {
+      match st.pending_adoption {
+        Some(job) => {
+          st.pending_adoption = None
+          st.adopt_cancel = job.cancel
+          st.adopting = jobs.send(job)
+        }
+        None => ()
+      }
     }
   }
 }
@@ -1781,6 +2059,10 @@ pub fn install_synch_host(
     worker.send(SynchCmd::ImportPaths(space, folder.to_imm(), paths.to_imm()))
     true
   })
+  bridge.on_local_drive_read(fn(req_id : Int, file_id : String, expected_origin : String, expected_root : String) -> Bool {
+    worker.send(SynchCmd::ReadFileForAttach(req_id, file_id, expected_origin, expected_root))
+    true
+  })
   // (held first: the configuring that follows then says why, and starts nothing)
   if held != "" {
     worker.send(SynchCmd::Hold(held))
@@ -1846,6 +2128,13 @@ fn SynchHost::on_event(self : SynchHost, ev : SynchEv) -> Unit {
     // (DriveRoute.tsx `confirmStopSharing`)
     SynchEv::SpaceRemoved(name) =>
       self.bridge.model.say("", said="drive_stop_sharing_done_title", detail=comma_app::msg("drive_stop_sharing_done_description", args=[("name", name)]), tone=comma_app_state::NoticeTone::NoticeDone, key="comma-drive-stop-sharing")
+    SynchEv::FileReadForAttach(req_id, res) => {
+      let out : Result[Bytes, String] = match res {
+        Ok(b) => Ok(b.to_bytes())
+        Err(why) => Err(why)
+      }
+      self.bridge.deliver_local_drive_read(req_id, out)
+    }
   }
 }
 

@@ -3,8 +3,14 @@
 // by skill_mentions.ex:40-43); a Drive file named with `@` is read and sent into the workspace's files, then listed in
 // the message (Composer.tsx:679-695); a Task together is known to the composer's `@` menu (its Worker alone).
 
+import "comma_app"
 import "comma_app_state"
 import "comma_core"
+import "comma_icons"
+import "comma_protocol"
+import "json"
+import "ui"
+import "view"
 
 let SKILLS_JSON : String = "{\"data\":[{\"skill_id\":\"release-notes\",\"name\":\"Release Notes\",\"description\":\"Draft release notes\",\"location\":\"/.runtime/skills/release-notes/SKILL.md\"},{\"skill_id\":\"standup\",\"name\":\"Standup\",\"location\":\"/skills/standup\",\"activation\":\"per-message\"}],\"has_more\":false,\"next_cursor\":null}"
 
@@ -72,4 +78,294 @@ test "P0 `/` Tools: computer and browser use, activated on each message, are sti
     offered.push(k.id)
   }
   debug_assert(offered == ["computer-use", "browser-use", "release-notes"], "the Tools kept, the miniskill not (old behavior: computer-use and browser-use dropped, the menu's Tools empty): " + offered.join(","))
+}
+
+test "P-455: local node synch: attach reads locally, wins ID collisions, reports failure, keeps hosted/task on ReadDriveFile, and fences late callbacks" {
+  let r = signed_in()
+  let m = r.b.model
+  // Load hosted Drive listing including a colliding id `synch:comma-drive:smoke-brief.md` and a hosted-only file.
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  let local_reads : Array[(Int, String, String, String)] = []
+  r.b.on_local_drive_read(fn(req_id : Int, id : String, exp_origin : String, exp_root : String) -> Bool {
+    local_reads.push((req_id, id, exp_origin, exp_root))
+    true
+  })
+  m.workspace_local_drive.set(true)
+  let local_dup = "synch:comma-drive:smoke-brief.md"
+  let local_only = "synch:local-1:notes.md"
+  let local_fail = "synch:local-1:missing.md"
+  let local_late = "synch:local-1:late.md"
+  let local_off = "synch:local-1:off.md"
+  m.local_drive_said.v = Some((comma_app_state::drive_local_off(), [], [
+    comma_app_state::DriveFile::{ id: local_dup, space: "comma-drive", path: [], name: "smoke-brief.md", folder: false, size: 11L, modified_ms: 100L, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body: "", mime: "" },
+    comma_app_state::DriveFile::{ id: local_only, space: "local-1", path: [], name: "notes.md", folder: false, size: 5L, modified_ms: 100L, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body: "", mime: "" },
+  ]))
+  let read_before = sent(r, "ReadDriveFile")
+  // 1) Pure local node file: must NOT dispatch ReadDriveFile; attaches via local read callback.
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AttachDriveFile("home", local_only, "notes.md"))))
+  debug_assert(sent(r, "ReadDriveFile") == read_before && local_reads.length() == 1 && local_reads[0].1 == local_only, "local-only routed locally without ReadDriveFile")
+  r.b.deliver_local_drive_read(local_reads[0].0, Ok("hello".to_bytes()))
+  debug_assert(m.pasted_for("home").items.length() == 1 && m.pasted_for("home").items[0].name == "notes.md", "local file attached")
+  // 2) Same-ID collision with hosted `synch:comma-drive:smoke-brief.md`: local wins.
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AttachDriveFile("home", local_dup, "smoke-brief.md"))))
+  debug_assert(sent(r, "ReadDriveFile") == read_before && local_reads.length() == 2 && local_reads[1].1 == local_dup, "ID collision prefers local node")
+  r.b.deliver_local_drive_read(local_reads[1].0, Ok("local-bytes".to_bytes()))
+  debug_assert(m.pasted_for("home").items.length() == 2 && m.pasted_for("home").items[1].size == 11L, "colliding local file attached")
+  // 3) Local read failure notifies chat_menu_drive_attach_failed and clears queue entry.
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AttachDriveFile("home", local_fail, "missing.md"))))
+  let fail_req = local_reads[2].0
+  r.b.deliver_local_drive_read(fail_req, Err("not_found"))
+  debug_assert(r.b.wire.local_drive_attach.length() == 0, "failed local read cleared from queue")
+  let q = signals::untracked(fn() { m.ui.notice_queue.get() })
+  debug_assert(q.length() > 0 && q[q.length() - 1].title == comma_app::msg("chat_menu_drive_attach_failed", args=[("name", "missing.md")]) && q[q.length() - 1].detail == "not_found", "failure toast matches Electron")
+  // 4) Task Drive file stays on CoreCmd::ReadDriveFile.
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AttachDriveFile("home", "task:t1:m1:0", "report.pdf"))))
+  debug_assert(sent(r, "ReadDriveFile") == read_before + 1 && local_reads.length() == 3, "task file stays on ReadDriveFile")
+  // 5) Late callback after disabling workspace_local_drive is discarded.
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AttachDriveFile("home", local_off, "off.md"))))
+  let off_req = local_reads[3].0
+  m.workspace_local_drive.set(false)
+  r.b.deliver_local_drive_read(off_req, Ok("stale".to_bytes()))
+  debug_assert(m.pasted_for("home").items.length() == 2, "late callback after local Drive disabled dropped")
+  // 6) Late callback after forget() (account switch / sign-out / workspace switch) is discarded.
+  m.workspace_local_drive.set(true)
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AttachDriveFile("home", local_late, "late.md"))))
+  let late_req = local_reads[4].0
+  let epoch_before = r.b.wire.local_drive_attach_epoch
+  r.b.wire.forget()
+  debug_assert(r.b.wire.local_drive_attach_epoch == epoch_before + 1 && r.b.wire.local_drive_attach.length() == 0, "forget bumps epoch and clears pending local reads")
+  r.b.deliver_local_drive_read(late_req, Ok("stale-after-switch".to_bytes()))
+  debug_assert(m.pasted_for("home").items.length() == 2, "late callback after forget dropped")
+  // 7) Synchronous reader returning false fails cleanly without stalling queue.
+  r.b.on_local_drive_read(fn(_req_id : Int, _id : String, _exp_origin : String, _exp_root : String) -> Bool { false })
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AttachDriveFile("home", local_only, "notes.md"))))
+  debug_assert(r.b.wire.local_drive_attach.length() == 0, "rejected local read clears queue")
+  // 8) Origin/root captured from `local_node_said` at pick time (never re-read later).
+  let captured : Array[(Int, String, String, String)] = []
+  r.b.on_local_drive_read(fn(req_id : Int, id : String, exp_origin : String, exp_root : String) -> Bool {
+    captured.push((req_id, id, exp_origin, exp_root))
+    true
+  })
+  let said_map : Map[String, (String, String)] = Map::new()
+  said_map.set(local_only, ("peer-B", "root-b1"))
+  m.local_node_said.set(said_map)
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AttachDriveFile("home", local_only, "notes.md"))))
+  debug_assert(captured.length() == 1 && captured[0].2 == "peer-B" && captured[0].3 == "root-b1", "pick-time origin/root forwarded from local_node_said")
+  let said_after : Map[String, (String, String)] = Map::new()
+  said_after.set(local_only, ("peer-A", "root-a2"))
+  m.local_node_said.set(said_after)
+  debug_assert(captured[0].2 == "peer-B" && captured[0].3 == "root-b1", "later local_node_said mutation does not alter captured origin/root")
+  r.b.deliver_local_drive_read(captured[0].0, Err("remote_version_unsupported"))
+  let q_remote = signals::untracked(fn() { m.ui.notice_queue.get() })
+  debug_assert(q_remote.length() > 0 && q_remote[q_remote.length() - 1].detail == "remote_version_unsupported", "remote version refusal surfaces clearly")
+}
+
+test "P-455 R2: unavailable conv drops late local Drive read; hosted-only synch:comma-drive stays on ReadDriveFile; real workspace switch and local_drive off->on fence callbacks" {
+  // 1) Unavailable conversation drops late local Drive callback with zero attachments and zero uploads.
+  let r = signed_in()
+  let m = r.b.model
+  let local_reads : Array[(Int, String, String, String)] = []
+  r.b.on_local_drive_read(fn(req_id : Int, id : String, exp_origin : String, exp_root : String) -> Bool {
+    local_reads.push((req_id, id, exp_origin, exp_root))
+    true
+  })
+  m.workspace_local_drive.set(true)
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  // Hosted-only `synch:comma-drive:smoke-brief.md` (unlisted in `local_drive_said`, listed in `core.drive().files`)
+  // MUST still use CoreCmd::ReadDriveFile even when desktop reader is installed.
+  let hosted_read_before = sent(r, "ReadDriveFile")
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AttachDriveFile("home", "synch:comma-drive:smoke-brief.md", "smoke-brief.md"))))
+  debug_assert(sent(r, "ReadDriveFile") == hosted_read_before + 1 && local_reads.length() == 0, "hosted-only synch:comma-drive stays on ReadDriveFile with reader installed")
+  let hosted_uploads_before = asked(r, "POST", "/v1/comma/groups/g_demo/files")
+  let hosted_items_before = m.pasted_for("home").items.length()
+  // Now issue a pure local Drive read on Home, mark r-demo unavailable (W23), then deliver late callback.
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AttachDriveFile("home", "synch:local-1:unavail.md", "unavail.md"))))
+  debug_assert(local_reads.length() == 1, "local read started")
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterToggle))
+  r.app.settle()
+  r.b.sync()
+  let r_ev = "/v1/comma/groups/g_demo/conversations/r-demo/events"
+  debug_assert(r.app.host.stream_accept(r_ev, 404, "{\"error\":\"not_found\"}"), "Home 404 #1")
+  if !r.app.host.core.is_conv_unavailable("r-demo") {
+    r.app.host.advance(1300L)
+    debug_assert(r.app.host.stream_accept(r_ev, 404, "{\"error\":\"not_found\"}"), "Home 404 #2")
+  }
+  debug_assert(r.app.host.core.is_conv_unavailable("r-demo"), "r-demo marked unavailable")
+  r.b.deliver_local_drive_read(local_reads[0].0, Ok("should-drop".to_bytes()))
+  debug_assert(m.pasted_for("home").items.length() == hosted_items_before, "unavailable conv adds zero attachments")
+  debug_assert(asked(r, "POST", "/v1/comma/groups/g_demo/files") == hosted_uploads_before, "unavailable conv dispatches zero uploads")
+
+  // 2) Real SelectWorkspace switch (without manual forget) and same-workspace local_drive off->on via surfaces_from_core.
+  let ws_std2 = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"One\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Two\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+  let ws_team = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"One\",\"kind\":\"team\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Two\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+  let (h2, b2, s2) = r7_review_app(Map::new(), ws_std2)
+  let reads2 : Array[(Int, String)] = []
+  b2.on_local_drive_read(fn(req_id : Int, id : String, _exp_origin : String, _exp_root : String) -> Bool {
+    reads2.push((req_id, id))
+    true
+  })
+  debug_assert(b2.model.workspace_local_drive.get(), "ws_1 standard enables local_drive")
+  // Same-workspace disable -> re-enable via `surfaces_from_core` (`false -> true` and `true -> false` both bump epoch).
+  b2.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AttachDriveFile("home", "synch:local-1:toggle.md", "toggle.md"))))
+  debug_assert(reads2.length() == 1, "toggle read started")
+  let ep0 = b2.wire.local_drive_attach_epoch
+  b2.model.workspace_local_drive.set(false)
+  b2.surfaces_from_core()
+  debug_assert(b2.model.workspace_local_drive.get() && b2.wire.local_drive_attach_epoch == ep0 + 1 && b2.wire.local_drive_attach.length() == 0, "re-enable via surfaces_from_core bumped epoch and cleared pending reads")
+  b2.deliver_local_drive_read(reads2[0].0, Ok("stale-toggle".to_bytes()))
+  debug_assert(b2.model.pasted_for("home").items.length() == 0, "stale callback dropped even after re-enabling local_drive in same workspace")
+  // Also prove `true -> false` inside `surfaces_from_core` bumps epoch and drops pending reads.
+  let (h3, b3, _s3) = r7_review_app(Map::new(), ws_team)
+  let reads3 : Array[(Int, String)] = []
+  b3.on_local_drive_read(fn(req_id : Int, id : String, _exp_origin : String, _exp_root : String) -> Bool {
+    reads3.push((req_id, id))
+    true
+  })
+  debug_assert(!h3.core.workspace_local_drive("ws_1") && !b3.model.workspace_local_drive.get(), "team ws_1 disables local_drive")
+  b3.model.workspace_local_drive.set(true)
+  let ep3 = b3.wire.local_drive_attach_epoch
+  b3.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AttachDriveFile("home", "synch:local-1:off2.md", "off2.md"))))
+  debug_assert(reads3.length() == 1, "off2 read started")
+  debug_assert(!b3.model.workspace_local_drive.get() && b3.wire.local_drive_attach_epoch == ep3 + 1 && b3.wire.local_drive_attach.length() == 0, "disable via surfaces_from_core bumped epoch and cleared pending reads")
+  b3.deliver_local_drive_read(reads3[0].0, Ok("stale-off2".to_bytes()))
+  debug_assert(b3.model.pasted_for("home").items.length() == 0, "stale callback dropped after surfaces_from_core disablement")
+  // Real workspace switch ws_1 -> ws_2 (both standard/local_drive=true, no manual forget).
+  b2.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AttachDriveFile("home", "synch:local-1:switch.md", "switch.md"))))
+  debug_assert(reads2.length() == 2, "switch read started")
+  let ep_before_sw = b2.wire.local_drive_attach_epoch
+  b2.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_2")))
+  s2()
+  debug_assert(h2.core.current_workspace() == Some("ws_2") && b2.wire.local_drive_attach_epoch > ep_before_sw, "real SelectWorkspace bumped epoch")
+  b2.deliver_local_drive_read(reads2[1].0, Ok("stale-ws".to_bytes()))
+  debug_assert(b2.model.pasted_for("home").items.length() == 0, "late callback dropped after real workspace switch")
+}
+
+test "P-478: Slack HTTPS mentions decode cleanly through thread_rows_of for incoming and outgoing user messages" {
+  let wire = "[Slack #研发](https://app.slack.com/client/T1/C1) [Slack @Alice Lin](https://app.slack.com/team/U1) ping [Slack DM @Mia Chen](https://app.slack.com/team/U2) and [#ops](comma:slack/channel/C2) see [Docs](https://example.com)"
+  let want = "#研发 @Alice Lin ping @Mia Chen and #ops see [Docs](https://example.com)"
+  let parsed = match json::parse("{\"message_id\":\"m-slack-1\",\"seq\":1,\"kind\":\"text\",\"actor_type\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"" + wire + "\"}]}") {
+    Ok(v) => v
+    Err(_) => json::Json::Null
+  }
+  let msg = match comma_protocol::decode_message(parsed, "m") {
+    Ok(m) => m
+    Err(_) => abort("decode_message failed")
+  }
+  let rows = thread_rows_of([comma_core::ChatRow::Message(msg)])
+  debug_assert(rows.length() == 1 && rows[0].parts == [comma_app_state::Part::Said(want), comma_app_state::Part::CopyBody(wire)], "incoming user message formatted with CopyBody")
+  debug_assert(comma_app::message_copy_words(rows[0]) == wire, "incoming copy preserves raw wire")
+
+  let with_task = "[Slack DM @Mia Chen](https://app.slack.com/team/U2) check [Fix](comma:task/cnv_1)"
+  let pending = comma_core::PendingSend::{
+    client_request_id: "req-1",
+    text: with_task,
+    status: comma_core::SendStatus::Sending,
+    created_at: 1700000000000L,
+    message_type: None,
+  }
+  let out_rows = thread_rows_of([comma_core::ChatRow::Outgoing(pending)])
+  debug_assert(out_rows.length() == 1 && out_rows[0].parts == [comma_app_state::Part::TaskMention("@Mia Chen check ", "cnv_1", ""), comma_app_state::Part::CopyBody(with_task)], "outgoing user message formatted with task mention and CopyBody")
+  debug_assert(comma_app::message_copy_words(out_rows[0]) == with_task, "outgoing copy preserves raw wire")
+}
+
+fn p478_user_msg(id : String, text : String) -> comma_core::ChatRow {
+  let parsed = match json::parse("{\"message_id\":\"" + id + "\",\"seq\":1,\"kind\":\"text\",\"actor_type\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"" + text + "\"}]}") {
+    Ok(v) => v
+    Err(_) => abort("json parse failed")
+  }
+  let msg = match comma_protocol::decode_message(parsed, "m") {
+    Ok(m) => m
+    Err(_) => abort("decode_message failed")
+  }
+  comma_core::ChatRow::Message(msg)
+}
+
+fn p478_drawn_text(msg : comma_app_state::Message) -> String {
+  let t = ui::Tester::tree(fn(root : view::View) { let _ = comma_app::message_node(root, msg, [], tail=false) }, w=480.0, h=200.0)
+  t.draw()
+  let sb = StringBuilder::new()
+  for d in t.drawn() {
+    if d.words != "" && d.alpha >= 0.499 {
+      sb.write_string(d.words)
+    }
+  }
+  t.dispose()
+  sb.to_string()
+}
+
+test "P-478 R2: CopyBody round-trip, UTF-16 token edit shift, no double-parse, and outline_words preserves #ops" {
+  // 1) Plain text carries zero CopyBody variant.
+  let plain_rows = thread_rows_of([p478_user_msg("u-plain", "hello world")])
+  debug_assert(plain_rows.length() == 1 && plain_rows[0].parts == [comma_app_state::Part::Said("hello world")], "plain message keeps single Said part")
+
+  // 2) DM decode -> bubble shows @Mia -> copy preserves original link -> paste back restores U1 token.
+  let dm_wire = "[Slack DM @Mia](https://app.slack.com/team/U1)"
+  let dm_rows = thread_rows_of([p478_user_msg("u-dm", dm_wire)])
+  debug_assert(dm_rows.length() == 1 && dm_rows[0].parts == [comma_app_state::Part::Said("@Mia"), comma_app_state::Part::CopyBody(dm_wire)], "DM decoded with CopyBody")
+  let dm_drawn = p478_drawn_text(dm_rows[0])
+  debug_assert(dm_drawn.contains("@Mia") && !dm_drawn.contains("[Slack DM"), "DM bubble shows @Mia: \{dm_drawn}")
+  let copied = comma_app::message_copy_words(dm_rows[0])
+  debug_assert(copied == dm_wire, "copy preserves original DM link: \{copied}")
+  let (dm_shown, dm_toks) = comma_app::project_tokens(copied)
+  debug_assert(dm_toks.length() == 1 && dm_toks[0].label == "Mia" && dm_toks[0].wire == dm_wire && dm_toks[0].wire.contains("U1"), "pasted DM restores U1 token")
+  debug_assert(Some(comma_app::token_glyph(dm_toks[0].wire)) == comma_icons::brand_logo("SlackProviderLogo"), "pasted DM keeps Slack logo")
+  debug_assert(comma_app::wire_words(dm_shown, dm_toks) == dm_wire, "DM wire round-trips")
+
+  // 3) Astra exact UTF-16 range & edit shift case: emoji + CJK + Slack DM + task link.
+  let mix_wire = "🚀中[Slack DM @Mia](https://app.slack.com/team/U1)[修](comma:task/cnv_1)"
+  let (mix_shown, mix_toks) = comma_app::project_tokens(mix_wire)
+  debug_assert(mix_toks.length() == 2, "two projected tokens")
+  debug_assert(mix_toks[0].from == 3 && mix_toks[0].to == 6 && mix_toks[0].label == "Mia", "Mia UTF-16 range [3,6): \{mix_toks[0].from}..\{mix_toks[0].to}")
+  debug_assert(mix_toks[1].from == 6 && mix_toks[1].to == 7 && mix_toks[1].label == "修", "task UTF-16 range [6,7): \{mix_toks[1].from}..\{mix_toks[1].to}")
+  let inserted = "x" + mix_shown
+  let shifted = comma_app::tokens_after_edit(mix_toks, mix_shown, inserted)
+  debug_assert(shifted.length() == 2 && shifted[0].from == 4 && shifted[0].to == 7 && shifted[1].from == 7 && shifted[1].to == 8, "both tokens shifted +1")
+  debug_assert(comma_app::wire_words(inserted, shifted) == "x" + mix_wire, "re-sent wire preserves both links")
+
+  // 4) Nested Slack-like prefix is never double-parsed by message_node.
+  let nested_wire = "[Slack #x[Slack @a](https://app.slack.com/team/U)](https://app.slack.com/client/T/C)"
+  let nested_want = "[Slack #x@a](https://app.slack.com/client/T/C)"
+  let nested_rows = thread_rows_of([p478_user_msg("u-nest", nested_wire)])
+  debug_assert(nested_rows.length() == 1 && nested_rows[0].parts == [comma_app_state::Part::Said(nested_want), comma_app_state::Part::CopyBody(nested_wire)], "nested parsed once in bridge")
+  let nested_drawn = p478_drawn_text(nested_rows[0])
+  debug_assert(nested_drawn.contains(nested_want), "message_node does not double-parse nested Slack link: \{nested_drawn}")
+  debug_assert(comma_app::message_copy_words(nested_rows[0]) == nested_wire, "nested copy preserves raw wire")
+
+  // 5) Reply excerpt preserves leading # on user Said, while Markdown still strips heading prefix.
+  let ops_rows = thread_rows_of([p478_user_msg("u-ops", "[Slack #ops](https://app.slack.com/client/T/C)")])
+  debug_assert(ops_rows.length() == 1 && comma_app::outline_words(ops_rows[0]) == "#ops", "outline_words preserves #ops: \{comma_app::outline_words(ops_rows[0])}")
+  let md_msg = comma_app_state::Message::{ id: "a-md", from: "Comma", at_ms: 0L, parts: [comma_app_state::Part::Markdown("# Heading")] }
+  debug_assert(comma_app::outline_words(md_msg) == "Heading", "outline_words still strips markdown heading")
+}
+
+test "P-478 R3: ForwardNew sends Slack mention-only message directly as first message without intro or follow-up forward" {
+  let ops_wire = "[Slack #ops](https://app.slack.com/client/T/C)"
+  let r = rp_home(demo_msg("u-ops", 1, "user", ops_wire, ""))
+  let msgs = r.b.model.chat.get()
+  debug_assert(msgs.length() == 1 && msgs[0].parts == [comma_app_state::Part::Said("#ops"), comma_app_state::Part::CopyBody(ops_wire)], "home chat decoded #ops with CopyBody")
+  let before = sent(r, "StartCollaboration")
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ForwardNew("", ["u_mia"], "u-ops", "fwd-ops-1", true))))
+  r.app.settle()
+  for e in r.b.wire.forward_new {
+    if e.0 == "fwd-ops-1" {
+      debug_assert(!e.5, "forward_new marks followed=false for CopyBody-only mention message")
+    }
+  }
+  debug_assert(r.b.wire.forward_started.length() == 0, "no follow-up forward recorded")
+  debug_assert(sent(r, "StartCollaboration") == before + 1, "StartCollaboration dispatched once")
+  let mut collab_posts = 0
+  let mut forward_posts = 0
+  let mut body = ""
+  for s in r.app.host.sent {
+    if s.req.method == "POST" && s.req.path == "/v1/comma/workspaces/ws_demo/collaborations" {
+      collab_posts += 1
+      body = s.req.body.unwrap_or("")
+    } else if s.req.method == "POST" && s.req.path.ends_with("/forwards") {
+      forward_posts += 1
+    }
+  }
+  debug_assert(collab_posts == 1 && forward_posts == 0, "single collaboration start, zero follow-up forwards: collab=\{collab_posts} fwd=\{forward_posts}")
+  debug_assert(body.contains("\"content\":\"#ops\"") && !body.contains(comma_app::msg("collab_forward_new_intro")), "first message is #ops directly: " + body)
 }

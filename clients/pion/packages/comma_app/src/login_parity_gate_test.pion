@@ -338,3 +338,56 @@ test "P2-408: the code step crosses in over the address step; with motion reduce
   tr.set_reduce_motion(false)
   tr.dispose()
 }
+
+fn login_draws_app_icon(t : ui::Tester, key : String) -> Bool {
+  let lr = match t.query(view::Role::Group, label="Comma") {
+    Some(n) => n.rect
+    None => return false
+  }
+  let mut in_tree = false
+  for d in t.drawn() {
+    match d.image {
+      Some((src, _, _)) => if src == key && d.w == 64.0 && d.h == 64.0 && d.alpha > 0.5 { in_tree = true }
+      None => ()
+    }
+  }
+  let mut emitted = false
+  for im in t.drawn_images() {
+    if im[0] >= lr.0 - 0.5 && im[1] >= lr.1 - 0.5 && im[0] + im[2] <= lr.0 + lr.2 + 0.5 && im[1] + im[3] <= lr.1 + lr.3 + 0.5 && im[2] > 0.0 && im[3] > 0.0 {
+      emitted = true
+    }
+  }
+  in_tree && emitted
+}
+
+test "W13: web login app icon re-registers across sequential Testers and channels" {
+  let channels = ["prod", "staging", "dev"]
+  let m1 = comma_app_state::AppModel::new(route=comma_app_state::Route::Login, tasks=[])
+  m1.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::web_sign_in]))))
+  let t1 = login_page_of(m1)
+  for ch in channels {
+    m1.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Channel(ch))))
+    t1.run_for(100.0)
+    let key = "mem:comma-app-icon/" + ch
+    debug_assert(ui::has_image(key), "mount 1 registered " + key)
+    debug_assert(login_draws_app_icon(t1, key), "mount 1 draws " + key)
+  }
+  t1.dispose()
+
+  for ch in channels {
+    let key = "mem:comma-app-icon/" + ch
+    debug_assert(!ui::has_image(key), "dispose cleared " + key)
+  }
+
+  let m2 = comma_app_state::AppModel::new(route=comma_app_state::Route::Login, tasks=[])
+  m2.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::web_sign_in]))))
+  let t2 = login_page_of(m2)
+  for ch in channels {
+    m2.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Channel(ch))))
+    t2.run_for(100.0)
+    let key = "mem:comma-app-icon/" + ch
+    debug_assert(ui::has_image(key), "mount 2 re-registered " + key)
+    debug_assert(login_draws_app_icon(t2, key), "mount 2 draws " + key)
+  }
+  t2.dispose()
+}

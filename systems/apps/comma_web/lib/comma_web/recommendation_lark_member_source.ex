@@ -222,8 +222,8 @@ defmodule CommaWeb.RecommendationLarkMemberSource do
               end)
               |> Enum.sort_by(&timestamp(&1["create_time"]), :desc)
 
-            names =
-              case chat_names(provider, me, request, Enum.map(own, & &1["chat_id"])) do
+            chats =
+              case chat_meta(provider, me, request, Enum.map(own, & &1["chat_id"])) do
                 {:ok, map} -> map
                 {:error, _} -> %{}
               end
@@ -231,13 +231,19 @@ defmodule CommaWeb.RecommendationLarkMemberSource do
             formatted =
               Enum.map(own, fn msg ->
                 chat = msg["chat_id"]
+                {name, mode, visibility} = Map.get(chats, chat, {nil, nil, nil})
+                direct? = mode == "p2p" or msg["chat_type"] == "p2p"
 
                 %{
                   "source" => provider,
                   "text" => text(msg),
                   "ts" => message_time(msg["create_time"]),
                   "permalink" => chat_url(provider, chat),
-                  "channel" => names[chat]
+                  "channel" => name,
+                  "direct" => direct?,
+                  "public" =>
+                    not direct? and visibility == "public" and
+                      (mode || msg["chat_type"]) in ~w(group topic)
                 }
                 |> Map.reject(fn {_k, v} -> v in [nil, ""] end)
               end)
@@ -311,25 +317,6 @@ defmodule CommaWeb.RecommendationLarkMemberSource do
     end
   end
 
-  # Names are context only when permanently unavailable (e.g. missing scope),
-  # which stays constant across polls. A transient failure returns an error so
-  # messages are not re-emitted without chat names and re-judged twice.
-  defp chat_names(provider, me, request, chat_ids) do
-    case chat_meta(provider, me, request, chat_ids) do
-      {:ok, metas} ->
-        names =
-          for {id, {name, _mode}} <- metas,
-              is_binary(name) and name != "",
-              into: %{},
-              do: {id, name}
-
-        {:ok, names}
-
-      {:error, _} = error ->
-        error
-    end
-  end
-
   defp chat_meta(_provider, _me, _request, []), do: {:ok, %{}}
 
   defp chat_meta(provider, me, request, chat_ids) do
@@ -357,8 +344,10 @@ defmodule CommaWeb.RecommendationLarkMemberSource do
             fetched =
               for %{"chat_id" => id} = chat <- list(data["items"]),
                   is_binary(id),
-                  meta = {trimmed_or_nil(chat["name"]), trimmed_or_nil(chat["chat_mode"])},
-                  meta != {nil, nil},
+                  meta =
+                    {trimmed_or_nil(chat["name"]), trimmed_or_nil(chat["chat_mode"]),
+                     trimmed_or_nil(chat["chat_type"])},
+                  meta != {nil, nil, nil},
                   into: %{},
                   do: {id, meta}
 
@@ -395,7 +384,7 @@ defmodule CommaWeb.RecommendationLarkMemberSource do
        when is_binary(chat) do
     {chat_name, chat_mode} =
       case chat_meta do
-        {name, mode} -> {name, mode}
+        {name, mode, _visibility} -> {name, mode}
         name when is_binary(name) -> {name, nil}
         _ -> {nil, nil}
       end

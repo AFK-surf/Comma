@@ -1,5 +1,5 @@
 import { once } from "node:events";
-import type { ElectronApplication, JSHandle, Page } from "@playwright/test";
+import type { ElectronApplication, JSHandle, Locator, Page } from "@playwright/test";
 import type { BrowserWindow, CookiesSetDetails, Rectangle } from "electron";
 import { trackElectronTestApp } from "./close-electron-test-app";
 import { electronWait } from "./electron-test";
@@ -59,12 +59,43 @@ async function changeWindow(
   wanted: WindowChange
 ): Promise<WindowOutcome> {
   const fromPage = "mainFrame" in target;
-  const handle = fromPage ? await app.browserWindow(target) : target;
+  const closing = wanted.kind === "close" || wanted.kind === "destroy";
+  if (fromPage && closing && target.isClosed()) return { closed: true };
+  // Arm the close listener before looking up or closing the window: Playwright
+  // delivers Page "close" over CDP independently of Main's inspector channel.
+  const closingPage = !closing
+    ? undefined
+    : fromPage
+      ? target
+      : await pageForWindow(app, target);
+  let onPageClose: (() => void) | undefined;
+  const pageClosed =
+    closingPage && !closingPage.isClosed()
+      ? new Promise<void>((resolve) => {
+          onPageClose = () => resolve();
+          closingPage.once("close", onPageClose);
+        })
+      : undefined;
+  let handle: JSHandle<BrowserWindow> | undefined;
   try {
-    return await electronWait(
+    if (fromPage) {
+      try {
+        handle = await app.browserWindow(target);
+      } catch (error) {
+        if (closing && lostPage(error)) {
+          await waitForPageClose(app, closingPage, pageClosed);
+          return { closed: true };
+        }
+        throw error;
+      }
+    } else {
+      handle = target;
+    }
+    const resolvedHandle = handle;
+    const outcome = await electronWait(
       app,
       `a window to take "${wanted.kind}" (${JSON.stringify(wanted)})`,
-      () => observeWindow(app, handle),
+      () => observeWindow(app, resolvedHandle),
       () =>
         app.evaluate(
           async ({ app: main }, { window, change }): Promise<WindowOutcome> => {
@@ -197,11 +228,16 @@ async function changeWindow(
             }
             return { bounds: window.getBounds(), contentSize: { width, height } };
           },
-          { window: handle, change: wanted }
+          { window: resolvedHandle, change: wanted }
         )
     );
+    if (closing && outcome.closed && closingPage && !closingPage.isClosed()) {
+      await waitForPageClose(app, closingPage, pageClosed);
+    }
+    return outcome;
   } finally {
-    if (fromPage) await handle.dispose().catch(() => undefined);
+    if (closingPage && onPageClose) closingPage.off("close", onPageClose);
+    if (fromPage && handle) await handle.dispose().catch(() => undefined);
   }
 }
 
@@ -321,9 +357,9 @@ export async function focusElectronWindow(
 }
 
 /**
- * Asks the window to close, as its close button does. Returns `"closed"` after its `closed` event, or `"kept"` when
- * the app's own `close` listener refused (an app that hides its window instead). When the close ends the app
- * (its last window), the app's exit is the close.
+ * Asks the window to close, as its close button does. Returns `"closed"` after its `closed` event and after
+ * Playwright observes its page closed (or after the app exits when closing its last window ends the app), or
+ * `"kept"` when the app's own `close` listener refused (an app that hides its window instead).
  */
 export async function closeElectronWindow(
   app: ElectronApplication,
@@ -345,6 +381,7 @@ export async function closeElectronWindow(
 /**
  * Destroys the window, deaf to the visibility events the window server may still send for it: Electron's own
  * listener for them reads the window, and threw in Main ("Object has been destroyed") when one came after.
+ * Returns after Playwright observes its page closed, unless the app exited.
  */
 export async function destroyElectronWindow(
   app: ElectronApplication,
@@ -553,6 +590,69 @@ function lostMain(error: unknown) {
   );
 }
 
+/** Playwright's rejection of a Page lookup whose target went away under it. */
+function lostPage(error: unknown) {
+  return /no object with guid|Target page, context or browser has been closed|Target closed|has been closed|Cannot read properties of undefined \(reading 'getOwnerBrowserWindow'\)/.test(
+    String(error)
+  );
+}
+
+/** Returns the open Playwright `Page` for `handle`, without disposing `handle`. */
+async function pageForWindow(
+  app: ElectronApplication,
+  handle: JSHandle<BrowserWindow>
+): Promise<Page | undefined> {
+  const candidates = app.windows().filter((candidate) => !candidate.isClosed());
+  const entries: Array<{ page: Page; handle: JSHandle<BrowserWindow> }> = [];
+  try {
+    for (const candidate of candidates) {
+      const candidateHandle = await app.browserWindow(candidate).catch(() => undefined);
+      if (candidateHandle) entries.push({ page: candidate, handle: candidateHandle });
+    }
+    if (entries.length === 0) return undefined;
+    const index = await app
+      .evaluate((_electron, { target, windows }) => windows.indexOf(target), {
+        target: handle,
+        windows: entries.map((entry) => entry.handle),
+      })
+      .catch(() => -1);
+    return index >= 0 ? entries[index]?.page : undefined;
+  } finally {
+    await Promise.all(
+      entries.map((entry) => entry.handle.dispose().catch(() => undefined))
+    );
+  }
+}
+
+async function waitForPageClose(
+  app: ElectronApplication,
+  page: Page | undefined,
+  pageClosed: Promise<void> | undefined
+): Promise<void> {
+  if (!page || page.isClosed() || !pageClosed) return;
+  const { child } = trackElectronTestApp(app);
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  let onExit: (() => void) | undefined;
+  const mainExited = new Promise<void>((resolve) => {
+    onExit = () => resolve();
+    child.once("exit", onExit);
+  });
+  try {
+    await electronWait(
+      app,
+      "Playwright to observe the closed page",
+      async () => ({
+        pageClosed: page.isClosed(),
+        mainExited: child.exitCode !== null || child.signalCode !== null,
+        openWindows: app.windows().length,
+      }),
+      () => Promise.race([pageClosed, mainExited])
+    );
+  } finally {
+    if (onExit) child.off("exit", onExit);
+  }
+}
+
 /** What Main keeps about a WebContents for a failed test's report, from `recordElectronContents` on. */
 interface ElectronContentsRecord {
   /** Loads that ended. */
@@ -680,4 +780,19 @@ export async function expectElectronContents(
         { url, script, wanted: JSON.stringify(expected) }
       )
   );
+}
+
+/**
+ * Moves the pointer over `target` until its own document matches `:hover`.
+ * A control inside a nested out-of-process frame otherwise loses an early
+ * click to the surrounding frame without an error before the browser routes
+ * pointer input into it. Returns the number of hover probes made.
+ */
+export async function waitForElectronPointerRouting(target: Locator): Promise<number> {
+  let probes = 0;
+  do {
+    probes += 1;
+    await target.hover({ position: { x: 4 + (probes % 2), y: 4 } });
+  } while (!(await target.evaluate((element) => element.matches(":hover"))));
+  return probes;
 }

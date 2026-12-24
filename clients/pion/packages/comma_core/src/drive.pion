@@ -85,6 +85,13 @@ pub fn Core::drive_write(self : Core, key : String) -> Option[DriveWriteState] {
   self.live.drive.writes.get(key)
 }
 
+///|
+/// Lightweight read-only Drive load state (`loading`, `error`) without copying hosted or task file arrays.
+pub fn Core::drive_status(self : Core) -> (Bool, Option[String]) {
+  let d = self.live.drive
+  (d.loading_tree || d.loading_tasks, d.error)
+}
+
 pub fn Core::version_drive(self : Core) -> Int {
   self.live.ver_drive
 }
@@ -137,6 +144,13 @@ fn Core::refresh_drive(self : Core) -> Unit {
   if d.hosted.length() == 0 && self.snapshot(key) is Some(v) && comma_protocol::decode_drive_tree(v, "$") is Ok(tree) &&
     tree.next_cursor.unwrap_or("") == "" {
     self.on_drive_tree(d.epoch, "", Ok(v), cached=true)
+  }
+  let tasks_key = snapshot_key(w.id, "drive_tasks", w.group_id)
+  if d.tasks.length() == 0 && self.snapshot(tasks_key) is Some(v) {
+    match comma_protocol::decode_task_files_page(v, "$") {
+      Ok(p) if p.next_cursor.is_none() => d.tasks = task_drive_files(p.files)
+      _ => self.save_snapshot(tasks_key, None)
+    }
   }
   d.loading_tree = self.promote_list("drive", Pending::Live(self.lease_gen(), LiveReq::DriveTree(d.epoch, ""))) ||
     self.live_request("GET", comma_protocol::drive_tree_path(w.group_id), None, LiveReq::DriveTree(d.epoch, ""))
@@ -236,14 +250,25 @@ fn Core::on_drive_tree(self : Core, epoch : Int, cursor : String, r : Result[jso
   self.bump_drive()
 }
 
-fn Core::on_task_files(self : Core, epoch : Int, page : Int, r : Result[json::Json, String]) -> Unit {
+fn Core::on_task_files(self : Core, epoch : Int, page : Int, r : Result[json::Json, String], denied~ : Bool = false) -> Unit {
   let d = self.live.drive
   if epoch != d.epoch {
     return
   }
+  let ws = match self.current_ws() {
+    Some(w) if w.group_id == d.group => w.id
+    _ => return
+  }
+  let key = snapshot_key(ws, "drive_tasks", d.group)
   let fail = fn(code : String) {
-    // A failed read keeps what this Group showed (drive/index.ts:1169).
+    // A failed read keeps what this Group showed (drive/index.ts:1169), unless access was lost.
     d.loading_tasks = false
+    d.task_rows = []
+    if denied {
+      self.save_snapshot(key, None)
+      forget_changed_reads(d, d.tasks, [])
+      d.tasks = []
+    }
     d.error = Some(code)
   }
   match r {
@@ -253,6 +278,7 @@ fn Core::on_task_files(self : Core, epoch : Int, page : Int, r : Result[json::Js
         for f in p.files {
           d.task_rows.push(f)
         }
+        let mut truncated = false
         match p.next_cursor {
           Some(c) =>
           if page + 1 < comma_protocol::TASK_FILES_MAX_PAGES {
@@ -261,11 +287,20 @@ fn Core::on_task_files(self : Core, epoch : Int, page : Int, r : Result[json::Js
               self.bump_drive()
               return
             }
+            truncated = true
+          } else {
+            truncated = true
           }
           None => ()
         }
         d.loading_tasks = false
+        if truncated || d.task_rows.length() == 0 {
+          self.save_snapshot(key, None)
+        } else {
+          self.keep_drive_tasks(key, d.task_rows)
+        }
         let tasks = task_drive_files(d.task_rows)
+        d.task_rows = []
         forget_changed_reads(d, d.tasks, tasks)
         d.tasks = tasks
       }

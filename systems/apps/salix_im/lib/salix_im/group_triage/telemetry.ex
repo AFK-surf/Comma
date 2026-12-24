@@ -29,6 +29,7 @@ defmodule SalixIM.GroupTriage.Telemetry do
     cmft_router_low_signal
     operator_wake
     operator_fork_reply
+    operator_fork_escalate
     operator
     source_disabled
     target_changed

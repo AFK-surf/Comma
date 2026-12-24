@@ -319,4 +319,236 @@ defmodule SalixAgent.CmftExternalDeliveryTest do
     assert {:ok, :committed, []} = stage(agent_id, entry("src_cold", 1))
     assert [[_accepted]] = dedupe_rows(agent_id, "src_cold")
   end
+
+  defp owed_entry(source, seq, opts \\ []) do
+    thread = Keyword.get(opts, :thread, "T1")
+    origin_overrides = Keyword.get(opts, :origin, %{})
+    payload_overrides = Keyword.get(opts, :payload, %{})
+    conv_overrides = Keyword.get(opts, :conversation_source, %{})
+    msg_id = Keyword.get(opts, :conversation_message_id, "msg1_#{seq}")
+
+    origin =
+      Map.merge(
+        %{
+          "provider" => "slack",
+          "agent_group_id" => "grp1_test",
+          "source_message_id" => source,
+          "source_actor_type" => "provider_user",
+          "source_text" => "input " <> source,
+          "provider_context" => %{
+            "connect_id" => "sl_1",
+            "channel_id" => "C1",
+            "thread_ts" => thread
+          }
+        },
+        origin_overrides
+      )
+
+    conv_source =
+      Map.merge(
+        %{
+          "conversation_id" => "cnv1_0000000000000095001",
+          "participant_id" => "ptp1_0000000000000095001",
+          "generation" => @session,
+          "start_seq" => 0,
+          "seq" => seq
+        },
+        conv_overrides
+      )
+
+    payload =
+      Map.merge(
+        %{
+          session_id: @session,
+          kind: "user",
+          role: "user",
+          content: "input " <> source,
+          trusted_origin: origin
+        },
+        payload_overrides
+      )
+
+    base = %{
+      source_message_id: source,
+      conversation_source: conv_source,
+      payload: payload
+    }
+
+    if is_nil(msg_id), do: base, else: Map.put(base, :conversation_message_id, msg_id)
+  end
+
+  describe "external turn unsettled input ledger" do
+    test "missed human input is returned once on idle after being seen in the turn", %{
+      agent_id: agent_id
+    } do
+      alias SalixAgent.{AgentActor, ExternalTurnSources, InternalSession}
+
+      Machine.set(fn _entry -> :ok end, {:ok, %{"ok" => true}})
+      assert {:ok, :committed, []} = stage(agent_id, owed_entry("src_x", 1, thread: "T1"))
+      assert {:ok, :committed, []} = stage(agent_id, owed_entry("src_y", 2, thread: "T2"))
+
+      # Both sources were seen by the runtime in this turn.
+      assert :ok = ExternalTurnSources.seen(agent_id, @session, ["src_x", "src_y"])
+
+      # Only T2 received a reply.
+      egress_y =
+        InternalSession.provider_egress_event(
+          @session,
+          "im_api.slack.reply_message",
+          %{"connect_id" => "sl_1", "channel" => "C1", "thread_ts" => "T2", "text" => "reply y"},
+          nil,
+          "call_y"
+        )
+
+      assert :ok = ExternalTurnSources.settle(agent_id, @session, egress_y, ["src_y"])
+
+      assert {:ok, %{"status" => "idle", "unsettled" => [unsettled]}} =
+               AgentActor.external_activity(agent_id, @session, "idle", nil)
+
+      assert unsettled == %{
+               "source_message_id" => "src_x",
+               "group_id" => "grp1_test",
+               "conversation_id" => "cnv1_0000000000000095001",
+               "message_id" => "msg1_1",
+               "participant_id" => "ptp1_0000000000000095001"
+             }
+
+      # A second idle does not return src_x again.
+      assert {:ok, %{"status" => "idle", "unsettled" => []}} =
+               AgentActor.external_activity(agent_id, @session, "idle", nil)
+    end
+
+    test "unseen input waits one extra turn before becoming due on idle", %{agent_id: agent_id} do
+      alias SalixAgent.AgentActor
+
+      Machine.set(fn _entry -> :ok end, {:ok, %{"ok" => true}})
+      assert {:ok, :committed, []} = stage(agent_id, owed_entry("src_late", 1, thread: "T1"))
+
+      # First idle: src_late was never listed in tool _meta, so it stays for the next turn.
+      assert {:ok, %{"status" => "idle", "unsettled" => []}} =
+               AgentActor.external_activity(agent_id, @session, "idle", nil)
+
+      # Second idle: its generation is now older than current, so it becomes due.
+      assert {:ok, %{"status" => "idle", "unsettled" => [%{"source_message_id" => "src_late"}]}} =
+               AgentActor.external_activity(agent_id, @session, "idle", nil)
+
+      # Third idle: already removed.
+      assert {:ok, %{"status" => "idle", "unsettled" => []}} =
+               AgentActor.external_activity(agent_id, @session, "idle", nil)
+    end
+
+    test "redelivery keeps mentions, direct chats and inputs without a mention flag", %{
+      agent_id: agent_id
+    } do
+      alias SalixAgent.{AgentActor, ExternalTurnSources}
+
+      Machine.set(fn _entry -> :ok end, {:ok, %{"ok" => true}})
+      slack = %{"connect_id" => "sl_1", "channel_id" => "C1", "channel_type" => "channel"}
+      unmentioned = Map.put(slack, "bot_mentioned", false)
+
+      feishu = %{
+        "connect_id" => "fs_1",
+        "chat_id" => "C2",
+        "chat_type" => "p2p",
+        "bot_mentioned" => false
+      }
+
+      cases = [
+        {"channel", "slack", unmentioned},
+        {"mpim", "slack", %{unmentioned | "channel_type" => "mpim", "bot_mentioned" => "false"}},
+        {"dm", "slack", %{unmentioned | "channel_type" => "im", "channel_id" => "D1"}},
+        {"p2p", "feishu", feishu},
+        {"mention", "slack", Map.put(slack, "bot_mentioned", true)},
+        {"unknown", "slack", slack}
+      ]
+
+      ids =
+        for {{id, provider, context}, seq} <- Enum.with_index(cases, 1) do
+          origin = %{"provider" => provider, "provider_context" => context}
+          assert {:ok, :committed, []} = stage(agent_id, owed_entry(id, seq, origin: origin))
+          id
+        end
+
+      assert :ok = ExternalTurnSources.seen(agent_id, @session, ids)
+
+      assert {:ok, %{"unsettled" => due}} =
+               AgentActor.external_activity(agent_id, @session, "idle", nil)
+
+      assert Enum.sort(Enum.map(due, & &1["source_message_id"])) == ~w(dm mention p2p unknown)
+
+      assert {:ok, %{"unsettled" => []}} =
+               AgentActor.external_activity(agent_id, @session, "idle", nil)
+    end
+
+    test "non-qualifying inputs are never owed", %{agent_id: agent_id} do
+      alias SalixAgent.{AgentActor, ExternalTurnSources}
+
+      Machine.set(fn _entry -> :ok end, {:ok, %{"ok" => true}})
+
+      cases = [
+        owed_entry("src_bot", 1, origin: %{"source_actor_type" => "provider_system"}),
+        owed_entry("src_triage_del", 2, origin: %{"triage_delegation" => %{"batch_id" => "b1"}}),
+        owed_entry("im_provider:slack:sl_1:triage:bat_1", 3),
+        owed_entry("src_cron", 4, payload: %{kind: "cron"}),
+        owed_entry("src_x:redelivery:deadbeef", 5),
+        owed_entry("src_no_msg_id", 6, conversation_message_id: nil),
+        owed_entry("src_no_conv", 7) |> Map.delete(:conversation_source)
+      ]
+
+      ids =
+        for e <- cases do
+          assert {:ok, :committed, []} = stage(agent_id, e)
+          e.source_message_id
+        end
+
+      assert :ok = ExternalTurnSources.seen(agent_id, @session, ids)
+
+      assert {:ok, %{"status" => "idle", "unsettled" => []}} =
+               AgentActor.external_activity(agent_id, @session, "idle", nil)
+
+      assert {:ok, %{"status" => "idle", "unsettled" => []}} =
+               AgentActor.external_activity(agent_id, @session, "idle", nil)
+    end
+
+    test "owed cap drops oldest beyond 64 and missing/expired entries fail open", %{
+      agent_id: agent_id
+    } do
+      alias SalixAgent.{AgentActor, ExternalTurnSources}
+
+      Machine.set(fn _entry -> :ok end, {:ok, %{"ok" => true}})
+
+      SystemsClock.manual()
+      on_exit(&SystemsClock.reset/0)
+
+      for i <- 1..66 do
+        source = "src_cap_#{i}"
+        assert {:ok, :committed, []} = stage(agent_id, owed_entry(source, i, thread: "T#{i}"))
+      end
+
+      ids = for i <- 1..66, do: "src_cap_#{i}"
+      assert :ok = ExternalTurnSources.seen(agent_id, @session, ids)
+
+      assert {:ok, %{"status" => "idle", "unsettled" => due}} =
+               AgentActor.external_activity(agent_id, @session, "idle", nil)
+
+      assert length(due) == 64
+      due_ids = Enum.map(due, & &1["source_message_id"])
+      refute "src_cap_1" in due_ids
+      refute "src_cap_2" in due_ids
+      assert "src_cap_3" in due_ids
+      assert "src_cap_66" in due_ids
+
+      # Expired after 6 hours -> dropped on access.
+      assert {:ok, :committed, []} = stage(agent_id, owed_entry("src_old", 67, thread: "T67"))
+      assert :ok = ExternalTurnSources.seen(agent_id, @session, ["src_old"])
+      SystemsClock.advance(6 * 60 * 60_000 + 1)
+
+      assert {:ok, %{"status" => "idle", "unsettled" => []}} =
+               AgentActor.external_activity(agent_id, @session, "idle", nil)
+
+      # Missing ETS record -> fail-open empty list.
+      assert {:ok, %{"status" => "idle", "unsettled" => []}} =
+               AgentActor.external_activity(agent_id, "ses1_0000000000000095999", "idle", nil)
+    end
+  end
 end

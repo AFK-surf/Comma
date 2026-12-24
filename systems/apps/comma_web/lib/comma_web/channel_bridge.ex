@@ -137,6 +137,14 @@ defmodule CommaWeb.ChannelBridge do
   """
   def runs_on_cmft_cached?(group_id, role), do: CmftControl.runs_on_cmft_cached?(group_id, role)
 
+  @doc """
+  Whether `group_id` has a bound Monoid workspace when this node last knew
+  (`Comma.Ports.CmftControl.cmft_workspace_cached?/1`, ETS only, no database
+  or RPC): `SalixAgent.RoundConfig` uses it to disclose bound-workspace
+  placement to cloud Routers (e.g. in `workers_only` mode).
+  """
+  def cmft_workspace_cached?(group_id), do: CmftControl.cmft_workspace_cached?(group_id)
+
   def maybe_dispatch_router_delivery(agent, source_id, payload, opts \\ [])
       when is_map(agent) and is_map(payload) do
     agent_id = agent["id"] || agent[:id] || agent["agent_id"] || agent[:agent_id]

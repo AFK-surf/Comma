@@ -1,59 +1,21 @@
-// What the mesh in Pion asks of the system beside UDP (`native/mesh_io.c`), and the addresses of the socket
+// What the mesh asks of the system beside UDP, and the addresses of the socket
 // (pion-native's `udp`) as the engine says them (`netaddr`).
 
+import "fs_ops"
 import "netaddr"
 import "netwatch"
 import "quic"
 import "udp"
 
-extern "C" fn c_backend(dst : Ptr, cap : Int) -> Int = "comma_mio_backend"
-extern "C" fn c_spawn() -> Unit = "comma_mio_spawn"
-extern "C" fn c_random(dst : Ptr, len : Int64) -> Int = "comma_mio_random"
-extern "C" fn c_wall_us() -> Int64 = "comma_mio_wall_us"
-extern "C" fn c_open() -> Int64 = "comma_mio_open"
-extern "C" fn c_free(h : Int64) -> Unit = "comma_mio_free"
-extern "C" fn c_ring(h : Int64) -> Int = "comma_mio_ring"
-extern "C" fn c_wait(h : Int64, timeout_us : Int64) -> Unit = "comma_mio_wait"
-extern "C" fn c_drop(h : Int64, slot : Int) -> Unit = "comma_mio_drop"
-extern "C" fn c_want(h : Int64, slot : Int, want_write : Int) -> Unit = "comma_mio_want"
-extern "C" fn c_ready(h : Int64, slot : Int) -> Int = "comma_mio_ready"
-extern "C" fn c_state(h : Int64, slot : Int) -> Int = "comma_mio_state"
-extern "C" fn c_udp(h : Int64, port : Int, v6 : Int) -> Int = "comma_mio_udp"
-extern "C" fn c_dial(h : Int64, host : Ptr, host_len : Int64, port : Int, limit_ms : Int, look : Int) -> Int = "comma_mio_dial"
-extern "C" fn c_found(h : Int64, slot : Int, n : Int) -> Int64 = "comma_mio_found"
-extern "C" fn c_homeless(h : Int64, slot : Int) -> Int = "comma_mio_homeless"
-extern "C" fn c_read(h : Int64, slot : Int, dst : Ptr, cap : Int64) -> Int64 = "comma_mio_read"
-extern "C" fn c_write(h : Int64, slot : Int, src : Ptr, off : Int64, len : Int64) -> Int64 = "comma_mio_write"
-extern "C" fn c_cast(h : Int64) -> Int = "comma_mio_cast"
-extern "C" fn c_cast_join(h : Int64, slot : Int, via : Int64, join : Int) -> Int = "comma_mio_cast_join"
-extern "C" fn c_cast_send(h : Int64, slot : Int, via : Int64, src : Ptr, len : Int64) -> Int = "comma_mio_cast_send"
-extern "C" fn c_cast_recv(h : Int64, slot : Int, dst : Ptr, cap : Int64, from : Ptr) -> Int64 = "comma_mio_cast_recv"
-
-let readable : Int = 1
-
-/// What the environment's COMMA_MESH_BACKEND says, if it is set (past 16 bytes, no more of it: it names none).
-fn asked_backend() -> Option[String] {
-  let b = Bytes::new(16)
-  let n = c_backend(bytes_data_ptr(b), 16)
-  let _ = b.length()
-  if n < 0 { None } else { Some(b.slice(0, n).to_string()) }
-}
-
-/// Whether that asks for the mesh in Pion: any other name, or none, is the library's.
-fn asks_pion(backend : Option[String]) -> Bool {
-  match backend {
-    Some(name) => name == "pion"
-    None => false
-  }
-}
-
 fn random_bytes(n : Int) -> Bytes {
-  let out = Bytes::new(n)
-  if c_random(bytes_data_ptr(out), n.to_int64()) == 0 {
-    panic("the system gives no randomness")
+  match fs_ops::random_bytes(n) {
+    Ok(bytes) => bytes
+    Err(_) => panic("the system gives no randomness")
   }
-  let _ = out.length()
-  out
+}
+
+fn wall_us() -> Int64 {
+  fs_ops::unix_time_ns() / 1000L
 }
 
 struct OsEntropy {
@@ -70,12 +32,131 @@ fn now_us() -> Int64 {
   udp::monotonic_ns() / 1000L
 }
 
-/// Starts dialling `host:port` (`look`: only finds its IPv4 addresses): its slot, or -1.
-fn dial_slot(io : Int64, host : String, port : Int, limit_ms : Int, look : Bool) -> Int {
-  let h = host.to_bytes()
-  let slot = c_dial(io, bytes_data_ptr(h), h.length().to_int64(), port, limit_ms, if look { 1 } else { 0 })
-  let _ = h.length()
-  slot
+// ── Waiting ──
+
+/// A UDP socket the mesh's thread waits on, and what was heard of it since it was last asked.
+struct Heard {
+  sock : udp::UdpSocket
+  token : Int
+  mut readable : Bool
+  /// What it waits for: a datagram, and the system's room to send.
+  mut reading : Bool
+  mut stuck : Bool
+  /// The requested read interest when the last edit was refused.
+  mut retry_read : Option[Bool]
+}
+
+/// Where the mesh's thread waits: on its UDP sockets itself, by `udp`'s poller, so that a packet reaches it with nothing
+/// between; what is no UDP socket (`io`) another thread sleeps on (`listen_aside`), and wakes it as any thread does.
+struct Waiter {
+  tcp : TcpWaiter
+  aside : Channel[Bool]
+  poller : udp::UdpPoller
+  events : Array[udp::UdpEvent]
+  mut heard : Array[Heard]
+  mut next : Int
+}
+
+/// Its other thread is `s`'s, and ends in `close`.
+fn Waiter::new(s : Scope) -> Result[Waiter, String] {
+  let poller = match udp::UdpPoller::new() {
+    Ok(p) => p
+    Err(e) => return Err(e.message())
+  }
+  let tcp = match TcpWaiter::new() {
+    Ok(t) => t
+    Err(e) => {
+      poller.close()
+      return Err(e.message())
+    }
+  }
+  let aside = tcp.start(s, poller.waker())
+  Ok(Waiter::{ tcp, aside, poller, events: [], heard: [], next: 0 })
+}
+
+fn Waiter::close(self : Waiter) -> Unit {
+  self.tcp.stop(self.aside)
+  self.poller.close()
+}
+
+fn Waiter::add(self : Waiter, sock : udp::UdpSocket) -> Result[Heard, udp::UdpError] {
+  let h = Heard::{ sock, token: self.next, readable: false, reading: true, stuck: false, retry_read: None }
+  self.poller.add(sock, h.token, udp::EVENT_READ)?
+  self.next = self.next + 1
+  self.heard.push(h)
+  Ok(h)
+}
+
+/// Waits on the socket no more: before it is closed.
+fn Waiter::drop(self : Waiter, h : Heard) -> Unit {
+  let _ = self.poller.remove(h.sock)
+  let rest : Array[Heard] = []
+  for o in self.heard { if o.token != h.token { rest.push(o) } }
+  self.heard = rest
+}
+
+/// What the socket is waited on for from now. One whose datagrams are not read yet must not wait for them: they stay,
+/// and would end every wait at once.
+fn Waiter::want(self : Waiter, h : Heard, reading~ : Bool = true, stuck~ : Bool = false) -> Unit {
+  if h.reading == reading && h.stuck == stuck && h.retry_read is None {
+    return
+  }
+  let events = (if reading { udp::EVENT_READ } else { 0 }) | (if stuck { udp::EVENT_WRITE } else { 0 })
+  if self.poller.modify(h.sock, events) is Ok(_) {
+    h.reading = reading
+    h.stuck = stuck
+    h.retry_read = None
+  } else {
+    h.retry_read = Some(reading)
+  }
+}
+
+/// Whether anything was heard of it since this was last asked.
+fn Heard::take(self : Heard) -> Bool {
+  let r = self.readable
+  self.readable = false
+  r
+}
+
+/// Waits up to `us` (-1: for good) for any of the sockets, or for another thread to wake this one.
+fn Waiter::wait(self : Waiter, us : Int64) -> Unit {
+  let tcp_retry = self.tcp.arm()
+  let _ = self.look(if tcp_retry { sooner(us, 1000L) } else { us })
+}
+
+/// Whether anything came within `us`.
+fn Waiter::look(self : Waiter, us : Int64) -> Bool {
+  // Keep the last installed interest so the next turn retries the edit. Until then, stale
+  // readiness can both miss work and spin on a socket that no longer wants reads.
+  let mut retry = false
+  for h in self.heard { if h.retry_read is Some(_) { retry = true } }
+  if retry {
+    self.poll_unreliable(sooner(us, 1000L))
+    return true
+  }
+  match self.poller.wait_into_us(self.events, us) {
+    Ok(n) => {
+      for e in self.events {
+        if (e.events & udp::EVENT_READ) != 0 {
+          for h in self.heard { if h.token == e.token { h.readable = true } }
+        }
+      }
+      n > 0
+    }
+    Err(_) => {
+      self.poll_unreliable(sooner(us, 1000L))
+      true
+    }
+  }
+}
+
+fn Waiter::poll_unreliable(self : Waiter, us : Int64) -> Unit {
+  // (nobody sends: the wait is the backoff, a millisecond at most as `look` asks)
+  if us > 0L {
+    let never : Channel[Bool] = Channel::new(1)
+    let _ = never.recv_timeout(1L)
+  }
+  for h in self.heard { h.readable = h.retry_read.unwrap_or(h.reading) }
 }
 
 /// The earlier of two times, either of them -1 for never.

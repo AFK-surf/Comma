@@ -78,6 +78,53 @@ test "tasks filter: Loop types and rules; where a Task was asked for and from wh
   debug_assert(tf_ids(tasks_let_through(tasks, metas, [], task_facets_only(task_by_client_platform, "macos"), tf_now)) == "a", "asked from a Mac")
 }
 
+test "tasks filter P-458: equivalent crons share one canonical rule key per timezone; invalid crons fall back" {
+  let mk = fn(cron : String, zone : String) -> TaskLoop {
+    TaskLoop::{ state: "active", reason: "", cadence: LoopCadence::Cron(cron, zone), next_run_ms: 0L }
+  }
+  let weekdays = task_loop_rule_key(mk("0 9 * * MON-FRI", "Asia/Shanghai"))
+  debug_assert(weekdays == "cron:0 9 * * 1-5@Asia/Shanghai", "MON-FRI canonical: " + weekdays)
+  debug_assert(weekdays == task_loop_rule_key(mk("00 09 * * 1-5", "Asia/Shanghai")), "MON-FRI == 1-5 with leading zeros")
+  debug_assert(weekdays != task_loop_rule_key(mk("0 9 * * 1-5", "UTC")), "different timezones stay separate")
+
+  let sunday = task_loop_rule_key(mk("0 9 * * 7", "UTC"))
+  debug_assert(sunday == "cron:0 9 * * 0@UTC", "7 canonicalizes to 0: " + sunday)
+  debug_assert(sunday == task_loop_rule_key(mk("0 9 * * 0", "UTC")), "7 == 0")
+  debug_assert(sunday == task_loop_rule_key(mk("0 9 * * sun,7", "UTC")), "named and duplicate Sunday")
+
+  let padded = task_loop_rule_key(mk("0 09 * * *", "UTC"))
+  debug_assert(padded == "cron:0 9 * * *@UTC" && padded == task_loop_rule_key(mk("0 9 * * *", "UTC")), "09 == 9")
+
+  let daily = task_loop_rule_key(mk("@daily", "UTC"))
+  debug_assert(daily == "cron:0 0 * * *@UTC", "@daily canonical: " + daily)
+  debug_assert(daily == task_loop_rule_key(mk("0 0 * * *", "UTC")), "@daily == 0 0 * * *")
+  debug_assert(daily == task_loop_rule_key(mk("\t@MIDNIGHT\n", "UTC")), "trimmed case-insensitive @midnight == @daily")
+  debug_assert(task_loop_rule_key(mk("0 */1 * * *", "UTC")) == task_loop_rule_key(mk("@hourly", "UTC")), "*/1 hour == @hourly")
+  debug_assert(task_loop_rule_key(mk("0 0 01 * *", "UTC")) == task_loop_rule_key(mk("@monthly", "UTC")), "monthly leading zero == @monthly")
+  debug_assert(task_loop_rule_key(mk("@weekly", "UTC")) == task_loop_rule_key(mk("0 0 * * 7", "UTC")), "@weekly == Sunday")
+
+  // Stepped-hour intervals keep written minute offset; invalid/custom crons fall back to collapsed whitespace.
+  debug_assert(task_loop_rule_key(mk("15 */2 * * *", "UTC")) != task_loop_rule_key(mk("0 */2 * * *", "UTC")), "stepped-hour keeps minute offset")
+  debug_assert(task_loop_rule_key(mk("not   a\tcron", "UTC")) == "cron:not a cron@UTC", "invalid cron collapses whitespace")
+  debug_assert(task_loop_rule_key(mk("0 9 * * 9", "UTC")) == "cron:0 9 * * 9@UTC", "out-of-range weekday falls back")
+  debug_assert(task_loop_rule_key(mk("0 9 * * 5-1", "UTC")) == "cron:0 9 * * 5-1@UTC", "reversed range falls back")
+  debug_assert(task_loop_rule_key(mk("0 9 * * FRI,1,MON,7,0", "UTC")) == "cron:0 9 * * 0,1,5@UTC", "unsorted mixed weekdays normalize and dedupe")
+  debug_assert(task_loop_rule_key(mk("\u{00A0}@daily\u{00A0}", "UTC")) == "cron:0 0 * * *@UTC", "NBSP around macro trims cleanly")
+  debug_assert(task_loop_rule_key(mk("0\u{00A0}09\u{00A0}*\u{00A0}*\u{00A0}MON-FRI", "UTC")) == "cron:0 9 * * 1-5@UTC", "NBSP between fields splits cleanly")
+  debug_assert(task_loop_rule_key(mk("   \u{00A0}\t  ", "UTC")) == "", "whitespace-only cron returns empty rule key")
+  debug_assert(task_loop_rule_key(mk("0 9 * * MON-FRI", "")) == "", "empty timezone has no rule key")
+
+  // Equivalent spellings aggregate into one count bucket in task_section_counts and match the same filter.
+  let tasks = [tf_task("a", TaskState::Loops, 1L), tf_task("b", TaskState::Loops, 1L), tf_task("c", TaskState::Loops, 1L)]
+  let metas = [
+    TaskMeta::{ ..tf_meta("a"), repeats: Some(mk("0 9 * * MON-FRI", "Asia/Shanghai")) },
+    TaskMeta::{ ..tf_meta("b"), repeats: Some(mk("00 09 * * 1-5", "Asia/Shanghai")) },
+    TaskMeta::{ ..tf_meta("c"), repeats: Some(mk("0 9 * * 1-5", "UTC")) },
+  ]
+  debug_assert(task_section_counts(tasks, metas, [], task_by_loop_rule) == [("cron:0 9 * * 1-5@Asia/Shanghai", 2), ("cron:0 9 * * 1-5@UTC", 1)], "same-zone equivalents merge, other zone stays separate")
+  debug_assert(tf_ids(tasks_let_through(tasks, metas, [], task_facets_only(task_by_loop_rule, weekdays), tf_now)) == "a,b", "filter selects both equivalent spellings")
+}
+
 test "tasks filter: a month back on the calendar (31 March to 28 February), created and updated apart" {
   // (UTC on this machine's clock)
   set_local_offset(fn(_ms : Int64) { 0 })

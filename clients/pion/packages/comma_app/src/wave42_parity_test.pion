@@ -16,7 +16,7 @@ fn w42_blues(names : Array[String]) -> Array[String] {
 }
 
 fn w42_proposal(id : String, status : String, conv : String, at : Int64, names : Array[String]) -> comma_app_state::LabelProposalRow {
-  comma_app_state::LabelProposalRow::{ id, op: "create", names, task_title: "", summary: "", status, application_status: "", application_error: "", colors: w42_blues(names), label_id: "", color: "", label_ids: [], task_id: "", conversation: conv, created_ms: at }
+  comma_app_state::LabelProposalRow::{ id, op: "create", names, descriptions: [], description: "", task_title: "", summary: "", status, application_status: "", application_error: "", colors: w42_blues(names), label_id: "", color: "", label_ids: [], task_id: "", conversation: conv, created_ms: at }
 }
 
 test "attention: every kind of request is its own card, a deadline first, then questions and requests newest first, labels last" {

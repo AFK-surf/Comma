@@ -120,9 +120,8 @@ defmodule CommaWeb.MemberPortrait do
   @max_alias_entries 2
   @max_interest_entries 10
   @max_watch_targets 4
-  @personal_signal_sensitive_re ~r/(\b(verification code|passcode|otp|one[- ]time|login code|security code|sign[- ]in (code|link)|magic link|login link|steam guard|reset (your )?password|password reset|two[- ]factor|2fa|authentication code|auth code|bank statement|debit card|credit card|wire transfer|tax return|patient portal|lab results?)\b|\b(sign[- ]?in|log[- ]?in|authenticate|access your account)\b.{0,40}\b\d{4,8}\b|\b\d{4,8}\b.{0,40}\b(sign[- ]?in|log[- ]?in|access your account|continue)\b|登录验证码|验证码|动态码|登录码|安全码|校验码|重置密码|银行账单|借记卡|信用卡|体检报告)/iu
-  @personal_signal_noise_re ~r/(\[ALERT|\[RESOLVED|\[P[0-3]\]|Run failed:|PR run failed:|\b(verification code|passcode|otp|one[- ]time|login code|security code|sign[- ]in (code|link)|magic link|login link|steam guard|reset (your )?password|password reset|two[- ]factor|2fa|authentication code|auth code|bank statement|debit card|credit card|wire transfer|tax return|patient portal|lab results?)\b|\b(sign[- ]?in|log[- ]?in|authenticate|access your account)\b.{0,40}\b\d{4,8}\b|\b\d{4,8}\b.{0,40}\b(sign[- ]?in|log[- ]?in|access your account|continue)\b|登录验证码|验证码|动态码|登录码|安全码|校验码|重置密码|银行账单|借记卡|信用卡|体检报告)/iu
-  @sent_mail_pii_re ~r/(\b(verification code|passcode|otp|one[- ]time|login code|security code|reset (your )?password|password reset|bank statement|wire transfer|tax return|patient portal|lab results?)\b|登录验证码|验证码|动态码|登录码|重置密码|银行账单|体检报告)/iu
+  @personal_signal_noise_re ~r/(\[ALERT|\[RESOLVED|\[P[0-3]\]|Run failed:)/iu
+  @entry_chars 240
   @portrait_bytes 6_144
   @view_bytes 9_216
   @timeout_ms 90_000
@@ -288,7 +287,10 @@ defmodule CommaWeb.MemberPortrait do
              mail_interactions,
              history_with_questions,
              now_ms,
-             Keyword.put(engagement_opts, :interaction_receipts, interaction_receipts)
+             Keyword.merge(engagement_opts,
+               interaction_receipts: interaction_receipts,
+               conversation: home_conversation
+             )
            )
            |> filter_feedback_signals_with_jev(ctx),
          engagement =
@@ -571,8 +573,10 @@ defmodule CommaWeb.MemberPortrait do
         title = clean_text(raw_title, 160),
         title != "",
         raw_body = personal_signal_raw_body(item),
-        not Regex.match?(@personal_signal_noise_re, raw_title),
-        not Regex.match?(@personal_signal_noise_re, raw_body) do
+        not Enum.any?(
+          [raw_title, raw_body],
+          &(Regex.match?(@personal_signal_noise_re, &1) or MailInteraction.sensitive_subject?(&1))
+        ) do
       snippet = personal_signal_snippet(item, title)
 
       app =
@@ -864,8 +868,7 @@ defmodule CommaWeb.MemberPortrait do
       snippet = item["snippet"] || ""
 
       (subject == "" and snippet == "") or
-        Regex.match?(@sent_mail_pii_re, subject) or
-        Regex.match?(@sent_mail_pii_re, snippet)
+        MailInteraction.sensitive_subject?(subject) or MailInteraction.sensitive_subject?(snippet)
     end)
     |> Enum.sort_by(&sent_mail_sort_key/1, :desc)
     |> Enum.uniq_by(&{&1["url"], &1["subject"], &1["to"]})
@@ -1051,10 +1054,9 @@ defmodule CommaWeb.MemberPortrait do
     own_messages
     |> Enum.reduce(%{}, fn
       %{"channel" => ch} = msg, acc when is_binary(ch) ->
-        source = msg["source"]
         name = ch |> String.trim() |> String.trim_leading("#")
 
-        if source in [nil, "slack"] and not direct_own_message?(msg) and
+        if msg["source"] == "slack" and eligible_message?(msg) and
              Regex.match?(@slack_channel_name_re, name) do
           ts = own_message_ts(msg)
 
@@ -1133,9 +1135,24 @@ defmodule CommaWeb.MemberPortrait do
   def input(own_messages, home_messages, statements, handle, own_work \\ [], extra \\ %{}) do
     active_channels = active_channels(own_messages)
 
+    # Check ambiguity before any size limit can remove the second message.
+    {_, rejected} = message_evidence(own_messages)
+
     own =
       own_messages
       |> select_own_messages(@own_limit)
+      |> Enum.map(fn msg ->
+        cond do
+          MapSet.member?(rejected, msg["permalink"]) ->
+            Map.take(msg, ~w(source channel ts direct permalink))
+
+          is_binary(msg["thread"]) and sensitive_content?(msg["thread"]) ->
+            Map.delete(msg, "thread")
+
+          true ->
+            msg
+        end
+      end)
       |> Enum.reduce_while({[], @own_bytes}, fn message, {kept, budget} ->
         size = byte_size(Jason.encode!(message))
 
@@ -1220,7 +1237,8 @@ defmodule CommaWeb.MemberPortrait do
       "previous" =>
         previous
         |> entries()
-        |> Enum.map(&Map.take(&1, ~w(kind text seen watch)))
+        |> Enum.filter(&portrait_line/1)
+        |> Enum.map(&Map.take(&1, ~w(kind text seen watch source)))
     }
     |> Map.reject(fn {_key, value} -> value in [nil, [], %{}] end)
   end
@@ -1485,11 +1503,10 @@ defmodule CommaWeb.MemberPortrait do
 
         if is_binary(bucket) and bucket != "" do
           group_key = {source_id, scope_key || bucket}
-          subject = clean_text(entry["subject"], 120)
 
           hard_protected? =
             hard_protected_interaction?(entry) or
-              (subject != "" and Regex.match?(@personal_signal_sensitive_re, subject))
+              MailInteraction.sensitive_subject?(entry["subject"])
 
           dismissed? = dismissed_interaction?(entry)
 
@@ -1621,7 +1638,10 @@ defmodule CommaWeb.MemberPortrait do
     interaction_receipts = Keyword.get(opts, :interaction_receipts, [])
 
     dismissed = dismissed_pool_signals(profile, pool_items)
-    dismissed_cards = dismissed_card_signals(owner_id, scoped_interactions, home_messages)
+    receipts = MailInteraction.card_feedback(opts[:conversation], owner_id, now_ms)
+
+    dismissed_cards =
+      dismissed_card_signals(owner_id, scoped_interactions, home_messages, receipts)
 
     recurring =
       recurring_interaction_signals(
@@ -1714,7 +1734,7 @@ defmodule CommaWeb.MemberPortrait do
         raw_title = item.title || "",
         title = clean_text(raw_title, 120),
         title != "",
-        not Regex.match?(@personal_signal_sensitive_re, raw_title) do
+        not MailInteraction.sensitive_subject?(raw_title) do
       app =
         if is_binary(item.app) and String.trim(item.app) != "",
           do: item.app,
@@ -1740,12 +1760,15 @@ defmodule CommaWeb.MemberPortrait do
 
   defp dismissed_pool_signals(_profile, _pool_items), do: []
 
-  defp dismissed_card_signals(nil, _mail_interactions, _home_messages), do: []
+  defp dismissed_card_signals(nil, _mail_interactions, _home_messages, _receipts), do: []
 
-  defp dismissed_card_signals(owner_id, mail_interactions, home_messages)
+  defp dismissed_card_signals(owner_id, mail_interactions, home_messages, receipts)
        when is_binary(owner_id) and owner_id != "" do
+    retained = Enum.flat_map(receipts, &dismissed_card_signal_entry/1)
+
     persisted =
       mail_interactions
+      |> Map.drop(Enum.map(receipts, & &1["key"]))
       |> Map.values()
       |> Enum.filter(fn entry ->
         entry["owner_id"] == owner_id and
@@ -1790,7 +1813,7 @@ defmodule CommaWeb.MemberPortrait do
         end)
       end
 
-    (persisted ++ from_transcript)
+    (retained ++ persisted ++ from_transcript)
     |> Enum.uniq_by(&{&1["url"], &1["subject"]})
     |> Enum.take(4)
   end
@@ -1803,9 +1826,8 @@ defmodule CommaWeb.MemberPortrait do
   end
 
   defp dismissed_card_signal_entry(entry) do
-    subject = clean_text(entry["subject"], 120)
-
-    if subject != "" and not Regex.match?(@personal_signal_sensitive_re, subject) do
+    with false <- MailInteraction.sensitive_subject?(entry["subject"]),
+         subject when subject != "" <- clean_text(entry["subject"], 120) do
       [
         %{
           "signal" => "dismissed_card",
@@ -1816,7 +1838,7 @@ defmodule CommaWeb.MemberPortrait do
         |> Map.reject(fn {_k, v} -> v in [nil, ""] end)
       ]
     else
-      []
+      _ -> []
     end
   end
 
@@ -1888,8 +1910,8 @@ defmodule CommaWeb.MemberPortrait do
                cutoff,
                covered_home_ids
              ),
-           subject = clean_text(entry["subject"], 100),
-           true <- subject != "" and not Regex.match?(@personal_signal_sensitive_re, subject),
+           false <- MailInteraction.sensitive_subject?(entry["subject"]),
+           subject when subject != "" <- clean_text(entry["subject"], 100),
            bucket when is_binary(bucket) and bucket != "" <- feedback_bucket(entry, pool_by_url) do
         link = get_in(entry, ["assessment", "link"])
 
@@ -2355,14 +2377,18 @@ defmodule CommaWeb.MemberPortrait do
       not Regex.match?(@raw_slack_id_re, trimmed) and
       not Regex.match?(@raw_feishu_id_re, trimmed) and
       not Regex.match?(@url_re, trimmed) and
-      not Regex.match?(@personal_signal_sensitive_re, trimmed) and
-      not Regex.match?(
-        ~r/(?:\b(?:password|secret|api[-_ ]?key|verification\s+code|verify\s+code|login\s+code|sign[- ]?in\s+code|security\s+code|authentication\s+code|one[- ]?time\s+(?:code|passcode|password)|passcode|2fa|mfa|otp)\b|验证码|校验码|动态码|登录码|安全码|一次性密码)/iu,
-        trimmed
-      )
+      not sensitive_message?(trimmed)
   end
 
   def safe_reflection_label?(_other), do: false
+
+  defp sensitive_message?(trimmed) do
+    MailInteraction.sensitive_subject?(trimmed) or
+      Regex.match?(
+        ~r/(?:\b(?:password|secret|api[-_ ]?key|verify\s+code|sign[- ]?in\s+code|one[- ]?time\s+(?:code|passcode|password)|mfa)\b|一次性密码)/iu,
+        trimmed
+      )
+  end
 
   defp clean_reflection_label(raw_label) when is_binary(raw_label) do
     if safe_reflection_label?(raw_label) do
@@ -2675,13 +2701,22 @@ defmodule CommaWeb.MemberPortrait do
     |> String.replace(@reserved_marker_re, " ")
     |> String.replace(~r/\s+/u, " ")
     |> strip_leading_kind_labels()
-    |> String.slice(0, 240)
+    |> String.slice(0, @entry_chars)
     |> String.trim()
   end
 
   defp build_entries(entries, input, today) do
     seen = previous_seen_map(input["previous"] || [])
     prev_watches = previous_watch_map(input["previous"] || [])
+    {own, rejected} = message_evidence(input["ownMessages"] || [])
+    input = Map.put(input, "ownMessages", Map.values(own))
+
+    # Two threads can contain the same question. A text-only copy cannot select between them.
+    previous_sources =
+      (input["previous"] || [])
+      |> Enum.filter(&match?(%{"kind" => "ongoing"}, &1))
+      |> Enum.group_by(& &1["text"], & &1["source"])
+
     evidence_texts = evidence_text_map(input)
     active_base_corpus = active_corpus(input)
 
@@ -2748,10 +2783,11 @@ defmodule CommaWeb.MemberPortrait do
      Enum.flat_map(entries, fn
        %{"kind" => kind, "text" => text, "evidence" => evidence} = entry
        when is_binary(text) and text != "" and is_list(evidence) ->
-         if "deliveryEngagement" in evidence do
+         if "deliveryEngagement" in evidence or Enum.any?(evidence, &MapSet.member?(rejected, &1)) or
+              sensitive_content?(text) do
            []
          else
-           text = normalize_entry_text(text)
+           {text, source} = entry_text(kind, text, evidence, own)
 
            allowed =
              case kind do
@@ -2762,12 +2798,19 @@ defmodule CommaWeb.MemberPortrait do
 
            prev_seen = Map.get(seen, {kind, text})
            date = entry_date(evidence, allowed, prev_seen, today)
+
+           source =
+             case {kind, evidence, previous_sources[text]} do
+               {"ongoing", ["previous"], [url]} -> url
+               _ -> source
+             end
+
            raw_watch = if is_list(entry["watch"]), do: entry["watch"], else: []
 
            watch_corpus =
              watch_corpus_for_entry(
                kind,
-               evidence,
+               if(source && evidence != ["previous"], do: [source], else: evidence),
                allowed,
                evidence_texts,
                active_base_corpus,
@@ -2780,7 +2823,30 @@ defmodule CommaWeb.MemberPortrait do
                do: feedback_bucket_idents,
                else: MapSet.new()
 
-           filtered_watch = watch(raw_watch, watch_corpus, kind, exact_feedback_idents)
+           # A unique chat-level reference supplies work topics only. Do not save the
+           # model's assertion or let the entire message return as a watch term.
+           chat_bodies =
+             for ref <- evidence,
+                 %{"source" => app, "text" => body} <- [own[ref]],
+                 app in ~w(feishu lark),
+                 do: String.downcase(String.trim(body))
+
+           {text, filtered_watch} =
+             case {kind, chat_bodies} do
+               {_, []} ->
+                 {text, watch(raw_watch, watch_corpus, kind, exact_feedback_idents)}
+
+               {"duty", [body]} ->
+                 topics =
+                   raw_watch
+                   |> watch(watch_corpus <> "\n" <> body, kind, exact_feedback_idents)
+                   |> Enum.reject(&(String.downcase(&1) == "term:" <> body))
+
+                 {Enum.join(topics, ", "), topics}
+
+               _ ->
+                 {"", []}
+             end
 
            guard_ok? =
              if kind in ~w(exclusion preference) and "feedbackSignals" in evidence and
@@ -2805,9 +2871,14 @@ defmodule CommaWeb.MemberPortrait do
            if guard_ok? and text != "" and kind in RecommendationRenderer.portrait_kinds() and
                 date != nil and fresh_entry?(kind, date, today),
               do: [
-                %{"kind" => kind, "text" => text, "seen" => date}
-                |> Map.put("watch", filtered_watch)
-                |> Map.reject(fn {_key, value} -> value == [] end)
+                %{
+                  "kind" => kind,
+                  "text" => text,
+                  "seen" => date,
+                  "source" => source,
+                  "watch" => filtered_watch
+                }
+                |> Map.reject(fn {_key, value} -> value in [nil, []] end)
               ],
               else: []
          end
@@ -2817,6 +2888,77 @@ defmodule CommaWeb.MemberPortrait do
      end)
      |> dedup_and_prioritize()}
   end
+
+  defp sensitive_numbers?(text) do
+    Regex.match?(
+      ~r/(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)|(?:\bexp(?:ires?|iry|iration)?(?: date)?|有效期)\s*[:：]?\s*\d{1,2}\s*[\/.-]\s*\d{2,4}/iu,
+      text
+    )
+  end
+
+  defp credential?(text) do
+    SalixStore.CredentialRedaction.contains_credential?(text) or
+      SalixStore.StatementList.contains_credential?(text)
+  end
+
+  defp sensitive_content?(text) do
+    sensitive_message?(text) or sensitive_numbers?(text) or credential?(text) or
+      (Regex.match?(~r/(?<!\d)\d{6,8}(?!\d)/u, text) and
+         Regex.match?(~r/\b(?:verify|verification)\b/iu, text)) or
+      match?({:ok, _}, CommaWeb.ProactiveOtpFastPath.extract_unique_code(%{"title" => text}))
+  end
+
+  defp eligible_message?(msg) do
+    msg["source"] in ~w(slack feishu lark) and msg["public"] == true and
+      msg["direct"] == false and not direct_own_message?(msg) and
+      is_binary(msg["text"]) and not sensitive_content?(msg["text"])
+  end
+
+  # Use the same source set for every entry kind, every cited watch and the active corpus.
+  defp message_evidence(messages) when is_list(messages) do
+    messages
+    |> Enum.group_by(& &1["permalink"])
+    |> Enum.reduce({%{}, MapSet.new()}, fn {url, matches}, {accepted, rejected} ->
+      with [msg] <- matches,
+           true <- is_binary(url) and url != "",
+           true <- eligible_message?(msg) do
+        {Map.put(accepted, url, msg), rejected}
+      else
+        _ -> {accepted, MapSet.put(rejected, url)}
+      end
+    end)
+  end
+
+  defp message_evidence(_), do: {%{}, MapSet.new()}
+
+  defp public_slack?(msg),
+    do: msg["source"] == "slack" and msg["public"] == true and msg["direct"] == false
+
+  # The model selects a message. Only its complete, safe body can supply the quote.
+  defp entry_text("ongoing", text, evidence, own) do
+    case Enum.filter(evidence, &Map.has_key?(own, &1)) do
+      [] ->
+        {normalize_entry_text(text), nil}
+
+      [url] ->
+        body = own[url]["text"]
+        quote = "“#{body}”"
+
+        if public_slack?(own[url]) and byte_size(url) <= 512 and
+             Regex.match?(~r{\Ahttps://[^\s<>]+\z}u, url) and
+             safe_reflection_label?(body) and normalize_entry_text(body) == body and
+             String.length(quote) <= @entry_chars do
+          {quote, url}
+        else
+          {"", nil}
+        end
+
+      _ ->
+        {"", nil}
+    end
+  end
+
+  defp entry_text(_, text, _, _), do: {normalize_entry_text(text), nil}
 
   defp structured_feedback_signal?(f) when is_map(f) do
     f["signal"] in ~w(ignored_automatic router_quiet) or
@@ -2925,7 +3067,7 @@ defmodule CommaWeb.MemberPortrait do
     deduped =
       entries
       |> Enum.reduce({%{}, []}, fn entry, {by_key, order} ->
-        key = {entry["kind"], String.downcase(entry["text"])}
+        key = {entry["kind"], String.downcase(entry["text"]), entry["source"]}
 
         case Map.fetch(by_key, key) do
           :error ->
@@ -3041,22 +3183,6 @@ defmodule CommaWeb.MemberPortrait do
       end
     end
 
-    own_msg_parts = fn msg ->
-      channel =
-        case {msg["source"], msg["channel"]} do
-          {source, ch} when source in [nil, "slack"] and is_binary(ch) and ch != "" ->
-            "#" <> ch
-
-          {_, ch} when is_binary(ch) and ch != "" ->
-            ch
-
-          _ ->
-            nil
-        end
-
-      [msg["text"], msg["thread"], channel]
-    end
-
     feedback_parts = fn entry ->
       [entry["bucket"], entry["channel"], entry["title"], entry["subject"]] ++
         List.wrap(entry["samples"])
@@ -3065,7 +3191,7 @@ defmodule CommaWeb.MemberPortrait do
     %{}
     |> then(fn acc ->
       Enum.reduce(input["ownMessages"] || [], acc, fn msg, map ->
-        add.(map, msg["permalink"], own_msg_parts.(msg))
+        add.(map, msg["permalink"], own_message_parts(msg))
       end)
     end)
     |> then(fn acc ->
@@ -3199,7 +3325,9 @@ defmodule CommaWeb.MemberPortrait do
   # watches) used for active work entries (`duty`, `ongoing`, `place`, `alias`).
   defp active_corpus(input) do
     [
-      Enum.flat_map(input["ownMessages"] || [], &own_message_parts/1),
+      Enum.flat_map(input["ownMessages"] || [], fn msg ->
+        if public_slack?(msg), do: own_message_parts(msg), else: []
+      end),
       Enum.map(input["activeChannels"] || [], & &1["channel"]),
       Enum.flat_map(input["sentMail"] || [], &[&1["subject"], &1["snippet"], &1["to"]]),
       Enum.flat_map(input["calendar"] || [], &[&1["title"], &1["attendees"]]),
@@ -3235,15 +3363,11 @@ defmodule CommaWeb.MemberPortrait do
           nil
       end
 
-    [msg["text"], msg["thread"], channel]
+    [msg["text"], channel]
   end
 
-  # Guard and passive entries (`exclusion`, `preference`, `interest`) bind
-  # `watch:` strictly to the exact evidence cited by that entry (plus its own
-  # matched `previous` watches) so a feedback/newsletter entry can never hijack
-  # uncited work channels or repositories. Active work entries bind to active
-  # first-party evidence (never `personalSignals`, `feedbackSignals`, or other
-  # entries' `previous` watches).
+  # Only a matching entry can carry its previous watch targets forward.
+  # A parent post never contributes terms to either corpus.
   defp watch_corpus_for_entry(
          kind,
          evidence,
@@ -3260,7 +3384,7 @@ defmodule CommaWeb.MemberPortrait do
         []
       end
 
-    if kind in ~w(exclusion preference interest) do
+    if kind in ~w(exclusion preference interest ongoing) do
       cited_parts =
         for ref <- evidence,
             is_binary(ref),
@@ -3376,7 +3500,7 @@ defmodule CommaWeb.MemberPortrait do
     parsed =
       statements
       |> entries()
-      |> Enum.reject(&(&1["kind"] == "alias"))
+      |> Enum.reject(&(&1["kind"] == "alias" or is_nil(portrait_line(&1))))
 
     facts =
       for stmt <- statements,
@@ -3433,7 +3557,7 @@ defmodule CommaWeb.MemberPortrait do
          extra_work ++
          sort_newest_first(groups[:rest] || []) ++
          extra_interests)
-      |> Enum.map(fn {e, _} -> e["raw"] end)
+      |> Enum.map(fn {e, _} -> portrait_line(e) end)
 
     (ordered_portrait ++ facts)
     |> Enum.take(12)
@@ -3582,18 +3706,21 @@ defmodule CommaWeb.MemberPortrait do
     end
   end
 
-  # A stored portrait statement reads "<prefix><kind label>: <text> · <date>".
+  # A source and watch targets can follow the date. The model supplies neither the source suffix nor the date.
   defp parse_entry(%{"text" => raw}) when is_binary(raw) do
     body = unprefixed(raw)
 
-    {rest_text, seen, watch} =
-      case Regex.run(~r/^(.*) · (\d{4}-\d{2}-\d{2})(?: · watch: (.*))?$/u, body) do
-        [_, rest, date | watch_parts] ->
-          {rest, parse_seen_date(date),
-           watch_parts |> List.first("") |> String.split(", ", trim: true)}
+    {rest_text, seen, source, watch} =
+      case Regex.run(
+             ~r|^(.*) · (\d{4}-\d{2}-\d{2})(?: · source: (https://\S+))?(?: · watch: (.*))?$|u,
+             body
+           ) do
+        [_, rest, date | parts] ->
+          {rest, parse_seen_date(date), Comma.ProactiveText.blank_to_nil(List.first(parts)),
+           parts |> Enum.at(1, "") |> String.split(", ", trim: true)}
 
         _ ->
-          {body, nil, []}
+          {body, nil, nil, []}
       end
 
     trimmed = rest_text |> String.trim_leading() |> unprefixed() |> String.trim_leading()
@@ -3607,6 +3734,7 @@ defmodule CommaWeb.MemberPortrait do
           "watch" => watch,
           "raw" => raw
         }
+        |> then(&if(source, do: Map.put(&1, "source", source), else: &1))
 
       nil ->
         nil
@@ -3646,6 +3774,8 @@ defmodule CommaWeb.MemberPortrait do
     lines =
       entries
       |> Enum.map(fn entry ->
+        source_suffix = if entry["source"], do: " · source: " <> entry["source"], else: ""
+
         watch_suffix =
           case Enum.map(entry["watch"] || [], &sanitize_marker_text/1)
                |> Enum.reject(&(&1 == "")) do
@@ -3660,7 +3790,7 @@ defmodule CommaWeb.MemberPortrait do
           sanitize_marker_text(entry["text"]) <>
           " · " <>
           Date.to_iso8601(entry["seen"]) <>
-          watch_suffix
+          source_suffix <> watch_suffix
       end)
       |> Enum.reduce_while({[], @portrait_bytes}, fn line, {kept, budget} ->
         size = byte_size(line) + 1
@@ -3681,12 +3811,33 @@ defmodule CommaWeb.MemberPortrait do
     |> Kernel.<>("\n")
   end
 
+  @doc "Keeps hand-written memory outside the generated portrait before indexing."
+  def research_text(@path, note) do
+    {before, _portrait, rest} = split(note)
+    if rest == "", do: before, else: before <> "\n" <> research_text(@path, rest)
+  end
+
+  def research_text(_path, note), do: note
+
+  # Match only complete marker lines. A truncated write owns only its entry lines.
+  @header ~r/^<!-- comma:portrait(?::[^>\r\n]*)? -->\r?$/m
+  @footer ~r/^<!-- \/comma:portrait -->\r?$/m
   defp split(note) do
-    case String.split(note, @start_marker, parts: 2) do
+    case String.split(note, @header, parts: 2) do
       [before, tail] ->
-        case String.split(tail, @end_marker, parts: 2) do
-          [section, rest] -> {before, section, rest}
-          [section] -> {before, section, ""}
+        case String.split(tail, @footer, parts: 2) do
+          [section, rest] ->
+            {before, section, rest}
+
+          [section] ->
+            {entries, rest} =
+              section
+              |> String.split("\n")
+              |> Enum.split_while(
+                &(&1 == "" or String.starts_with?(&1, ["- About you · ", "- 关于你 · "]))
+              )
+
+            {before, Enum.join(entries, "\n"), Enum.join(rest, "\n")}
         end
 
       [before] ->
@@ -3741,6 +3892,23 @@ defmodule CommaWeb.MemberPortrait do
 
   def statements(_other), do: []
 
+  defp portrait_line(%{"kind" => "ongoing", "watch" => watches} = entry) do
+    cond do
+      entry["source"] -> entry["raw"]
+      watches != [] -> "Topic only · " <> Enum.join(watches, ", ")
+      true -> nil
+    end
+  end
+
+  defp portrait_line(entry), do: entry["raw"]
+
+  defp statement_line(stmt) do
+    case parse_entry(stmt) do
+      nil -> stmt["text"]
+      entry -> portrait_line(entry)
+    end
+  end
+
   @doc """
   What the attention judgment reads of the owner's memory file: the statement
   texts, portrait first, bounded to #{@view_bytes} bytes.
@@ -3748,7 +3916,7 @@ defmodule CommaWeb.MemberPortrait do
   def view(statements) do
     {portrait, facts} = Enum.split_with(statements || [], &portrait?/1)
 
-    (Enum.map(portrait, & &1["text"]) ++ Enum.map(facts, & &1["text"]))
+    (Enum.map(portrait, &statement_line/1) ++ Enum.map(facts, & &1["text"]))
     |> Enum.filter(&is_binary/1)
     |> Enum.reduce_while({[], @view_bytes}, fn text, {kept, budget} ->
       size = byte_size(text)

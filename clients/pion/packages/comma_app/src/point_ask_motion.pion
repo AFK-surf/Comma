@@ -1,0 +1,294 @@
+// Point to Ask is one surface from the pick to the close (pointToAskMotion.ts): the target's label becomes the
+// composer, the composer becomes the card, and the card goes back to the label. What both ends of a turn show (the app
+// logo, the words just sent) travels; only what one end shows fades. Only what is drawn moves: every end is laid out
+// at once.
+import "comma_tokens"
+import "comma_ui"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// Where the panel's card is in its window, and where the picked target's label is: the host's to say, in the window's
+/// points. `card`: left, top and width; `overlay`: the selection overlay's top left; `room`: its size.
+#derive(Eq)
+pub struct PointPlace {
+  pub card : (Double, Double, Double)
+  pub overlay : (Double, Double)
+  pub room : (Double, Double)
+}
+
+///|
+/// The box round the target as it fades once it is needed no more: what it marked (`at`, the selection as it was), after
+/// `delay` ms.
+#derive(Eq)
+pub struct PointMark {
+  pub at : PointAskUiState
+  pub delay : Double
+}
+
+///|
+/// A question was sent: the target needs no more marking.
+pub fn PointMark::asked(at : PointAskUiState) -> PointMark {
+  PointMark::{ at, delay: 0.0 }
+}
+
+///|
+/// The panel closed with nothing sent: the box goes once the panel is well on its way back (`delay-100`).
+pub fn PointMark::closed(at : PointAskUiState) -> PointMark {
+  PointMark::{ at, delay: 100.0 }
+}
+
+///|
+/// How long until nothing of it is seen, in ms.
+pub fn PointMark::ms(self : PointMark) -> Double {
+  self.delay + comma_tokens::ms_feedback_in
+}
+
+///|
+/// How long the panel takes to go back to the label, in ms (`pointToAskCloseMs`).
+pub let point_close_ms : Double = 240.0
+
+// (pointToAskMotion.ts PICK_MS, EXPAND_MS, GROW_MS)
+let point_pick_ms : Double = 270.0
+let point_expand_ms : Double = 280.0
+let point_grow_ms : Double = 220.0
+
+// (pointToAskMotion.ts EASE_OUT: cubic-bezier(0.23, 1, 0.32, 1))
+let point_ease_out : comma_tokens::Bezier = comma_tokens::Bezier::{ x1: 0.23, y1: 1.0, x2: 0.32, y2: 1.0 }
+
+// (startExpandMorph's card keyframes: `borderRadius: "19px"` from the pill)
+let point_expand_from_corner : Double = 19.0
+
+fn point_out(ms : Double, delay~ : Double = 0.0) -> motion::Spec {
+  motion::tween_to(duration=ms, ease=comma_ui::curve(point_ease_out), delay~)
+}
+
+fn point_drawer(ms : Double) -> motion::Spec {
+  motion::tween_to(duration=ms, ease=comma_ui::curve(comma_tokens::ease_drawer))
+}
+
+fn point_even(ms : Double, delay~ : Double = 0.0) -> motion::Spec {
+  motion::tween_to(duration=ms, ease=fn(t) { t }, delay~)
+}
+
+///|
+/// Where the label of a target at `target` (in the overlay) goes, `size` big in `room`: over it, else under it, else in
+/// it.
+fn point_label_spot(target : (Double, Double, Double, Double), room : (Double, Double), size : (Double, Double)) -> (Double, Double) {
+  let gap = comma_tokens::space_md
+  let (w, h) = room
+  let (pw, ph) = size
+  let (x, top, _, bh) = target
+  let y = if top >= ph + gap * 2.0 { top - ph - gap } else if top + bh + ph + gap * 2.0 <= h { top + bh + gap } else { top + gap }
+  (point_clip(x, gap, w - pw - gap), point_clip(y, gap, h - ph - gap))
+}
+
+///|
+/// From where to where the label of a target at `x` may be in an overlay `room` wide, however long its words are.
+pub fn point_label_reach(x : Double, room : Double) -> (Double, Double) {
+  let gap = comma_tokens::space_md
+  let widest = point_label_cap(room)
+  let at = point_clip(x, gap, room - gap)
+  (point_clip(x, gap, room - widest - gap), if at + widest > room - gap { room - gap } else { at + widest })
+}
+
+// The panel's own way between the label (`open` 0) and whole (1), kept with it from one selection to the next.
+struct PointWays {
+  root : view::View
+  place : signals::Signal[Option[PointPlace]]
+  open : motion::Eased
+  // (what only the panel shows, what only the label does, and the surface itself)
+  words : motion::Eased
+  ghost : motion::Eased
+  seen : motion::Eased
+  // (its card's top as drawn: a card that grows over its target goes up as it grows)
+  top : motion::Eased
+  // (how the card is on its way to its height as laid out; None where it is drawn so at once: its top goes with it)
+  mut growing : Option[motion::Spec]
+}
+
+fn PointWays::new(root : view::View, place : signals::Signal[Option[PointPlace]]) -> PointWays {
+  let at = if place.untracked() is Some(_) { 0.0 } else { 1.0 }
+  let w = PointWays::{
+    root,
+    place,
+    open: motion::Eased::new(at),
+    words: motion::Eased::new(at),
+    ghost: motion::Eased::new(1.0 - at),
+    seen: motion::Eased::new(at),
+    top: motion::Eased::new(0.0),
+    growing: None,
+  }
+  root.reacts(fn() { place.get() }, fn(p) {
+    match p {
+      Some(p) => match w.growing {
+        Some(spec) if !ui::reduced_motion() && w.seen.target() > 0.0 && w.top.target() > 0.0 => w.top.go_by(root, p.card.1, spec)
+        _ => w.top.put(p.card.1)
+      }
+      None => ()
+    }
+  })
+  w
+}
+
+// (startPickMorph)
+fn PointWays::pick(self : PointWays) -> Unit {
+  match self.place.untracked() { Some(p) => self.top.put(p.card.1); None => () }
+  self.seen.put(1.0)
+  if ui::reduced_motion() {
+    self.open.put(1.0); self.words.put(1.0); self.ghost.put(0.0)
+    return
+  }
+  self.open.go_from(self.root, 0.0, 1.0, point_out(point_pick_ms))
+  self.words.go_from(self.root, 0.0, 1.0, point_out(180.0, delay=60.0))
+  self.ghost.go_from(self.root, 1.0, 0.0, point_even(80.0))
+}
+
+// (startCloseMorph, from where it is drawn)
+fn PointWays::leave(self : PointWays) -> Unit {
+  self.open.go_by(self.root, 0.0, point_drawer(point_close_ms))
+  self.words.go_by(self.root, 0.0, point_even(80.0))
+  self.ghost.go_by(self.root, 1.0, point_even(84.0, delay=60.0))
+  self.seen.go_by(self.root, 0.0, point_even(80.0, delay=point_close_ms - 80.0))
+}
+
+// (nothing of it seen till the next pick)
+fn PointWays::hide(self : PointWays) -> Unit {
+  if self.place.untracked() is Some(_) {
+    self.open.put(0.0); self.words.put(0.0); self.ghost.put(1.0); self.seen.put(0.0)
+  }
+}
+
+// The composer's turn into the card, as it is sent (startExpandMorph).
+struct PointTurn {
+  travel : motion::Eased // what goes from where the composer had it
+  late : motion::Eased // what only the card shows
+  field : motion::Eased
+  ink : motion::Eased // the words sent, from the field's ink to the bubble's
+  fill : motion::Eased // the bubble under them
+  long : motion::Eased // a question of more lines than the field showed, which comes in where it is
+  thinking : motion::Eased
+}
+
+fn PointTurn::start(card : view::View) -> PointTurn {
+  let go = fn(spec : motion::Spec) -> motion::Eased {
+    let e = motion::Eased::new(0.0)
+    e.go_by(card, 1.0, spec)
+    e
+  }
+  PointTurn::{
+    travel: go(point_drawer(point_expand_ms)),
+    late: go(point_out(180.0, delay=60.0)),
+    field: go(point_out(170.0, delay=110.0)),
+    ink: go(point_even(50.0, delay=16.0)),
+    fill: go(point_even(80.0)),
+    long: go(point_out(220.0, delay=20.0)),
+    thinking: go(point_out(180.0, delay=100.0)),
+  }
+}
+
+// One card (the pill, or the expanded card) as it is laid out and as it is drawn.
+struct PointCard {
+  ways : PointWays
+  card : view::View
+  pill : Bool
+  turn : Option[PointTurn]
+  laid : signals::Signal[(Double, Double)]
+  label : signals::Signal[(Double, Double)]
+  tall : motion::Eased
+}
+
+fn PointCard::open(self : PointCard) -> Double {
+  if self.ways.place.get() is Some(_) { self.ways.open.shown(self.card) } else { 1.0 }
+}
+
+fn PointCard::words(self : PointCard) -> Double {
+  if self.ways.place.get() is Some(_) { self.ways.words.shown(self.card) } else { 1.0 }
+}
+
+fn PointCard::of_turn(self : PointCard, pick : (PointTurn) -> motion::Eased) -> Double {
+  match self.turn { Some(t) => pick(t).shown(self.card); None => 1.0 }
+}
+
+fn PointCard::travel(self : PointCard) -> Double {
+  self.of_turn(fn(t) { t.travel })
+}
+
+// (how much shorter than it is laid out the whole card is drawn as it grows)
+fn PointCard::short(self : PointCard) -> Double {
+  let tall = self.tall.shown(self.card)
+  if self.pill || tall <= 0.0 { 0.0 } else { self.laid.get().1 - tall }
+}
+
+// (its size and corner as drawn, and whether that is as it is laid out)
+fn PointCard::shape(self : PointCard) -> (Double, Double, Double, Bool) {
+  let (cw, ch) = self.laid.get()
+  let short = self.short()
+  let h = ch - short
+  let corner = if self.pill { h * 0.5 } else { motion::mix(point_expand_from_corner, comma_tokens::radius_2xl, self.travel()) }
+  let o = self.open()
+  if o >= 1.0 {
+    return (cw, h, corner, short.abs() < 0.01 && (self.pill || self.travel() >= 1.0))
+  }
+  let (lw, lh) = self.label.get()
+  (motion::mix(lw, cw, o), motion::mix(lh, h, o), motion::mix(lh * 0.5, corner, o), false)
+}
+
+fn PointCard::ground(self : PointCard, spread~ : Double = 0.0) -> view::GroundShape {
+  let (w, h, corner, still) = self.shape()
+  if still { return view::ground_as_laid }
+  let (cw, ch) = self.laid.get()
+  let r = if corner + spread > 0.0 { corner + spread } else { 0.0 }
+  view::GroundShape::{ dx: 0.0, dy: 0.0, dw: w - cw, dh: h - ch, corners: Some((r, r, r, r)) }
+}
+
+fn PointCard::still(self : PointCard) -> Bool {
+  self.shape().3
+}
+
+// How far off its place it is drawn. A label farther away than half the screen (a whole window was picked) gives the
+// card its size but not its place: the card opens where it stands instead of crossing the screen.
+fn PointCard::off(self : PointCard, target : (Double, Double, Double, Double)) -> (Double, Double) {
+  let p = match self.ways.place.get() { Some(p) => p; None => return (0.0, 0.0) }
+  let rise = self.ways.top.shown(self.card) - p.card.1
+  let o = self.open()
+  if o >= 1.0 { return (0.0, rise) }
+  let (x, y) = point_label_spot(target, p.room, self.label.get())
+  let (dx, dy) = (x + p.overlay.0 - p.card.0, y + p.overlay.1 - p.card.1)
+  if dy.abs() > p.room.1 * 0.5 { return (0.0, rise) }
+  (dx * (1.0 - o), motion::mix(dy, rise, o))
+}
+
+// The card laid out `h` tall: drawn there at once, or on its way there from where it is drawn.
+fn PointCard::grown(self : PointCard, h : Double) -> Unit {
+  let from = self.tall.target()
+  if self.pill || from <= 0.0 || h <= from || ui::reduced_motion() {
+    self.tall.put(h)
+    self.ways.growing = None
+    return
+  }
+  let spec = match self.turn {
+    Some(t) if signals::untracked(fn() { t.travel.shown(self.card) }) <= 0.0 => point_drawer(point_expand_ms)
+    _ => point_out(point_grow_ms)
+  }
+  self.ways.growing = Some(spec)
+  self.tall.go_by(self.card, h, spec)
+}
+
+// `v` coming in on `e` (0 … 1): from `rise` lower and `from_scale` as big about `about`.
+fn point_come_in(v : view::View, e : () -> Double, rise : Double, from_scale : Double, about : view::Pivot) -> Unit {
+  let _ = v
+    .alpha(.By(e))
+    .offset(.By(fn() { (0.0, rise * (1.0 - e())) }))
+    .scale(.By(fn() { motion::mix(from_scale, 1.0, e()) }), about=about)
+}
+
+// How the composer's row is drawn as it turns: its logo, its field, what is at its right end, and its own ground.
+struct PointBarLook {
+  logo : (view::View) -> Unit
+  field : () -> Double
+  end : (view::View) -> Unit
+  face : () -> Double
+}

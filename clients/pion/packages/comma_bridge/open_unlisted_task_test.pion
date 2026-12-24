@@ -12,10 +12,10 @@ test "P0 ⌘K: a Task beyond the lists opens in the workspace's Group, its messa
   r.app.settle()
   r.b.sync()
   debug_assert(comma_app_state::find_task(signals::untracked(fn() { m.tasks.get() }), "t-old") is None, "t-old is in none of the lists")
-  r.b.act(comma_app_state::AppAction::PaletteChoose(comma_app_state::PaletteEntry::PaletteTask("t-old")))
+  r.b.act(comma_app_state::AppAction::PaletteChoose(comma_app_state::PaletteEntry::PaletteTask("t-old", "g_demo")))
   r.app.settle()
   r.b.sync()
-  debug_assert(sent(r, "OpenTask") >= 1, "the Task asked to open")
+  debug_assert(sent(r, "OpenTask") >= 1, "the Task asked to open in the workspace's Group")
   debug_assert(asked_detail(r, "g_demo", "t-old") >= 1, "its detail read in the workspace's Group (old behavior: never asked, Loading task for good)")
   debug_assert(signals::untracked(fn() { m.chat_loading.get() }), "loading while its detail is read")
   let detail = "{\"group_id\":\"g_demo\",\"id\":\"t-old\",\"title\":\"Old launch notes\",\"status\":\"active\",\"kind\":\"agent_task\",\"messages\":[" +

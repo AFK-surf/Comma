@@ -20,6 +20,10 @@ struct WorkLink {
   mut folders : Array[comma_app_state::TaskFilesView]
   mut people : Array[comma_app_state::TaskPeople]
   mut links : Array[(String, comma_app_state::LinkView)]
+  // Chat hover links currently open (not necessarily backed by a sidebar tab): (href, source).
+  mut hovered_links : Array[(String, String)]
+  // Union of sidebar link tabs and hovered links last projected to the model and kept live in core.
+  mut shown_links : Array[(String, String)]
   mut review : Option[comma_app_state::ChangeReview]
   mut repos : comma_app_state::RepoChoices
   // The branches asked for (`owner/name`), "" none: the repositories are an import's to choose from.
@@ -42,7 +46,7 @@ struct WorkLink {
   mut side : String
   mut side_chat : Array[comma_app_state::Message]
   mut side_marks : Array[comma_app_state::CardMark]
-  mut side_at : (String, Int, Int, Int, String)
+  mut side_at : (String, Int, Int, Int, Int, Int, Int, String)
   mut side_watch : (String, String)
   mut side_loading : Bool
   mut side_detail : Option[comma_app_state::TaskDetail]
@@ -57,6 +61,8 @@ fn WorkLink::new() -> WorkLink {
     folders: [],
     people: [],
     links: [],
+    hovered_links: [],
+    shown_links: [],
     review: None,
     repos: comma_app_state::repo_choices_none,
     repos_for: "",
@@ -71,7 +77,7 @@ fn WorkLink::new() -> WorkLink {
     side: "",
     side_chat: [],
     side_marks: [],
-    side_at: ("", -1, -1, -1, ""),
+    side_at: ("", -1, -1, -1, -1, -1, -1, ""),
     side_watch: ("", ""),
     side_loading: false,
     side_detail: None,
@@ -86,6 +92,8 @@ fn WorkLink::forget(self : WorkLink) -> Unit {
   self.folders = []
   self.people = []
   self.links = []
+  self.hovered_links = []
+  self.shown_links = []
   self.review = None
   self.repos = comma_app_state::repo_choices_none
   self.repos_for = ""
@@ -99,7 +107,7 @@ fn WorkLink::forget(self : WorkLink) -> Unit {
   self.side = ""
   self.side_chat = []
   self.side_marks = []
-  self.side_at = ("", -1, -1, -1, "")
+  self.side_at = ("", -1, -1, -1, -1, -1, -1, "")
   self.side_watch = ("", "")
   self.side_loading = false
   self.side_detail = None
@@ -232,6 +240,38 @@ fn Bridge::task_work_effect(self : Bridge, c : comma_app_state::WorkCmd) -> Unit
     comma_app_state::WorkCmd::StoreFile(id, t, message, index) => go(comma_core::TaskWorkCmd::StoreFile(id.to_string(), t, message, index))
     comma_app_state::WorkCmd::ProactiveUsed(message, action) => go(comma_core::TaskWorkCmd::ProactiveUsed(message, action))
     comma_app_state::WorkCmd::ReadLink(href, source, again) => go(comma_core::TaskWorkCmd::ReadLink(href, source, again))
+    comma_app_state::WorkCmd::HoverLink(href, source) => {
+      let pair = (href, source)
+      if !w.hovered_links.contains(pair) {
+        w.hovered_links.push(pair)
+      }
+      go(comma_core::TaskWorkCmd::ReadLink(href, source, false))
+    }
+    comma_app_state::WorkCmd::CloseLink(href, source) => {
+      let target = (href, source)
+      let next : Array[(String, String)] = []
+      for pair in w.hovered_links {
+        if pair != target {
+          next.push(pair)
+        }
+      }
+      w.hovered_links = next
+      if source != "" || !sidebar_has_link(self.model.sidebar.tabs.get(), href) {
+        let kept_shown : Array[(String, String)] = []
+        let mut was_shown = false
+        for pair in w.shown_links {
+          if pair == target {
+            was_shown = true
+          } else {
+            kept_shown.push(pair)
+          }
+        }
+        w.shown_links = kept_shown
+        if was_shown {
+          go(comma_core::TaskWorkCmd::StopLink(href, source))
+        }
+      }
+    }
   }
 }
 
@@ -451,6 +491,16 @@ fn Bridge::people_of_task(self : Bridge, task : String) -> Option[comma_app_stat
   }
 }
 
+fn sidebar_has_link(tabs : Array[comma_app_state::SideTab], href : String) -> Bool {
+  for t in tabs {
+    match t {
+      comma_app_state::SideTab::Link(l) if l.href == href => return true
+      _ => ()
+    }
+  }
+  false
+}
+
 fn link_view_of(st : Option[comma_core::LinkTabState]) -> comma_app_state::LinkView {
   match st {
     Some(comma_core::LinkTabState::LinkReady(comma_protocol::LinkTabPreview::MailTab(m))) => {
@@ -663,11 +713,40 @@ fn Bridge::task_work_from_core(self : Bridge) -> Unit {
     }
     self.people_ends()
   }
-  let links : Array[(String, comma_app_state::LinkView)] = []
+  let shown : Array[(String, String)] = []
+  let shown_push = fn(href : String, source : String) {
+    let pair = (href, source)
+    if !shown.contains(pair) {
+      shown.push(pair)
+    }
+  }
   for t in self.model.sidebar.tabs.get() {
     match t {
-      comma_app_state::SideTab::Link(l) => links.push((l.href, link_view_of(core.link_tab(l.href, ""))))
+      comma_app_state::SideTab::Link(l) => shown_push(l.href, "")
       _ => ()
+    }
+  }
+  for pair in w.hovered_links {
+    shown_push(pair.0, pair.1)
+  }
+  for prev in w.shown_links {
+    if !shown.contains(prev) {
+      (self.ports.dispatch)(comma_core::CoreCmd::TaskWork(comma_core::TaskWorkCmd::StopLink(prev.0, prev.1)))
+    }
+  }
+  w.shown_links = shown
+  let links : Array[(String, comma_app_state::LinkView)] = []
+  for pair in shown {
+    let (href, source) = pair
+    let mut seen_href = false
+    for existing in links {
+      if existing.0 == href {
+        seen_href = true
+        break
+      }
+    }
+    if !seen_href {
+      links.push((href, link_view_of(core.link_tab(href, source))))
     }
   }
   if links != w.links {
@@ -852,7 +931,7 @@ fn Bridge::side_chat_from_core(self : Bridge) -> Unit {
     }
   }
   // (the route's cards forgotten as it went to another conversation: this one's are noted again)
-  let at = (want, core.version_chats() + self.ports.signals.cards_version.get(), core.version_task_edits(), core.version_chat_more(), self.watching.1)
+  let at = (want, core.draft_tick(want), self.ports.signals.cards_version.get(), core.version_task_edits(), core.version_chat_more(), core.version_tasks(), core.version_stations(), self.watching.1)
   if at == w.side_at {
     return
   }
@@ -904,7 +983,7 @@ fn Bridge::outside_candidate(self : Bridge, task : String) -> Bool {
   let core = self.ports.core
   let (ws, own) = self.ws_group()
   let (_, group) = self.task_location(task)
-  if ws == "" || own == "" || group == "" || group == own || core.memberships() is None || core.membership_of(task) is Some(_) {
+  if ws == "" || own == "" || group == "" || group == own || !core.memberships_live() || core.membership_of(task) is Some(_) {
     return false
   }
   for t in self.tasks_seen {

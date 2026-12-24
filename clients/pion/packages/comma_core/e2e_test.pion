@@ -564,7 +564,9 @@ test "e2e: the connection counts as back once the Tasks' stream is answered 2xx 
   debug_assert(h.stream_accept(path, 200, ""), "reopened again")
   debug_assert(h.core.connection_back() == 1, "back once it is answered 2xx: \{h.core.connection_back()}")
   let _ = h.stream_end(path, None)
-  debug_assert(h.stream_accept(path, 200, ""), "a clean end reopens at once")
+  debug_assert(!h.stream_open(path), "a clean end waits backoff instead of spinning")
+  h.advance(4000L)
+  debug_assert(h.stream_accept(path, 200, ""), "a clean end reopens after backoff")
   debug_assert(h.core.connection_back() == 1, "a clean end and reopening is no return")
 }
 

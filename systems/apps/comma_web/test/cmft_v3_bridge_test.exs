@@ -1991,6 +1991,350 @@ defmodule CommaWeb.CmftV3BridgeTest do
     assert ctx2.project_id == project.id
   end
 
+  defmodule StubRedeliveryClient do
+    def redeliver_group_conversation_agent_message(group_id, conversation_id, attrs) do
+      if pid = SystemsRuntime.get_env(:comma_web, :cmft_redelivery_test_pid) do
+        send(pid, {:cmft_redeliver, group_id, conversation_id, attrs})
+      end
+
+      case SystemsRuntime.get_env(:comma_web, :cmft_redelivery_test_result, {:ok, %{}}) do
+        :raise -> raise "simulated redelivery failure"
+        other -> other
+      end
+    end
+  end
+
+  defp redelivery_context(project, router, label) do
+    {station, socket} = setup_cmft_station!(project, label)
+    {:ok, _} = Cmft.set_execution_mode(project.id, "cmft", force: true)
+    Cache.reset_all()
+
+    row = SalixStore.Repo.get!(SalixStore.Stations.Station, station.id)
+    reporter = {:station, station.id, DateTime.to_unix(row.enrolled_at, :microsecond)}
+    prev_client = SystemsRuntime.get_env(:bridge_for_teams_core, :salix_client)
+    prev_pid = SystemsRuntime.get_env(:comma_web, :cmft_redelivery_test_pid)
+    prev_res = SystemsRuntime.get_env(:comma_web, :cmft_redelivery_test_result)
+
+    SystemsRuntime.put_env(:bridge_for_teams_core, :salix_client, StubRedeliveryClient)
+    SystemsRuntime.put_env(:comma_web, :cmft_redelivery_test_pid, self())
+
+    SystemsRuntime.put_env(
+      :comma_web,
+      :cmft_redelivery_test_result,
+      {:ok, %{"delivery_status" => "queued"}}
+    )
+
+    on_exit(fn ->
+      restore_env(:bridge_for_teams_core, :salix_client, prev_client)
+      restore_env(:comma_web, :cmft_redelivery_test_pid, prev_pid)
+      restore_env(:comma_web, :cmft_redelivery_test_result, prev_res)
+    end)
+
+    {:ok, agent_rec} = SalixAgent.AgentControl.get_record(router.salix_agent_id)
+    {:ok, session_id} = SalixStore.RuntimeIds.persisted_router_session_id(agent_rec)
+    group_id = project.salix_group_id
+
+    {station, socket, reporter, session_id, group_id}
+  end
+
+  defp next_redelivery do
+    SystemsRuntime.Proc.receive do
+      {:cmft_redeliver, group, conversation, attrs} -> {group, conversation, attrs}
+    end
+  end
+
+  test "idle confirms inputs without a tool call and leaves unconfirmed inputs for the next idle",
+       %{project: project, router_agent: router} do
+    {_, _, reporter, session_id, group_id} = redelivery_context(project, router, "acct-idle")
+
+    for source <- ["late", "confirmed"] do
+      origin = %{
+        "provider" => "slack",
+        "agent_group_id" => group_id,
+        "source_actor_type" => "provider_user",
+        "source_message_id" => source,
+        "provider_context" => %{"connect_id" => "sl_1", "channel_id" => "C1", "thread_ts" => "T1"}
+      }
+
+      entry = SalixAgent.InternalSession.source_entry(origin, source)
+
+      assert :ok =
+               SalixAgent.ExternalTurnSources.owe(
+                 router.salix_agent_id,
+                 session_id,
+                 source,
+                 entry,
+                 %{
+                   group_id: group_id,
+                   conversation_id: "cnv1_router",
+                   message_id: source,
+                   participant_id: "ptp1_router"
+                 }
+               )
+    end
+
+    idle = %{
+      "thread_key" => "cmft:router:" <> project.id,
+      "status" => "idle",
+      "project_id" => project.id
+    }
+
+    # Only the first 50 distinct nonblank IDs count. The 51st waits one turn.
+    ids =
+      [nil, " ", " first ", "first"] ++ Enum.map(2..49, &to_string/1) ++ [" confirmed ", "late"]
+
+    assert :ok =
+             CommaWeb.CmftRuntimeEvents.draft(
+               reporter,
+               Map.put(idle, "source_message_ids", ids)
+             )
+
+    assert {^group_id, "cnv1_router", %{"message_id" => "confirmed"}} = next_redelivery()
+    assert :ok = CommaWeb.CmftRuntimeEvents.draft(reporter, idle)
+    assert {^group_id, "cnv1_router", %{"message_id" => "late"}} = next_redelivery()
+  end
+
+  test "CmftRuntimeEvents.draft on idle redelivers unsettled inputs once, survives errors, and skips cft_req threads",
+       %{project: project, router_agent: router} do
+    {station, socket, reporter, session_id, group_id} =
+      redelivery_context(project, router, "acct-unsettled")
+
+    source_x = "im_provider:slack:sl_1:C1:T1:1700000100.000100"
+
+    origin_x = %{
+      "provider" => "slack",
+      "agent_group_id" => group_id,
+      "source_actor_type" => "provider_user",
+      "source_message_id" => source_x,
+      "provider_context" => %{"connect_id" => "sl_1", "channel_id" => "C1", "thread_ts" => "T1"}
+    }
+
+    entry = %{
+      source_message_id: source_x,
+      conversation_message_id: "msg1_orig_1",
+      conversation_source: %{
+        "conversation_id" => "cnv1_router",
+        "participant_id" => "ptp1_router",
+        "generation" => session_id,
+        "start_seq" => 0,
+        "seq" => 1
+      },
+      payload: %{
+        session_id: session_id,
+        role: "user",
+        kind: "user",
+        content: "check alert",
+        trusted_origin: origin_x
+      }
+    }
+
+    stage_task =
+      Task.async(fn -> SessionDelivery.stage(router.salix_agent_id, entry, cmft_check: true) end)
+
+    {_, frame} = accept_inbound_frame!(socket)
+    assert frame["metadata"]["source_message_id"] == source_x
+    assert {:ok, :committed, []} = Task.await(stage_task, :infinity)
+
+    # StationMcp tools/call marks _meta.source_message_ids as seen.
+    SystemsRuntime.put_env(:comma_web, :station_mcp_tools_fn, fn _ctx -> [] end)
+
+    mcp_conn =
+      mcp_req(station, %{
+        "jsonrpc" => "2.0",
+        "id" => 1,
+        "method" => "tools/call",
+        "params" => %{
+          "name" => "cft_tool_search",
+          "arguments" => %{"query" => "slack"},
+          "_meta" => %{"source_message_ids" => [source_x]}
+        }
+      })
+
+    assert mcp_conn.status == 200
+
+    # Swarm request thread (cft_req:) never triggers Router unsettled redelivery.
+    assert :ok =
+             CommaWeb.CmftRuntimeEvents.draft(
+               reporter,
+               %{
+                 "thread_key" => "cft_req:srq_123",
+                 "status" => "idle",
+                 "project_id" => project.id
+               }
+             )
+
+    # A Router idle would already have cleared the active input, even if
+    # the asynchronous redelivery has not reached our mailbox yet.
+    assert source_x in SalixAgent.ExternalTurnSources.list(router.salix_agent_id, session_id)
+
+    # Router idle draft triggers deterministic redelivery once.
+    assert :ok =
+             CommaWeb.CmftRuntimeEvents.draft(
+               reporter,
+               %{
+                 "thread_key" => "cmft:router:" <> project.id,
+                 "status" => "idle",
+                 "project_id" => project.id
+               }
+             )
+
+    expected_req_id = "external-turn-unsettled:" <> source_x
+
+    assert {^group_id, "cnv1_router",
+            %{
+              "participant_id" => "ptp1_router",
+              "message_id" => "msg1_orig_1",
+              "request_id" => ^expected_req_id
+            }} = next_redelivery()
+
+    # Redelivery failure is swallowed; draft/2 still returns :ok.
+    source_err = "im_provider:slack:sl_1:C1:T2:1700000101.000100"
+    origin_err = Map.put(origin_x, "source_message_id", source_err)
+    entry_err = SalixAgent.InternalSession.source_entry(origin_err, source_err)
+
+    assert :ok =
+             SalixAgent.ExternalTurnSources.owe(
+               router.salix_agent_id,
+               session_id,
+               source_err,
+               entry_err,
+               %{
+                 group_id: group_id,
+                 conversation_id: "cnv1_router",
+                 message_id: "msg1_orig_2",
+                 participant_id: "ptp1_router"
+               }
+             )
+
+    assert :ok =
+             SalixAgent.ExternalTurnSources.seen(router.salix_agent_id, session_id, [source_err])
+
+    SystemsRuntime.put_env(:comma_web, :cmft_redelivery_test_result, :raise)
+
+    assert :ok =
+             CommaWeb.CmftRuntimeEvents.draft(
+               reporter,
+               %{
+                 "thread_key" => "cmft:router:" <> project.id,
+                 "status" => "idle",
+                 "project_id" => project.id
+               }
+             )
+
+    assert {^group_id, "cnv1_router", %{"message_id" => "msg1_orig_2"}} = next_redelivery()
+  end
+
+  test "redelivered frame signs its own :redelivery: source_message_id and passes task provenance check",
+       %{project: project, router_agent: router} do
+    {_station, sock_state} = setup_cmft_station!(project, "acct-redelivery-prov")
+    {:ok, _} = Cmft.set_execution_mode(project.id, "cmft", force: true)
+    Cache.reset_all()
+
+    {:ok, agent_rec} = SalixAgent.AgentControl.get_record(router.salix_agent_id)
+    {:ok, session_id} = SalixStore.RuntimeIds.persisted_router_session_id(agent_rec)
+    group_id = project.salix_group_id
+
+    orig_source = "im_provider:slack:sl_1:C1:T1:1700000200.000100"
+    redelivery_source = orig_source <> ":redelivery:abcdef1234"
+
+    origin = %{
+      "provider" => "slack",
+      "agent_group_id" => group_id,
+      "source_actor_type" => "provider_user",
+      "source_message_id" => orig_source,
+      "source_text" => "please investigate",
+      "principal_ref" => %{
+        "version" => 1,
+        "kind" => "connected",
+        "provider" => "slack",
+        "subject_id" => "U_LIN",
+        "group_id" => group_id,
+        "connect_id" => "sl_1"
+      },
+      "provider_context" => %{"connect_id" => "sl_1", "channel_id" => "C1", "thread_ts" => "T1"}
+    }
+
+    entry = %{
+      source_message_id: redelivery_source,
+      conversation_message_id: "msg1_orig_prov",
+      conversation_source: %{
+        "conversation_id" => "cnv1_router",
+        "participant_id" => "ptp1_router",
+        "generation" => session_id,
+        "start_seq" => 0,
+        "seq" => 2
+      },
+      payload: %{
+        session_id: session_id,
+        kind: "user",
+        role: "user",
+        content: "please investigate",
+        trusted_origin: origin
+      }
+    }
+
+    stage_task =
+      Task.async(fn ->
+        SessionDelivery.stage(router.salix_agent_id, entry, cmft_check: true)
+      end)
+
+    {_sock_state, frame} = accept_inbound_frame!(sock_state)
+    assert {:ok, :committed, []} = Task.await(stage_task, :infinity)
+
+    token = get_in(frame, ["session_mcp", "cft", "headers", "x-cmft-session-token"])
+    assert is_binary(token)
+    assert {:ok, claims} = CommaWeb.CmftMcpToken.verify(token)
+    assert claims.source_message_ids == [redelivery_source]
+
+    assert claims.origin["source_message_id"] == orig_source
+
+    assert :ok =
+             SalixAgent.ExternalTurnSources.seen(
+               router.salix_agent_id,
+               session_id,
+               claims.source_message_ids
+             )
+
+    # A confirmed redelivery must not be owed again.
+    assert {:ok, %{"status" => "idle", "unsettled" => []}} =
+             SalixAgent.AgentActor.external_activity(
+               router.salix_agent_id,
+               session_id,
+               "idle",
+               nil
+             )
+
+    # Named task.create using the redelivery source passes ToolCallProvenance validation.
+    assert {:ok, origins, _} =
+             SalixAgent.ExternalToolCall.resolve_origins(
+               router.salix_agent_id,
+               session_id,
+               claims.source_message_ids,
+               %{redelivery_source => claims.origin}
+             )
+
+    redelivery_origin = Map.fetch!(origins, redelivery_source)
+
+    ctx = %{
+      group_id: group_id,
+      source_message_ids: [redelivery_source],
+      trusted_origins: [redelivery_origin],
+      requester_source_message_ids: [redelivery_source],
+      acting: SalixAgent.ToolCallProvenance.activation_acting([redelivery_origin])
+    }
+
+    assert {:ok, bound_ctx} =
+             SalixAgent.ToolCallProvenance.select(
+               %{
+                 name: "im_api.internal.task.create",
+                 args: %{"source_message_id" => redelivery_source, "content" => "Investigate"}
+               },
+               ctx
+             )
+
+    assert SalixStore.ActingPerson.source_message_id(bound_ctx) == redelivery_source
+  end
+
   # ── Helpers ────────────────────────────────────────────────────────────
 
   defp setup_cmft_station!(project, acct_label) do

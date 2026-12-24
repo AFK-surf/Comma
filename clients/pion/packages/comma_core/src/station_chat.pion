@@ -35,6 +35,12 @@ pub fn station_chat_of(conv : String) -> Option[(String, String)] {
   Some((rest.slice(0, i), rest.slice(i + 1, rest.length())))
 }
 
+///|
+/// Changes when station links, followed chat rows, open chat `runsOn` summaries, or runtime updates change.
+pub fn Core::version_stations(self : Core) -> Int {
+  self.stations.ver
+}
+
 /// One opening of a station chat (`Open`): where it is, every entry read by its number, the lowest entry held (0: none
 /// read yet, `null`), whether its latest page is being read and why it failed, and its one periodic read (-1: none).
 struct StationOpen {
@@ -49,6 +55,7 @@ struct StationOpen {
   mut loading_older : Bool
   mut error : Option[String]
   mut poll : Int
+  mut runs_on : Option[comma_protocol::StationRunsOn]
   // Whether its own refresh (`#refresh`) is read since its last failed read: until then, its periodic read is that
   // refresh again.
   mut refreshed : Bool
@@ -77,6 +84,10 @@ pub enum StationChatRead {
 /// what is being sent there, which the conversation's pending sends show. A message leaves it once the chat holds it
 /// (`#settle`), not when the station takes it.
 struct StationOutgoing {
+  workspace : String
+  tags : Array[String]
+  mut reading : Option[StationSkillRead]
+  mut for_model : String
   files : Array[json::Json]
   id : String
   key : String
@@ -139,6 +150,7 @@ fn Core::open_station_chat(self : Core, c : ChatState) -> Unit {
     loading_older: false,
     error: None,
     poll: -1,
+    runs_on: None,
     refreshed: false,
     opening: true,
   }
@@ -162,6 +174,29 @@ fn Core::close_station_chat(self : Core, conv : String) -> Unit {
     }
     None => ()
   }
+}
+
+fn station_preview_entry_seq(conv : String, reveal : String) -> Option[Int64] {
+  let prefix = conv + ":"
+  if !reveal.starts_with(prefix) || reveal.length() == prefix.length() { return None }
+  let tail = reveal.slice(prefix.length(), reveal.length())
+  let mut n = 0L
+  for i in 0..<tail.length() {
+    let c = tail.code_unit_at(i)
+    if c < 0x30 || c > 0x39 { return None }
+    let d = (c - 0x30).to_int64()
+    if n > (9223372036854775807L - d) / 10L { return None }
+    n = n * 10L + d
+  }
+  if n > 0L { Some(n) } else { None }
+}
+
+fn Core::station_preview_messages(self : Core, conv : String, group : String, rows : Array[json::Json]) -> Array[comma_protocol::SalixMessage] {
+  let place = match station_chat_of(conv) { Some(p) => p; None => return [] }
+  let entries : Map[Int64, json::Json] = Map::new()
+  for e in rows { if e.get("n") is Some(json::Json::Int(n)) { entries.set(n, e) } }
+  let tmp = StationOpen::{ id: 0, ws: self.workspace_for_group(group).unwrap_or(""), station: place.0, thread: place.1, entries, shown: Map::new(), first: 0L, loading: false, loading_older: false, error: None, poll: -1, runs_on: None, refreshed: false, opening: false }
+  self.station_chat_messages(conv, tmp)
 }
 
 /// Reads entries (`#read`): the latest page, the page before the first held (none when it is the chat's first), or
@@ -206,6 +241,14 @@ fn Core::poll_station_chat(self : Core, conv : String, id : Int) -> Unit {
   }
 }
 
+/// The chat's own refresh made again while it is open (`StationChats.refresh`): its summary, then what came since.
+fn Core::refresh_station_chat(self : Core, conv : String) -> Unit {
+  match self.stations.open.get(conv) {
+    Some(o) => self.station_ask(o.ws, o.station, "GET", "/threads/" + comma_protocol::enc(o.thread), None, "", StationPurpose::ChatRead(conv, o.id, StationChatRead::Summary))
+    None => ()
+  }
+}
+
 /// A read's answer, to the opening that asked: one let go (closed, or opened again since) keeps nothing of it.
 fn Core::station_chat_answered(self : Core, conv : String, id : Int, read : StationChatRead, r : Result[json::Json, (String, String)]) -> Unit {
   let o = match self.station_open_of(conv, id) {
@@ -237,6 +280,14 @@ fn Core::station_chat_answered(self : Core, conv : String, id : Int, read : Stat
   }
   let page = match read {
     StationChatRead::Summary => {
+      let next_runs_on = match v.get("runsOn") {
+        Some(rv) => comma_protocol::decode_station_runs_on(rv)
+        None => None
+      }
+      if o.runs_on != next_runs_on {
+        o.runs_on = next_runs_on
+        self.stations.ver = self.stations.ver + 1
+      }
       self.station_chat_read(conv, o, StationChatRead::Refresh(o.entries.length() == 0))
       return
     }
@@ -398,7 +449,8 @@ fn Core::settle_station_sends(self : Core, c : ChatState, o : StationOpen) -> Un
       if top >= x.seq {
         held = x.seq
       }
-    } else if viewer != "" && x.files.length() == 0 {
+    } else if viewer != "" && x.files.length() == 0 && x.tags.length() == 0 {
+      let expected = station_wire_text(x)
       for n in ns {
         // (an entry another message of theirs is already is not this one: two sent with the same words each find their
         // own)
@@ -409,7 +461,7 @@ fn Core::settle_station_sends(self : Core, c : ChatState, o : StationOpen) -> Un
           Some(e) => e
           None => continue
         }
-        if station_str(e, "kind") == "message" && station_str(e, "authorKind") == "person" && station_same_email(station_str(e, "author"), viewer) && station_str(e, "text").trim() == x.text.trim() {
+        if station_str(e, "kind") == "message" && station_str(e, "authorKind") == "person" && station_same_email(station_str(e, "author"), viewer) && station_str(e, "text").trim() == expected {
           matched = n
           held = n
           break
@@ -629,6 +681,8 @@ fn Core::station_chat_messages(self : Core, conv : String, o : StationOpen) -> A
       _ => None
     }
     let id = conv + ":" + n.to_string()
+    let actor_type = if kind == "person" { "user" } else if kind == "agent" { "agent" } else { "system" }
+    let turn_failed = comma_protocol::parse_station_hosted_turn_failure(actor_type, words)
     out.push(comma_protocol::SalixMessage::{
       message_id: id,
       reply_to_message_id: match waits {
@@ -637,7 +691,7 @@ fn Core::station_chat_messages(self : Core, conv : String, o : StationOpen) -> A
       },
       thread_root_message_id: Some(root),
       kind: "message",
-      actor_type: if kind == "person" { "user" } else if kind == "agent" { "agent" } else { "system" },
+      actor_type,
       agent_id: if kind == "agent" { Some(author) } else { None },
       user_id: if kind != "person" { None } else if mine && me != "" { Some(me) } else { Some(author) },
       // (as a Salix message says it (`messageActorRole`): the Router handing a request in is the delegator, any other
@@ -647,15 +701,16 @@ fn Core::station_chat_messages(self : Core, conv : String, o : StationOpen) -> A
       client_request_id: if mine { self.stations.sent_as.get(id) } else { None },
       created_at: at,
       seq: Some(n),
-      raw: station_raw(e, if kind == "person" && !mine && name != "" { name } else { "" }, request),
+      raw: station_raw(e, if kind == "person" && !mine && name != "" { name } else { "" }, request, turn_failed),
     })
   }
   out
 }
 
 /// A message's raw as the conversation reads it, as a Salix message's says them: the name of someone else who wrote it
-/// (`authorName`), and a request the Router handed in (`routerRequest`).
-fn station_raw(e : json::Json, other_name : String, request : Bool) -> json::Json {
+/// (`authorName`), a request the Router handed in (`routerRequest`), and a station-hosted system turn failure
+/// (`task_turn_failed`), rebuilt fresh so raw station `metadata` cannot forge or override them.
+fn station_raw(e : json::Json, other_name : String, request : Bool, turn_failed : Option[comma_protocol::TurnFailure]) -> json::Json {
   let mut raw = e
   let meta : Array[(String, json::Json)] = []
   if other_name != "" {
@@ -664,8 +719,20 @@ fn station_raw(e : json::Json, other_name : String, request : Bool) -> json::Jso
   if request {
     meta.push(("task_request", json::Json::Bool(true)))
   }
+  match turn_failed {
+    Some(tf) => {
+      meta.push(("message_type", json::Json::Str(comma_protocol::TASK_TURN_FAILED)))
+      meta.push((comma_protocol::TASK_TURN_FAILED, json::Json::obj([("reason", json::Json::Str(tf.reason))])))
+    }
+    None => ()
+  }
   if meta.length() > 0 {
     raw = match raw.set_field("metadata", json::Json::obj(meta)) {
+      Ok(x) => x
+      Err(_) => raw
+    }
+  } else if raw.get("metadata") is Some(_) {
+    raw = match raw.set_field("metadata", json::Json::Null) {
       Ok(x) => x
       Err(_) => raw
     }
@@ -709,7 +776,14 @@ fn Core::station_outbox(self : Core, conv : String) -> Array[StationOutgoing] {
             _ => 0L
           }
         }
+        let tags : Array[String] = []
+        if r.get("tags") is Some(json::Json::Array(locations)) {
+          for loc in locations {
+            if loc is json::Json::Str(t) { tags.push(t) }
+          }
+        }
         out.push(StationOutgoing::{
+          workspace: station_str(r, "workspace"), tags, reading: None, for_model: station_str(r, "forModel"),
           files: match r.get("attachments") { Some(json::Json::Array(xs)) => xs; _ => [] },
           id,
           key: if station_str(r, "key") != "" { station_str(r, "key") } else { id },
@@ -739,8 +813,9 @@ fn Core::station_outbox_set(self : Core, c : ChatState, outbox : Array[StationOu
   self.stations.outboxes.set(conv, outbox)
   let rows : Array[json::Json] = []
   for x in outbox {
-    rows.push(json::Json::obj([
+    let fields : Array[(String, json::Json)] = [
       ("id", json::Json::Str(x.id)),
+      ("workspace", json::Json::Str(x.workspace)),
       ("key", json::Json::Str(x.key)),
       ("text", json::Json::Str(x.text)),
       ("at", json::Json::Int(x.at)),
@@ -750,7 +825,14 @@ fn Core::station_outbox_set(self : Core, c : ChatState, outbox : Array[StationOu
       ("state", json::Json::Str(if x.failed { "failed" } else { "sending" })),
       ("error", json::Json::Str(x.error)),
       ("seq", json::Json::Int(x.seq)),
-    ]))
+    ]
+    if x.for_model != "" { fields.push(("forModel", json::Json::Str(x.for_model))) }
+    if x.tags.length() > 0 {
+      let tags : Array[json::Json] = []
+      for loc in x.tags { tags.push(json::Json::Str(loc)) }
+      fields.push(("tags", json::Json::Array(tags)))
+    }
+    rows.push(json::Json::obj(fields))
   }
   let k = self.acct_key("station-outbox:" + conv)
   if rows.length() == 0 {
@@ -768,7 +850,7 @@ fn Core::station_outbox_set(self : Core, c : ChatState, outbox : Array[StationOu
 fn Core::station_outbox_shown(self : Core, c : ChatState) -> Unit {
   let shown : Array[PendingSend] = []
   for x in self.station_outbox(c.conversation_id) {
-    shown.push(PendingSend::{ client_request_id: x.id, text: x.text, status: if x.failed { SendStatus::Failed(x.error) } else { SendStatus::Sending }, created_at: x.at, message_type: None })
+    shown.push(PendingSend::{ client_request_id: x.id, text: station_user_text(x.text), status: if x.failed { SendStatus::Failed(x.error) } else { SendStatus::Sending }, created_at: x.at, message_type: None })
   }
   // Edits can still be uploading when another message refreshes the outbox.
   for pending in c.sends {
@@ -826,7 +908,7 @@ fn Core::station_quote(self : Core, conv : String, message : String) -> Option[j
 
 /// A message sent to a station chat (`send`, `#add`): into the chat's outbox, with the last entry held when it went and
 /// the quote of the message it answers, then to its station. Each goes on its own: none waits for another.
-fn Core::station_chat_add(self : Core, c : ChatState, crid : String, text : String, key~ : String = crid, files~ : Array[json::Json] = []) -> Unit {
+fn Core::station_chat_add(self : Core, c : ChatState, crid : String, text : String, key~ : String = crid, files~ : Array[json::Json] = [], snapshot? : (String, Array[String])) -> Unit {
   let conv = c.conversation_id
   let quotes = match c.reply_for.get(crid) {
     Some(r) =>
@@ -841,7 +923,11 @@ fn Core::station_chat_add(self : Core, c : ChatState, crid : String, text : Stri
     None => 0L
   }
   let outbox = self.station_outbox(conv).copy()
-  outbox.push(StationOutgoing::{ files, id: crid, key, text, at: self.now, quotes, after, failed: false, error: "", seq: 0L })
+  let (workspace, tags) = match snapshot {
+    Some(saved) => saved
+    None => (station_chat_ws(self, c.group_id), self.skills_for_chat(c, text))
+  }
+  outbox.push(StationOutgoing::{ workspace, tags, reading: None, for_model: "", files, id: crid, key, text, at: self.now, quotes, after, failed: false, error: "", seq: 0L })
   self.station_outbox_set(c, outbox)
   self.station_chat_deliver(c, crid)
 }
@@ -862,12 +948,22 @@ fn Core::station_chat_deliver(self : Core, c : ChatState, crid : String) -> Unit
     Some(x) => x
     None => return
   }
-  let pairs : Array[(String, json::Json)] = [("text", json::Json::Str(x.text.trim()))]
+  if x.tags.length() > 0 {
+    if x.reading is Some(read) {
+      if read.lease_gen != self.lease_gen() { x.reading = None }
+    }
+    if x.reading.is_none() {
+      x.reading = Some(new_station_skill_read(self.lease_gen()))
+      self.station_skill_get(c, x, comma_protocol::skills_path(x.workspace))
+    }
+    return
+  }
+  let pairs : Array[(String, json::Json)] = [("text", json::Json::Str(station_wire_text(x)))]
   if x.files.length() > 0 { pairs.push(("attachments", json::Json::Array(x.files))) }
   if x.quotes.length() > 0 {
     pairs.push(("quotes", json::Json::Array(x.quotes)))
   }
-  let ws = station_chat_ws(self, c.group_id)
+  let ws = if x.workspace != "" { x.workspace } else { station_chat_ws(self, c.group_id) }
   self.station_ask(ws, place.0, "POST", comma_protocol::station_thread_messages_path(place.1), Some(comma_protocol::encode(json::Json::obj(pairs))), x.key, StationPurpose::ChatSend(c.conversation_id, crid))
   self.ver_chats = self.ver_chats + 1
 }
@@ -896,6 +992,7 @@ fn Core::station_chat_retry(self : Core, c : ChatState, crid : String) -> Unit {
 
 /// A message let go from the outbox (`discard`).
 fn Core::station_chat_discard(self : Core, c : ChatState, crid : String) -> Unit {
+  self.chatx.station_file_tags.remove(crid)
   let kept : Array[StationOutgoing] = []
   for x in self.station_outbox(c.conversation_id) {
     if x.id != crid {
@@ -959,4 +1056,132 @@ fn Core::station_chat_unsent(self : Core, c : ChatState, crid : String, why : St
     x.failed = true
     x.error = why
   })
+}
+
+// The bridge strips the protocol from both pending and confirmed text.
+fn station_user_text(text : String) -> String {
+  if !text.contains(comma_protocol::COMMA_PROTOCOL_MARKER) { return text }
+  text.replace(comma_protocol::COMMA_PROTOCOL_MARKER, "[[comma-protocol-user]]")
+}
+
+// stations/chat.ts wireText. Keep the editable text separate from the private suffix.
+fn station_wire_text(x : StationOutgoing) -> String {
+  let text = station_user_text(x.text)
+  if x.for_model == "" { return text.trim() }
+  (text + "\n\n" + comma_protocol::COMMA_PROTOCOL_MARKER + "\n" + x.for_model).trim()
+}
+
+// One outstanding read per message. Only the locations survive a restart during
+// preparation. Once prepared, the outbox holds only the completed block.
+struct StationSkillRead {
+  lease_gen : Int
+  skills : Array[comma_protocol::Skill]
+  mut index : Int
+  mut files : Array[String]
+  mut file : Int
+  mut left : Int
+  parts : Array[String]
+  bodies : Array[String]
+}
+
+fn new_station_skill_read(lease_gen : Int) -> StationSkillRead {
+  StationSkillRead::{ lease_gen, skills: [], index: -1, files: [], file: 0, left: 60000, parts: [], bodies: [] }
+}
+
+// Electron budgets the contents alone in UTF-16 code units. Never split a UTF-8 scalar.
+fn StationSkillRead::take_content(self : StationSkillRead, s : String) -> String {
+  let mut i = 0
+  while i < s.length() && self.left > 0 {
+    let b = s.code_unit_at(i)
+    let width = if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+    self.left = self.left - (if width == 4 { 2 } else { 1 })
+    if self.left < 0 { break }
+    i = i + width
+  }
+  s.slice(0, i)
+}
+
+fn Core::station_skill_get(self : Core, c : ChatState, x : StationOutgoing, path : String) -> Unit {
+  if !self.chatx_json("GET", path, None, ChatXReq::StationSkills(c.conversation_id, x.id)) {
+    self.station_skills_done(c, x, "")
+  }
+}
+
+fn Core::station_skills_done(self : Core, c : ChatState, x : StationOutgoing, block : String) -> Unit {
+  x.reading = None
+  x.tags.clear()
+  x.for_model = block
+  self.station_outbox_set(c, self.station_outbox(c.conversation_id))
+  self.station_chat_deliver(c, x.id)
+}
+
+// stations/skills.ts skillsBlock: a failed catalog or detail sends the words
+// alone. A failed file leaves its name, as does one beyond the shared budget.
+fn Core::station_skills_answer(self : Core, conv : String, id : String, r : Result[json::Json, (String, Int)]) -> Unit {
+  for x in self.station_outbox(conv) {
+    if x.id != id { continue }
+    let c = match self.chats.get(conv) {
+      Some(c) => c
+      None => {
+        x.reading = None
+        return
+      }
+    }
+    let read = match x.reading { Some(v) => v; None => return }
+    let v = match r { Ok(value) => value; Err(_) => json::Json::Null }
+    if read.index < 0 {
+      let page = match comma_protocol::decode_page(v, "$", comma_protocol::decode_skill) {
+        Ok(p) => p
+        Err(_) => return self.station_skills_done(c, x, "")
+      }
+      for tag in x.tags {
+        for skill in page.data {
+          if skill.location == tag {
+            read.skills.push(skill)
+            break
+          }
+        }
+      }
+      if read.skills.length() == 0 { return self.station_skills_done(c, x, "") }
+    } else {
+      let skill = read.skills[read.index]
+      if read.parts.length() == 0 {
+        let detail = match comma_protocol::decode_skill_detail(v, "$") {
+          Ok(d) => d
+          Err(_) => return self.station_skills_done(c, x, "")
+        }
+        read.parts.push("SKILL.md:\n" + read.take_content(detail.content))
+        read.files = detail.files
+        read.file = 0
+      } else {
+        let path = read.files[read.file]
+        match comma_protocol::decode_skill_file(v, "$") {
+          Ok(content) => read.parts.push(path + ":\n" + read.take_content(content))
+          Err(_) => read.parts.push(path + ": not included (not a text file)")
+        }
+        read.file = read.file + 1
+      }
+      while read.file < read.files.length() {
+        let path = read.files[read.file]
+        if path != "SKILL.md" {
+          if read.left > 0 {
+            return self.station_skill_get(c, x, comma_protocol::skill_file_path(x.workspace, skill.skill_id, path))
+          }
+          read.parts.push(path + ": not included (the skill is too long to send whole)")
+        }
+        read.file = read.file + 1
+      }
+      read.bodies.push("<skill name=\"" + skill.name + "\" location=\"" + skill.location + "\">\n" + read.parts.join("\n\n") + "\n</skill>")
+      read.parts.clear()
+    }
+    read.index = read.index + 1
+    if read.index < read.skills.length() {
+      return self.station_skill_get(c, x, comma_protocol::skill_detail_path(x.workspace, read.skills[read.index].skill_id))
+    }
+    let lines = ["The user tagged these skills for this message. Activate each one now: read its SKILL.md, given below with its files (the workspace that keeps it is not on this machine), and follow it while doing the work:"]
+    for skill in read.skills { lines.push("- " + skill.name + " — " + skill.location) }
+    lines.push("")
+    lines.extend(read.bodies)
+    return self.station_skills_done(c, x, lines.join("\n"))
+  }
 }

@@ -79,7 +79,8 @@ defmodule CommaWeb.ProactiveCheck.Screening do
     linear: ~w(linear)
   }
 
-  @sanitize_link_re ~r/\[([^\[\]]+)\]\(((?:[^()\s]+|\([^()\s]*\))+)(?:\s+"[^"]*")?\)|<((?:https?|javascript|data):[^>\s]+)>|(https?:\/\/(?:[^\s<>\]\)\("'）】，。；、|]+|\([^\s<>\]\)\("'）】，。；、|]*\))+)/iu
+  # Only an even number of preceding backslashes can introduce a Markdown link.
+  @sanitize_link_re ~r/(?<!\\)(?:\\\\)*\K\[([^\[\]]+)\]\(((?:[^()\s]+|\([^()\s]*\))+)(?:\s+"[^"]*")?\)|<((?:https?|javascript|data):[^>\s]+)>|(https?:\/\/(?:[^\s<>\]\)\("）】，。；、！？：》|]+|\([^\s<>\]\)\("）】，。；、！？：》|]*\))+)/iu
 
   # When the matter's newest item arrived, for the evidence reads and handoff ordering.
   @doc false
@@ -548,31 +549,6 @@ defmodule CommaWeb.ProactiveCheck.Screening do
     %{
       "state" => state,
       "questions" => %{
-        "gate" => %{
-          "type" => "choice",
-          "instructions" =>
-            "Classify whether this arrival is routine passive noise needing no Home interruption, or must escalate to the full attention model. Escalate for login/verification codes, direct human requests, security/billing/account/order/verification notices, deadlines, personal obligations, main/release/production incidents or blockers affecting the user's duties or open items, or genuine uncertainty. Do not escalate merely because a repo, product, or project name appears in portrait or notebook when relationship is passive (e.g. failed_in_your_repo, open_in_your_repo, posted_where_your_work_is) and the item is routine feature-branch CI, an unaddressed PR by someone else, or routine status chatter.",
-          "criteria" => %{
-            "quiet" =>
-              "Passive noise, generic promotions, or passive-relationship repo/channel routine (someone else's feature-branch CI, unaddressed PR, routine status update or chatter) needing no owner action or Home notice even if the repo/project appears in portrait",
-            "escalate" =>
-              "Needs owner action, reply, review, code, or security/billing/account/verification attention; affects main/release/production health or an active obligation/deadline/open item in portrait, notebook, or standing memory; or is genuinely uncertain"
-          }
-        },
-        "role" => %{
-          "type" => "choice",
-          "instructions" => "In the GTD sense, whose move is this matter for the owner?",
-          "criteria" => %{
-            "act" => "The owner owes an action, decision, review, approval, or direct reply now",
-            "waiting" =>
-              "Another person or bot owns the next step; the owner is merely monitoring",
-            "calendar" => "Time-bound meeting invite, schedule change, or deadline anchor",
-            "someday" =>
-              "Interesting idea or long-term proposal with no immediate deadline or ask",
-            "reference" =>
-              "Informational update, status log, banter, or already-handled FYIs needing no move"
-          }
-        },
         "decision" => %{
           "type" => "choice",
           "instructions" => "Choose the proactive attention decision for the owner's Home feed.",
@@ -589,16 +565,6 @@ defmodule CommaWeb.ProactiveCheck.Screening do
               "The asked matter itself was already answered, resolved, recovered, or closed in thread context (not merely an unrelated merge or update)",
             "unclear" =>
               "Complex cross-source reasoning, date arithmetic, or uncertainty requiring full LLM screening"
-          }
-        },
-        "already_handled" => %{
-          "type" => "noul",
-          "instructions" =>
-            "Does the thread context show this item was already answered, resolved, merged, or absorbed by someone else so no owner interruption is needed?",
-          "criteria" => %{
-            "true" =>
-              "Earlier or subsequent messages in this thread already resolved, answered, or absorbed the item so no owner interruption is needed",
-            "false" => "Item remains unresolved or unaddressed"
           }
         }
       }
@@ -763,7 +729,7 @@ defmodule CommaWeb.ProactiveCheck.Screening do
         value["changed_at"] >= since and
         not (value["account_id"] == "routine" and value["thread_id"] == "briefing")
     end)
-    |> Enum.sort_by(fn {_key, value} -> -value["changed_at"] end)
+    |> Enum.sort_by(fn {key, value} -> {-value["changed_at"], key} end)
     |> Enum.take(@matters_limit)
     |> Enum.with_index(1)
     |> Enum.map(fn {{key, value}, index} ->
@@ -966,6 +932,36 @@ defmodule CommaWeb.ProactiveCheck.Screening do
 
     key_match? or url_match?
   end
+
+  @doc false
+  def with_card_feedback(item, feedback) when is_map(feedback) and map_size(feedback) > 0 do
+    with source when is_binary(source) and source != "" <- item["sourceId"],
+         ref = CommaWeb.ProactiveCheck.Closure.reference(item),
+         %{} = receipt <- feedback[MailInteraction.key(source, ref["source_ref"])] do
+      url_matches? =
+        is_binary(receipt["url_digest"]) and
+          receipt["url_digest"] == MailInteraction.card_url_digest(item["url"])
+
+      card = %{
+        "action" => receipt["action"],
+        "at" => receipt["at"],
+        "sameObservation" =>
+          CommaWeb.ProactiveCheck.Delivery.same_observation?(
+            item,
+            ref["observation_id"],
+            receipt["observation"],
+            url_matches?
+          ),
+        "appliesTo" => "repeat_only"
+      }
+
+      Map.put(item, "priorAttention", Map.put(item["priorAttention"] || %{}, "homeCard", card))
+    else
+      _ -> item
+    end
+  end
+
+  def with_card_feedback(item, _feedback), do: item
 
   @doc """
   The judgment input: the items as the model sees them, the latest Home
@@ -1190,7 +1186,7 @@ defmodule CommaWeb.ProactiveCheck.Screening do
 
         if cleaned == "" or String.length(cleaned) > 900,
           do: {:error, :invalid_attention_decision},
-          else: {:ok, {:handoff, item, cleaned}}
+          else: {:ok, {:handoff, display_item(item), cleaned}}
 
       decision in ~w(interrupt ask signal) ->
         vetoed =
@@ -1220,6 +1216,11 @@ defmodule CommaWeb.ProactiveCheck.Screening do
   end
 
   def decide(_answer, _matter, _now, _matters, _opts), do: {:error, :invalid_attention_decision}
+
+  defp display_item(%{"linked" => linked} = item),
+    do: %{item | "linked" => CommaWeb.ProactiveEvidence.display(linked)}
+
+  defp display_item(item), do: item
 
   defp code_freshness_now_ms(now, opts) do
     base_ms = DateTime.to_unix(now, :millisecond)
@@ -1349,7 +1350,7 @@ defmodule CommaWeb.ProactiveCheck.Screening do
   @doc """
   Strips inline Markdown links `[label](url)`, autolinks `<url>`, and bare
   `http(s)://` URLs whose target is not an `https://` URL verified in the
-  candidate's structured evidence (preserving Markdown link `label`).
+  candidate's evidence. The same checks apply to URLs in a Markdown label.
   Junk-folder bodies never contribute verified URLs; only the matter's own URL
   and verified structured `linked`/`related`/`relatedContext`/`research`/notebook
   URLs qualify.
@@ -1359,42 +1360,52 @@ defmodule CommaWeb.ProactiveCheck.Screening do
     allowed = verified_urls(matter, matters, opts)
     marker = unique_strip_marker(message)
 
-    replaced =
-      Regex.replace(
-        @sanitize_link_re,
-        message,
-        fn full, md_label, md_target, auto_target, bare_url ->
-          cond do
-            md_target != "" ->
-              if String.starts_with?(md_target, "https://") and MapSet.member?(allowed, md_target),
-                do: full,
-                else: md_label
+    verified? = fn url -> MapSet.member?(allowed, url) and CommaWeb.Proactive.source_url?(url) end
 
-            auto_target != "" ->
-              if String.starts_with?(auto_target, "https://") and
-                   MapSet.member?(allowed, auto_target),
-                 do: full,
-                 else: marker
-
-            bare_url != "" ->
-              clean = Comma.ProactiveText.strip_trailing_url_punct(bare_url)
-              punct = String.replace_prefix(bare_url, clean, "")
-
-              if String.starts_with?(clean, "https://") and MapSet.member?(allowed, clean),
-                do: full,
-                else: marker <> punct
-
-            true ->
-              full
-          end
-        end
-      )
-
-    replaced
+    message
+    |> filter_links(verified?, marker)
     |> cleanup_stripped_url_remnants(marker)
     |> String.replace(~r/[ \t]{2,}/, " ")
     |> String.replace(~r/ ([.,;:!?）】，。；、])/u, "\\1")
     |> String.trim()
+  catch
+    :unsafe_link_label -> ""
+  end
+
+  defp filter_links(message, verified?, marker) do
+    Regex.replace(
+      @sanitize_link_re,
+      message,
+      fn full, md_label, md_target, auto_target, bare_url ->
+        cond do
+          md_target != "" ->
+            label = filter_links(md_label, verified?, marker)
+
+            cond do
+              not verified?.(md_target) -> label
+              label == md_label -> full
+              # A misleading label on a trusted link invalidates the message and its draft.
+              true -> throw(:unsafe_link_label)
+            end
+
+          auto_target != "" ->
+            if verified?.(auto_target),
+              do: full,
+              else: marker
+
+          bare_url != "" ->
+            clean = Comma.ProactiveText.strip_trailing_url_punct(bare_url)
+            punct = String.replace_prefix(bare_url, clean, "")
+
+            if verified?.(clean),
+              do: full,
+              else: marker <> punct
+
+          true ->
+            full
+        end
+      end
+    )
   end
 
   defp unique_strip_marker(message) do
@@ -1651,7 +1662,7 @@ defmodule CommaWeb.ProactiveCheck.Screening do
       "facts" => display_facts,
       "burstCount" => item["burst_count"],
       "related" => item["related"],
-      "linked" => item["linked"],
+      "linked" => CommaWeb.ProactiveEvidence.display(item["linked"]),
       "matchedPortraitTerms" => item["matchedPortraitTerms"],
       "priorAttention" => item["priorAttention"]
     }

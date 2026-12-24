@@ -542,7 +542,8 @@ it("does not call a still screen dead when its station never says it is alive", 
 
 it("tries again by itself after giving up, and not after a refusal", async () => {
   const after = vi.spyOn(uiClock, "after");
-  const waits = () => after.mock.calls.filter(([ms]) => ms === 30_000);
+  // Its first wait, soon or not.
+  const waits = () => after.mock.calls.filter(([ms]) => ms === 500 || ms === 30_000);
   const run = async (code: string, message = code) => {
     const view = viewing();
     const before = waits().length;
@@ -586,7 +587,6 @@ it("tries again by itself after giving up, and not after a refusal", async () =>
 
 it("goes on waiting while it tries again by itself", async () => {
   const after = vi.spyOn(uiClock, "after");
-  const waits = () => after.mock.calls.filter(([ms]) => ms === 30_000);
   const view = viewing();
   const codes = ["upstream_unavailable", "unreachable"];
   let opens = 0;
@@ -611,11 +611,13 @@ it("goes on waiting while it tries again by itself", async () => {
   );
   await until(() => views.at(-1)?.state === "failed");
   expect(views.at(-1)?.failure).toBe("upstream_unavailable");
-  const armed = waits().length;
-  const again = waits().at(-1)?.[1] as () => void;
+  const again = after.mock.calls.filter(([ms]) => ms === 500).at(-1)?.[1] as () => void;
+  // (the stream's own waits, apart from the view's clocks)
+  const waits = () => after.mock.calls.filter(([, run]) => run === again);
   again();
   await until(() => opens === 2);
-  await until(() => waits().length === armed + 1);
+  await until(() => waits().length === 2);
+  expect(waits().map(([ms]) => ms)).toEqual([500, 1000]);
   expect(views.at(-1)?.state).toBe("failed");
   held.release();
   after.mockRestore();

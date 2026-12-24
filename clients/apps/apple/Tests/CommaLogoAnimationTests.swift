@@ -50,6 +50,28 @@ final class CommaLogoAnimationTests: XCTestCase {
         XCTAssertEqual(wrapped, CommaLogoAnimationValues.animationFrame(elapsed: 0))
         let negative = CommaLogoAnimationValues.animationFrame(elapsed: -0.4)
         XCTAssertEqual(negative, CommaLogoAnimationValues.animationFrame(elapsed: 3.0))
+
+        // Continuous cadence (used by launch loading) maintains constant perceived zoom velocity
+        // across the entire cycle with no static ease-in/ease-out dead zone and wraps seamlessly.
+        let cycle = CommaLogoAnimationMetrics.continuousCycleDuration
+        let continuousWrap = CommaLogoAnimationValues.animationFrame(
+            elapsed: cycle + 0.35,
+            cadence: .continuous()
+        )
+        let continuousBase = CommaLogoAnimationValues.animationFrame(
+            elapsed: 0.35,
+            cadence: .continuous()
+        )
+        XCTAssertEqual(continuousWrap.zoom, continuousBase.zoom, accuracy: 1e-6)
+        XCTAssertEqual(continuousWrap.nestedScale, continuousBase.nestedScale, accuracy: 1e-6)
+
+        // Every 0.1 s step in continuous mode must visibly advance zoom (constant log-zoom rate).
+        let expectedRatio = pow(Double(CommaLogoAnimationMetrics.finalZoom), 0.1 / cycle)
+        for step in 0..<13 {
+            let a = CommaLogoAnimationValues.animationFrame(elapsed: Double(step) * 0.1, cadence: .continuous())
+            let b = CommaLogoAnimationValues.animationFrame(elapsed: Double(step + 1) * 0.1, cadence: .continuous())
+            XCTAssertEqual(Double(b.zoom / a.zoom), expectedRatio, accuracy: 1e-5)
+        }
     }
 
     @MainActor

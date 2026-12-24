@@ -91,6 +91,14 @@ const group = (g: Partial<UsageGroup>): UsageGroup => ({
 });
 
 test("prices are found however a profile spells the model, and cost counts each kind of token", () => {
+  assert.equal(price("claude-opus-5-6")?.input, 4.0);
+  assert.equal(price("anthropic/claude-opus-5-6[1m]")?.cacheRead, 0.2);
+  assert.equal(price("anthropic/claude-opus-5.6")?.input, 4.0);
+  assert.equal(price("claude-opus-5.6[1m]")?.cacheRead, 0.2);
+  assert.equal(price("claude-opus-5-6[1m]")?.cacheRead, 0.2);
+  assert.equal(price("claude-sonnet-5-6")?.input, 2.0);
+  assert.equal(price("anthropic/claude-sonnet-5-6[1m]")?.cacheRead, 0.1);
+  assert.equal(price("anthropic/claude-sonnet-5.6")?.cacheRead, 0.1);
   assert.equal(price("claude-opus-5-5")?.input, 4.0);
   assert.equal(price("anthropic/claude-opus-5-5[1m]")?.cacheRead, 0.2);
   assert.equal(price("claude-opus-5")?.input, 5.0);

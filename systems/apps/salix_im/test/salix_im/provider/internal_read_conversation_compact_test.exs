@@ -467,6 +467,47 @@ defmodule SalixIM.Provider.InternalReadConversationCompactTest do
     task["conversation_id"]
   end
 
+  test "internal.read_conversation validates and reads both without query and with query", ctx do
+    chat = conversation!(ctx)
+    append!(ctx, chat, "hello from internal chat")
+
+    dispatch_ctx =
+      %{
+        agent_id: ctx.router,
+        group_id: ctx.group,
+        role: "router",
+        runtime_kind: :internal,
+        visible_reply_guard: :clean,
+        visible_reply_phase: :clean
+      }
+      |> SalixAgent.TestSupport.with_plugin_projection()
+
+    dispatch_ctx =
+      Map.put(
+        dispatch_ctx,
+        :tool_disclosure,
+        SalixAgent.ToolDisclosure.materialize("router", :internal, dispatch_ctx)
+      )
+
+    for args <- [
+          %{"conversation_id" => chat},
+          %{"connect_id" => "internal", "conversation_id" => chat, "query" => "legacy caller"}
+        ] do
+      assert [%{error: false, content: content}] =
+               SalixAgent.SessionToolDispatch.execute(
+                 [%{id: "read-1", name: @tool, args: args}],
+                 dispatch_ctx
+               )
+
+      body = Jason.decode!(content)
+      assert body["conversation_id"] == chat
+
+      assert Enum.any?(body["messages"], fn msg ->
+               msg["content"] == [%{"text" => "hello from internal chat", "type" => "text"}]
+             end)
+    end
+  end
+
   defp append!(ctx, conversation, content, attrs \\ %{}) do
     assert {:ok, message} =
              ConversationServer.append_group_conversation_message(

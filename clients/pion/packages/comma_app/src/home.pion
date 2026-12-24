@@ -1050,7 +1050,7 @@ pub fn deck_routine_card_live(
   f : Frame,
   item_fn : () -> (String, comma_app_state::RoutineItem),
   local? : DeckLocal,
-  on_ask? : (String) -> Unit,
+  on_ask? : (String) -> Bool,
   ask_field_ref? : signals::Ref[Option[ui::Field]],
   ask_view_ref? : signals::Ref[Option[view::View]],
   draft_view_ref? : signals::Ref[Option[view::View]],
@@ -1081,7 +1081,7 @@ pub fn deck_review_card_live(
   r_fn : () -> comma_app_state::RoutineReview,
   local? : DeckLocal,
   source_fn~ : () -> String = fn() { "" },
-  on_ask? : (String) -> Unit,
+  on_ask? : (String) -> Bool,
   ask_field_ref? : signals::Ref[Option[ui::Field]],
   ask_view_ref? : signals::Ref[Option[view::View]],
   draft_view_ref? : signals::Ref[Option[view::View]],
@@ -1138,9 +1138,13 @@ pub fn deck_review_card_live(
         m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::MarkReviewDone(routine_key(id))))
       }
       _ => {
+        let blocked = signals::untracked(fn() { m.has_failed_attachment("home") })
         // (sent into Router Chat, the floating Router opening on it (RouterChatFloatingContext.tsx `sendPrompt`))
         m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(true)))
         m.act(comma_app_state::AppAction::SendTo("home", comma_app_state::review_execute_prompt(r, edited_now(r, option), option, zh)))
+        if blocked {
+          return
+        }
         m.act(comma_app_state::AppAction::HandleRecommendation(id))
       }
     }
@@ -2025,6 +2029,7 @@ fn home_chat_column(col : view::View, f : Frame, chat : Array[comma_app_state::M
   let m = f.model
   video_surface.provide_is(col, surface.unwrap_or(VideoSurface::{ active: fn() { m.router_open() }, return_to_surface: None }))
   chat_narrow.provide_by(col, narrow)
+  provide_outgoing_composer(col)
   let messages = if live { fn() { m.chat.get() } } else { fn() { chat } }
   let ts = thread_scroll()
   // (files the host says are held over the window, over this column: the window's drop takes them onto Home's

@@ -8,6 +8,9 @@
 // (apps/AppsRoute.tsx) and People (people/PeopleRoute.tsx). The fixture is made up: lin@example.com in "Smoke
 // Workspace", with Lin, Kai and Mia.
 
+import "comma_protocol"
+import "text"
+
 ///|
 /// One day in milliseconds.
 pub let day_ms : Int64 = 86400000L
@@ -336,13 +339,24 @@ pub fn inbox_position(rows : Array[TaskItem], id : String) -> (Int, Int) {
 /// and index in it).
 #derive(Eq)
 pub enum PaletteEntry {
-  PaletteTask(String)
+  PaletteTask(String, String)
   PaletteAction(Shortcut)
   PaletteFile(String)
   PaletteMenu(MenuCommand)
-  PaletteHit(String)
-  PaletteTaskFile(String, String, Int)
+  PaletteHit(String, String, String)
+  PaletteTaskFile(String, String, String, Int)
 }
+
+///|
+/// The Task preview target selected in the command palette: `(group, id, reveal)`.
+#derive(Eq)
+pub struct PalettePreviewTarget {
+  pub group : String
+  pub id : String
+  pub reveal : String
+}
+
+pub let palette_preview_none : PalettePreviewTarget = PalettePreviewTarget::{ group: "", id: "", reveal: "" }
 
 ///|
 /// A command of the desktop app's application menu the palette offers after the shortcuts' (AppCommandPalette
@@ -469,6 +483,7 @@ pub fn MenuCommand::moves(self : MenuCommand) -> Bool {
 #derive(Eq)
 pub struct TaskHit {
   id : String
+  group : String
   title : String
   title_marks : Array[(Int, Int)]
   excerpt : String
@@ -483,6 +498,7 @@ pub struct TaskHit {
 #derive(Eq)
 pub struct TaskFileHit {
   task : String
+  group : String
   task_title : String
   message : String
   index : Int
@@ -499,6 +515,7 @@ pub struct TaskFileHit {
 #derive(Eq)
 pub struct PaletteFound {
   query : String
+  group : String
   status : String
   hits : Array[TaskHit]
   files : Array[TaskFileHit]
@@ -578,21 +595,10 @@ fn starts_point(b : Int) -> Bool {
 }
 
 ///|
-/// The words as the palette's searches take them (`boundedTaskQuery`): trimmed, at most 128 code points.
+/// The words as the palette's searches take them (`boundedTaskQuery`): ES-trimmed, NFKC-normalized, at most 128 code points.
 pub fn palette_query(q : String) -> String {
-  let t = q.trim(" ").to_string()
-  let mut n = 0
-  let mut i = 0
-  while i < t.length() {
-    if starts_point(t.code_unit_at(i)) {
-      if n == 128 {
-        return t.view(0, i).to_string()
-      }
-      n += 1
-    }
-    i += 1
-  }
-  t
+  // Match Electron's two-stage AppCommandPalette -> core/src/search.ts bound so this key stays idempotent with comma_core's PaletteFound.query.
+  comma_protocol::bounded_search_query(comma_protocol::bounded_search_query(q))
 }
 
 ///|
@@ -617,13 +623,12 @@ pub fn utf16_span(text : String, span : (Int, Int)) -> (Int, Int) {
   (at(span.0), at(span.1))
 }
 
-// (a search's words: split on spaces, each once, the longest first, as `findTextHighlights` tries them)
+// (a search's words: NFKC + Unicode lowercase, split on ES whitespace, each once, longest first)
 fn mark_words(query : String) -> Array[String] {
   let words : Array[String] = []
-  for w in query.split(" ") {
-    let t = w.to_string()
-    if t != "" && !words.contains(t) {
-      words.push(t)
+  for w in comma_protocol::split_es_whitespace(comma_protocol::normalize_nfkc_lower(query)) {
+    if !words.contains(w) {
+      words.push(w)
     }
   }
   let n = words.length()
@@ -642,60 +647,85 @@ fn mark_words(query : String) -> Array[String] {
 }
 
 ///|
-/// findTextHighlights: where the words of `query` are in `text` (any case), left to right, a span meeting the one
-/// before it joined with it; each as (start, end) in this string's offsets.
+/// findTextHighlights: where the words of `query` are in `text`, matching with NFKC + Unicode lowercase and ES
+/// whitespace tokens so highlighting agrees with `title_matches` (covering fullwidth and ligature matches beyond
+/// Electron `searchText.ts`'s `giu` regex). Matched original UTF-8 byte spans are sorted and merged so the output is
+/// strictly ascending, pairwise disjoint, and non-adjacent even when NFKC CCC reordering visits spans out of order.
 pub fn find_text_highlights(text : String, query : String) -> Array[(Int, Int)] {
-  let words : Array[String] = []
-  for w in mark_words(query) {
-    words.push(ascii_lower(w))
-  }
+  let words = mark_words(query)
   let out : Array[(Int, Int)] = []
-  if words.length() == 0 {
+  if words.length() == 0 || text == "" {
     return out
   }
-  let hay = ascii_lower(text)
-  let mut i = 0
-  while i < hay.length() {
-    let mut took = 0
+  let (hay, orig_s, orig_e) = comma_protocol::fold_nfkc_lower_spans(text)
+  let bounds : Array[Int] = []
+  let mut bi = 0
+  while bi < hay.length() {
+    if starts_point(hay.code_unit_at(bi)) {
+      bounds.push(bi)
+    }
+    bi += 1
+  }
+  let sc_count = bounds.length()
+  bounds.push(hay.length())
+  let raw : Array[(Int, Int)] = []
+  let mut si = 0
+  while si < sc_count {
+    let bstart = bounds[si]
+    let mut end_si = si
     for w in words {
-      if i + w.length() <= hay.length() && hay.view(i, i + w.length()).to_string() == w {
-        took = w.length()
-        break
+      let bend = bstart + w.length()
+      if bend <= hay.length() && hay.view(bstart, bend).to_string() == w {
+        let mut ej = si + 1
+        while ej < sc_count && bounds[ej] < bend {
+          ej += 1
+        }
+        if bounds[ej] == bend {
+          end_si = ej
+          break
+        }
       }
     }
-    if took == 0 {
-      i += 1
+    if end_si == si {
+      si += 1
       continue
     }
-    let end = i + took
-    let n = out.length()
-    if n > 0 && i <= out[n - 1].1 {
-      let (s, e) = out[n - 1]
-      out[n - 1] = (s, if end > e { end } else { e })
-    } else {
-      out.push((i, end))
+    let mut os = orig_s[si]
+    let mut oe = orig_e[si]
+    for k in (si + 1)..<end_si {
+      if orig_s[k] < os { os = orig_s[k] }
+      if orig_e[k] > oe { oe = orig_e[k] }
     }
-    i = end
+    raw.push((os, oe))
+    si = end_si
   }
-  out
-}
-
-// (where each code point of `text` begins)
-fn point_starts(text : String) -> Array[Int] {
-  let out : Array[Int] = []
-  let mut i = 0
-  while i < text.length() {
-    if starts_point(text.code_unit_at(i)) {
-      out.push(i)
+  let rlen = raw.length()
+  let mut i = 1
+  while i < rlen {
+    let cur = raw[i]
+    let mut j = i
+    while j > 0 && (raw[j - 1].0 > cur.0 || (raw[j - 1].0 == cur.0 && raw[j - 1].1 > cur.1)) {
+      raw[j] = raw[j - 1]
+      j -= 1
     }
+    raw[j] = cur
     i += 1
+  }
+  for span in raw {
+    let n = out.length()
+    if n > 0 && span.0 <= out[n - 1].1 {
+      let (s, e) = out[n - 1]
+      out[n - 1] = (s, if span.1 > e { span.1 } else { e })
+    } else {
+      out.push(span)
+    }
   }
   out
 }
 
 ///|
 /// firstHighlightExcerpt: the first span (`marks`, in this string's offsets: `utf16_span`) kept near the start of a
-/// one-line subtitle, 12 characters before it and 36 after, an ellipsis where the text is cut; the span moved with it.
+/// one-line subtitle, 12 grapheme clusters before it and 36 after (UAX #29), an ellipsis where cut; the span moved with it.
 /// No valid span: the text as it is.
 pub fn first_highlight_excerpt(text : String, marks : Array[(Int, Int)]) -> (String, Array[(Int, Int)]) {
   if marks.length() == 0 {
@@ -705,15 +735,17 @@ pub fn first_highlight_excerpt(text : String, marks : Array[(Int, Int)]) -> (Str
   if start < 0 || start >= end || end > text.length() {
     return (text, [])
   }
-  let points = point_starts(text)
+  let bounds = text::graphemes_utf8(text)
+  let count = bounds.length() - 1
   let mut at = -1
-  let mut after = points.length()
-  for k, p in points {
-    let next = if k + 1 < points.length() { points[k + 1] } else { text.length() }
+  let mut after = count
+  for k in 0..<count {
+    let p = bounds[k]
+    let next = bounds[k + 1]
     if at < 0 && p <= start && start < next {
       at = k
     }
-    if after == points.length() && p >= end {
+    if after == count && p >= end {
       after = k
     }
   }
@@ -721,26 +753,20 @@ pub fn first_highlight_excerpt(text : String, marks : Array[(Int, Int)]) -> (Str
     return (text, [])
   }
   let from_k = if at - 12 < 0 { 0 } else { at - 12 }
-  let to_k = if after + 36 > points.length() { points.length() } else { after + 36 }
-  let from = if from_k < points.length() { points[from_k] } else { 0 }
-  let to = if to_k < points.length() { points[to_k] } else { text.length() }
+  let to_k = if after + 36 > count { count } else { after + 36 }
+  let from = bounds[from_k]
+  let to = bounds[to_k]
   let prefix = if from > 0 { "…" } else { "" }
   let suffix = if to < text.length() { "…" } else { "" }
   (prefix + text.view(from, to).to_string() + suffix, [(prefix.length() + start - from, prefix.length() + end - from)])
 }
 
 ///|
-/// titleMatches: every word of `query` (split on spaces, case-folded) is in one of `titles`.
+/// titleMatches: every word of `query` (NFKC + Unicode lowercase, split on ES whitespace) is in one of `titles`.
 pub fn title_matches(query : String, titles : Array[String]) -> Bool {
-  let words : Array[String] = []
-  for w in ascii_lower(query).split(" ") {
-    let t = w.to_string()
-    if t != "" {
-      words.push(t)
-    }
-  }
+  let words = comma_protocol::split_es_whitespace(comma_protocol::normalize_nfkc_lower(query))
   for title in titles {
-    let hay = ascii_lower(title)
+    let hay = comma_protocol::normalize_nfkc_lower(title)
     let mut all = true
     for w in words {
       if !hay.contains(w) {
@@ -763,6 +789,17 @@ pub fn title_matches(query : String, titles : Array[String]) -> Bool {
 /// `title` gives a command's title in the locale shown (`english` its English name, which also matches). Where no
 /// search is known at all (`found` None: a host that searches nothing), the Tasks and Drive's files whose titles hold
 /// the words. Empty groups are left out.
+///|
+/// Resolves `id`'s Group from explicit `task_groups`, falling back to `current_group`.
+pub fn task_group_of(task_groups : Array[(String, String)], id : String, current_group : String) -> String {
+  for p in task_groups {
+    if p.0 == id && p.1 != "" {
+      return p.1
+    }
+  }
+  current_group
+}
+
 pub fn palette_groups(
   query : String,
   tasks : Array[TaskItem],
@@ -771,8 +808,10 @@ pub fn palette_groups(
   english~ : (Shortcut) -> String = fn(_s : Shortcut) { "" },
   menus~ : Array[(MenuCommand, String, String)] = [],
   found~ : Option[PaletteFound] = None,
+  task_groups~ : Array[(String, String)] = [],
+  current_group~ : String = "",
 ) -> Array[PaletteGroup] {
-  let q = query.trim(" ").to_string()
+  let q = comma_protocol::trim_es_whitespace(query)
   let actions : Array[PaletteEntry] = []
   for a in palette_actions() {
     if q == "" || title_matches(q, [title(a), english(a)]) {
@@ -795,10 +834,12 @@ pub fn palette_groups(
     (false, Some(f)) =>
       if f.query == palette_query(q) {
         for h in f.hits {
-          task_rows.push(PaletteEntry::PaletteHit(h.id))
+          let g = if h.group != "" { h.group } else { f.group }
+          task_rows.push(PaletteEntry::PaletteHit(h.id, g, h.message))
         }
         for fl in f.files {
-          file_rows.push(PaletteEntry::PaletteTaskFile(fl.task, fl.message, fl.index))
+          let g = if fl.group != "" { fl.group } else { f.group }
+          file_rows.push(PaletteEntry::PaletteTaskFile(fl.task, g, fl.message, fl.index))
         }
       }
     _ => {
@@ -807,7 +848,7 @@ pub fn palette_groups(
           break
         }
         if q == "" || title_matches(q, [t.title]) {
-          task_rows.push(PaletteEntry::PaletteTask(t.id))
+          task_rows.push(PaletteEntry::PaletteTask(t.id, task_group_of(task_groups, t.id, current_group)))
         }
       }
       if q != "" {
@@ -869,43 +910,73 @@ pub fn palette_shows(query : String, groups : Array[PaletteGroup], found : Optio
 /// keys lit (`chosen`) while it is still listed, else the first row's if it is a Task (the row lit as the rows came),
 /// else the first Task listed; "" none. Only a Task has a preview: the pointer lighting a row, or the keys an action,
 /// leave the pane on the Task it showed.
-pub fn palette_preview(rows : Array[PaletteEntry], chosen : String) -> String {
-  let active = 0
-  let ids : Array[String] = []
+///|
+/// The Task preview target the palette shows (`previewValue`), keyed by `(group, id, reveal)`.
+pub fn palette_preview_target(rows : Array[PaletteEntry], chosen : PalettePreviewTarget) -> PalettePreviewTarget {
+  let targets : Array[PalettePreviewTarget] = []
   for e in rows {
-    match e {
-      PaletteEntry::PaletteTask(id) | PaletteEntry::PaletteHit(id) => ids.push(id)
-      _ => ()
+    let t = e.preview_target()
+    if t.id != "" {
+      targets.push(t)
     }
   }
-  if chosen != "" && ids.contains(chosen) {
+  if chosen.id != "" && targets.contains(chosen) {
     return chosen
   }
-  if active >= 0 && active < rows.length() {
-    match rows[active] {
-      PaletteEntry::PaletteTask(id) | PaletteEntry::PaletteHit(id) => return id
-      _ => ()
+  if rows.length() > 0 {
+    let first = rows[0].preview_target()
+    if first.id != "" {
+      return first
     }
   }
-  if ids.length() > 0 { ids[0] } else { "" }
+  if targets.length() > 0 { targets[0] } else { palette_preview_none }
 }
 
 ///|
 /// The Task a palette row is ("" an action or a file).
 pub fn PaletteEntry::task(self : PaletteEntry) -> String {
   match self {
-    PaletteEntry::PaletteTask(id) | PaletteEntry::PaletteHit(id) => id
+    PaletteEntry::PaletteTask(id, _) | PaletteEntry::PaletteHit(id, _, _) => id
     _ => ""
   }
 }
 
 ///|
-/// The Task found as `id` in `found`.
-pub fn found_hit(found : Option[PaletteFound], id : String) -> Option[TaskHit] {
+/// The Group a palette row belongs to ("" an action or a Drive file).
+pub fn PaletteEntry::group(self : PaletteEntry) -> String {
+  match self {
+    PaletteEntry::PaletteTask(_, group) | PaletteEntry::PaletteHit(_, group, _) | PaletteEntry::PaletteTaskFile(_, group, _, _) => group
+    _ => ""
+  }
+}
+
+///|
+/// The Message a palette hit reveals ("" none).
+pub fn PaletteEntry::reveal(self : PaletteEntry) -> String {
+  match self {
+    PaletteEntry::PaletteHit(_, _, message) => message
+    _ => ""
+  }
+}
+
+///|
+/// The `(group, id, reveal)` preview target for a Task or search-hit row.
+pub fn PaletteEntry::preview_target(self : PaletteEntry) -> PalettePreviewTarget {
+  match self {
+    PaletteEntry::PaletteTask(id, group) => PalettePreviewTarget::{ group, id, reveal: "" }
+    PaletteEntry::PaletteHit(id, group, message) => PalettePreviewTarget::{ group, id, reveal: message }
+    _ => palette_preview_none
+  }
+}
+
+///|
+/// The Task found matching `(group, id, message)` in `found` (empty `group`/`message` matches any).
+pub fn found_hit_for(found : Option[PaletteFound], group : String, id : String, message : String) -> Option[TaskHit] {
   match found {
     Some(f) => {
       for h in f.hits {
-        if h.id == id {
+        let hg = if h.group != "" { h.group } else { f.group }
+        if h.id == id && (group == "" || hg == group) && (message == "" || h.message == message) {
           return Some(h)
         }
       }
@@ -916,12 +987,13 @@ pub fn found_hit(found : Option[PaletteFound], id : String) -> Option[TaskHit] {
 }
 
 ///|
-/// The file found at (`task`, `message`, `index`) in `found`.
-pub fn found_file(found : Option[PaletteFound], task : String, message : String, index : Int) -> Option[TaskFileHit] {
+/// The file found at `(group, task, message, index)` in `found` (empty `group` matches any).
+pub fn found_file_for(found : Option[PaletteFound], group : String, task : String, message : String, index : Int) -> Option[TaskFileHit] {
   match found {
     Some(f) => {
       for x in f.files {
-        if x.task == task && x.message == message && x.index == index {
+        let fg = if x.group != "" { x.group } else { f.group }
+        if x.task == task && (group == "" || fg == group) && x.message == message && x.index == index {
           return Some(x)
         }
       }

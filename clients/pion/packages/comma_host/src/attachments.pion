@@ -900,7 +900,8 @@ struct TakenBatch {
   files : Array[TakenFile]
   refused : Array[Refusal]
   mut attached : Bool
-  mut apart : Int
+  mut reported : Int
+  mut submitted : Bool
   ended : (Bool, Array[Refusal]) -> Unit
 }
 
@@ -928,7 +929,20 @@ fn next_path_key() -> String {
 }
 
 fn thread_attach_count(m : comma_app_state::AppModel, thread : String) -> Int {
-  signals::untracked(fn() { m.attachments_for(thread).length() + m.pasted_for(thread).items.length() })
+  signals::untracked(fn() { m.attachment_count(thread) })
+}
+
+fn keep_refusals(bridge : comma_bridge::Bridge, thread : String, refused : Array[Refusal]) -> Unit {
+  let rows : Array[(String, String)] = []
+  for r in refused {
+    let name = match r {
+      Refusal::TooMany(n) | Refusal::TooLarge(n, _) | Refusal::Empty(n) |
+      Refusal::Incomplete(n) | Refusal::OverBudget(n) => n
+      Refusal::Folder(_) => continue
+    }
+    rows.push((name, refusal_words([r])))
+  }
+  bridge.refuse_attachments(thread, rows)
 }
 
 fn wants_path_fitting(name : String, size : Int64) -> Bool {
@@ -1016,6 +1030,7 @@ pub fn take_files_for(bridge : comma_bridge::Bridge, thread : String, files : Ar
   let m = bridge.model
   let pre = admit_raw_bytes(thread_attach_count(m, thread) + files_host_pending_count(thread), files, byte_attach_file_max())
   if pre.taken.length() == 0 {
+    keep_refusals(bridge, thread, pre.refused)
     ended(false, pre.refused)
     return
   }
@@ -1031,11 +1046,13 @@ pub fn take_files_for(bridge : comma_bridge::Bridge, thread : String, files : Ar
     if fitted.length() > 0 {
       bridge.picked_for(thread, comma_app_state::PickFor::PickAttach, fitted)
     }
+    keep_refusals(bridge, thread, pre.refused)
     ended(fitted.length() > 0, pre.refused)
     return
   }
+  keep_refusals(bridge, thread, pre.refused)
   let h = files_hosts[0]
-  let batch = TakenBatch::{ thread, target: BatchTarget::AttachThread(thread), workspace: h.workspace_for(thread), account: h.account(), files: [], refused: pre.refused, attached: false, apart: 0, ended }
+  let batch = TakenBatch::{ thread, target: BatchTarget::AttachThread(thread), workspace: h.workspace_for(thread), account: h.account(), files: [], refused: pre.refused, attached: false, reported: pre.refused.length(), submitted: false, ended }
   for f in pre.taken {
     h.next = h.next + 1
     let _ = h.bridge.model.note_attachment_order(preparing_key(h.next))
@@ -1071,6 +1088,7 @@ pub fn take_dropped_paths(bridge : comma_bridge::Bridge, thread : String, paths 
     locals.push(LocalDroppedFile::{ name, path: p.path, size: p.size.to_int64(), dir: p.dir })
   }
   let (admitted, refused) = admit_local_paths(thread_attach_count(m, thread) + files_host_pending_count(thread), locals, max_bytes=if bridge.attachment_station(thread) != "" { comma_app_state::station_file_limit } else { ATTACH_STREAM_MAX })
+  keep_refusals(bridge, thread, refused)
   if admitted.length() == 0 {
     ended(false, refused)
     return
@@ -1093,7 +1111,7 @@ pub fn take_dropped_paths(bridge : comma_bridge::Bridge, thread : String, paths 
     return
   }
   let h = files_hosts[0]
-  let batch = TakenBatch::{ thread, target: BatchTarget::AttachThread(thread), workspace: h.workspace_for(thread), account: h.account(), files: [], refused, attached: false, apart: 0, ended }
+  let batch = TakenBatch::{ thread, target: BatchTarget::AttachThread(thread), workspace: h.workspace_for(thread), account: h.account(), files: [], refused, attached: false, reported: refused.length(), submitted: false, ended }
   for f in admitted {
     h.next = h.next + 1
     let _ = h.bridge.model.note_attachment_order(preparing_key(h.next))
@@ -1146,7 +1164,7 @@ pub fn rebind_file_bytes(bridge : comma_bridge::Bridge, conv : String, crid : St
     )],
     refused: [],
     attached: false,
-    apart: 0,
+    reported: 0, submitted: false,
     ended: fn(_any : Bool, _refused : Array[Refusal]) { () },
   }
   h.batches.push(batch)
@@ -1183,7 +1201,7 @@ pub fn rebind_file_path(bridge : comma_bridge::Bridge, conv : String, crid : Str
     )],
     refused: [],
     attached: false,
-    apart: 0,
+    reported: 0, submitted: false,
     ended: fn(_any : Bool, _refused : Array[Refusal]) { () },
   }
   h.batches.push(batch)
@@ -1213,7 +1231,7 @@ fn enqueue_held_attachments(
     files: [],
     refused: pre_refused,
     attached: false,
-    apart: 0,
+    reported: 0, submitted: false,
     ended,
   }
   for it in items {
@@ -1278,7 +1296,7 @@ fn rebind_file_held(
     )],
     refused: [],
     attached: false,
-    apart: 0,
+    reported: 0, submitted: false,
     ended,
   }
   h.batches.push(batch)
@@ -1329,6 +1347,7 @@ fn FilesHost::mark_submitted(self : FilesHost, keys : Array[String]) -> Unit {
     for f in b.files {
       if keys.contains(preparing_key(f.id)) {
         f.submitted = true
+        b.submitted = true
       }
     }
   }
@@ -1383,6 +1402,7 @@ fn FilesHost::send_next(self : FilesHost) -> Unit {
             f.held_failed = true
             f.reserved_bytes = 0L
             f.phase = FilePhase::FileReady
+            b.refused.push(Refusal::Incomplete(f.name))
           }
           return
         }
@@ -1577,13 +1597,26 @@ fn FilesHost::tick(self : FilesHost) -> Unit {
         i = i + 1
       }
     }
+    // Publish new failures on the batch's thread unless Send already claimed the batch.
+    if b.target is BatchTarget::AttachThread(_) && b.reported < b.refused.length() {
+      if !b.submitted {
+        let fresh : Array[Refusal] = []
+        for i in b.reported..<b.refused.length() { fresh.push(b.refused[i]) }
+        keep_refusals(self.bridge, b.thread, fresh)
+      }
+      b.reported = b.refused.length()
+    }
     if b.files.length() == 0 { done.push(b) } else { left.push(b) }
   }
   self.batches.clear()
   self.batches.extend(left)
   self.say()
   for b in done {
-    (b.ended)(b.attached, b.refused)
+    if b.target is BatchTarget::AttachThread(_) && b.submitted && b.refused.length() > 0 {
+      (b.ended)(b.attached, [])
+    } else {
+      (b.ended)(b.attached, b.refused)
+    }
   }
   if moved && left.length() > 0 {
     ui::wake_after(1.0)

@@ -354,6 +354,23 @@ class InboxContextTest {
         }
     }
 
+    @Test fun `iMessage origin renders the full-bleed Messages logo clipped to a circle`() {
+        val context = activity
+        val disc = OriginDisc(context).apply { show("imessage") }
+        assertEquals("imessage", disc.key)
+        val size = context.dp(32)
+        disc.measure(View.MeasureSpec.makeMeasureSpec(size, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(size, View.MeasureSpec.EXACTLY))
+        disc.layout(0, 0, size, size)
+        val bitmap = android.graphics.Bitmap.createBitmap(size, size, android.graphics.Bitmap.Config.ARGB_8888)
+        disc.draw(android.graphics.Canvas(bitmap))
+        // Corner outside the circle stays transparent.
+        assertEquals(0, android.graphics.Color.alpha(bitmap.getPixel(0, 0)))
+        // Full-bleed provider_imessage grades from light green at the top to deeper green at the bottom.
+        val topG = android.graphics.Color.green(bitmap.getPixel(size / 2, context.dp(2)))
+        val botG = android.graphics.Color.green(bitmap.getPixel(size / 2, size - context.dp(3)))
+        assertTrue("expected gradient green (topG=$topG, botG=$botG)", topG > botG + 20)
+    }
+
     @Test fun `Comma's mark is the page's colour on a disc of its ink, by day`() = commaMarkInverts()
 
     @Config(sdk = [35], qualifiers = "+night")

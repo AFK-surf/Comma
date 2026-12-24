@@ -1,4 +1,4 @@
-defmodule SalixAgent.Tools.DynamicUIView do
+defmodule SalixStore.DynamicUIView do
   @moduledoc """
   Strict structural validator and title extractor for declarative Generative UI
   view trees (`version: 4`, `payload.view`).

@@ -127,6 +127,8 @@ pub fn send_local_files_body(
   reply_to_message_id : Option[String],
   client_timezone : Option[String],
   skills~ : Array[String] = [],
+  client_location~ : Option[ClientLocation] = None,
+  client_device_id~ : Option[String] = None,
 ) -> json::Json {
   let blocks : Array[json::Json] = []
   if text != "" {
@@ -149,10 +151,7 @@ pub fn send_local_files_body(
     Some(r) => pairs.push(("reply_to_message_id", jstr(r)))
     None => ()
   }
-  match client_timezone {
-    Some(tz) => if tz != "" { pairs.push(("client_timezone", jstr(tz))) }
-    None => ()
-  }
+  push_send_context(pairs, client_timezone, client_location, client_device_id)
   if skills.length() > 0 {
     let xs : Array[json::Json] = []
     for l in skills {

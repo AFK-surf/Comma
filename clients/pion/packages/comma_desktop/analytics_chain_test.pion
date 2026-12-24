@@ -28,7 +28,7 @@ test "analytics chain: the whole run's bodies carry no mark of the person, only 
       out.to_string()
     },
     fn() { 1765411200000L + n.to_int64() },
-    fn(g : Int, base : String, body : String) { sent.push((g, base, body)) },
+    fn(g : Int, _tag : Int, base : String, body : String) { sent.push((g, base, body)) },
     fn(g : Int) { stops.push(g) },
   )
   b.set_analytics(

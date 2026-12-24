@@ -196,6 +196,8 @@ pub enum ExtraCmd {
   EnterInvite(String)
   AcceptEntered
   ClearInvite
+  // Clear only the entered invite preview and its `invite:enter` error, keeping any created invite link intact.
+  ClearEnteredInvite
   // An invite someone nearby sent this computer (NearbyInvites.tsx): read in a workspace (token, workspace: whose it
   // is, the workspace accepting it gives them back), accepted into one (token, the preview's `back` workspace or ""),
   // or put away. Apart from the pasted link's, so the connect card and Enter invite never share a read.
@@ -232,17 +234,17 @@ enum ExtraReq {
   RevokeOthers
   DeletionCode
   DeleteAccount
-  EmailCode
-  EmailNewCode
-  EmailConfirm
+  EmailCode(Int)
+  EmailNewCode(Int)
+  EmailConfirm(Int)
   // A profile's change: its language, or (None) its name.
   SaveProfile(Option[String])
   // This device's language given to an account that has none: read back as the profile, a refusal said nowhere.
   OfferProfile
-  Summary(String)
-  Plans
+  Summary(String, Int)
+  Plans(Int)
   BillingPage(String)
-  Redeem(String)
+  Redeem(String, Int)
   // (workspace, plan)
   Preview(String, String)
   Change(String, String)
@@ -311,8 +313,8 @@ enum ExtraReq {
   PeopleChange(String, String)
   InviteCreated(String)
   // (the token previewed)
-  // (a link entered: its token and this read's own id, `Core::preview_read`)
-  InvitePreview(String, Int)
+  // (a link entered: its token, this read's own id `Core::preview_read`, and the workspace visit epoch)
+  InvitePreview(String, Int, Int)
   LinkPreview(String, Int)
   // (an accept of the link entered: the workspace sent back to, its token, the read of the opening that asked it
   // (`Core::preview_read`) and, an invite's, its inviter as that preview said)
@@ -578,6 +580,7 @@ struct ExtraState {
   mut deletion : Option[String]
   mut deletion_block : Option[(String, Array[String])]
   mut email_step : Int
+  mut email_flow_gen : Int
   mut email_challenge : String
   mut email_code : String
   mut email_pending_at : String
@@ -590,6 +593,8 @@ struct ExtraState {
   mut summary : Option[comma_protocol::BillingSummary]
   mut plans : Array[comma_protocol::BillingPlan]
   mut billing_error : Option[String]
+  mut billing_warning_failed : Bool
+  mut billing_plans_failed : Bool
   mut billing_read_ms : Int64
   credit_dismissed : Map[String, (String, Int)]
   mut credit_watch_ws : String
@@ -640,6 +645,8 @@ struct ExtraState {
   mut archived : Option[Array[comma_protocol::ArchivedTask]]
   mut archived_cursor : Option[String]
   mut archived_error : Option[String]
+  // The archived list with the Tasks stations host among it, as made at version `ver`.
+  mut archived_shown : Option[ArchivedShown]
   mut shared : Option[Array[comma_protocol::SharedTask]]
   mut shared_cursor : Option[String]
   mut shared_error : Option[String]
@@ -674,6 +681,7 @@ struct ExtraState {
   mut invite : Option[comma_protocol::RequestInvite]
   mut entered : Option[(String, String, Bool)]
   mut invite_preview : Option[comma_protocol::InvitePreview]
+  mut invite_preview_ws : String
   // The read of the link entered whose answer counts (0 none), and what its accept's answer said of the way back.
   mut entered_read : Int
   mut entered_reciprocal : Option[Bool]
@@ -732,6 +740,7 @@ fn new_extra_state() -> ExtraState {
     deletion: None,
     deletion_block: None,
     email_step: 0,
+    email_flow_gen: 0,
     email_challenge: "",
     email_code: "",
     email_pending_at: "",
@@ -744,6 +753,8 @@ fn new_extra_state() -> ExtraState {
     summary: None,
     plans: [],
     billing_error: None,
+    billing_warning_failed: false,
+    billing_plans_failed: false,
     billing_read_ms: 0L,
     credit_dismissed: Map::new(),
     credit_watch_ws: "",
@@ -785,6 +796,7 @@ fn new_extra_state() -> ExtraState {
     archived: None,
     archived_cursor: None,
     archived_error: None,
+    archived_shown: None,
     shared: None,
     shared_cursor: None,
     shared_error: None,
@@ -816,6 +828,7 @@ fn new_extra_state() -> ExtraState {
     invite: None,
     entered: None,
     invite_preview: None,
+    invite_preview_ws: "",
     entered_read: 0,
     entered_reciprocal: None,
     link_preview: None,
@@ -972,9 +985,9 @@ fn Core::on_credit_warning_poll(self : Core, gen : Int, ws : String) -> Unit {
   if cur_ws != ws {
     return
   }
-  self.extra_read("summary", comma_protocol::billing_summary_path(ws), ExtraReq::Summary(ws))
-  if self.extra.plans.length() == 0 {
-    self.extra_read("plans", comma_protocol::BILLING_PLANS_PATH, ExtraReq::Plans)
+  self.extra_read("summary", comma_protocol::billing_summary_path(ws), ExtraReq::Summary(ws, self.extra.workspace_epoch))
+  if self.extra.plans.length() == 0 || self.extra.billing_plans_failed {
+    self.extra_read("plans", comma_protocol::BILLING_PLANS_PATH, ExtraReq::Plans(self.extra.workspace_epoch))
   }
   self.schedule_credit_poll(ws)
 }
@@ -1010,9 +1023,15 @@ pub fn Core::cft_link_outcome(self : Core) -> Option[(Int, Bool, String)] {
 /// Active credit warning for the current workspace (`billing.ts` `creditWarning` + dismissal check).
 pub fn Core::credit_warning(self : Core) -> Option[comma_protocol::CreditWarning] {
   let x = self.extra
+  if x.billing_warning_failed {
+    return None
+  }
   match x.summary {
     None => None
-    Some(s) =>
+    Some(s) => {
+      if !s.managed_by_org && x.billing_plans_failed {
+        return None
+      }
       match comma_protocol::credit_warning_of(s, x.plans) {
         None => None
         Some(w) => {
@@ -1026,6 +1045,7 @@ pub fn Core::credit_warning(self : Core) -> Option[comma_protocol::CreditWarning
           }
         }
       }
+    }
   }
 }
 
@@ -1091,7 +1111,7 @@ pub fn Core::extra(self : Core) -> ExtraView {
     instructions_error: x.instructions_error,
     labels: x.labels,
     labels_error: x.labels_error,
-    archived: x.archived,
+    archived: self.archived_with_stations(),
     archived_more: x.archived_cursor.is_some(),
     archived_error: x.archived_error,
     shared: x.shared,
@@ -1360,6 +1380,18 @@ fn Core::extra_read(self : Core, area : String, path : String, req : ExtraReq) -
   }
 }
 
+// The archived list's first page, or the one at `cursor`: what failed before is no longer said (tasks-archive.ts `#read`).
+fn Core::read_archived(self : Core, group : String, cursor : Option[String]) -> Unit {
+  if self.extra.reading.contains("archived") {
+    return
+  }
+  if self.extra.archived_error is Some(_) {
+    self.extra.archived_error = None
+    self.bump_extra()
+  }
+  self.extra_read("archived", comma_protocol::archived_tasks_path(group, cursor), ExtraReq::Archived(group, cursor is Some(_)))
+}
+
 // A profile's turned-off models shown at once (models.ts `models.offer`).
 fn Core::show_disabled_models(self : Core, id : String, disabled : Array[String]) -> Unit {
   let kept : Array[comma_protocol::ModelProfile] = []
@@ -1558,80 +1590,189 @@ fn Core::extra_settled(self : Core, key : String, failed : Option[String]) -> Un
   self.bump_extra()
 }
 
+// Archives the Task `id` its station hosts, or takes it out of the archive (`stations/tasks.ts` `archive`): shown so at
+// once, and again as it was when the station refused. Refused here, and said, where the list does not hold it or it
+// may not be (`station_task_archive_availability`).
+fn Core::archive_station_task(self : Core, id : String, archived : Bool) -> Unit {
+  let key = (if archived { "archive:" } else { "unarchive:" }) + id
+  // (one at a time, either way: what it shows meanwhile is the change under way)
+  if self.extra.busy.contains("archive:" + id) || self.extra.busy.contains("unarchive:" + id) {
+    return
+  }
+  let mut refused = "unavailable"
+  let mut before : Option[comma_protocol::TaskConversation] = None
+  for t in self.tasks.station_items {
+    if t.id == id {
+      let (allowed, reason) = if archived { comma_protocol::station_task_archive_availability(t.status) } else { (t.status == "archived", "not_archived") }
+      if allowed { before = Some(t) } else { refused = reason }
+      break
+    }
+  }
+  match (before, self.station_task_at(id, self.current_workspace)) {
+    (Some(_), Some(at)) => {
+      let seq = self.begin_station_write(at, StationField::Status, Some(station_status_value(if archived { "archived" } else { "in_progress" })))
+      self.extra.busy.push(key)
+      self.extra.failed = None
+      self.bump_extra()
+      let body = if archived { Some(comma_protocol::encode(comma_protocol::jobj([("requireFinished", json::Json::Bool(true))]))) } else { None }
+      self.ask_station_task(at, if archived { "POST" } else { "DELETE" }, "/archive", body, StationTaskChange::Archived(seq, archived))
+    }
+    _ => {
+      self.extra.failed = Some((key, refused))
+      self.bump_extra()
+    }
+  }
+}
+
+fn Core::station_task_archived(self : Core, at : StationTaskAt, seq : Int, archived : Bool, failed : Option[String], fields : Array[(String, json::Json)]) -> Unit {
+  let said = match failed {
+    None => Some(station_status_value(if archived { "archived" } else { "in_progress" }))
+    // (its station says it is at work after all)
+    Some("http_409") if archived => Some(station_status_value("in_progress"))
+    Some(_) => None
+  }
+  if self.settle_station_write(at, StationField::Status, seq, failed is None, said, fields) is Some(_) {
+    self.extra_settled((if archived { "archive:" } else { "unarchive:" }) + at.conv, failed)
+  }
+}
+
+fn Core::reset_extra_for_workspace(self : Core, ws_id : String, group_id : String) -> Unit {
+  let ver = self.extra.ver
+  let ws_epoch = self.extra.workspace_epoch
+  let sessions = self.extra.sessions
+  // (the chat's credit warning watches whichever workspace is current (`useCreditWarning.ts`): its watchers and
+  // the dismissals, which are per billing account, stay; the poll moves to this one)
+  let watchers = self.extra.credit_watchers
+  let pm_group = self.extra.personal_meeting_group
+  let pm_loaded = self.extra.personal_meeting_loaded
+  let pm_enabled = self.extra.personal_meeting_enabled
+  let pm_rev = self.extra.personal_meeting_revision
+  let pm_sessions = self.extra.personal_meeting_sessions
+  let pm_leaving = self.extra.personal_meeting_leaving_ids
+  let pm_joined_seq = self.extra.personal_meeting_joined_seq
+  // (a link being entered stays: an invite's is previewed again for this workspace, as the page's effect runs
+  // again on `workspace`, useTaskRequestsCategory.tsx :141-166)
+  let entered = match self.extra.entered { Some((_, _, false)) => self.extra.entered; _ => None }
+  let link_preview = self.extra.link_preview
+  let link_read = self.extra.entered_read
+  match self.extra.credit_poll_timer { Some(id) => self.cancel_timer(id); None => () }
+  let pending_cft = self.extra.pending_cft_grant
+  // (the loopback sign-ins are the account's, not the workspace's: they go on, shown nowhere)
+  let loops = self.extra.loops
+  let fresh = new_extra_state()
+  copy_device_prefs(self.extra, fresh)
+  // The single outstanding clear belongs to this account and targets its original partition.
+  if self.extra.busy.contains("browser:clear") { fresh.busy.push("browser:clear") }
+  fresh.browser_local = self.extra.browser_local
+  fresh.browser_clear = self.extra.browser_clear
+  self.extra = fresh
+  self.loop_keep(loops)
+  self.extra.pending_cft_grant = pending_cft
+  self.extra.entered = entered
+  let next_epoch = ws_epoch + 1
+  self.extra.workspace_epoch = next_epoch
+  self.leave_station_task_changes()
+  match entered {
+    Some(("invite", t, _)) =>
+      if ws_id != "" {
+        let invite_ws = self.invite_preview_workspace()
+        self.extra.invite_preview_ws = invite_ws
+        let _ = self.extra_request("GET", comma_protocol::task_request_invite_path(t, invite_ws), None, ExtraReq::InvitePreview(t, self.preview_read(), next_epoch))
+      } else {
+        self.extra.invite_preview_ws = ""
+      }
+    // (a chat account link's read asks no workspace: the one out stays the one whose answer counts)
+    Some(_) => {
+      self.extra.link_preview = link_preview
+      self.extra.entered_read = link_read
+    }
+    None => ()
+  }
+  self.extra.personal_meeting_joined_seq = pm_joined_seq
+  if pm_group != "" && pm_group == group_id {
+    self.extra.personal_meeting_group = pm_group
+    self.extra.personal_meeting_loaded = pm_loaded
+    self.extra.personal_meeting_enabled = pm_enabled
+    self.extra.personal_meeting_revision = pm_rev
+    self.extra.personal_meeting_sessions = pm_sessions
+    self.extra.personal_meeting_leaving_ids = pm_leaving
+  }
+  self.extra.credit_watchers = watchers
+  // (the account's sessions are not the workspace's)
+  self.extra.sessions = sessions
+  self.extra.ver = ver + 1
+  self.extra.workspace = ws_id
+  self.extra.group = group_id
+  if watchers > 0 && ws_id != "" {
+    self.extra.credit_watch_ws = ws_id
+    self.extra_read("summary", comma_protocol::billing_summary_path(ws_id), ExtraReq::Summary(ws_id, next_epoch))
+    if self.extra.plans.length() == 0 {
+      self.extra_read("plans", comma_protocol::BILLING_PLANS_PATH, ExtraReq::Plans(next_epoch))
+    }
+    self.schedule_credit_poll(ws_id)
+  }
+}
+
 // The workspace the areas are for: the current one (the areas of another start from nothing).
 fn Core::extra_ws(self : Core) -> Option[(String, String)] {
   match self.current_ws() {
     Some(ws) => {
       if ws.id != self.extra.workspace {
-        let ver = self.extra.ver
-        let ws_epoch = self.extra.workspace_epoch
-        let sessions = self.extra.sessions
-        // (the chat's credit warning watches whichever workspace is current (`useCreditWarning.ts`): its watchers and
-        // the dismissals, which are per billing account, stay; the poll moves to this one)
-        let watchers = self.extra.credit_watchers
-        let pm_group = self.extra.personal_meeting_group
-        let pm_loaded = self.extra.personal_meeting_loaded
-        let pm_enabled = self.extra.personal_meeting_enabled
-        let pm_rev = self.extra.personal_meeting_revision
-        let pm_sessions = self.extra.personal_meeting_sessions
-        let pm_leaving = self.extra.personal_meeting_leaving_ids
-        let pm_joined_seq = self.extra.personal_meeting_joined_seq
-        // (a link being entered stays: an invite's is previewed again for this workspace, as the page's effect runs
-        // again on `workspace`, useTaskRequestsCategory.tsx :141-166)
-        let entered = match self.extra.entered { Some((_, _, false)) => self.extra.entered; _ => None }
-        let link_preview = self.extra.link_preview
-        let link_read = self.extra.entered_read
-        match self.extra.credit_poll_timer { Some(id) => self.cancel_timer(id); None => () }
-        let pending_cft = self.extra.pending_cft_grant
-        // (the loopback sign-ins are the account's, not the workspace's: they go on, shown nowhere)
-        let loops = self.extra.loops
-        let fresh = new_extra_state()
-        copy_device_prefs(self.extra, fresh)
-        // The single outstanding clear belongs to this account and targets its original partition.
-        if self.extra.busy.contains("browser:clear") { fresh.busy.push("browser:clear") }
-        fresh.browser_local = self.extra.browser_local
-        fresh.browser_clear = self.extra.browser_clear
-        self.extra = fresh
-        self.loop_keep(loops)
-        self.extra.pending_cft_grant = pending_cft
-        self.extra.entered = entered
-        match entered {
-          Some(("invite", t, _)) => {
-            let _ = self.extra_request("GET", comma_protocol::task_request_invite_path(t, ws.id), None, ExtraReq::InvitePreview(t, self.preview_read()))
-          }
-          // (a chat account link's read asks no workspace: the one out stays the one whose answer counts)
-          Some(_) => {
-            self.extra.link_preview = link_preview
-            self.extra.entered_read = link_read
-          }
-          None => ()
-        }
-        self.extra.personal_meeting_joined_seq = pm_joined_seq
-        if pm_group != "" && pm_group == ws.group_id {
-          self.extra.personal_meeting_group = pm_group
-          self.extra.personal_meeting_loaded = pm_loaded
-          self.extra.personal_meeting_enabled = pm_enabled
-          self.extra.personal_meeting_revision = pm_rev
-          self.extra.personal_meeting_sessions = pm_sessions
-          self.extra.personal_meeting_leaving_ids = pm_leaving
-        }
-        self.extra.credit_watchers = watchers
-        // (the account's sessions are not the workspace's)
-        self.extra.sessions = sessions
-        self.extra.ver = ver + 1
-        self.extra.workspace_epoch = ws_epoch + 1
-        self.extra.workspace = ws.id
-        self.extra.group = ws.group_id
-        if watchers > 0 {
-          self.extra.credit_watch_ws = ws.id
-          self.extra_read("summary", comma_protocol::billing_summary_path(ws.id), ExtraReq::Summary(ws.id))
-          self.schedule_credit_poll(ws.id)
-        }
+        self.reset_extra_for_workspace(ws.id, ws.group_id)
       }
       Some((ws.id, ws.group_id))
     }
     None => None
   }
+}
+
+// Keeps `extra` synchronized immediately on workspace switches and workspace-list updates (even with no subsequent `Open`).
+fn Core::sync_extra_workspace(self : Core) -> Unit {
+  let prev_ws = self.extra.workspace
+  let prev_invite_ws = self.extra.invite_preview_ws
+  let prev_entered = self.extra.entered
+  match self.current_ws() {
+    Some(ws) =>
+      if ws.id != prev_ws {
+        self.reset_extra_for_workspace(ws.id, ws.group_id)
+      } else {
+        match prev_entered {
+          Some(("invite", t, false)) => {
+            let next_invite_ws = self.invite_preview_workspace()
+            if next_invite_ws != prev_invite_ws {
+              self.extra.invite_preview = None
+              self.extra.invite_preview_ws = next_invite_ws
+              match self.extra.failed {
+                Some(("invite:enter", _)) => self.extra.failed = None
+                _ => ()
+              }
+              let _ = self.extra_request("GET", comma_protocol::task_request_invite_path(t, next_invite_ws), None, ExtraReq::InvitePreview(t, self.preview_read(), self.extra.workspace_epoch))
+              self.bump_extra()
+            }
+          }
+          _ => ()
+        }
+      }
+    None =>
+      if prev_ws != "" {
+        self.reset_extra_for_workspace("", "")
+      }
+  }
+}
+
+// Personal invite links are personal-only (`AcceptInviteDialog.tsx:28-55`): prefer the current workspace when it is a
+// person's own, else the first personal workspace, else "" (one-way preview omitting `workspace_id`).
+fn Core::invite_preview_workspace(self : Core) -> String {
+  match self.current_ws() {
+    Some(w) if comma_workspace::is_own(self.workspace_kind(w.id)) => return w.id
+    _ => ()
+  }
+  for w in self.workspaces {
+    if comma_workspace::is_own(self.workspace_kind(w.id)) {
+      return w.id
+    }
+  }
+  ""
 }
 
 // A read of the link being entered: its own id, the one whose answer counts from now on.
@@ -1646,6 +1787,9 @@ fn Core::on_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
     // (there is no preference without a name: refused, nothing kept changed)
     ExtraCmd::SetPref(k, _) if k == "" => return
     ExtraCmd::SetPref(k, v) => {
+      if k == quick_engine && self.quick_engine_needs_update() {
+        self.extra.prefs.set(quick_engine_revision, "3")
+      }
       self.extra.prefs.set(k, v)
       self.extra.prefs_set.set(k, true)
       // (a key set replaces its rows this core did not understand: one row of it, the value set)
@@ -1742,7 +1886,7 @@ fn Core::on_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
     ExtraCmd::RequestEmailCode => {
       self.extra.email_step = 0
       self.extra.email_code = ""
-      self.extra_change("email:code", "POST", comma_protocol::EMAIL_CHANGE_CODE_PATH, Some(comma_protocol::jobj([])), ExtraReq::EmailCode)
+      self.extra_change("email:code", "POST", comma_protocol::EMAIL_CHANGE_CODE_PATH, Some(comma_protocol::jobj([])), ExtraReq::EmailCode(self.extra.email_flow_gen))
     }
     // (EmailChangeDialog.tsx `current-code`: the code goes with the new address, nothing is asked yet)
     ExtraCmd::EmailHeldCode(code) =>
@@ -1757,14 +1901,14 @@ fn Core::on_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
         self.bump_extra()
       }
     ExtraCmd::SendNewEmailCode(email) => {
-      let e = email.trim(" ").to_string()
+      let e = asc_trim(email)
       if self.extra.email_step != 2 {
         ()
       } else if e == "" || e.length() > 320 || e.index_of("@") <= 0 {
         self.extra.failed = Some(("email:new", "invalid_email"))
         self.bump_extra()
       } else {
-        self.extra_change("email:new", "POST", comma_protocol::EMAIL_CHANGE_NEW_CODE_PATH, Some(comma_protocol::email_new_code_body(e, self.extra.email_challenge, self.extra.email_code)), ExtraReq::EmailNewCode)
+        self.extra_change("email:new", "POST", comma_protocol::EMAIL_CHANGE_NEW_CODE_PATH, Some(comma_protocol::email_new_code_body(e, self.extra.email_challenge, self.extra.email_code)), ExtraReq::EmailNewCode(self.extra.email_flow_gen))
       }
     }
     ExtraCmd::ConfirmEmail(code) =>
@@ -1774,15 +1918,26 @@ fn Core::on_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
         self.extra.failed = Some(("email:confirm", "invalid_verification_code"))
         self.bump_extra()
       } else {
-        self.extra_change("email:confirm", "POST", comma_protocol::EMAIL_CHANGE_PATH, Some(comma_protocol::account_deletion_body(self.extra.email_challenge, code)), ExtraReq::EmailConfirm)
+        self.extra_change("email:confirm", "POST", comma_protocol::EMAIL_CHANGE_PATH, Some(comma_protocol::account_deletion_body(self.extra.email_challenge, code)), ExtraReq::EmailConfirm(self.extra.email_flow_gen))
       }
     ExtraCmd::ResetFlow(flow) => {
       let x = self.extra
       if flow == "email" {
+        x.email_flow_gen = x.email_flow_gen + 1
         x.email_step = 0
         x.email_challenge = ""
         x.email_code = ""
         x.email_pending_at = ""
+        let keep : Array[String] = []
+        for k in x.busy {
+          if !k.starts_with("email:") {
+            keep.push(k)
+          }
+        }
+        x.busy.clear()
+        for k in keep {
+          x.busy.push(k)
+        }
       } else if flow == "deletion" {
         x.deletion = None
         x.deletion_block = None
@@ -1832,6 +1987,80 @@ fn Core::on_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
 
 // The commands of the workspace's areas.
 fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
+  // Handle unsubscribe and invite cleanup even when no workspace is currently selected (e.g. active Team lost).
+  match cmd {
+    ExtraCmd::ClearInvite => {
+      self.requests_forget_results("invite:accept")
+      self.extra.invite = None
+      self.extra.entered = None
+      self.extra.entered_read = 0
+      self.extra.entered_reciprocal = None
+      self.extra.invite_preview = None
+      self.extra.invite_preview_ws = ""
+      self.extra.link_preview = None
+      match self.extra.failed {
+        Some(("invite:enter", _)) => self.extra.failed = None
+        _ => ()
+      }
+      self.bump_extra()
+      return
+    }
+    ExtraCmd::ClearEnteredInvite => {
+      self.requests_forget_results("invite:accept")
+      self.extra.entered = None
+      self.extra.entered_read = 0
+      self.extra.entered_reciprocal = None
+      self.extra.invite_preview = None
+      self.extra.invite_preview_ws = ""
+      self.extra.link_preview = None
+      match self.extra.failed {
+        Some(("invite:enter", _)) => self.extra.failed = None
+        _ => ()
+      }
+      self.bump_extra()
+      return
+    }
+    ExtraCmd::WatchCreditWarning(active) => {
+      let ws = match self.extra_ws() {
+        Some((w, _)) => w
+        None => ""
+      }
+      let x = self.extra
+      if !active {
+        if x.credit_watchers > 0 {
+          x.credit_watchers = x.credit_watchers - 1
+        }
+        if x.credit_watchers == 0 || ws == "" {
+          x.credit_watch_ws = ""
+          match x.credit_poll_timer {
+            Some(id) => {
+              self.cancel_timer(id)
+              x.credit_poll_timer = None
+            }
+            None => ()
+          }
+        }
+      } else {
+        x.credit_watchers = x.credit_watchers + 1
+        if ws == "" {
+          return
+        }
+        let need_fetch = x.credit_watch_ws != ws || x.summary.is_none() || x.billing_warning_failed || x.billing_plans_failed
+        x.credit_watch_ws = ws
+        if need_fetch {
+          self.extra_read("summary", comma_protocol::billing_summary_path(ws), ExtraReq::Summary(ws, x.workspace_epoch))
+          if x.plans.length() == 0 || x.billing_plans_failed {
+            self.extra_read("plans", comma_protocol::BILLING_PLANS_PATH, ExtraReq::Plans(x.workspace_epoch))
+          }
+        }
+        if x.credit_poll_timer.is_none() || need_fetch {
+          self.schedule_credit_poll(ws)
+        }
+      }
+      return
+    }
+    _ => ()
+  }
   let (ws, group) = match self.extra_ws() {
     Some(x) => x
     None => return
@@ -1852,7 +2081,7 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
       let c = code.trim(" ").to_string()
       if c.length() >= 3 {
         self.extra.redeemed = ""
-        self.extra_change("billing:redeem", "POST", comma_protocol::billing_redeem_path(ws), Some(comma_protocol::billing_redeem_body(c, self.random_id("bill"))), ExtraReq::Redeem(ws))
+        self.extra_change("billing:redeem", "POST", comma_protocol::billing_redeem_path(ws), Some(comma_protocol::billing_redeem_body(c, self.random_id("bill"))), ExtraReq::Redeem(ws, self.extra.workspace_epoch))
       }
     }
     ExtraCmd::ClearBillingNotice => {
@@ -1882,44 +2111,10 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
         None => ()
       }
     }
-    ExtraCmd::WatchCreditWarning(active) => {
-      let x = self.extra
-      if !active {
-        if x.credit_watchers > 0 {
-          x.credit_watchers = x.credit_watchers - 1
-        }
-        if x.credit_watchers == 0 || ws == "" {
-          x.credit_watch_ws = ""
-          match x.credit_poll_timer {
-            Some(id) => {
-              self.cancel_timer(id)
-              x.credit_poll_timer = None
-            }
-            None => ()
-          }
-        }
-      } else {
-        x.credit_watchers = x.credit_watchers + 1
-        if ws == "" {
-          return
-        }
-        let need_fetch = x.credit_watch_ws != ws || x.summary.is_none()
-        x.credit_watch_ws = ws
-        if need_fetch {
-          self.extra_read("summary", comma_protocol::billing_summary_path(ws), ExtraReq::Summary(ws))
-          if x.plans.length() == 0 {
-            self.extra_read("plans", comma_protocol::BILLING_PLANS_PATH, ExtraReq::Plans)
-          }
-        }
-        if x.credit_poll_timer.is_none() || need_fetch {
-          self.schedule_credit_poll(ws)
-        }
-      }
-    }
     ExtraCmd::RefreshBilling => {
-      self.extra_read("summary", comma_protocol::billing_summary_path(ws), ExtraReq::Summary(ws))
-      if self.extra.plans.length() == 0 {
-        self.extra_read("plans", comma_protocol::BILLING_PLANS_PATH, ExtraReq::Plans)
+      self.extra_read("summary", comma_protocol::billing_summary_path(ws), ExtraReq::Summary(ws, self.extra.workspace_epoch))
+      if self.extra.plans.length() == 0 || self.extra.billing_plans_failed {
+        self.extra_read("plans", comma_protocol::BILLING_PLANS_PATH, ExtraReq::Plans(self.extra.workspace_epoch))
       }
       self.bump_extra()
     }
@@ -1966,33 +2161,27 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
     ExtraCmd::ResolveLabelProposalWith(id, approve, auto) =>
       self.extra_change("proposal:" + id, "POST", comma_protocol::label_proposal_resolve_path(group, id), Some(comma_protocol::label_proposal_resolve_body(approve, auto_approve=auto)), ExtraReq::LabelChange(group, "proposal:" + id))
     ExtraCmd::Unarchive(id) =>
-      match self.extra.archived {
-        Some(rows) => {
-          for t in rows {
-            if t.id == id {
-              self.extra_change("unarchive:" + id, "POST", comma_protocol::unarchive_path(group, id), Some(comma_protocol::unarchive_body(t.updated_at)), ExtraReq::Unarchive(group, id))
-              break
+      if comma_protocol::is_station_hosted_task_id(id) {
+        self.archive_station_task(id, false)
+      } else {
+        match self.extra.archived {
+          Some(rows) => {
+            for t in rows {
+              if t.id == id {
+                self.extra_change("unarchive:" + id, "POST", comma_protocol::unarchive_path(group, id), Some(comma_protocol::unarchive_body(t.updated_at)), ExtraReq::Unarchive(group, id))
+                break
+              }
             }
           }
+          None => ()
         }
-        None => ()
       }
     ExtraCmd::Archive(id) => {
       let mut asked = false
-      let mut refused_reason = ""
       if comma_protocol::is_station_hosted_task_id(id) {
-        // Station-hosted tasks are archived over the P2P station connection (`POST /threads/:id/archive`),
-        // not Salix. Until device mesh (`comma/mesh/1`) lands, enforce status gating locally and refuse honestly
-        // without issuing a bogus Salix request.
-        for t in self.tasks.station_items {
-          if t.id == id {
-            let (allowed, reason) = comma_protocol::station_task_archive_availability(t.status)
-            if !allowed {
-              refused_reason = reason
-            }
-            break
-          }
-        }
+        // (archived on its station, over the mesh: never a Salix route for its id)
+        self.archive_station_task(id, true)
+        asked = true
       } else {
         for t in self.tasks.items {
           if t.id == id {
@@ -2010,7 +2199,7 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
       // (a Task not in the list, or without the version the server checks, cannot be archived: said as a failed change,
       // never dropped (useTaskArchive.ts `tasks_archive_unavailable`))
       if !asked {
-        self.extra.failed = Some(("archive:" + id, if refused_reason != "" { refused_reason } else { "unavailable" }))
+        self.extra.failed = Some(("archive:" + id, "unavailable"))
         self.bump_extra()
       }
     }
@@ -2093,7 +2282,7 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
     }
     ExtraCmd::MoreArchived =>
       match self.extra.archived_cursor {
-        Some(c) => self.extra_read("archived", comma_protocol::archived_tasks_path(group, Some(c)), ExtraReq::Archived(group, true))
+        Some(c) => self.read_archived(group, Some(c))
         None => ()
       }
     ExtraCmd::StopSharing(id) =>
@@ -2551,6 +2740,7 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
     ExtraCmd::EnterInvite(text) => {
       let x = self.extra
       x.invite_preview = None
+      x.invite_preview_ws = ""
       x.link_preview = None
       x.failed = None
       x.entered_read = 0
@@ -2559,8 +2749,10 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
       // (useTaskRequestsCategory.tsx `enter`: an invite link previews its inviter; a chat account link its account)
       match comma_protocol::task_request_invite_token(text) {
         Some(t) => {
+          let invite_ws = self.invite_preview_workspace()
+          x.invite_preview_ws = invite_ws
           x.entered = Some(("invite", t, false))
-          let _ = self.extra_request("GET", comma_protocol::task_request_invite_path(t, ws), None, ExtraReq::InvitePreview(t, self.preview_read()))
+          let _ = self.extra_request("GET", comma_protocol::task_request_invite_path(t, invite_ws), None, ExtraReq::InvitePreview(t, self.preview_read(), x.workspace_epoch))
         }
         None =>
           match comma_protocol::provider_link_token(text) {
@@ -2618,16 +2810,6 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
         _ => ()
       }
     ExtraCmd::NearbyForget => self.nearby_set(None)
-    ExtraCmd::ClearInvite => {
-      self.requests_forget_results("invite:accept")
-      self.extra.invite = None
-      self.extra.entered = None
-      self.extra.entered_read = 0
-      self.extra.entered_reciprocal = None
-      self.extra.invite_preview = None
-      self.extra.link_preview = None
-      self.bump_extra()
-    }
     ExtraCmd::Unlink(id) =>
       if id != "" {
         self.requests_call("", "link:" + id, "DELETE", comma_protocol::provider_link_path(id), None, ExtraReq::LinkRemoved(id))
@@ -2721,8 +2903,8 @@ fn Core::open_extra(self : Core, area : String) -> Unit {
     None => return
   }
   if area == "usage" {
-    self.extra_read("summary", comma_protocol::billing_summary_path(ws), ExtraReq::Summary(ws))
-    self.extra_read("plans", comma_protocol::BILLING_PLANS_PATH, ExtraReq::Plans)
+    self.extra_read("summary", comma_protocol::billing_summary_path(ws), ExtraReq::Summary(ws, self.extra.workspace_epoch))
+    self.extra_read("plans", comma_protocol::BILLING_PLANS_PATH, ExtraReq::Plans(self.extra.workspace_epoch))
   } else if area == "meeting" {
     // (usePersonalMeetingSettings.tsx: a personal workspace's; a Team Workspace or a guest reads nothing)
     if comma_workspace::workspace_grants(self.workspace_kind(ws)).personal_meeting_bot {
@@ -2786,7 +2968,7 @@ fn Core::open_extra(self : Core, area : String) -> Unit {
     self.extra_read("voice_line", comma_protocol::voice_line_path(ws), ExtraReq::VoiceLine(ws))
     self.extra_read("voice_keys", comma_protocol::voice_keys_path(ws), ExtraReq::VoiceKeys(ws))
   } else if area == "archived" {
-    self.extra_read("archived", comma_protocol::archived_tasks_path(group, None), ExtraReq::Archived(group, false))
+    self.read_archived(group, None)
   } else if area == "shared" {
     self.extra_read("shared", comma_protocol::task_shares_path(group, None), ExtraReq::Shared(group, false))
   } else if area == "condensed" {
@@ -2807,7 +2989,7 @@ fn Core::open_extra(self : Core, area : String) -> Unit {
     }
     self.extra_read("collabs", comma_protocol::collaborations_of_path(ws), ExtraReq::Collabs(ws, self.extra.collabs_epoch))
     // (whether the workspace is a Team's: the billing summary's kind)
-    self.extra_read("summary", comma_protocol::billing_summary_path(ws), ExtraReq::Summary(ws))
+    self.extra_read("summary", comma_protocol::billing_summary_path(ws), ExtraReq::Summary(ws, self.extra.workspace_epoch))
   } else if area == "inbox_page" {
     // (the Inbox shown: the Tasks together with its requests; the requests are the sidebar's page)
     self.extra_read("collabs", comma_protocol::collaborations_of_path(ws), ExtraReq::Collabs(ws, self.extra.collabs_epoch))
@@ -2908,8 +3090,10 @@ fn Core::on_extra_http(self : Core, gen : Int, req : ExtraReq, r : HttpResult, t
     match (req, e.code) {
       (ExtraReq::DeletionCode, "sole_owner_must_transfer") => self.extra.deletion_block = Some(("sole_owner", comma_protocol::deletion_orgs(body)))
       (ExtraReq::DeletionCode, "subscription_active") => self.extra.deletion_block = Some(("subscription", []))
-      (ExtraReq::EmailNewCode, "email_pending_deletion") =>
-        self.extra.email_pending_at = match body { Some(b) => b.get_str("deletion_scheduled_at").unwrap_or(""); None => "" }
+      (ExtraReq::EmailNewCode(g), "email_pending_deletion") =>
+        if g == self.extra.email_flow_gen {
+          self.extra.email_pending_at = match body { Some(b) => b.get_str("deletion_scheduled_at").unwrap_or(""); None => "" }
+        }
       _ => ()
     }
     // (a 404 of a share or a session already gone is what was asked; 422 on profile key writes reports key_rejected;
@@ -3017,15 +3201,19 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
         }
         Err(e) => self.extra_settled("deletion:delete", Some(e))
       }
-    ExtraReq::EmailCode | ExtraReq::EmailNewCode =>
+    ExtraReq::EmailCode(g) | ExtraReq::EmailNewCode(g) => {
+      if g != x.email_flow_gen {
+        return
+      }
+      let is_code = match req { ExtraReq::EmailCode(_) => true; _ => false }
       match then(r, comma_protocol::decode_challenge) {
         Ok(c) => {
           x.email_challenge = c
-          x.email_step = if req == ExtraReq::EmailCode { 1 } else { 3 }
-          self.extra_settled(if x.email_step == 1 { "email:code" } else { "email:new" }, None)
+          x.email_step = if is_code { 1 } else { 3 }
+          self.extra_settled(if is_code { "email:code" } else { "email:new" }, None)
         }
         Err(e) => {
-          if req == ExtraReq::EmailNewCode {
+          if !is_code {
             // (EmailChangeDialog.tsx:170: a wrong code goes back to it, the same challenge; a taken address or one
             // waiting to be deleted back to the start; anything else stays where it is)
             if e == "invalid_verification_code" {
@@ -3037,20 +3225,26 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
               x.email_code = ""
             }
           }
-          self.extra_settled(if req == ExtraReq::EmailCode { "email:code" } else { "email:new" }, Some(e))
+          self.extra_settled(if is_code { "email:code" } else { "email:new" }, Some(e))
         }
       }
-    ExtraReq::EmailConfirm =>
+    }
+    ExtraReq::EmailConfirm(g) =>
       match then(r, comma_protocol::decode_email_changed) {
         Ok(_) => {
-          x.email_step = 4
-          x.email_code = ""
-          x.email_challenge = ""
-          self.extra_settled("email:confirm", None)
-          // (the session is checked again: the profile shows the new address)
+          if g == x.email_flow_gen {
+            x.email_step = 4
+            x.email_code = ""
+            x.email_challenge = ""
+            self.extra_settled("email:confirm", None)
+          }
+          // (the session is checked again even if canceled/reopened: the server already changed the address)
           let _ = self.api_request("GET", comma_protocol::PROFILE_PATH, None, Pending::Profile(self.lease_gen()))
         }
-        Err(e) => self.extra_settled("email:confirm", Some(e))
+        Err(e) =>
+          if g == x.email_flow_gen {
+            self.extra_settled("email:confirm", Some(e))
+          }
       }
     ExtraReq::SaveProfile(lang) => {
       let key = if lang is Some(_) { "profile:locale" } else { "profile:name" }
@@ -3119,25 +3313,35 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
         Err(e) => self.extra_settled("meeting:bot", Some(e))
       }
     }
-    ExtraReq::Summary(ws) => {
-      self.extra_done("summary")
-      if ws != x.workspace {
+    ExtraReq::Summary(ws, epoch) => {
+      if ws != x.workspace || epoch != x.workspace_epoch {
         return
       }
+      self.extra_done("summary")
       match then(r, comma_protocol::decode_billing_summary) {
         Ok(s) => {
           x.summary = Some(s)
           x.billing_error = None
+          x.billing_warning_failed = false
           x.billing_read_ms = self.now_ms()
         }
-        Err(e) => x.billing_error = Some(e)
+        Err(e) => {
+          x.billing_error = Some(e)
+          x.billing_warning_failed = true
+        }
       }
     }
-    ExtraReq::Plans => {
+    ExtraReq::Plans(epoch) => {
+      if epoch != x.workspace_epoch {
+        return
+      }
       self.extra_done("plans")
       match then(r, comma_protocol::decode_billing_plans) {
-        Ok(ps) => x.plans = ps
-        Err(_) => ()
+        Ok(ps) => {
+          x.plans = ps
+          x.billing_plans_failed = false
+        }
+        Err(_) => x.billing_plans_failed = true
       }
     }
     ExtraReq::BillingPage(what) => {
@@ -3161,15 +3365,19 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
         }
       }
     }
-    ExtraReq::Redeem(ws) =>
+    ExtraReq::Redeem(ws, epoch) => {
+      if ws != x.workspace || epoch != x.workspace_epoch {
+        return
+      }
       match r {
         Ok(_) => {
           x.redeemed = "ok"
           self.extra_settled("billing:redeem", None)
-          self.extra_read("summary", comma_protocol::billing_summary_path(ws), ExtraReq::Summary(ws))
+          self.extra_read("summary", comma_protocol::billing_summary_path(ws), ExtraReq::Summary(ws, epoch))
         }
         Err(e) => self.extra_settled("billing:redeem", Some(e))
       }
+    }
     ExtraReq::Preview(ws, plan) => {
       let key = "billing:preview:" + plan
       match then(r, comma_protocol::decode_billing_preview) {
@@ -4115,16 +4323,16 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
     // (useTaskRequestsCategory.tsx :141-166 `live`: only the answer of the read asked last counts, for its link and the
     // workspace it was asked in; one of a read left since (another link, another workspace, this one entered again) is
     // dropped, answered or refused)
-    ExtraReq::InvitePreview(_, read) =>
+    ExtraReq::InvitePreview(tok, read, epoch) =>
       match x.entered {
-        Some(_) =>
-          if read == x.entered_read {
+        Some(("invite", cur, false)) =>
+          if cur == tok && read == x.entered_read && epoch == x.workspace_epoch {
             match then(r, comma_protocol::decode_invite_preview) {
               Ok(p) => x.invite_preview = Some(p)
               Err(e) => x.failed = Some(("invite:enter", e))
             }
           }
-        None => ()
+        _ => ()
       }
     ExtraReq::LinkPreview(_, read) =>
       match x.entered {
@@ -4237,8 +4445,8 @@ fn Core::reread_billing(self : Core, ws : String) -> Unit {
   if ws != self.extra.workspace {
     return
   }
-  self.extra_read("summary", comma_protocol::billing_summary_path(ws), ExtraReq::Summary(ws))
-  self.extra_read("plans", comma_protocol::BILLING_PLANS_PATH, ExtraReq::Plans)
+  self.extra_read("summary", comma_protocol::billing_summary_path(ws), ExtraReq::Summary(ws, self.extra.workspace_epoch))
+  self.extra_read("plans", comma_protocol::BILLING_PLANS_PATH, ExtraReq::Plans(self.extra.workspace_epoch))
 }
 
 // The `multipart/form-data` body of the avatar: one part named `avatar` of its type (profile.ts:110), its file name's

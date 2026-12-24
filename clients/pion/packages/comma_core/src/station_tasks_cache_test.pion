@@ -1,0 +1,634 @@
+// Station-hosted tasks cold-start persistence cache, authoritative empty-list wipe, ETag (If-None-Match / 304),
+// in-flight dirty coalescing, and retry backoff with lease/workspace/account lifecycle fencing (P-465, P-466).
+
+import "comma_protocol"
+
+fn st_probe(session : String, user : String, email : String) -> String {
+  "{\"expires_at\":2000000000,\"session_id\":\"" + session + "\",\"user\":{\"id\":\"" + user + "\",\"email\":\"" + email + "\",\"name\":\"Lin\"}}"
+}
+
+fn st_ws(id : String, group : String, name : String, kind~ : String = "standard") -> String {
+  "{\"id\":\"" + id + "\",\"group_id\":\"" + group + "\",\"name\":\"" + name + "\",\"kind\":\"" + kind + "\",\"status\":\"ready\"}"
+}
+
+fn st_ws_page(rows : Array[String]) -> String {
+  "{\"data\":[" + rows.join(",") + "]}"
+}
+
+fn st_row(station : String, thread : String, title : String, status~ : String = "needs_review", asking~ : String = "false", url~ : String = "null", activity~ : Int64 = 1700000001000L) -> String {
+  "{\"station_id\":\"" + station + "\",\"device_id\":\"dev_1\",\"thread\":\"" + thread + "\",\"task\":null,\"title\":\"" + title + "\",\"status\":\"" + status + "\",\"created_by\":\"u1\",\"created_at\":1700000000000,\"last_activity_at\":" + activity.to_string() + ",\"runtime\":\"codex\",\"model\":\"gpt-6.3-astra\",\"labels\":[\"ops\"],\"url\":" + url + ",\"rev\":7,\"asking\":" + asking + "}"
+}
+
+fn st_body(rows : Array[String]) -> String {
+  "{\"tasks\":[" + rows.join(",") + "]}"
+}
+
+fn st_count(h : FakeHost, path : String) -> Int {
+  let mut n = 0
+  for r in h.sent {
+    if r.req.method == "GET" && r.req.path == path {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn st_assert_last_inm(h : FakeHost, path : String, want : Option[String], msg : String) -> Unit {
+  match st_last_req(h, path) {
+    Some(r) => debug_assert(st_header(r, "if-none-match") == want, msg)
+    None => debug_assert(false, "missing GET " + path + ": " + msg)
+  }
+}
+
+fn st_wait_id(h : FakeHost, path : String) -> Int {
+  match st_wait_req(h, path) {
+    Some(r) => r.id
+    None => {
+      debug_assert(false, "missing waiting GET " + path)
+      -1
+    }
+  }
+}
+
+fn st_assert_wait_inm(h : FakeHost, path : String, want : Option[String], msg : String) -> Unit {
+  match st_wait_req(h, path) {
+    Some(r) => debug_assert(st_header(r, "if-none-match") == want, msg)
+    None => debug_assert(false, "missing waiting GET " + path + ": " + msg)
+  }
+}
+
+fn st_header(r : SentRequest, name : String) -> Option[String] {
+  comma_protocol::header_value(r.req.headers, name)
+}
+
+fn st_last_req(h : FakeHost, path : String) -> Option[SentRequest] {
+  let mut found : Option[SentRequest] = None
+  for r in h.sent {
+    if r.req.method == "GET" && r.req.path == path {
+      found = Some(r)
+    }
+  }
+  found
+}
+
+fn st_wait_req(h : FakeHost, path : String) -> Option[SentRequest] {
+  for r in h.waiting() {
+    if r.req.method == "GET" && r.req.path == path {
+      return Some(r)
+    }
+  }
+  None
+}
+
+fn st_answer(h : FakeHost, path : String, status : Int, headers : Array[(String, String)], body : String) -> Bool {
+  match st_wait_req(h, path) {
+    Some(r) => {
+      h.answer_id(r.id, status, headers, body.to_bytes())
+      true
+    }
+    None => false
+  }
+}
+
+fn st_ids(h : FakeHost) -> Array[String] {
+  let out : Array[String] = []
+  for t in h.core.tasks_in(None) {
+    out.push(t.id)
+  }
+  out
+}
+
+fn st_sse_open(h : FakeHost, group : String) -> Unit {
+  let stream = comma_protocol::conversation_list_events_path(group)
+  let _ = h.stream_accept(stream, 200, "")
+}
+
+fn st_sse_push(h : FakeHost, group : String, payload : String) -> Unit {
+  let stream = comma_protocol::conversation_list_events_path(group)
+  debug_assert(h.stream_push(stream, "data: " + payload + "\n\n"), "pushed SSE event")
+}
+
+fn st_sse_invalidated(h : FakeHost, group : String) -> Unit {
+  st_sse_push(h, group, "{\"type\":\"station_tasks_invalidated\",\"group_id\":\"" + group + "\"}")
+}
+
+fn st_host() -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_st", "sess_st", "u1", "lin@example.com")
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, st_probe("sess_st", "u1", "lin@example.com")), "session answered")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, st_ws_page([st_ws("ws_1", "g_1", "One"), st_ws("ws_2", "g_2", "Two")])), "workspaces answered")
+  h
+}
+
+test "P-465: cold start restores cached station tasks before response and filters legacy stillfail rows" {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_st", "sess_st", "u1", "lin@example.com")
+  h.store.set("acct:u1:workspaces", st_ws_page([st_ws("ws_1", "g_1", "One")]))
+  h.store.set("acct:u1:current_ws", "ws_1")
+  h.store.set("acct:u1:station_tasks:ws_1", st_body([
+    st_row("mac-1", "101", "Cached task"),
+    st_row("stillfail-abc", "102", "Legacy id"),
+    st_row("mac-2", "103", "Legacy url", url="\"https://example.com/t\""),
+  ]))
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, st_probe("sess_st", "u1", "lin@example.com")), "session ok")
+
+  // Before /workspaces or /station-tasks responds, cached valid row is immediately visible and legacy rows are filtered.
+  let p1 = comma_protocol::station_tasks_path("g_1")
+  debug_assert(st_wait_req(h, p1).is_some(), "station-tasks GET in flight")
+  debug_assert(st_ids(h) == ["station:mac-1:101"], "cold-start cached station task restored without legacy rows")
+  debug_assert(h.core.station_task_host("station:mac-1:101").is_some(), "station_task_host populated from cache")
+  debug_assert(!h.core.tasks.station_live && !h.core.tasks.station_failed, "cached restore is not marked live")
+
+  // Live 200 response also filters legacy rows before persisting and keeps only valid rows.
+  let live_body = st_body([
+    st_row("mac-3", "201", "Live task"),
+    st_row("stillfail-xyz", "202", "Legacy live id"),
+    st_row("mac-4", "203", "Legacy live url", url="\"https://example.com/live\""),
+  ])
+  debug_assert(st_answer(h, p1, 200, [("ETag", "\"v1\"")], live_body), "200 answered")
+  debug_assert(st_ids(h) == ["station:mac-3:201"], "live response filtered")
+  debug_assert(h.core.tasks.station_live && !h.core.tasks.station_failed, "live flag set")
+  debug_assert(h.core.tasks.station_etag == "\"v1\"", "etag saved")
+  let kept = h.store.get("acct:u1:station_tasks:ws_1").unwrap_or("")
+  debug_assert(kept.contains("mac-3") && !kept.contains("stillfail-xyz") && !kept.contains("mac-4"), "persisted cache omits legacy rows")
+}
+
+test "P-465: authoritative 200 empty wipes cache while 500, bad response, and 304 preserve it" {
+  let h = st_host()
+  let p1 = comma_protocol::station_tasks_path("g_1")
+  debug_assert(st_answer(h, p1, 200, [("etag", "\"e1\"")], st_body([st_row("mac-1", "11", "Task 11")])), "seed 200")
+  debug_assert(st_ids(h) == ["station:mac-1:11"], "task present")
+  let kept_before = h.store.get("acct:u1:station_tasks:ws_1").unwrap_or("")
+  debug_assert(kept_before.contains("mac-1"), "persisted task present")
+
+  // Failure (500) preserves both memory and persisted cache.
+  st_sse_open(h, "g_1")
+  st_sse_invalidated(h, "g_1")
+  debug_assert(st_answer(h, p1, 500, [], "{}"), "500 answer")
+  debug_assert(st_ids(h) == ["station:mac-1:11"], "500 preserves station_items")
+  debug_assert(h.store.get("acct:u1:station_tasks:ws_1") == Some(kept_before), "500 preserves disk cache")
+  debug_assert(h.core.tasks.station_failed && h.core.tasks.station_etag == "\"e1\"", "500 marks failed and keeps etag")
+
+  // Bad 200 JSON schema preserves memory, disk cache, and etag, and does not arm post-live retry.
+  h.advance(1000L)
+  debug_assert(st_answer(h, p1, 200, [("ETag", "\"bad\"")], "{\"tasks\":\"oops\"}"), "bad schema answer")
+  debug_assert(st_ids(h) == ["station:mac-1:11"], "bad schema preserves station_items")
+  debug_assert(h.store.get("acct:u1:station_tasks:ws_1") == Some(kept_before), "bad schema preserves disk cache")
+  debug_assert(h.core.tasks.station_etag == "\"e1\"", "bad schema preserves previous etag")
+  debug_assert(h.core.tasks.station_retry_timer is None, "post-live bad schema does not retry")
+
+  // 304 preserves memory and disk cache and clears failed flag.
+  st_sse_invalidated(h, "g_1")
+  st_assert_last_inm(h, p1, Some("\"e1\""), "304 request carries If-None-Match")
+  debug_assert(st_answer(h, p1, 304, [], ""), "304 answer")
+  debug_assert(st_ids(h) == ["station:mac-1:11"], "304 preserves station_items")
+  debug_assert(h.store.get("acct:u1:station_tasks:ws_1") == Some(kept_before), "304 preserves disk cache")
+  debug_assert(h.core.tasks.station_live && !h.core.tasks.station_failed, "304 restores live state")
+
+  // Authoritative 200 [] without ETag wipes both memory and disk cache and clears etag.
+  st_sse_invalidated(h, "g_1")
+  debug_assert(st_answer(h, p1, 200, [], "{\"tasks\":[]}"), "empty 200 answer")
+  debug_assert(st_ids(h).length() == 0, "200 [] clears station_items")
+  debug_assert(h.store.get("acct:u1:station_tasks:ws_1") == Some("{\"tasks\":[]}"), "200 [] overwrites persisted cache")
+  debug_assert(h.core.tasks.station_etag == "", "missing ETag header clears station_etag")
+
+  // Next request sends no If-None-Match header.
+  st_sse_invalidated(h, "g_1")
+  st_assert_last_inm(h, p1, None, "cleared etag omits If-None-Match")
+  debug_assert(st_answer(h, p1, 200, [], "{\"tasks\":[]}"), "follow-up 200 []")
+
+  // Next cold start from the wiped store must not resurrect deleted tasks.
+  let h2 = FakeHost::new(test_host_info())
+  h2.seed_credential("tok_st2", "sess_st2", "u1", "lin@example.com")
+  h2.store.set("acct:u1:workspaces", st_ws_page([st_ws("ws_1", "g_1", "One")]))
+  h2.store.set("acct:u1:current_ws", "ws_1")
+  h2.store.set("acct:u1:station_tasks:ws_1", h.store.get("acct:u1:station_tasks:ws_1").unwrap_or("MISSING"))
+  h2.start()
+  debug_assert(h2.respond("GET", "/v1/comma/auth/session", 200, st_probe("sess_st2", "u1", "lin@example.com")), "cold restart session")
+  debug_assert(st_ids(h2).length() == 0, "deleted task does not resurrect after cold start")
+
+  // 200 containing only legacy stillfail rows also wipes persisted cache to empty.
+  debug_assert(st_answer(h2, p1, 200, [], st_body([st_row("mac-old", "1", "Old")])), "seed h2")
+  st_sse_open(h2, "g_1")
+  st_sse_invalidated(h2, "g_1")
+  debug_assert(st_answer(h2, p1, 200, [], st_body([st_row("stillfail-only", "2", "Legacy")])), "legacy-only 200")
+  debug_assert(st_ids(h2).length() == 0, "legacy-only clears items")
+  debug_assert(h2.store.get("acct:u1:station_tasks:ws_1") == Some("{\"tasks\":[]}"), "legacy-only wipes persisted cache")
+}
+
+test "P-465/P-466: direct account switch and sign-out isolate cache, etag, late replies, and retry timers" {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_a", "sess_a", "u_a", "a@example.com")
+  h.store.set("acct:u_a:workspaces", st_ws_page([st_ws("ws_a", "g_a", "A")]))
+  h.store.set("acct:u_a:current_ws", "ws_a")
+  h.store.set("acct:u_a:station_tasks:ws_a", st_body([st_row("st-a", "1", "A task")]))
+  h.store.set("acct:u_b:workspaces", st_ws_page([st_ws("ws_b", "g_b", "B")]))
+  h.store.set("acct:u_b:current_ws", "ws_b")
+  h.store.set("acct:u_b:station_tasks:ws_b", st_body([st_row("st-b", "2", "B task")]))
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, st_probe("sess_a", "u_a", "a@example.com")), "session A")
+  let pa = comma_protocol::station_tasks_path("g_a")
+  let pb = comma_protocol::station_tasks_path("g_b")
+  let stale_a_id = st_wait_id(h, pa)
+  // Trigger a retry timer on A as well via a quick 500 -> then direct switch A -> B.
+  h.answer_id(stale_a_id, 500, [], "{}".to_bytes())
+  debug_assert(h.core.tasks.station_retry_timer.is_some(), "A retry timer armed")
+
+  // Direct SwitchAccount A -> B via 409 session_changed (no intermediate empty state).
+  debug_assert(h.respond("GET", comma_protocol::PROFILE_PATH, 409, "{\"error\":\"session_changed\"}"), "profile 409")
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, st_probe("sess_b", "u_b", "b@example.com")), "switched to B")
+  debug_assert(st_ids(h) == ["station:st-b:2"], "B cache restored immediately with zero leak from A")
+  debug_assert(h.core.tasks.station_etag == "" && !h.core.tasks.station_live && !h.core.tasks.station_failed, "A station flags cleared on switch")
+  debug_assert(h.core.tasks.station_retry_timer is None && h.core.tasks.station_retry == 0, "A retry timer cancelled and backoff reset")
+  st_assert_last_inm(h, pb, None, "B GET sends no etag from A")
+
+  // Advancing past A's old 1s retry timer (while staying under B's 5s timeout) must not re-request A.
+  let a_before = st_count(h, pa)
+  h.advance(3000L)
+  debug_assert(st_count(h, pa) == a_before, "A timer did not fire after switch to B")
+
+  // Sign-out clears state, removes acct:u_b:* keys, cancels pending retries, and sends nothing after 60s.
+  debug_assert(st_answer(h, pb, 500, [], "{}"), "B 500 arms retry")
+  debug_assert(h.core.tasks.station_retry_timer.is_some(), "B retry timer armed")
+  h.cmd(CoreCmd::SignOut)
+  let _ = h.respond("POST", "/v1/comma/auth/logout", 200, "{}")
+  debug_assert(st_ids(h).length() == 0 && h.core.tasks.station_items.length() == 0, "sign-out clears station_items")
+  debug_assert(h.core.tasks.station_retry_timer is None && h.core.tasks.station_etag == "" && !h.core.tasks.station_live && !h.core.tasks.station_failed, "sign-out resets all station state")
+  debug_assert(h.store.get("acct:u_b:station_tasks:ws_b") is None, "sign-out deletes persisted station cache")
+  let b_before = st_count(h, pb)
+  h.advance(60000L)
+  debug_assert(st_count(h, pb) == b_before, "no retries after sign-out")
+}
+
+test "P-465/P-466: workspace switch ws_1 -> ws_2 -> ws_1 and workspace_lost -> restore fence late replies and timers" {
+  let h = st_host()
+  let p1 = comma_protocol::station_tasks_path("g_1")
+  let p2 = comma_protocol::station_tasks_path("g_2")
+  debug_assert(st_answer(h, p1, 200, [("ETag", "\"w1\"")], st_body([st_row("st-1", "1", "WS1 task")])), "ws_1 live")
+  debug_assert(st_ids(h) == ["station:st-1:1"], "ws_1 loaded")
+
+  // Switch to ws_2: clears ws_1 state and etag; ws_2 request is unconditional.
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(st_ids(h).length() == 0 && h.core.tasks.station_etag == "" && !h.core.tasks.station_live, "ws_1 cleared on switch to ws_2")
+  st_assert_wait_inm(h, p2, None, "ws_2 sends no ws_1 etag")
+  let ws2_req_id = st_wait_id(h, p2)
+
+  // Wait for 500 -> arm retry -> advance 999ms (still pending) -> switch back to ws_1 cancels pending timer.
+  h.answer_id(ws2_req_id, 500, [], "{}".to_bytes())
+  debug_assert(h.core.tasks.station_retry_timer.is_some(), "ws_2 retry timer armed")
+  h.advance(999L)
+  let p2_before_cancel = st_count(h, p2)
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  debug_assert(st_ids(h) == ["station:st-1:1"], "ws_1 cache restored immediately on switch back")
+  debug_assert(h.core.tasks.station_retry_timer is None && h.core.tasks.station_retry == 0, "ws_2 retry timer cancelled before expiry")
+  h.advance(2000L)
+  debug_assert(st_count(h, p2) == p2_before_cancel, "cancelled ws_2 timer never fired after switch")
+  debug_assert(st_answer(h, p1, 200, [("ETag", "\"w1-new\"")], st_body([st_row("st-1b", "3", "WS1 refreshed")])), "ws_1 refreshed")
+  debug_assert(st_ids(h) == ["station:st-1b:3"], "ws_1 updated")
+
+  // Also verify late in-flight ws_2 200 is fenced by ws_gen after switching away.
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  let late_ws2_id = st_wait_id(h, p2)
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  h.answer_id(late_ws2_id, 200, [("ETag", "\"w2-late\"")], st_body([st_row("st-2", "2", "Late ws2")]).to_bytes())
+  debug_assert(st_ids(h) == ["station:st-1b:3"], "late ws_2 200 fenced by ws_gen")
+  debug_assert(h.core.tasks.station_etag == "", "late ws_2 etag ignored")
+  debug_assert(st_answer(h, p1, 200, [("ETag", "\"w1-final\"")], st_body([st_row("st-1c", "4", "WS1 final")])), "ws_1 final")
+  debug_assert(st_ids(h) == ["station:st-1c:4"], "ws_1 final")
+
+  // workspace_lost -> restore on team workspace (cached items return immediately on restore).
+  let ht = FakeHost::new(test_host_info())
+  ht.seed_credential("tok_t", "sess_t", "u1", "lin@example.com")
+  ht.start()
+  debug_assert(ht.respond("GET", "/v1/comma/auth/session", 200, st_probe("sess_t", "u1", "lin@example.com")), "team session")
+  debug_assert(ht.respond("GET", "/v1/comma/workspaces", 200, st_ws_page([st_ws("ws_t", "g_t", "Team", kind="team")])), "team listed")
+  let pt = comma_protocol::station_tasks_path("g_t")
+  debug_assert(st_answer(ht, pt, 200, [("ETag", "\"wt\"")], st_body([st_row("st-t", "9", "Team task")])), "team tasks live")
+  st_sse_open(ht, "g_t")
+  st_sse_invalidated(ht, "g_t")
+  let late_team_id = st_wait_id(ht, pt)
+
+  // Remove team workspace -> lost_ws clears station state and fences in-flight request.
+  st_sse_push(ht, "g_t", "{\"type\":\"team_org_invalidated\",\"group_id\":\"g_t\"}")
+  debug_assert(ht.respond("GET", "/v1/comma/workspaces", 200, st_ws_page([st_ws("ws_p", "g_p", "Personal")])), "team gone")
+  debug_assert(ht.core.lost_workspace() is Some(_), "workspace lost")
+  debug_assert(st_ids(ht).length() == 0 && ht.core.tasks.station_etag == "" && !ht.core.tasks.station_live && ht.core.tasks.station_retry_timer is None, "lost workspace clears station state")
+  ht.answer_id(late_team_id, 200, [("ETag", "\"late-team\"")], st_body([st_row("st-late", "10", "Late team")]).to_bytes())
+  debug_assert(st_ids(ht).length() == 0 && ht.core.tasks.station_etag == "", "late reply dropped while lost")
+  let t_before = st_count(ht, pt)
+  // Stay under the 30 s HTTP timeout for the untouched profile GET while passing all retry backoff intervals (1/2/4/8/15 s).
+  ht.advance(20000L)
+  debug_assert(st_count(ht, pt) == t_before && ht.core.tasks.station_retry_timer is None, "no retries while lost")
+
+  // Restore team workspace -> cached task returns immediately even before new GET answers (or if it fails).
+  debug_assert(ht.respond("GET", comma_protocol::PROFILE_PATH, 409, "{\"error\":\"session_changed\"}"), "profile 409 to re-read workspaces")
+  debug_assert(ht.respond("GET", "/v1/comma/auth/session", 200, st_probe("sess_t_2", "u1", "lin@example.com")), "re-probed session")
+  debug_assert(ht.respond("GET", "/v1/comma/workspaces", 200, st_ws_page([st_ws("ws_t", "g_t", "Team", kind="team")])), "team restored")
+  debug_assert(st_ids(ht) == ["station:st-t:9"], "cached team task restored immediately on lost_ws recovery")
+  st_assert_wait_inm(ht, pt, None, "restored workspace sends unconditional GET")
+  let restore_req_id = st_wait_id(ht, pt)
+  ht.answer_id(restore_req_id, 500, [], "{}".to_bytes())
+  debug_assert(st_ids(ht) == ["station:st-t:9"], "cached team task survives failed GET after recovery")
+  ht.advance(1000L)
+  let restore_retry_id = st_wait_id(ht, pt)
+  ht.answer_id(restore_retry_id, 200, [("ETag", "\"wt-2\"")], st_body([st_row("st-t2", "11", "Restored team")]).to_bytes())
+  debug_assert(st_ids(ht) == ["station:st-t2:11"], "restored workspace tasks loaded")
+}
+
+test "P-466: initial fetch backs off 1/2/4/8/15/15s, resets on 200/304, preserves backoff on proactive refresh, and handles 404" {
+  let h = st_host()
+  let p1 = comma_protocol::station_tasks_path("g_1")
+  let delays = [1000L, 2000L, 4000L, 8000L, 15000L, 15000L]
+  for i in 0..<delays.length() {
+    let before = st_count(h, p1)
+    let status = if i == 0 { 404 } else { 500 }
+    debug_assert(st_answer(h, p1, status, [], "{}"), "failure answered")
+    debug_assert(h.core.tasks.station_failed && !h.core.tasks.station_live, "failed flag set before first live")
+    h.advance(delays[i] - 1L)
+    debug_assert(st_count(h, p1) == before, "no early retry")
+    h.advance(1L)
+    debug_assert(st_count(h, p1) == before + 1, "retry fired at exact backoff")
+  }
+
+  // Proactive refresh cancels pending retry timer without resetting backoff.
+  debug_assert(st_answer(h, p1, 502, [], "{}"), "fail again")
+  debug_assert(h.core.tasks.station_retry_timer.is_some(), "timer armed")
+  st_sse_open(h, "g_1")
+  st_sse_invalidated(h, "g_1")
+  debug_assert(h.core.tasks.station_retry_timer is None, "proactive refresh cancelled retry timer")
+  let after_proactive = st_count(h, p1)
+  debug_assert(st_answer(h, p1, 503, [], "{}"), "proactive refresh failed")
+  h.advance(14999L)
+  debug_assert(st_count(h, p1) == after_proactive, "backoff preserved across proactive refresh")
+  h.advance(1L)
+  debug_assert(st_count(h, p1) == after_proactive + 1, "capped 15s backoff fired")
+
+  // Recovery via 200 resets backoff and saves ETag.
+  debug_assert(st_answer(h, p1, 200, [("ETag", "\"ok-1\"")], st_body([st_row("mac-1", "1", "Recovered")])), "200 recovered")
+  debug_assert(h.core.tasks.station_live && !h.core.tasks.station_failed && h.core.tasks.station_retry == 0, "backoff reset on 200")
+
+  // Subsequent 500 starts backoff back at 1s and sends If-None-Match.
+  st_sse_invalidated(h, "g_1")
+  st_assert_last_inm(h, p1, Some("\"ok-1\""), "conditional GET carries etag")
+  let before_post_live = st_count(h, p1)
+  debug_assert(st_answer(h, p1, 500, [], "{}"), "post-live 500")
+  h.advance(999L)
+  debug_assert(st_count(h, p1) == before_post_live, "post-live no early retry")
+  h.advance(1L)
+  debug_assert(st_count(h, p1) == before_post_live + 1, "post-live retry resets to 1s")
+  debug_assert(st_answer(h, p1, 304, [], ""), "post-live 304")
+  debug_assert(h.core.tasks.station_live && !h.core.tasks.station_failed && h.core.tasks.station_retry == 0, "304 resets backoff")
+
+  // Post-live non-retryable 404 does not schedule a retry loop.
+  st_sse_invalidated(h, "g_1")
+  let before_404 = st_count(h, p1)
+  debug_assert(st_answer(h, p1, 404, [], "{\"error\":\"not_found\"}"), "post-live 404")
+  debug_assert(h.core.tasks.station_failed && h.core.tasks.station_retry_timer is None, "post-live 404 does not retry")
+  h.advance(60000L)
+  debug_assert(st_count(h, p1) == before_404, "no retry fired after post-live 404")
+}
+
+test "P-466: in-flight dirty events coalesce into one follow-up GET on 200, 304, and 500" {
+  let h = st_host()
+  let p1 = comma_protocol::station_tasks_path("g_1")
+  st_sse_open(h, "g_1")
+  // Two SSE invalidations while initial GET is in flight -> exactly one follow-up GET after 200.
+  st_sse_invalidated(h, "g_1")
+  st_sse_invalidated(h, "g_1")
+  debug_assert(st_count(h, p1) == 1 && h.core.tasks.station_dirty, "in-flight refresh marks dirty without parallel GET")
+  debug_assert(st_answer(h, p1, 200, [("ETag", "\"c1\"")], st_body([st_row("mac-1", "1", "First")])), "first 200")
+  debug_assert(st_count(h, p1) == 2 && !h.core.tasks.station_dirty, "exactly one coalesced follow-up GET on 200")
+
+  // In-flight invalidation drained on 304 too.
+  st_sse_invalidated(h, "g_1")
+  debug_assert(h.core.tasks.station_dirty, "dirty set during second GET")
+  debug_assert(st_answer(h, p1, 304, [], ""), "second GET 304")
+  debug_assert(st_count(h, p1) == 3 && !h.core.tasks.station_dirty, "coalesced follow-up GET sent on 304")
+
+  // In-flight invalidation drained on 500 too.
+  st_sse_invalidated(h, "g_1")
+  debug_assert(h.core.tasks.station_dirty, "dirty set during third GET")
+  debug_assert(st_answer(h, p1, 500, [], "{}"), "third GET 500")
+  debug_assert(st_count(h, p1) == 4 && !h.core.tasks.station_dirty, "coalesced follow-up GET sent on 500")
+}
+
+test "P-466: 401 and no lease never loop retries, and same-user lease renewal clears stuck station_loading" {
+  let h = st_host()
+  let p1 = comma_protocol::station_tasks_path("g_1")
+  st_sse_open(h, "g_1")
+  st_sse_invalidated(h, "g_1")
+  debug_assert(h.core.tasks.station_dirty, "dirty set before 401")
+  let before_401 = st_count(h, p1)
+  debug_assert(st_answer(h, p1, 401, [], "{\"error\":\"unauthorized\"}"), "401 answer")
+  debug_assert(h.core.tasks.station_retry_timer is None && !h.core.tasks.station_dirty, "401 clears retry and dirty")
+  h.advance(60000L)
+  debug_assert(st_count(h, p1) == before_401, "401 never retries")
+
+  // Same-user lease renewal resets stuck station_loading, fences the old request, and sends a fresh GET.
+  let hr = st_host()
+  let stale_renew_id = st_wait_id(hr, p1)
+  debug_assert(hr.core.tasks.station_loading, "initial GET in flight")
+  debug_assert(hr.respond("GET", comma_protocol::PROFILE_PATH, 409, "{\"error\":\"session_changed\"}"), "profile 409")
+  debug_assert(hr.respond("GET", "/v1/comma/auth/session", 200, st_probe("sess_st_2", "u1", "lin@example.com")), "same user new session")
+  debug_assert(hr.respond("GET", "/v1/comma/workspaces", 200, st_ws_page([st_ws("ws_1", "g_1", "One")])), "workspaces renewed")
+  debug_assert(st_count(hr, p1) == 2, "renewed lease was not stuck on old station_loading")
+  // Answering the stale pre-renewal GET must be fenced cleanly.
+  hr.answer_id(stale_renew_id, 200, [("ETag", "\"stale\"")], st_body([st_row("mac-old", "4", "Stale")]).to_bytes())
+  debug_assert(st_ids(hr).length() == 0 && hr.core.tasks.station_etag == "", "stale pre-renewal GET fenced")
+  debug_assert(st_answer(hr, p1, 200, [], st_body([st_row("mac-r", "5", "Renewed")])), "renewed GET answered")
+  debug_assert(st_ids(hr) == ["station:mac-r:5"], "renewed task loaded")
+
+  // Calling refresh_station_tasks / RefreshTasks with no lease sends nothing and schedules no timer.
+  hr.cmd(CoreCmd::SignOut)
+  let _ = hr.respond("POST", "/v1/comma/auth/logout", 200, "{}")
+  let count_out = st_count(hr, p1)
+  hr.cmd(CoreCmd::RefreshTasks)
+  hr.advance(60000L)
+  debug_assert(st_count(hr, p1) == count_out && hr.core.tasks.station_retry_timer is None, "no lease means no request or timer")
+}
+
+test "P-466 R1: resync_required does not dirty in-flight station GET and preserves 1s initial backoff" {
+  let h = st_host()
+  let p1 = comma_protocol::station_tasks_path("g_1")
+  st_sse_open(h, "g_1")
+  st_sse_push(h, "g_1", "{\"type\":\"conversation_list_resync_required\",\"group_id\":\"g_1\",\"kind\":\"agent_task\",\"version\":\"v1\"}")
+  debug_assert(st_count(h, p1) == 1 && !h.core.tasks.station_dirty, "resync_required must not mark in-flight station GET dirty")
+  debug_assert(st_answer(h, p1, 500, [], "{}"), "initial station GET 500")
+  debug_assert(st_count(h, p1) == 1, "no immediate 0ms retry after resync_required")
+  h.advance(999L)
+  debug_assert(st_count(h, p1) == 1, "still waiting at 999ms")
+  h.advance(1L)
+  debug_assert(st_count(h, p1) == 2, "retried at 1000ms")
+}
+
+test "P-466 R2: list SSE events arriving after 500 do not cancel pending 1s station backoff" {
+  let h = st_host()
+  let p1 = comma_protocol::station_tasks_path("g_1")
+  debug_assert(st_answer(h, p1, 500, [], "{}"), "initial 500 arms 1s retry timer")
+  debug_assert(h.core.tasks.station_retry_timer.is_some() && st_count(h, p1) == 1, "retry timer armed")
+  h.advance(100L)
+  st_sse_open(h, "g_1")
+  st_sse_push(h, "g_1", "{\"type\":\"conversation_list_resync_required\",\"group_id\":\"g_1\",\"kind\":\"agent_task\",\"version\":\"v1\"}")
+  st_sse_push(h, "g_1", "{\"type\":\"conversation_list_invalidated\",\"group_id\":\"g_1\",\"kind\":\"agent_task\",\"version\":\"v2\"}")
+  debug_assert(st_count(h, p1) == 1 && h.core.tasks.station_retry_timer.is_some(), "list SSE events at 100ms keep backoff armed")
+  h.advance(899L)
+  debug_assert(st_count(h, p1) == 1, "still waiting at 999ms")
+  h.advance(1L)
+  debug_assert(st_count(h, p1) == 2, "retried at 1000ms")
+}
+
+test "P-466 R1: same-lease late 401/409 from old workspace still handles session refusal, while old-lease 401 is dropped" {
+  let p1 = comma_protocol::station_tasks_path("g_1")
+  let p2 = comma_protocol::station_tasks_path("g_2")
+
+  // (a1) Same lease switched ws_1 -> ws_2: late 401 from ws_1 invalidates session without polluting ws_2.
+  let h1 = st_host()
+  let old_ws1_401 = st_wait_id(h1, p1)
+  h1.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(st_answer(h1, p2, 200, [("ETag", "\"ws2\"")], st_body([st_row("st-2", "2", "WS2 kept")])), "ws_2 live")
+  // Hold vault invalidation so we inspect the Invalidating state before SignOut clears account state.
+  h1.vault_slow = true
+  h1.answer_id(old_ws1_401, 401, [], "{\"error\":\"unauthorized\"}".to_bytes())
+  debug_assert(h1.core.lease() is None, "same-lease late 401 from old workspace invalidates current lease")
+  debug_assert(st_ids(h1) == ["station:st-2:2"] && !h1.core.tasks.station_failed && h1.core.tasks.station_etag == "\"ws2\"", "ws_2 state unpolluted by ws_1 401")
+  h1.release_vault()
+  debug_assert(h1.core.tasks.station_items.length() == 0 && h1.core.tasks.station_etag == "", "completed sign-out clears station state")
+
+  // (a2) Same lease switched ws_1 -> ws_2: late 409 session_changed from ws_1 triggers session re-probe without polluting ws_2.
+  let h2 = st_host()
+  let old_ws1_409 = st_wait_id(h2, p1)
+  h2.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(st_answer(h2, p2, 200, [("ETag", "\"ws2\"")], st_body([st_row("st-2", "2", "WS2 kept")])), "ws_2 live 2")
+  h2.answer_id(old_ws1_409, 409, [], "{\"error\":\"session_changed\"}".to_bytes())
+  debug_assert(h2.has_request("GET", "/v1/comma/auth/session"), "same-lease late 409 from old workspace triggers session probe")
+  debug_assert(st_ids(h2) == ["station:st-2:2"] && !h2.core.tasks.station_failed && h2.core.tasks.station_etag == "\"ws2\"", "ws_2 state unpolluted by ws_1 409")
+
+  // (b) Old lease 401 arriving after switching to account B is dropped without affecting B's lease.
+  let h3 = FakeHost::new(test_host_info())
+  h3.seed_credential("tok_a", "sess_a", "u_a", "a@example.com")
+  h3.store.set("acct:u_a:workspaces", st_ws_page([st_ws("ws_shared", "g_a", "A")]))
+  h3.store.set("acct:u_a:current_ws", "ws_shared")
+  h3.store.set("acct:u_a:station_tasks:ws_shared", st_body([st_row("st-a", "1", "A shared task")]))
+  h3.store.set("acct:u_b:workspaces", st_ws_page([st_ws("ws_shared", "g_b", "B")]))
+  h3.store.set("acct:u_b:current_ws", "ws_shared")
+  h3.store.set("acct:u_b:station_tasks:ws_shared", st_body([st_row("st-b", "2", "B shared task")]))
+  h3.start()
+  debug_assert(h3.respond("GET", "/v1/comma/auth/session", 200, st_probe("sess_a", "u_a", "a@example.com")), "session A")
+  let pa = comma_protocol::station_tasks_path("g_a")
+  let pb = comma_protocol::station_tasks_path("g_b")
+  debug_assert(st_answer(h3, pa, 200, [("ETag", "\"etag-a\"")], st_body([st_row("st-a", "1", "A shared task")])), "A 200 with etag")
+  st_sse_open(h3, "g_a")
+  st_sse_invalidated(h3, "g_a")
+  let a_refresh_id = st_wait_id(h3, pa)
+  st_assert_wait_inm(h3, pa, Some("\"etag-a\""), "A refresh carries A etag")
+
+  // Switch directly A -> B with the SAME workspace id `ws_shared`.
+  debug_assert(h3.respond("GET", comma_protocol::PROFILE_PATH, 409, "{\"error\":\"session_changed\"}"), "profile 409")
+  debug_assert(h3.respond("GET", "/v1/comma/auth/session", 200, st_probe("sess_b", "u_b", "b@example.com")), "switched to B")
+  debug_assert(st_ids(h3) == ["station:st-b:2"], "B cache isolated on same workspace id")
+  st_assert_wait_inm(h3, pb, None, "B first GET carries no etag from A on same workspace id")
+  h3.answer_id(a_refresh_id, 401, [], "{\"error\":\"unauthorized\"}".to_bytes())
+  debug_assert(h3.core.lease().is_some(), "old-lease 401 dropped without affecting B lease")
+  debug_assert(st_ids(h3) == ["station:st-b:2"], "B items intact after old-lease 401")
+  let a_kept = h3.store.get("acct:u_a:station_tasks:ws_shared").unwrap_or("")
+  let b_kept = h3.store.get("acct:u_b:station_tasks:ws_shared").unwrap_or("")
+  debug_assert(a_kept.contains("A shared task") && !a_kept.contains("B shared task"), "A persisted cache untouched")
+  debug_assert(b_kept.contains("B shared task") && !b_kept.contains("A shared task"), "B persisted cache untouched")
+}
+
+test "P-466 R1: unconditional GET receiving 304 fails and retries without marking live" {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_304", "sess_304", "u1", "lin@example.com")
+  h.store.set("acct:u1:workspaces", st_ws_page([st_ws("ws_1", "g_1", "One")]))
+  h.store.set("acct:u1:current_ws", "ws_1")
+  h.store.set("acct:u1:station_tasks:ws_1", st_body([st_row("mac-1", "1", "Cached 1")]))
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, st_probe("sess_304", "u1", "lin@example.com")), "session ok")
+  let p1 = comma_protocol::station_tasks_path("g_1")
+  st_assert_wait_inm(h, p1, None, "initial GET has no If-None-Match")
+  let kept_before = h.store.get("acct:u1:station_tasks:ws_1").unwrap_or("")
+  debug_assert(st_answer(h, p1, 304, [], ""), "unexpected 304 on unconditional GET")
+  debug_assert(!h.core.tasks.station_live && h.core.tasks.station_failed, "unexpected 304 must not mark live")
+  debug_assert(st_ids(h) == ["station:mac-1:1"] && h.store.get("acct:u1:station_tasks:ws_1") == Some(kept_before), "cached data preserved")
+  h.advance(999L)
+  debug_assert(st_count(h, p1) == 1, "no early retry")
+  h.advance(1L)
+  debug_assert(st_count(h, p1) == 2, "retried after 1s backoff")
+}
+
+test "P-465 R1: empty workspaces list clears station items, etag, dirty, loading, and cancels retries" {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_e", "sess_e", "u1", "lin@example.com")
+  h.store.set("acct:u1:workspaces", st_ws_page([st_ws("ws_1", "g_1", "One")]))
+  h.store.set("acct:u1:current_ws", "ws_1")
+  h.store.set("acct:u1:station_tasks:ws_1", st_body([st_row("mac-1", "1", "Cached standard")]))
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, st_probe("sess_e", "u1", "lin@example.com")), "session ok")
+  let p1 = comma_protocol::station_tasks_path("g_1")
+  let inflight_id = st_wait_id(h, p1)
+  debug_assert(st_ids(h) == ["station:mac-1:1"], "cached row visible before /workspaces")
+  let ver_before = h.core.version_tasks()
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[]}"), "empty workspaces")
+  debug_assert(st_ids(h).length() == 0, "empty workspaces clears station_items")
+  debug_assert(h.core.tasks.station_etag == "" && !h.core.tasks.station_loading && !h.core.tasks.station_dirty && !h.core.tasks.station_live && !h.core.tasks.station_failed && h.core.tasks.station_retry_timer is None, "empty workspaces resets station state")
+  debug_assert(h.core.version_tasks() > ver_before, "empty workspaces bumps ver_tasks")
+  h.answer_id(inflight_id, 500, [], "{}".to_bytes())
+  debug_assert(h.core.tasks.station_retry_timer is None, "in-flight 500 after empty workspaces does not arm retry")
+
+  // Bootstrap ready + /workspaces re-listing ws_1 immediately restores cached station task before GET returns (and keeps it on 500).
+  debug_assert(h.respond("POST", comma_protocol::BOOTSTRAP_PATH, 200, "{\"status\":\"ready\",\"workspace\":" + st_ws("ws_1", "g_1", "One") + "}"), "bootstrap ready")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, st_ws_page([st_ws("ws_1", "g_1", "One")])), "ws_1 re-listed")
+  debug_assert(st_ids(h) == ["station:mac-1:1"], "cached station task restored immediately when same personal ws returns")
+  st_assert_wait_inm(h, p1, None, "re-listed ws_1 sends unconditional GET")
+  let relisted_id = st_wait_id(h, p1)
+  h.answer_id(relisted_id, 500, [], "{}".to_bytes())
+  debug_assert(st_ids(h) == ["station:mac-1:1"], "restored cached station task survives 500")
+}
+
+test "P-466 R1: initial GET times out at 5s, retries at 6s, and fences late 200" {
+  let h = st_host()
+  let p1 = comma_protocol::station_tasks_path("g_1")
+  let req1_id = st_wait_id(h, p1)
+  h.advance(4999L)
+  debug_assert(h.core.tasks.station_loading && !h.core.tasks.station_failed && st_count(h, p1) == 1, "still waiting at 4999ms")
+  h.advance(1L)
+  debug_assert(!h.core.tasks.station_loading && h.core.tasks.station_failed && h.core.tasks.station_retry_timer.is_some(), "timed out at 5000ms")
+  h.answer_id(req1_id, 200, [("ETag", "\"late-to\"")], st_body([st_row("mac-late", "9", "Late after timeout")]).to_bytes())
+  debug_assert(st_ids(h).length() == 0 && h.core.tasks.station_etag == "", "late 200 after timeout fenced")
+  h.advance(999L)
+  debug_assert(st_count(h, p1) == 1, "still waiting backoff at 5999ms")
+  h.advance(1L)
+  debug_assert(st_count(h, p1) == 2, "retried at 6000ms")
+}
+
+test "P-466 R3: resync_required after initial 200 sends one conditional GET and wipes cache on 200 []" {
+  let h = st_host()
+  let p1 = comma_protocol::station_tasks_path("g_1")
+  debug_assert(st_answer(h, p1, 200, [("ETag", "\"v1\"")], st_body([st_row("mac-1", "1", "Task A")])), "initial 200 with etag v1")
+  debug_assert(st_ids(h) == ["station:mac-1:1"], "task A loaded")
+  st_sse_open(h, "g_1")
+  st_sse_push(h, "g_1", "{\"type\":\"conversation_list_resync_required\",\"group_id\":\"g_1\",\"kind\":\"agent_task\",\"version\":\"v1\"}")
+  debug_assert(st_count(h, p1) == 2, "exactly one conditional GET triggered by resync_required")
+  st_assert_wait_inm(h, p1, Some("\"v1\""), "resync_required GET carries If-None-Match v1")
+  debug_assert(st_answer(h, p1, 200, [], "{\"tasks\":[]}"), "resync 200 []")
+  debug_assert(st_ids(h).length() == 0, "resync 200 [] clears station_items")
+  debug_assert(h.store.get("acct:u1:station_tasks:ws_1") == Some("{\"tasks\":[]}"), "resync 200 [] wipes persisted cache")
+}
+
+test "P-466 R3: local station_task_made preempts active 500 retry backoff immediately" {
+  let h = st_host()
+  let p1 = comma_protocol::station_tasks_path("g_1")
+  debug_assert(st_answer(h, p1, 500, [], "{}"), "initial 500 arms 1s backoff")
+  debug_assert(h.core.tasks.station_retry_timer.is_some() && st_count(h, p1) == 1, "backoff armed")
+  h.cmd(CoreCmd::StartStationTask("key_r3_1", "", "Build", "mac-1", "claude", "default", "opus", "", ""))
+  debug_assert(h.respond("GET", "/v1/comma/stations/me", 200, "{\"user\":{\"id\":\"u1\"},\"workspaces\":[],\"relay_urls\":[\"https://relay.example.com\"],\"route_policy\":\"relay-first\"}"), "me ok")
+  h.mesh_opened(h.mesh_opens[0].0, Ok(("ep_1", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/station-credential", 200, "{\"credential\":\"cred_1\",\"expires_at\":9999999999}"), "cred ok")
+  let made = h.mesh_asks[h.mesh_asks.length() - 1].0
+  h.mesh_done(made, MeshResult::MeshAnswered(200, [], "{\"key\":\"sess_1\",\"thread\":{\"id\":7}}".to_bytes()))
+  let first = h.mesh_asks[h.mesh_asks.length() - 1].0
+  h.mesh_done(first, MeshResult::MeshAnswered(200, [], "{\"n\":1}".to_bytes()))
+  debug_assert(st_count(h, p1) == 2 && h.core.tasks.station_retry_timer is None, "station_task_made preempted retry timer and sent GET immediately")
+}

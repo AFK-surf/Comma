@@ -884,7 +884,8 @@ defmodule SalixIM.ProviderTest do
             "msg" => "ok",
             "data" => %{
               "chat_id" => chat_id,
-              "external" => not String.starts_with?(chat_id, "oc_internal"),
+              "external" =>
+                not (String.starts_with?(chat_id, "oc_internal") or chat_id == "oc_schedule_team"),
               "chat_mode" => if(String.starts_with?(chat_id, "oc_p2p"), do: "p2p", else: "group"),
               "chat_type" => "group",
               "member_count" => 2,
@@ -5766,6 +5767,453 @@ defmodule SalixIM.ProviderTest do
                %{"type" => "text", "text" => "88%", "style" => %{"bold" => true}},
                %{"type" => "text", "text" => "；"}
              ]
+    end
+
+    test "slack message operations render declarative view into Slack Block Kit and combine safely with question",
+         %{
+           group_id: group_id,
+           agent_id: agent_id,
+           slack_connect_id: connect_id
+         } do
+      {:ok, connect} =
+        SalixStore.CasRecord.get(SalixStore.Keys.ctl_im_connect(group_id, connect_id))
+
+      lin_chen = %{
+        "id" => "U1",
+        "name" => "linchen",
+        "real_name" => "Lin Chen",
+        "profile" => %{
+          "display_name" => "Lin Chen",
+          "email" => "lin@example.com"
+        }
+      }
+
+      MockSlack.respond("chat.postMessage", %{"ok" => true, "channel" => "C9", "ts" => "2.1"})
+      MockSlack.respond("chat.update", %{"ok" => true, "channel" => "C9", "ts" => "2.1"})
+      MockSlack.respond("users.info", %{"ok" => true, "user" => lin_chen})
+      MockSlack.respond("conversations.open", %{"ok" => true, "channel" => %{"id" => "D7"}})
+
+      view = %{
+        "type" => "surface",
+        "title" => "Incident #42",
+        "subtitle" => "API latency spike",
+        "children" => [
+          %{
+            "type" => "table",
+            "columns" => ["Region", "P95"],
+            "rows" => [["us-west", "420ms"], ["ap-east", "95ms"]]
+          },
+          %{
+            "type" => "button",
+            "label" => "Dashboard",
+            "variant" => "primary",
+            "action" => %{"openUrl" => "https://status.example.test/incidents/42"}
+          }
+        ]
+      }
+
+      # 1. post_channel_message with view and omitted text uses escaped generated fallback_text
+      assert {:ok, %{"channel" => "C9", "ts" => "2.1"}} =
+               call(agent_id, "slack", "slack.post_channel_message", connect_id, %{
+                 "channel" => "C9",
+                 "view" => view
+               })
+
+      post_req = MockSlack.last_request("chat.postMessage")
+      assert post_req.params["text"] =~ "Incident #42"
+      assert post_req.params["text"] =~ "Region | P95"
+
+      post_blocks = Jason.decode!(post_req.params["blocks"])
+      assert Enum.map(post_blocks, & &1["type"]) == ["header", "context", "table", "section"]
+      assert hd(post_blocks)["text"]["text"] == "Incident #42"
+
+      assert get_in(Enum.at(post_blocks, 1), ["elements", Access.at(0), "text"]) ==
+               "API latency spike"
+
+      refute Jason.encode!(post_blocks) =~ "action_id"
+
+      # Auto-generated fallback escapes Slack mentions/broadcasts while explicit text preserves mentions
+      assert {:ok, %{"channel" => "C9", "ts" => "2.1"}} =
+               call(agent_id, "slack", "slack.post_channel_message", connect_id, %{
+                 "channel" => "C9",
+                 "view" => %{"type" => "text", "text" => "Check <@U1> and <!here>"}
+               })
+
+      assert MockSlack.last_request("chat.postMessage").params["text"] ==
+               "Check &lt;@U1&gt; and &lt;!here&gt;"
+
+      assert {:ok, %{"channel" => "C9", "ts" => "2.1"}} =
+               call(agent_id, "slack", "slack.post_channel_message", connect_id, %{
+                 "channel" => "C9",
+                 "text" => "Heads up <@U1>",
+                 "view" => %{"type" => "text", "text" => "Details ready"}
+               })
+
+      assert MockSlack.last_request("chat.postMessage").params["text"] == "Heads up <@U1>"
+
+      # render_mode: "blocks" with view and no raw blocks succeeds; any non-nil raw blocks is still rejected
+      assert {:ok, %{"channel" => "C9", "ts" => "2.1"}} =
+               call(agent_id, "slack", "slack.post_channel_message", connect_id, %{
+                 "channel" => "C9",
+                 "render_mode" => "blocks",
+                 "view" => %{"type" => "text", "text" => "Render mode blocks allowed"}
+               })
+
+      rm_req = MockSlack.last_request("chat.postMessage")
+      assert rm_req.params["text"] == "Render mode blocks allowed"
+
+      assert [%{"type" => "section", "text" => %{"text" => "Render mode blocks allowed"}}] =
+               Jason.decode!(rm_req.params["blocks"])
+
+      # 2. update_message with explicit text summary keeps text and sends view blocks
+      assert {:ok, %{"channel" => "C9", "ts" => "2.1"}} =
+               call(agent_id, "slack", "slack.update_message", connect_id, %{
+                 "channel" => "C9",
+                 "ts" => "2.1",
+                 "text" => "Incident #42 mitigated",
+                 "view" => %{
+                   "type" => "diff",
+                   "segments" => [
+                     %{"kind" => "del", "text" => "degraded"},
+                     %{"kind" => "add", "text" => "recovered"}
+                   ]
+                 }
+               })
+
+      update_req = MockSlack.last_request("chat.update")
+      assert update_req.params["text"] == "Incident #42 mitigated"
+      assert [%{"type" => "rich_text"} = diff_block] = Jason.decode!(update_req.params["blocks"])
+
+      assert get_in(diff_block, ["elements", Access.at(0), "elements"]) == [
+               %{"type" => "text", "text" => "degraded", "style" => %{"strike" => true}},
+               %{"type" => "text", "text" => "recovered", "style" => %{"bold" => true}}
+             ]
+
+      # Explicit text with view allows up to 4,000 UTF-8 codepoints and rejects >4,000 with zero HTTP
+      exact_4k = String.duplicate("a", 4_000)
+
+      assert {:ok, %{"channel" => "C9", "ts" => "2.1"}} =
+               call(agent_id, "slack", "slack.update_message", connect_id, %{
+                 "channel" => "C9",
+                 "ts" => "2.1",
+                 "text" => exact_4k,
+                 "view" => %{"type" => "text", "text" => "Boundary ok"}
+               })
+
+      assert MockSlack.last_request("chat.update").params["text"] == exact_4k
+
+      updates_before_over = length(MockSlack.requests("chat.update"))
+      posts_before_over = length(MockSlack.requests("chat.postMessage"))
+
+      for {op, params} <- [
+            {"slack.update_message",
+             %{
+               "channel" => "C9",
+               "ts" => "2.1",
+               "text" => String.duplicate("a", 4_001),
+               "view" => %{"type" => "text", "text" => "Too long ascii"}
+             }},
+            {"slack.update_message",
+             %{
+               "channel" => "C9",
+               "ts" => "2.1",
+               "text" => String.duplicate("e\u0301", 2_001),
+               "view" => %{"type" => "text", "text" => "Too long combining codepoints"}
+             }},
+            {"slack.post_channel_message",
+             %{
+               "channel" => "C9",
+               "text" => String.duplicate("a", 4_001),
+               "view" => %{"type" => "text", "text" => "Too long post"}
+             }},
+            {"slack.reply_message",
+             %{
+               "channel" => "C9",
+               "thread_ts" => "2.0",
+               "text" => String.duplicate("a", 4_001),
+               "view" => %{"type" => "text", "text" => "Too long reply"}
+             }},
+            {"slack.send_dm",
+             %{
+               "user_id" => "U1",
+               "recipient" => "Lin Chen",
+               "text" => String.duplicate("a", 4_001),
+               "view" => %{"type" => "text", "text" => "Too long dm"}
+             }}
+          ] do
+        assert {:error, over_err} = call(agent_id, "slack", op, connect_id, params)
+        assert over_err =~ "4,000-character limit"
+      end
+
+      assert length(MockSlack.requests("chat.update")) == updates_before_over
+      assert length(MockSlack.requests("chat.postMessage")) == posts_before_over
+
+      # 3. send_dm with view renders blocks and falls back to generated text; recipient mismatch refuses without posting
+      assert {:ok, %{"channel" => "C9", "ts" => "2.1"}} =
+               call(agent_id, "slack", "slack.send_dm", connect_id, %{
+                 "user_id" => "U1",
+                 "recipient" => "Lin Chen",
+                 "view" => %{"type" => "text", "text" => "DM status update", "bold" => true}
+               })
+
+      dm_req = MockSlack.last_request("chat.postMessage")
+      assert dm_req.params["channel"] == "D7"
+      assert dm_req.params["text"] == "DM status update"
+
+      assert [%{"type" => "section", "text" => %{"text" => "*DM status update*"}}] =
+               Jason.decode!(dm_req.params["blocks"])
+
+      posts_before_mismatch = length(MockSlack.requests("chat.postMessage"))
+
+      assert {:error, mismatch_err} =
+               call(agent_id, "slack", "slack.send_dm", connect_id, %{
+                 "user_id" => "U1",
+                 "recipient" => "Sam Rivera",
+                 "view" => %{"type" => "text", "text" => "Should not send"}
+               })
+
+      assert mismatch_err =~ "not \"sam rivera\""
+      assert mismatch_err =~ "nothing was sent"
+      assert length(MockSlack.requests("chat.postMessage")) == posts_before_mismatch
+
+      # 4. Verify grid, chart, and collapse degrade strictly to classic Slack Block Kit blocks
+      ops_digest_view = %{
+        "type" => "surface",
+        "title" => "Ops Digest",
+        "children" => [
+          %{
+            "type" => "grid",
+            "cols" => 2,
+            "children" => [
+              %{"type" => "metric", "label" => "RPS", "value" => 350},
+              %{"type" => "metric", "label" => "P95", "value" => 88, "unit" => "ms"}
+            ]
+          },
+          %{
+            "type" => "chart",
+            "chart" => "line",
+            "title" => "Latency",
+            "unit" => "ms",
+            "labels" => ["10:00", "11:00"],
+            "values" => [95, 88]
+          },
+          %{
+            "type" => "collapse",
+            "title" => "Details",
+            "body" => [%{"type" => "text", "text" => "Zero errors"}]
+          }
+        ]
+      }
+
+      assert {:ok, %{"channel" => "C9", "ts" => "2.1"}} =
+               call(agent_id, "slack", "slack.post_channel_message", connect_id, %{
+                 "channel" => "C9",
+                 "text" => "Ops Digest",
+                 "view" => ops_digest_view
+               })
+
+      digest_blocks =
+        MockSlack.last_request("chat.postMessage").params["blocks"] |> Jason.decode!()
+
+      assert Enum.map(digest_blocks, & &1["type"]) == [
+               "header",
+               "section",
+               "section",
+               "table",
+               "section",
+               "section"
+             ]
+
+      assert Enum.all?(
+               digest_blocks,
+               &(&1["type"] in ~w(header section context divider rich_text table))
+             )
+
+      # 5. reply_message combines >50-block view + question within Slack's 50-block budget
+      large_view = %{
+        "type" => "stack",
+        "children" => for(i <- 1..60, do: %{"type" => "text", "text" => "Row #{i}"})
+      }
+
+      assert {:ok, %{"channel" => "C9", "ts" => "2.1"}} =
+               call(agent_id, "slack", "slack.reply_message", connect_id, %{
+                 "channel" => "C9",
+                 "thread_ts" => "2.0",
+                 "text" => "Rollout summary",
+                 "view" => large_view,
+                 "question" => %{
+                   "type" => "options",
+                   "assignee" => "U1",
+                   "options" => [
+                     %{"label" => "Roll forward", "recommended" => true},
+                     %{"label" => "Rollback"}
+                   ]
+                 }
+               })
+
+      reply_req = MockSlack.last_request("chat.postMessage")
+      assert reply_req.params["text"] == "Rollout summary"
+      reply_blocks = Jason.decode!(reply_req.params["blocks"])
+      assert length(reply_blocks) == 50
+      assert :ok = SalixIM.Provider.Slack.MessageRenderer.validate_block_limit(reply_blocks)
+      assert Enum.any?(reply_blocks, &(&1["block_id"] == "bft_question_waiting"))
+      assert Enum.any?(reply_blocks, &(&1["block_id"] == "bft_question_actions"))
+      assert length(SalixIM.OpenQuestionCards.open(:slack, connect, "C9", "2.0")) == 1
+
+      # 6. invalid_blocks from Slack returns explicit error, never retries, and does not persist an open question card
+      MockSlack.respond("chat.postMessage", %{"ok" => false, "error" => "invalid_blocks"})
+      posts_before_invalid = length(MockSlack.requests("chat.postMessage"))
+
+      assert {:error, invalid_blocks_err} =
+               call(agent_id, "slack", "slack.reply_message", connect_id, %{
+                 "channel" => "C9",
+                 "thread_ts" => "9.0",
+                 "text" => "Will fail blocks",
+                 "view" => %{"type" => "text", "text" => "Body"},
+                 "question" => %{
+                   "type" => "options",
+                   "assignee" => "U1",
+                   "options" => [
+                     %{"label" => "Approve", "recommended" => true},
+                     %{"label" => "Reject"}
+                   ]
+                 }
+               })
+
+      assert invalid_blocks_err =~ "invalid_blocks"
+      assert length(MockSlack.requests("chat.postMessage")) == posts_before_invalid + 1
+      assert SalixIM.OpenQuestionCards.open(:slack, connect, "C9", "9.0") == []
+
+      # 7. Rejects missing/blank text without view, button.action.request, malformed view, and raw blocks without HTTP
+      MockSlack.respond("chat.postMessage", %{"ok" => true, "channel" => "C9", "ts" => "2.1"})
+      before_posts = length(MockSlack.requests("chat.postMessage"))
+      before_updates = length(MockSlack.requests("chat.update"))
+
+      for {op, params} <- [
+            {"slack.post_channel_message", %{"channel" => "C9"}},
+            {"slack.post_channel_message", %{"channel" => "C9", "text" => "   "}},
+            {"slack.reply_message", %{"channel" => "C9", "thread_ts" => "2.0"}},
+            {"slack.reply_message", %{"channel" => "C9", "thread_ts" => "2.0", "text" => "  "}},
+            {"slack.send_dm", %{"user_id" => "U1", "recipient" => "Lin Chen"}},
+            {"slack.send_dm", %{"user_id" => "U1", "recipient" => "Lin Chen", "text" => "\n\t"}},
+            {"slack.update_message", %{"channel" => "C9", "ts" => "2.1"}},
+            {"slack.update_message", %{"channel" => "C9", "ts" => "2.1", "text" => "   "}}
+          ] do
+        assert {:error, missing_err} = call(agent_id, "slack", op, connect_id, params)
+        assert missing_err =~ "text (or view)"
+      end
+
+      assert {:error, request_err} =
+               call(agent_id, "slack", "slack.reply_message", connect_id, %{
+                 "channel" => "C9",
+                 "thread_ts" => "2.0",
+                 "view" => %{
+                   "type" => "button",
+                   "label" => "Approve",
+                   "action" => %{"request" => "approve"}
+                 }
+               })
+
+      assert request_err =~ "question"
+
+      assert {:error, invalid_err} =
+               call(agent_id, "slack", "slack.post_channel_message", connect_id, %{
+                 "channel" => "C9",
+                 "view" => %{"type" => "bogus"}
+               })
+
+      assert invalid_err =~ "invalid view"
+
+      assert {:error, "render_mode and blocks are not supported; send standard Markdown text"} =
+               call(agent_id, "slack", "slack.post_channel_message", connect_id, %{
+                 "channel" => "C9",
+                 "view" => view,
+                 "blocks" => [%{"type" => "divider"}]
+               })
+
+      assert length(MockSlack.requests("chat.postMessage")) == before_posts
+      assert length(MockSlack.requests("chat.update")) == before_updates
+    end
+
+    test "slack write tool schemas disclose view and state and validate view-only or text+view calls" do
+      previous_provider = SystemsRuntime.get_env(:salix_agent, :im_provider_mod)
+      SystemsRuntime.put_env(:salix_agent, :im_provider_mod, SalixIM.Provider)
+
+      on_exit(fn ->
+        restore(:salix_agent, :im_provider_mod, previous_provider)
+      end)
+
+      assert {:ok, %{"apis" => apis}} = SalixIM.Provider.Manuals.manual("slack")
+      api_by_name = Map.new(apis, &{&1["name"], &1})
+
+      cases = [
+        {"slack.post_channel_message", "im_api.slack.post_channel_message", ["channel"],
+         %{"connect_id" => "sl1", "channel" => "C9"}, %{"connect_id" => "sl1"}},
+        {"slack.reply_message", "im_api.slack.reply_message", ["channel", "thread_ts"],
+         %{"connect_id" => "sl1", "channel" => "C9", "thread_ts" => "2.0"},
+         %{"connect_id" => "sl1", "channel" => "C9"}},
+        {"slack.send_dm", "im_api.slack.send_dm", ["user_id", "recipient"],
+         %{"connect_id" => "sl1", "user_id" => "U1", "recipient" => "Lin Chen"},
+         %{"connect_id" => "sl1", "user_id" => "U1"}},
+        {"slack.update_message", "im_api.slack.update_message", ["channel", "ts"],
+         %{"connect_id" => "sl1", "channel" => "C9", "ts" => "2.1"},
+         %{"connect_id" => "sl1", "channel" => "C9"}}
+      ]
+
+      sample_view = %{"type" => "text", "text" => "Hello {who}"}
+      sample_state = %{"who" => "team"}
+
+      for {api_name, tool_name, expected_required, valid_base, missing_target} <- cases do
+        api = Map.fetch!(api_by_name, api_name)
+        assert api["required_params"] == expected_required
+        assert is_map(api["parameters"]["view"])
+        assert is_map(api["parameters"]["state"])
+
+        entry = SalixAgent.Tools.ImRouter.builtin_help_entry(tool_name)
+        assert is_map(entry)
+        schema = entry["input_schema"]
+        assert schema["properties"]["view"]["type"] == "object"
+        assert schema["properties"]["state"]["type"] == "object"
+        refute "text" in schema["required"]
+        assert Enum.all?(expected_required, &(&1 in schema["required"]))
+
+        # View without text (with and without state) passes schema validation
+        assert :ok =
+                 SalixAgent.Tools.validate_schema(
+                   Map.put(valid_base, "view", sample_view),
+                   schema
+                 )
+
+        assert :ok =
+                 SalixAgent.Tools.validate_schema(
+                   valid_base |> Map.put("view", sample_view) |> Map.put("state", sample_state),
+                   schema
+                 )
+
+        # Both text and view together pass schema validation
+        assert :ok =
+                 SalixAgent.Tools.validate_schema(
+                   valid_base |> Map.put("text", "Summary") |> Map.put("view", sample_view),
+                   schema
+                 )
+
+        # Missing target/recipient still rejected by schema validation
+        assert {:error, _} =
+                 SalixAgent.Tools.validate_schema(
+                   Map.put(missing_target, "view", sample_view),
+                   schema
+                 )
+
+        # Non-object view or state rejected by schema validation
+        assert {:error, _} =
+                 SalixAgent.Tools.validate_schema(Map.put(valid_base, "view", "not-obj"), schema)
+
+        assert {:error, _} =
+                 SalixAgent.Tools.validate_schema(
+                   valid_base |> Map.put("view", sample_view) |> Map.put("state", "not-obj"),
+                   schema
+                 )
+      end
     end
 
     test "slack write operations delivery to the expected Slack Web API form methods", %{

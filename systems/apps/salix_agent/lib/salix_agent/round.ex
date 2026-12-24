@@ -958,6 +958,7 @@ defmodule SalixAgent.Round do
     }
 
     config = %{
+      :static_router_prompt => session_config[:static_router_prompt],
       "role" => session_config.role || "worker",
       "canonical_router" => SalixAgent.TerminalReply.canonical_router?(session),
       "restricted" =>

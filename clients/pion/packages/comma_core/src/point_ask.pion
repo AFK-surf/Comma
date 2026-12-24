@@ -6,7 +6,15 @@ import "json"
 fn is_point_request(id : String) -> Bool { id.starts_with("point-ask-") }
 
 struct PointAskBinding {
-  account : String; workspace : String; home : String; text : String; body : json::Json; mut http : Option[Int]
+  account : String
+  workspace : String
+  home : String
+  text : String
+  timezone : Option[String]
+  screen_context : comma_protocol::ScreenContext
+  parent : Option[String]
+  local_files : Array[comma_protocol::LocalFileBlock]
+  mut http : Option[Int]
 }
 
 pub fn Core::point_home(self : Core) -> String {
@@ -35,8 +43,17 @@ pub fn Core::point_ask_bind(self : Core, account : String, ws : String, home : S
   for f in local_files {
     if f.local_file_ref.trim() == "" || f.size <= 0L { return false }
   }
-  let body = comma_protocol::quick_chat_send_body(text, id, self.info.timezone, screen_context=Some(sc), reply_to_message_id=parent, local_files~)
-  self.live.qc_point_bindings.set(id, PointAskBinding::{ account, workspace: ws, home, text, body, http: None })
+  self.live.qc_point_bindings.set(id, PointAskBinding::{
+    account,
+    workspace: ws,
+    home,
+    text,
+    timezone: self.info.timezone,
+    screen_context: sc,
+    parent,
+    local_files: local_files.copy(),
+    http: None,
+  })
   true
 }
 
@@ -52,7 +69,21 @@ pub fn Core::drop_point_request(self : Core, id : String) -> Unit {
 fn Core::point_body(self : Core, id : String, ws : String, home : String, text : String) -> Option[json::Json] {
   match self.live.qc_point_bindings.get(id) {
     Some(b) if self.point_to_ask_enabled() && b.account == self.account_key() && b.workspace == ws && self.current_workspace == Some(ws) &&
-      home == b.home && home == self.point_home() && b.text == text => Some(b.body)
+      home == b.home && home == self.point_home() && b.text == text => {
+      // Re-read workspace location sharing and connected local device on every attempt so retries never resend revoked values.
+      let loc = if self.location_sharing_for_workspace(ws) { self.client_location } else { None }
+      let dev = self.client_device_for_workspace(ws)
+      Some(comma_protocol::quick_chat_send_body(
+        b.text,
+        id,
+        b.timezone,
+        screen_context=Some(b.screen_context),
+        reply_to_message_id=b.parent,
+        local_files=b.local_files,
+        client_location=loc,
+        client_device_id=dev,
+      ))
+    }
     _ => None
   }
 }

@@ -177,6 +177,13 @@ fn Core::note_lost(self : Core, v : json::Json, after : Array[comma_protocol::Wo
       if listed(l.id) {
         self.lost_ws = None
         self.current_workspace = Some(l.id)
+        for w in after {
+          if w.id == l.id {
+            self.restore_station_tasks_for(l.id, w.group_id)
+            break
+          }
+        }
+        self.reset_searches()
         self.clear_task_previews()
         self.keep_lost()
         restored = true
@@ -190,14 +197,25 @@ fn Core::note_lost(self : Core, v : json::Json, after : Array[comma_protocol::Wo
                 self.lost_ws = Some(LostWorkspaceInfo::{ id, name: w.name, org_name: self.workspace_org_name(id) })
                 self.current_workspace = None
                 self.reset_navigation_reads()
+                self.reset_searches()
                 self.lc_close_inner(true)
                 self.invalidate_task_list_reads()
+                self.stop_tasks_stream(reset_backoff=true)
+                self.reset_station_tasks()
                 self.forget_recommendations()
                 self.forget_upcoming_meetings()
                 self.clear_task_previews()
                 self.keep_lost()
               }
-            None => ()
+            None =>
+              if !self.tasks.station_live && self.tasks.station_items.length() == 0 {
+                for w in after {
+                  if w.id == id {
+                    self.restore_station_tasks_for(id, w.group_id)
+                    break
+                  }
+                }
+              }
           }
         None => ()
       }

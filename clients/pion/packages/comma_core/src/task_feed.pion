@@ -5,9 +5,10 @@
 // …/accept {review_version}`) and a reply sent into the entry's conversation (`chat.sendDetached`: `POST …/messages`),
 // each read back with the feed.
 //
-// Bounds: one read of the feed in flight (a change of the Tasks while it runs reads once more after it); a refresh
-// reads the first page only and keeps the deeper pages while their cursor still follows it; a next page one at a
-// time; per entry, one accept and one reply in flight. No polling and no timers: the Tasks' own stream moves it.
+// Bounds: one refresh in flight (a change of the Tasks while it runs reads once more after it); a refresh re-reads
+// loaded pages sequentially (up to 10) and keeps the fresh prefix on transient deep-page failure; a next page one at a
+// time; failed visible non-streamed non-404 refreshes retry with 1/2/4/8/15 s backoff; per entry, one accept and one
+// reply in flight. No polling: the Tasks' own stream moves it.
 
 import "comma_protocol"
 import "json"
@@ -32,13 +33,14 @@ pub enum TaskFeedCmd {
 }
 
 enum FeedReq {
-  // (workspace, the read's number, the cursor it asked: "" the first page)
-  Page(String, Int, String)
-  // (conversation)
-  // (the Task, the instance of its conversation the accept was asked under)
+  // Refresh page: (workspace, attention, group, read id, page index, cursor asked: "" the first page)
+  RefreshPage(String, Bool, String, Int, Int, String)
+  // LoadMore page: (workspace, attention, group, feed epoch, more seq, cursor asked)
+  MorePage(String, Bool, String, Int, Int, String)
+  // (the Task, the instance of its conversation the accept was asked under, review version)
   Accept(String, Int, Int64)
-  // (conversation)
-  Reply(String)
+  // (group, conversation, client_request_id, account_open)
+  Reply(String, String, String, Int)
 }
 
 ///|
@@ -73,8 +75,21 @@ struct TaskFeedState {
   mut loaded : Bool
   mut reading : Int
   mut reads : Int
+  mut feed_epoch : Int
   mut again : Bool
+  mut again_streamed : Bool
+  mut refresh_streamed : Bool
+  mut refresh_target : Int
+  mut refresh_start_count : Int
+  mut refresh_start_cursor : String
+  mut refresh_pages : Array[comma_protocol::TaskFeedPage]
+  mut refresh_appended_raw : Array[comma_protocol::TaskFeedPage]
+  mut retry : Int
+  mut retry_epoch : Int
+  mut retry_timer : Option[Int]
+  mut retry_pending_after_read : Bool
   mut error : String
+  mut more_seq : Int
   mut more_cursor : String
   mut more_failed : Bool
   mut tasks_seen : Int
@@ -96,8 +111,21 @@ fn new_task_feed() -> TaskFeedState {
     loaded: false,
     reading: 0,
     reads: 0,
+    feed_epoch: 0,
     again: false,
+    again_streamed: false,
+    refresh_streamed: false,
+    refresh_target: 0,
+    refresh_start_count: 0,
+    refresh_start_cursor: "",
+    refresh_pages: [],
+    refresh_appended_raw: [],
+    retry: 0,
+    retry_epoch: 0,
+    retry_timer: None,
+    retry_pending_after_read: false,
     error: "",
+    more_seq: 0,
     more_cursor: "",
     more_failed: false,
     tasks_seen: -1,
@@ -111,6 +139,65 @@ fn new_task_feed() -> TaskFeedState {
 
 // (workspaces whose watermark is kept on the device: the latest 64, as task-feed.ts bounds its maps)
 let feed_seen_kept : Int = 64
+let FEED_MAX_REFRESH_PAGES : Int = 10
+let FEED_RETRY_MS : FixedArray[Int64] = [1000L, 2000L, 4000L, 8000L, 15000L]
+
+fn dedupe_feed_entries(
+  entries : Array[comma_protocol::TaskFeedEntry],
+  ids : Map[String, Bool],
+  convs : Map[String, Bool],
+) -> Array[comma_protocol::TaskFeedEntry] {
+  let out : Array[comma_protocol::TaskFeedEntry] = []
+  for e in entries {
+    if e.bucket == comma_protocol::TaskBucket::Archived || ids.contains(e.id) || convs.contains(e.conversation_id) {
+      continue
+    }
+    ids.set(e.id, true)
+    convs.set(e.conversation_id, true)
+    out.push(e)
+  }
+  out
+}
+
+fn dedupe_feed_pages(pages : Array[comma_protocol::TaskFeedPage]) -> Array[comma_protocol::TaskFeedPage] {
+  let ids : Map[String, Bool] = Map::new()
+  let convs : Map[String, Bool] = Map::new()
+  let out : Array[comma_protocol::TaskFeedPage] = []
+  for p in pages {
+    let entries = dedupe_feed_entries(p.entries, ids, convs)
+    out.push(if entries.length() == p.entries.length() { p } else { comma_protocol::TaskFeedPage::{ ..p, entries } })
+  }
+  out
+}
+
+fn append_feed_page(pages : Array[comma_protocol::TaskFeedPage], next : comma_protocol::TaskFeedPage) -> Array[comma_protocol::TaskFeedPage] {
+  let ids : Map[String, Bool] = Map::new()
+  let convs : Map[String, Bool] = Map::new()
+  let out : Array[comma_protocol::TaskFeedPage] = []
+  for p in pages {
+    for e in p.entries {
+      ids.set(e.id, true)
+      convs.set(e.conversation_id, true)
+    }
+    out.push(p)
+  }
+  let entries = dedupe_feed_entries(next.entries, ids, convs)
+  out.push(if entries.length() == next.entries.length() { next } else { comma_protocol::TaskFeedPage::{ ..next, entries } })
+  out
+}
+
+fn feed_tail_cursor(pages : Array[comma_protocol::TaskFeedPage]) -> String {
+  if pages.length() > 0 {
+    let last = pages[pages.length() - 1]
+    if last.has_more { last.next_cursor } else { "" }
+  } else {
+    ""
+  }
+}
+
+fn feed_cursor_stalled(cursor : String, page : comma_protocol::TaskFeedPage) -> Bool {
+  cursor != "" && page.has_more && page.next_cursor == cursor
+}
 
 pub fn Core::version_task_feed(self : Core) -> Int {
   self.feed.ver
@@ -124,9 +211,13 @@ fn Core::bump_feed(self : Core) -> Unit {
 fn Core::feed_follow(self : Core) -> Unit {
   let ws = self.current_workspace.unwrap_or("")
   if self.feed.account != self.account_key || self.feed.workspace != ws {
+    self.feed_cancel_retry()
     let shown = self.feed.shown
     let attention = self.feed.attention
-    let reads = self.feed.reads
+    let reads = self.feed.reads + 1
+    let feed_epoch = self.feed.feed_epoch + 1
+    let more_seq = self.feed.more_seq + 1
+    let retry_epoch = self.feed.retry_epoch + 1
     let ver = self.feed.ver
     self.feed = new_task_feed()
     self.feed.account = self.account_key
@@ -135,8 +226,41 @@ fn Core::feed_follow(self : Core) -> Unit {
     self.feed.shown = shown
     self.feed.attention = attention
     self.feed.reads = reads
+    self.feed.feed_epoch = feed_epoch
+    self.feed.more_seq = more_seq
+    self.feed.retry_epoch = retry_epoch
     self.feed.ver = ver + 1
+    if self.feed.group != "" {
+      for item in self.live.feed_held_replies {
+        if item.0 == self.feed.group {
+          self.feed.replies.set(item.1, "sending")
+        }
+      }
+      for id in self.pending.keys() {
+        match self.pending.get(id) {
+          Some(Pending::Feed(_, FeedReq::Reply(g, c, _, acc))) if acc == self.account_open && g == self.feed.group =>
+            self.feed.replies.set(c, "sending")
+          _ => ()
+        }
+      }
+    }
   }
+}
+
+fn Core::has_active_feed_reply(self : Core, group : String, conv : String) -> Bool {
+  for item in self.live.feed_held_replies {
+    if item.0 == group && item.1 == conv {
+      return true
+    }
+  }
+  for id in self.pending.keys() {
+    match self.pending.get(id) {
+      Some(Pending::Feed(_, FeedReq::Reply(g, c, _, acc))) if acc == self.account_open && g == group && c == conv =>
+        return true
+      _ => ()
+    }
+  }
+  false
 }
 
 // The reader's watermarks, workspace by workspace, as kept on the device.
@@ -211,25 +335,187 @@ pub fn Core::task_feed(self : Core) -> TaskFeedView {
   }
 }
 
+fn Core::feed_reply_request(self : Core, group : String, conv : String, words : String, crid : String) -> Bool {
+  let gen = self.lease_gen()
+  let account = self.account_open
+  self.api_request(
+    "POST",
+    comma_protocol::send_message_path(group, conv),
+    Some(comma_protocol::send_text_body(words, crid, None, self.info.timezone, client_location=self.location_for_group(group), client_device_id=self.client_device_for_group(group))),
+    Pending::Feed(gen, FeedReq::Reply(group, conv, crid, account)),
+  ).is_some()
+}
+
 fn Core::feed_request(self : Core, method : String, path : String, body : Option[json::Json], req : FeedReq) -> Bool {
   let gen = self.lease_gen()
   self.api_request(method, path, body, Pending::Feed(gen, req)).is_some()
 }
 
-// The first page read (again), unless a read is under way: then once more after it.
-fn Core::feed_read(self : Core) -> Unit {
+fn Core::feed_cancel_retry(self : Core, reset_backoff~ : Bool = true) -> Unit {
+  match self.feed.retry_timer {
+    Some(tid) => self.cancel_timer(tid)
+    None => ()
+  }
+  self.feed.retry_timer = None
+  self.feed.retry_pending_after_read = false
+  self.feed.retry_epoch = self.feed.retry_epoch + 1
+  if reset_backoff {
+    self.feed.retry = 0
+  }
+}
+
+fn Core::feed_schedule_retry(self : Core) -> Unit {
+  self.feed_cancel_retry(reset_backoff=false)
+  let idx = if self.feed.retry < FEED_RETRY_MS.length() { self.feed.retry } else { FEED_RETRY_MS.length() - 1 }
+  self.feed.retry = self.feed.retry + 1
+  let epoch = self.feed.retry_epoch
+  self.feed.retry_timer = Some(self.set_timer(Timer::FeedRetry(epoch), FEED_RETRY_MS[idx]))
+}
+
+fn Core::on_feed_retry(self : Core, epoch : Int) -> Unit {
+  if epoch != self.feed.retry_epoch {
+    return
+  }
+  self.feed.retry_timer = None
+  if !self.feed.shown || self.feed.group == "" || self.lease().is_none() {
+    return
+  }
+  if self.feed.reading > 0 {
+    self.feed.retry_pending_after_read = true
+    return
+  }
+  self.feed_read(false)
+}
+
+fn Core::feed_clear_refresh(self : Core) -> Unit {
+  self.feed.reading = 0
+  self.feed.refresh_streamed = false
+  self.feed.refresh_target = 0
+  self.feed.refresh_start_count = 0
+  self.feed.refresh_start_cursor = ""
+  self.feed.refresh_pages = []
+  self.feed.refresh_appended_raw = []
+}
+
+fn Core::feed_abort_reads(self : Core) -> Unit {
+  self.feed.reads = self.feed.reads + 1
+  self.feed.feed_epoch = self.feed.feed_epoch + 1
+  self.feed.more_seq = self.feed.more_seq + 1
+  self.feed.again = false
+  self.feed.again_streamed = false
+  self.feed.more_cursor = ""
+  self.feed_clear_refresh()
+}
+
+fn Core::feed_run_again(self : Core) -> Unit {
+  if self.feed.again {
+    let streamed = self.feed.again_streamed
+    self.feed.again = false
+    self.feed.again_streamed = false
+    self.feed_read(streamed)
+  }
+}
+
+fn Core::feed_commit_refresh(self : Core, partial : Bool) -> Unit {
+  let start_count = self.feed.refresh_start_count
+  let start_cursor = self.feed.refresh_start_cursor
+  let target = self.feed.refresh_target
+  let combined = self.feed.refresh_pages
+  let tail_aligned = combined.length() == target && target > 0 && start_cursor != "" && feed_tail_cursor(combined) == start_cursor
+  if !partial && start_count > 0 && start_count <= FEED_MAX_REFRESH_PAGES && tail_aligned {
+    for extra in self.feed.refresh_appended_raw {
+      combined.push(extra)
+    }
+  }
+  let old_tail = feed_tail_cursor(self.feed.pages)
+  self.feed.pages = dedupe_feed_pages(combined)
+  let new_tail = feed_tail_cursor(self.feed.pages)
+  if new_tail == "" || new_tail != old_tail {
+    self.feed.more_failed = false
+  }
+  if self.feed.more_cursor != "" && new_tail != self.feed.more_cursor {
+    self.feed.more_cursor = ""
+    self.feed.more_failed = false
+    self.feed.more_seq = self.feed.more_seq + 1
+  }
+  self.feed.loaded = true
+  self.feed.error = ""
+  self.feed_cancel_retry()
+  self.feed_clear_refresh()
+  self.bump_feed()
+  self.feed_run_again()
+}
+
+fn Core::feed_settle_retry_after_fail(self : Core, streamed : Bool, retryable : Bool, is_404 : Bool) -> Unit {
+  let retry_after = self.feed.retry_pending_after_read
+  self.feed.retry_pending_after_read = false
+  if self.feed.again {
+    if !self.feed.again_streamed || is_404 {
+      self.feed_cancel_retry(reset_backoff=false)
+      return
+    }
+    if retry_after || (!streamed && retryable) {
+      self.feed.retry_pending_after_read = true
+    }
+    return
+  }
+  if is_404 {
+    self.feed_cancel_retry(reset_backoff=false)
+    return
+  }
+  if (!streamed || retry_after) && retryable && self.feed.shown && self.lease().is_some() {
+    self.feed_schedule_retry()
+  }
+}
+
+fn Core::on_feed_refresh_fail(self : Core, page_idx : Int, streamed : Bool, e : comma_protocol::ApiError) -> Unit {
+  let code = list_error_code(e)
+  if page_idx > 0 && code != "session_product_lease_unavailable" && code != "protocol_mismatch" {
+    self.feed_commit_refresh(true)
+    return
+  }
+  self.on_feed_page_error(true, e)
+  self.feed_clear_refresh()
+  self.feed_settle_retry_after_fail(streamed, code != "session_product_lease_unavailable", e.status == Some(404))
+  self.bump_feed()
+  self.feed_run_again()
+}
+
+// Re-reads loaded pages sequentially (up to FEED_MAX_REFRESH_PAGES); queues one follow-up if already in flight.
+fn Core::feed_read(self : Core, streamed : Bool) -> Unit {
   if !self.feed.shown || self.feed.group == "" {
     return
   }
   if self.feed.reading > 0 {
-    self.feed.again = true
+    if !self.feed.again {
+      self.feed.again = true
+      self.feed.again_streamed = streamed
+    } else if !streamed {
+      self.feed.again_streamed = false
+    }
     return
   }
-  self.feed.reads = self.feed.reads + 1
-  let n = self.feed.reads
-  if self.feed_request("GET", comma_protocol::task_feed_path(self.feed.group, self.feed.attention, ""), None, FeedReq::Page(self.feed.workspace, n, "")) {
+  let start_count = self.feed.pages.length()
+  let start_cursor = feed_tail_cursor(self.feed.pages)
+  let target = if start_count > FEED_MAX_REFRESH_PAGES { FEED_MAX_REFRESH_PAGES } else if start_count > 0 { start_count } else { 1 }
+  let n = self.feed.reads + 1
+  let ws = self.feed.workspace
+  let attention = self.feed.attention
+  let group = self.feed.group
+  if self.feed_request("GET", comma_protocol::task_feed_path(group, attention, ""), None, FeedReq::RefreshPage(ws, attention, group, n, 0, "")) {
+    if !streamed {
+      self.feed_cancel_retry(reset_backoff=false)
+    }
+    self.feed.reads = n
     self.feed.reading = n
     self.feed.again = false
+    self.feed.again_streamed = false
+    self.feed.refresh_streamed = streamed
+    self.feed.refresh_target = target
+    self.feed.refresh_start_count = start_count
+    self.feed.refresh_start_cursor = start_cursor
+    self.feed.refresh_pages = []
+    self.feed.refresh_appended_raw = []
   }
   self.bump_feed()
 }
@@ -240,14 +526,19 @@ fn Core::on_task_feed_cmd(self : Core, cmd : TaskFeedCmd) -> Unit {
     TaskFeedCmd::Show(attention) => {
       let was = self.feed.shown && self.feed.attention == attention
       if self.feed.attention != attention {
+        self.feed_cancel_retry()
+        self.feed_abort_reads()
         self.feed.pages = []
         self.feed.loaded = false
-        self.feed.more_cursor = ""
+        self.feed.error = ""
+        self.feed.more_failed = false
+        self.bump_feed()
       }
       self.feed.shown = true
       self.feed.attention = attention
       if !was {
-        self.feed_read()
+        self.feed_cancel_retry()
+        self.feed_read(false)
       }
     }
     TaskFeedCmd::Hide => {
@@ -259,6 +550,8 @@ fn Core::on_task_feed_cmd(self : Core, cmd : TaskFeedCmd) -> Unit {
         }
       }
       self.feed.shown = false
+      self.feed_cancel_retry()
+      self.feed_abort_reads()
       self.bump_feed()
       if newest > 0L {
         self.on_task_feed_cmd(TaskFeedCmd::MarkSeen(newest))
@@ -266,14 +559,17 @@ fn Core::on_task_feed_cmd(self : Core, cmd : TaskFeedCmd) -> Unit {
     }
     TaskFeedCmd::Refresh => {
       self.feed.more_failed = false
-      self.feed_read()
+      self.feed_cancel_retry()
+      self.feed_read(false)
     }
     TaskFeedCmd::LoadMore => {
       let last = if self.feed.pages.length() > 0 { Some(self.feed.pages[self.feed.pages.length() - 1]) } else { None }
       match last {
         Some(p) =>
         if p.has_more && p.next_cursor != "" && self.feed.more_cursor == "" && self.feed.group != "" {
-          if self.feed_request("GET", comma_protocol::task_feed_path(self.feed.group, self.feed.attention, p.next_cursor), None, FeedReq::Page(self.feed.workspace, self.feed.reads, p.next_cursor)) {
+          let seq = self.feed.more_seq + 1
+          if self.feed_request("GET", comma_protocol::task_feed_path(self.feed.group, self.feed.attention, p.next_cursor), None, FeedReq::MorePage(self.feed.workspace, self.feed.attention, self.feed.group, self.feed.feed_epoch, seq, p.next_cursor)) {
+            self.feed.more_seq = seq
             self.feed.more_cursor = p.next_cursor
             self.feed.more_failed = false
             self.bump_feed()
@@ -305,17 +601,16 @@ fn Core::on_task_feed_cmd(self : Core, cmd : TaskFeedCmd) -> Unit {
       self.bump_feed()
     }
     TaskFeedCmd::Accept(group, conv, version) => {
+      // (a Task its station hosts is reviewed on its station, which takes any version: never Salix's accept route)
+      if comma_protocol::is_station_hosted_task_id(conv) {
+        self.accept_station_task(group, conv, version)
+        return
+      }
       // (useTaskFeed.ts approveEntry: none without the version the server checks; one at a time)
       if group == "" || conv == "" || version <= 0L || (self.feed.accept_versions.get(conv) == Some(version) && self.feed.accepts.get(conv) == Some("sending")) {
         return
       }
       self.feed.accept_versions.set(conv, version)
-      // (a Task its station hosts is reviewed on its station: never Salix's accept route for its id)
-      if comma_protocol::is_station_hosted_task_id(conv) {
-        self.feed.accepts.set(conv, "unavailable")
-        self.bump_feed()
-        return
-      }
       if self.feed_request("POST", comma_protocol::task_accept_path(group, conv), Some(comma_protocol::task_accept_body(version)), FeedReq::Accept(conv, self.chat_instance(conv), version)) {
         self.feed.accepts.set(conv, "sending")
       } else {
@@ -325,17 +620,102 @@ fn Core::on_task_feed_cmd(self : Core, cmd : TaskFeedCmd) -> Unit {
     }
     TaskFeedCmd::Reply(group, conv, text) => {
       let words = text.trim(" \n\t").to_string()
-      if group == "" || conv == "" || words == "" || self.feed.replies.get(conv) == Some("sending") {
+      if group == "" || conv == "" || words == "" || self.feed.replies.get(conv) == Some("sending") || self.has_active_feed_reply(group, conv) {
         return
       }
+      match self.chats.get(conv) {
+        Some(c) =>
+          match is_conversation_unavailable(c) {
+            Some(why) => {
+              self.feed.replies.set(conv, why)
+              self.bump_feed()
+              return
+            }
+            None => ()
+          }
+        None => ()
+      }
       let crid = self.send_id()
-      if self.feed_request("POST", comma_protocol::send_message_path(group, conv), Some(comma_protocol::send_text_body(words, crid, None, self.info.timezone, client_location=self.location_for_group(group))), FeedReq::Reply(conv)) {
+      if self.session_probe_in_flight() {
+        self.feed.replies.set(conv, "sending")
+        self.live.feed_held_replies.push((group, conv, words, crid))
+        self.bump_feed()
+        return
+      }
+      if self.feed_reply_request(group, conv, words, crid) {
         self.feed.replies.set(conv, "sending")
       } else {
         self.feed.replies.set(conv, "signed_out")
       }
       self.bump_feed()
     }
+  }
+}
+
+// (the Task is done once its host took the accept: its entry moves to Done at once, then the feed is read again)
+fn Core::feed_accepted(self : Core, conv : String, version : Int64) -> Unit {
+  self.feed.accepts.set(conv, "sent")
+  let pages : Array[comma_protocol::TaskFeedPage] = []
+  for p in self.feed.pages {
+    let es : Array[comma_protocol::TaskFeedEntry] = []
+    for e in p.entries {
+      es.push(if e.conversation_id == conv && e.review_version == version { comma_protocol::TaskFeedEntry::{ ..e, task_status: "completed", bucket: comma_protocol::TaskBucket::Done, review_version: 0L } } else { e })
+    }
+    pages.push(comma_protocol::TaskFeedPage::{ ..p, entries: es })
+  }
+  self.feed.pages = pages
+}
+
+// Accepts the review of a Task its station hosts (`stations/conversation.ts` `accept`): it is done, on its station.
+// One at a time; the station takes any version, so none is needed. Only of the workspace whose feed this is: a group of
+// another, or one not known, is refused, and this feed says nothing of it.
+fn Core::accept_station_task(self : Core, group : String, conv : String, version : Int64) -> Unit {
+  let ws = self.feed.workspace
+  if group == "" || group != self.feed.group || self.workspace_for_group(group) != Some(ws) {
+    return
+  }
+  if self.feed.accepts.get(conv) == Some("sending") {
+    return
+  }
+  match self.station_task_at(conv, Some(ws)) {
+    Some(at) => {
+      self.feed.accept_versions.set(conv, version)
+      self.feed.accepts.set(conv, "sending")
+      let seq = self.begin_station_write(at, StationField::Status, None)
+      self.ask_station_task_status(at, "done", StationTaskChange::Accepted(seq, version))
+    }
+    None => self.feed.accepts.set(conv, "unavailable")
+  }
+  self.bump_feed()
+}
+
+// (the accept `station_task_answered` found still under way, in the workspace it was asked in; `won`: its Task is done by
+// it, else a newer change or revision stands and only the feed read again says what the entry is)
+fn Core::station_task_accepted(self : Core, at : StationTaskAt, version : Int64, failed : Option[String], won : Bool) -> Unit {
+  self.feed_follow()
+  if self.feed.workspace != at.ws || self.feed.accepts.get(at.conv) != Some("sending") {
+    return
+  }
+  match failed {
+    None if won => self.feed_accepted(at.conv, version)
+    None => self.feed.accepts.remove(at.conv)
+    Some(code) => self.feed.accepts.set(at.conv, if code == "" { "unknown" } else { code })
+  }
+  self.bump_feed()
+  self.feed_read(false)
+}
+
+// (the workspace was left: the accepts under way on stations answer no one, and can be asked again)
+fn Core::leave_station_accepts(self : Core) -> Unit {
+  let mut left = false
+  for conv in self.feed.accepts.keys() {
+    if comma_protocol::is_station_hosted_task_id(conv) && self.feed.accepts.get(conv) == Some("sending") {
+      self.feed.accepts.remove(conv)
+      left = true
+    }
+  }
+  if left {
+    self.bump_feed()
   }
 }
 
@@ -351,90 +731,131 @@ fn Core::on_feed_page_error(self : Core, first : Bool, e : comma_protocol::ApiEr
 fn Core::on_feed_http(self : Core, gen : Int, req : FeedReq, r : HttpResult, timed_out : Bool) -> Unit {
   self.feed_follow()
   match req {
-    FeedReq::Page(ws, n, cursor) => {
-      if ws != self.feed.workspace {
+    FeedReq::RefreshPage(ws, attention, req_group, n, page_idx, cursor) => {
+      if ws != self.feed.workspace || attention != self.feed.attention || req_group != self.feed.group || n != self.feed.reading {
         return
       }
-      let first = cursor == ""
-      if first && n == self.feed.reading {
-        self.feed.reading = 0
+      let streamed = self.feed.refresh_streamed
+      self.on_product(gen, r, timed_out, fn(v : json::Json) {
+        match comma_protocol::decode_task_feed_page(v, "task_feed", req_group) {
+          Ok(page) => {
+            let stalled = feed_cursor_stalled(cursor, page)
+            let settled = if stalled { comma_protocol::TaskFeedPage::{ ..page, has_more: false, next_cursor: "" } } else { page }
+            self.feed.refresh_pages.push(settled)
+            let stop = stalled || page_idx + 1 >= self.feed.refresh_target || !settled.has_more || settled.next_cursor == ""
+            if stop {
+              self.feed_commit_refresh(false)
+            } else if !self.feed_request("GET", comma_protocol::task_feed_path(req_group, attention, settled.next_cursor), None, FeedReq::RefreshPage(ws, attention, req_group, n, page_idx + 1, settled.next_cursor)) {
+              self.feed_clear_refresh()
+              self.bump_feed()
+            }
+          }
+          Err(_) => {
+            self.feed.error = "protocol_mismatch"
+            self.feed.loaded = true
+            self.feed_clear_refresh()
+            self.feed_settle_retry_after_fail(streamed, true, false)
+            self.bump_feed()
+            self.feed_run_again()
+          }
+        }
+      }, fn(e : comma_protocol::ApiError) {
+        self.on_feed_refresh_fail(page_idx, streamed, e)
+      })
+    }
+    FeedReq::MorePage(ws, attention, req_group, feed_epoch, more_seq, cursor) => {
+      if ws != self.feed.workspace || attention != self.feed.attention || req_group != self.feed.group || feed_epoch != self.feed.feed_epoch || more_seq != self.feed.more_seq {
+        return
       }
-      if !first && cursor == self.feed.more_cursor {
+      if cursor == self.feed.more_cursor {
         self.feed.more_cursor = ""
       }
       self.on_product(gen, r, timed_out, fn(v : json::Json) {
-        match comma_protocol::decode_task_feed_page(v, "task_feed", self.feed.group) {
+        if feed_tail_cursor(self.feed.pages) != cursor {
+          return
+        }
+        match comma_protocol::decode_task_feed_page(v, "task_feed", req_group) {
           Ok(page) =>
-          if first {
-            // (the deeper pages kept while their cursor still follows the page read: task-feed.ts keeps the tail
-            // that aligns)
-            let keep : Array[comma_protocol::TaskFeedPage] = [page]
-            if self.feed.pages.length() > 1 && page.has_more && page.next_cursor == self.feed.pages[0].next_cursor {
-              for i, p in self.feed.pages {
-                if i > 0 {
-                  keep.push(p)
-                }
-              }
-            }
-            self.feed.pages = keep
-            self.feed.loaded = true
-            self.feed.error = ""
+          if feed_cursor_stalled(cursor, page) {
+            self.feed.more_failed = true
           } else {
-            // (a page whose cursor the feed's tail no longer ends at is dropped)
-            let tail = if self.feed.pages.length() > 0 { self.feed.pages[self.feed.pages.length() - 1].next_cursor } else { "" }
-            if tail == cursor {
-              self.feed.pages.push(page)
+            if self.feed.reading > 0 {
+              self.feed.refresh_appended_raw.push(page)
             }
+            self.feed.pages = append_feed_page(self.feed.pages, page)
+            self.feed.loaded = true
           }
-          Err(_) => if first { self.feed.error = "protocol_mismatch"; self.feed.loaded = true } else { self.feed.more_failed = true }
+          Err(_) => self.feed.more_failed = true
         }
       }, fn(e : comma_protocol::ApiError) {
-        self.on_feed_page_error(first, e)
+        if feed_tail_cursor(self.feed.pages) == cursor {
+          self.on_feed_page_error(false, e)
+        }
       })
       self.bump_feed()
-      if first && self.feed.again {
-        self.feed_read()
-      }
     }
     FeedReq::Accept(conv, inst, version) => {
       if self.feed.accept_versions.get(conv) != Some(version) { return }
       self.on_product(gen, r, timed_out, fn(v : json::Json) {
-        self.feed.accepts.set(conv, "sent")
-        // (the Task is done once the server took it: its entry moves to Done at once, then the feed is read again)
-        let pages : Array[comma_protocol::TaskFeedPage] = []
-        for p in self.feed.pages {
-          let es : Array[comma_protocol::TaskFeedEntry] = []
-          for e in p.entries {
-            es.push(if e.conversation_id == conv && e.review_version == version { comma_protocol::TaskFeedEntry::{ ..e, task_status: "completed", bucket: comma_protocol::TaskBucket::Done, review_version: 0L } } else { e })
-          }
-          pages.push(comma_protocol::TaskFeedPage::{ ..p, entries: es })
-        }
-        self.feed.pages = pages
+        self.feed_accepted(conv, version)
         self.task_command_answered(conv, inst, Some(v), true)
       }, fn(e : comma_protocol::ApiError) {
         self.feed.accepts.set(conv, if e.code == "" { "unknown" } else { e.code })
         self.task_command_answered(conv, inst, None, false)
       })
       self.bump_feed()
-      self.feed_read()
+      self.feed_read(false)
     }
-    FeedReq::Reply(conv) => {
-      self.on_product(gen, r, timed_out, fn(_v : json::Json) { self.feed.replies.set(conv, "sent") }, fn(e : comma_protocol::ApiError) { self.feed.replies.set(conv, if e.code == "" { "unknown" } else { e.code }) })
-      self.bump_feed()
-      if self.feed.replies.get(conv) == Some("sent") {
-        self.feed_read()
-      }
+    FeedReq::Reply(group, conv, _crid, account) => {
+      self.on_product_alive(
+        RequestMark::{ gen, account },
+        r,
+        timed_out,
+        fn(_v : json::Json) {
+          if self.feed.group == group {
+            self.feed.replies.set(conv, "sent")
+            self.bump_feed()
+            self.feed_read(false)
+          }
+        },
+        fn(e : comma_protocol::ApiError) {
+          if self.feed.group == group {
+            self.feed.replies.set(conv, if e.code == "" { "unknown" } else { e.code })
+            self.bump_feed()
+          }
+        },
+      )
     }
   }
 }
 
-// The session's lease changed: what was read under the one before is answered to no one (`on_product` drops it), so
-// nothing waits on it; a shown feed is read again under the new one (observe_task_feed).
+fn Core::feed_flush_held_replies(self : Core) -> Unit {
+  if self.live.feed_held_replies.length() == 0 {
+    return
+  }
+  let items = self.live.feed_held_replies.copy()
+  self.live.feed_held_replies.clear()
+  let mut changed = false
+  for item in items {
+    let (group, conv, words, crid) = item
+    let sent = self.feed_reply_request(group, conv, words, crid)
+    if self.feed.group == group {
+      self.feed.replies.set(conv, if sent { "sending" } else { "signed_out" })
+      changed = true
+    }
+  }
+  if changed {
+    self.bump_feed()
+  }
+}
+
+// The session's lease changed: cancel any retry timer and drop in-flight reads; observe_task_feed re-reads if shown.
 fn Core::feed_lease_changed(self : Core) -> Unit {
-  if self.feed.reading > 0 || self.feed.more_cursor != "" {
-    self.feed.reading = 0
-    self.feed.more_cursor = ""
-    self.feed.again = false
+  let had_timer = self.feed.retry_timer.is_some()
+  let had_read = self.feed.reading > 0 || self.feed.more_cursor != ""
+  self.feed_cancel_retry()
+  self.feed_abort_reads()
+  if had_timer || had_read {
     self.bump_feed()
   }
 }
@@ -449,7 +870,7 @@ fn Core::observe_task_feed(self : Core) -> Unit {
   let before = self.feed.ver
   self.feed_follow()
   if self.feed.ver != before && !self.feed.loaded && self.feed.reading == 0 {
-    self.feed_read()
+    self.feed_read(false)
     return
   }
   // (shown and never read, nothing under way and nothing failed: a read that could not go out yet (no session, the
@@ -460,7 +881,7 @@ fn Core::observe_task_feed(self : Core) -> Unit {
       self.feed.group = match self.current_ws() { Some(w) => w.group_id; None => "" }
     }
     if self.feed.group != "" {
-      self.feed_read()
+      self.feed_read(false)
       return
     }
   }
@@ -482,7 +903,7 @@ fn Core::observe_task_feed(self : Core) -> Unit {
     let had = self.feed.tasks_mark != ""
     self.feed.tasks_mark = mark
     if had && self.feed.loaded {
-      self.feed_read()
+      self.feed_read(true)
     }
   }
 }

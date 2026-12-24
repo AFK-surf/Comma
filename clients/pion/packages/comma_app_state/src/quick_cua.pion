@@ -53,6 +53,13 @@ pub struct QuickCuaConfirm {
   pub total_ms : Int
 }
 
+#derive(Eq)
+pub struct QuickCuaAction {
+  pub id : String
+  pub label : String
+  pub primary : Bool
+}
+
 ///|
 /// What the overlay shows now: a capsule that says it listens (or the running Task's title) with one round stop
 /// button, and the steps above it. The person's words never show.
@@ -77,6 +84,7 @@ pub struct QuickCuaOverlay {
   pub paused : Bool
   pub mic_on : Bool
   pub annotations_count : Int
+  pub actions : Array[QuickCuaAction]
   pub confirm : Option[QuickCuaConfirm]
 }
 
@@ -89,12 +97,13 @@ pub let quick_cua_closed : QuickCuaOverlay = QuickCuaOverlay::{
   steps: [],
   session_gen: -1, drafts: [], step_copies: [], draft: "", draft_nonce: 0,
   skydive: false, paused: false, mic_on: false, annotations_count: 0,
-  confirm: None,
+  actions: [], confirm: None,
 }
 
 ///|
 /// What the person does in the overlay: the stop button, Esc, a click on a step (task, workspace), or confirming a Skydive action.
 pub struct QuickCuaUi {
+  pub action : (String) -> Unit
   pub stop : () -> Unit
   pub escape : () -> Unit
   pub open_task : (String, String) -> Unit
@@ -105,7 +114,7 @@ pub struct QuickCuaUi {
 
 pub fn quick_cua_ui_noop() -> QuickCuaUi {
   QuickCuaUi::{
-    stop: fn() { () }, escape: fn() { () }, open_task: fn(_t, _w) { () },
+    action: fn(_) { () }, stop: fn() { () }, escape: fn() { () }, open_task: fn(_t, _w) { () },
     control: fn(_, _) { () },
     confirm_reply: fn(_id, _ok) { () }, copy_text: fn(_text) { () },
   }

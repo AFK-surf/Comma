@@ -91,10 +91,10 @@ test "find landing: a palette hit opens its Task at the match, the thread never 
   m.act(comma_app_state::AppAction::OpenPalette)
   t.run_for(800.0)
   m.act(comma_app_state::AppAction::PaletteType("1287"))
-  let hit = comma_app_state::TaskHit::{ id: "t-pv", title: "Download the video", title_marks: [], excerpt: "1287", excerpt_marks: [(8, 12)], message: "a-10", updated_ms: comma_app_state::fixture_now_ms }
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(Some(comma_app_state::PaletteFound::{ query: "1287", status: "ready", hits: [hit], files: [] })))))
+  let hit = comma_app_state::TaskHit::{ id: "t-pv", group: "", title: "Download the video", title_marks: [], excerpt: "1287", excerpt_marks: [(8, 12)], message: "a-10", updated_ms: comma_app_state::fixture_now_ms }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(Some(comma_app_state::PaletteFound::{ query: "1287", group: "", status: "ready", hits: [hit], files: [] })))))
   t.run_for(400.0)
-  m.act(comma_app_state::AppAction::PaletteChoose(comma_app_state::PaletteEntry::PaletteHit("t-pv")))
+  m.act(comma_app_state::AppAction::PaletteChoose(comma_app_state::PaletteEntry::PaletteHit("t-pv", "", "a-10")))
   // (the find's own search answers ~100 ms after it lands, its first match another Message)
   let seen = fl_track(t, 45, "Download the video", 6, fn() {
     m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Search(Some(comma_app_state::SearchFeed::{ thread: "t-pv", query: "1287", hits: ["a-25", "a-10"], at: 0, status: "ready" })))))

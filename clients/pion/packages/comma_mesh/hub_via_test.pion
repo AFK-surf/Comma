@@ -1,12 +1,12 @@
 // How a link's connection runs (`mesh.nextVia`, MeshHub): followed from its link's hello on, one at a time per link,
 // on through a moment with no path (`{ via: null, closed: false }`), until it closed; renewed, let go, reset or dialled
 // again, nothing of the old connection's said. And a late failure of a connection gone never lets go the link dialled
-// after it. No library: the mesh's answers are given to the hub as `step` gives them (`comma_mesh_send` is a no-op).
+// after it. No mesh runs: its answers are given to the hub as `step` gives them.
 
 let HV_EP : MeshEndpoint = MeshEndpoint::{ handle: 1L, id: "me" }
 
 fn hv_link(h : MeshHub, key : String, conn : Int64) -> Link {
-  let l = Link::{ key, phase: LinkPhase::Hello, conn, control: conn + 1L, reader: MeshFrameReader::new(), credential: "c", waiting: [], via: "", following: false }
+  let l = Link::{ key, phase: LinkPhase::Hello, conn, control: conn + 1L, reader: MeshFrameReader::new(), credential: "c", sent_credential: "c", handshake_deadline: NO_DEADLINE, waiting: [], via: "", following: false }
   h.links.set(key, l)
   h.ready(l)
   l
@@ -29,15 +29,15 @@ fn hv_get(h : MeshHub, key : String) -> Link {
   match h.links.get(key) {
     Some(l) => l
     None => {
-      debug_assert(false, "no link " + key)
-      Link::{ key, phase: LinkPhase::Connecting, conn: -9L, control: -9L, reader: MeshFrameReader::new(), credential: "", waiting: [], via: "", following: false }
+      if !(false) { panic("no link " + key) }
+      Link::{ key, phase: LinkPhase::Connecting, conn: -9L, control: -9L, reader: MeshFrameReader::new(), credential: "", sent_credential: "", handshake_deadline: NO_DEADLINE, waiting: [], via: "", following: false }
     }
   }
 }
 
 fn hv_say(h : MeshHub, key : String, body : String, error~ : String = "") -> Unit {
   let ks = hv_following(h, key)
-  debug_assert(ks.length() == 1, "one nextVia under way for " + key + ": " + ks.length().to_string())
+  if !(ks.length() == 1) { panic("one nextVia under way for " + key + ": " + ks.length().to_string()) }
   match h.owner.get(ks[0]) {
     Some(Op::OnVia(lk, conn)) => {
       h.owner.remove(ks[0])
@@ -60,24 +60,24 @@ test "hub via: direct, no path a moment, relay, closed: followed through, one at
   let c = MeshCaller::new()
   let h = MeshHub::new(c, HV_EP)
   let _ = hv_link(h, "a@w", 10L)
-  debug_assert(hv_following(h, "a@w").length() == 1 && !h.busy(), "followed from its hello, no request under way")
+  if !(hv_following(h, "a@w").length() == 1 && !h.busy()) { panic("followed from its hello, no request under way") }
   hv_say(h, "a@w", "{\"via\":\"direct\",\"closed\":false}")
-  debug_assert(hv_said(h) == "a@w=direct", "direct")
+  if !(hv_said(h) == "a@w=direct") { panic("direct") }
   let asked = c.next
   hv_say(h, "a@w", "{\"via\":null,\"closed\":false}")
-  debug_assert(hv_said(h) == "a@w=" && hv_following(h, "a@w").length() == 1 && c.next == asked + 1L, "no path a moment: said, followed on, one asked")
+  if !(hv_said(h) == "a@w=" && hv_following(h, "a@w").length() == 1 && c.next == asked + 1L) { panic("no path a moment: said, followed on, one asked") }
   hv_say(h, "a@w", "{\"via\":\"relay\",\"closed\":false}")
-  debug_assert(hv_said(h) == "a@w=relay", "relay after it")
+  if !(hv_said(h) == "a@w=relay") { panic("relay after it") }
   hv_say(h, "a@w", "{\"via\":null,\"closed\":true}")
-  debug_assert(hv_said(h) == "a@w=" && hv_following(h, "a@w").length() == 0, "closed: said gone, followed no more")
+  if !(hv_said(h) == "a@w=" && hv_following(h, "a@w").length() == 0) { panic("closed: said gone, followed no more") }
   // (an error or an answer out of shape ends it too)
   let _ = hv_link(h, "b@w", 20L)
   hv_say(h, "b@w", "{\"via\":\"salix\",\"closed\":false}")
   hv_say(h, "b@w", "", error="closed")
-  debug_assert(hv_said(h) == "b@w=salix,b@w=" && hv_following(h, "b@w").length() == 0, "failed: gone")
+  if !(hv_said(h) == "b@w=salix,b@w=" && hv_following(h, "b@w").length() == 0) { panic("failed: gone") }
   let _ = hv_link(h, "e@w", 30L)
   hv_say(h, "e@w", "[]")
-  debug_assert(hv_said(h) == "" && hv_following(h, "e@w").length() == 0, "out of shape: not followed on")
+  if !(hv_said(h) == "" && hv_following(h, "e@w").length() == 0) { panic("out of shape: not followed on") }
 }
 
 test "hub via: several stations each their own; a renewal asks nothing more; reset and dialling again say the old one gone" {
@@ -86,24 +86,24 @@ test "hub via: several stations each their own; a renewal asks nothing more; res
   let _ = hv_link(h, "b@w", 20L)
   hv_say(h, "a@w", "{\"via\":\"direct\",\"closed\":false}")
   hv_say(h, "b@w", "{\"via\":\"relay\",\"closed\":false}")
-  debug_assert(hv_said(h) == "a@w=direct,b@w=relay", "each its own")
+  if !(hv_said(h) == "a@w=direct,b@w=relay") { panic("each its own") }
   // (renewed: Ready again, still the one nextVia)
   a.phase = LinkPhase::Renewing
   h.ready(a)
-  debug_assert(hv_following(h, "a@w").length() == 1, "a renewal asks no second")
+  if !(hv_following(h, "a@w").length() == 1) { panic("a renewal asks no second") }
   // (the connection went and is dialled again: the old one said gone, its late word dropped, the new one followed)
   let old = hv_following(h, "a@w")[0]
   h.drop_link("a@w")
-  debug_assert(hv_said(h) == "a@w=" && hv_following(h, "a@w").length() == 0, "gone, followed no more")
+  if !(hv_said(h) == "a@w=" && hv_following(h, "a@w").length() == 0) { panic("gone, followed no more") }
   let _ = hv_link(h, "a@w", 11L)
   h.on_via("a@w", 10L, MeshAnswer::{ id: old, json: json::Json::obj([("via", json::Json::Str("salix")), ("closed", json::Json::Bool(false))]), error: "", bytes: None })
-  debug_assert(hv_said(h) == "" && hv_following(h, "a@w").length() == 1, "the old connection's late word: nothing, one followed")
+  if !(hv_said(h) == "" && hv_following(h, "a@w").length() == 1) { panic("the old connection's late word: nothing, one followed") }
   hv_say(h, "a@w", "{\"via\":\"direct\",\"closed\":false}")
-  debug_assert(hv_said(h) == "a@w=direct", "the new connection's")
+  if !(hv_said(h) == "a@w=direct") { panic("the new connection's") }
   h.reset()
   // (the links in no set order)
   let gone = hv_said(h)
-  debug_assert((gone == "a@w=,b@w=" || gone == "b@w=,a@w=") && h.owner.length() == 0 && !h.busy(), "reset: every one gone, nothing followed: " + gone)
+  if !((gone == "a@w=,b@w=" || gone == "b@w=,a@w=") && h.owner.length() == 0 && !h.busy()) { panic("reset: every one gone, nothing followed: " + gone) }
 }
 
 test "hub: a late failure of a connection gone never lets go the link dialled after it" {
@@ -124,18 +124,354 @@ test "hub: a late failure of a connection gone never lets go the link dialled af
   // (the first's connection went: the link dialled again, and ready)
   fail(1)
   let l2 = hv_get(h, "a@w")
-  debug_assert(l2.conn == -1L, "dialled again")
+  if !(l2.conn == -1L) { panic("dialled again") }
   l2.conn = 20L
   h.ready(l2)
   // (the second's failure on the old connection comes after)
   fail(2)
   match h.links.get("a@w") {
-    Some(l) => debug_assert(l.conn == 20L && l.phase is LinkPhase::Ready, "the new link kept, ready")
-    None => debug_assert(false, "the new link let go")
+    Some(l) => if !(l.conn == 20L && l.phase is LinkPhase::Ready) { panic("the new link kept, ready") }
+    None => if !(false) { panic("the new link let go") }
   }
   let mut on_new = 0
   for id in [1, 2] {
     match h.asks.get(id) { Some(st) => match st.x { Some(x) => if x.conn == 20L { on_new += 1 }; None => () }; None => () }
   }
-  debug_assert(on_new == 2, "both asked again on the new connection: " + on_new.to_string())
+  if !(on_new == 2) { panic("both asked again on the new connection: " + on_new.to_string()) }
+}
+
+test "hub hold: connects with no ask, drops immediately when idle, waits for active ask, and clears on reset" {
+  let c = MeshCaller::new()
+  let h = MeshHub::new(c, HV_EP)
+  let before = c.next
+  h.hold("sb@w", "sb", [], [], "c1")
+  debug_assert(h.held.contains("sb@w") && h.links.contains("sb@w") && c.next == before + 1L, "hold connects immediately with no ask")
+  let l = hv_get(h, "sb@w")
+  l.conn = 42L
+  h.ready(l)
+  // Dropping an idle held link closes it at once.
+  let before_drop = c.next
+  h.drop("sb@w")
+  debug_assert(!h.held.contains("sb@w") && !h.links.contains("sb@w") && c.next > before_drop, "idle drop closes link immediately")
+  // Dropping while an ask is active defers close until the ask finishes.
+  let ask = MeshAsk::{ link: "sb@w", station: "sb", relays: [], ips: [], credential: "c2", method: "GET", path: "/x", headers: [], body: Bytes::new(0), timeout_ms: 10000 }
+  h.hold("sb@w", "sb", [], [], "c2")
+  let l2 = hv_get(h, "sb@w")
+  l2.conn = 43L
+  h.ready(l2)
+  h.ask(9, ask)
+  h.drop("sb@w")
+  debug_assert(!h.held.contains("sb@w") && h.links.contains("sb@w"), "drop waits for active ask")
+  h.finish(9, MeshOutcome::Answered(200, [], Bytes::new(0)))
+  debug_assert(!h.links.contains("sb@w"), "closes once active ask finishes")
+  // Reset clears held links.
+  h.hold("sb@w", "sb", [], [], "c3")
+  h.reset()
+  debug_assert(h.held.length() == 0 && h.links.length() == 0, "reset clears held links")
+}
+
+fn hv_find_link_op(h : MeshHub, key : String, want : Int) -> Int64 {
+  for k in h.owner.keys() {
+    match h.owner.get(k) {
+      Some(Op::OnLink(lk, LinkStep::Connect)) if lk == key && want == 0 => return k
+      Some(Op::OnLink(lk, LinkStep::OpenControl)) if lk == key && want == 1 => return k
+      Some(Op::OnLink(lk, LinkStep::WriteControl)) if lk == key && want == 2 => return k
+      Some(Op::OnLink(lk, LinkStep::ReadControl)) if lk == key && want == 3 => return k
+      _ => ()
+    }
+  }
+  -1L
+}
+
+test "hub hold: drop during dial via next_or_woken covers cancelled reply, no-reply TTL, late success, early hit, and reset" {
+  the_gate.set_open(true)
+  let c = MeshCaller::new()
+  let h = MeshHub::new(c, HV_EP)
+  // (a) Cancel wins (replies error="cancelled"): pending, owner, and cancelled_connects all reach 0.
+  let cancels_before = c.cancels
+  h.hold("sb@w", "sb", [], [], "c1")
+  let k1 = hv_find_link_op(h, "sb@w", 0)
+  debug_assert(k1 > 0L, "connect in flight")
+  h.drop("sb@w")
+  let next_after_drop = c.next
+  debug_assert(!h.links.contains("sb@w") && !h.busy(), "link removed and hub not busy")
+  debug_assert(c.cancels == cancels_before + 1 && c.pending.length() == 0 && h.owner.length() == 0 && c.cancelled_connects.contains(k1), "drop released pending/owner and tracked cancelled connect")
+  the_gate.say(Said::{ id: k1, json: "", error: "cancelled", bytes: None })
+  let _ = c.next_or_woken(fn(k : Int64) { h.owner.get(k) is Some(_) }, 0)
+  debug_assert(c.pending.length() == 0 && h.owner.length() == 0 && c.cancelled_connects.length() == 0 && c.next == next_after_drop, "cancelled reply clears tracker without mesh.close")
+  // (b) Cancel wins with no reply: pending/owner are 0 immediately, TTL clears tracker.
+  h.hold("sb2@w", "sb2", [], [], "c1")
+  let k2 = hv_find_link_op(h, "sb2@w", 0)
+  debug_assert(k2 > 0L, "connect 2 in flight")
+  let t_before = hub_now()
+  h.drop("sb2@w")
+  let t_after = hub_now()
+  debug_assert(c.pending.length() == 0 && h.owner.length() == 0 && c.cancelled_connects.contains(k2), "no-reply drop tracks id without leaking pending/owner")
+  c.prune_cancelled(t_before + CANCELLED_CONNECT_TTL_MS - 1L)
+  debug_assert(c.cancelled_connects.contains(k2), "tracker kept before TTL")
+  c.prune_cancelled(t_after + CANCELLED_CONNECT_TTL_MS)
+  debug_assert(c.cancelled_connects.length() == 0, "tracker cleared once TTL expires")
+  // (c) Late connect success wins race: next_or_woken closes native handle 99 and clears all records.
+  h.hold("sb3@w", "sb3", [], [], "c1")
+  let k3 = hv_find_link_op(h, "sb3@w", 0)
+  debug_assert(k3 > 0L, "connect 3 in flight")
+  h.drop("sb3@w")
+  let next_before_late = c.next
+  the_gate.say(Said::{ id: k3, json: "{\"id\":99}", error: "", bytes: None })
+  let _ = c.next_or_woken(fn(k : Int64) { h.owner.get(k) is Some(_) }, 0)
+  debug_assert(c.next == next_before_late + 1L && c.pending.length() == 0 && h.owner.length() == 0 && c.cancelled_connects.length() == 0 && !h.links.contains("sb3@w"), "late success closed handle and cleared tracker")
+  // Early-buffer hit: connect already buffered in early is popped and closed immediately on drop.
+  h.hold("sb3e@w", "sb3e", [], [], "c1")
+  let k3e = hv_find_link_op(h, "sb3e@w", 0)
+  the_gate.say(Said::{ id: k3e, json: "{\"id\":100}", error: "", bytes: None })
+  let _ = c.next_or_woken(fn(_k : Int64) { false }, 0)
+  debug_assert(c.early.contains(k3e), "answer buffered in early")
+  let next_before_early = c.next
+  h.drop("sb3e@w")
+  debug_assert(c.next == next_before_early + 1L && c.early.length() == 0 && c.pending.length() == 0 && h.owner.length() == 0 && c.cancelled_connects.length() == 0, "early connect closed immediately on drop")
+  // (d) reset() clears pending, owner, links, and pending_drops immediately while keeping cancelled_connects
+  // so already-queued connect successes are still closed once.
+  h.hold("sb4@w", "sb4", [], [], "c1")
+  let k4 = hv_find_link_op(h, "sb4@w", 0)
+  h.drop("sb4@w")
+  h.hold("sb5@w", "sb5", [], [], "c1")
+  let k5 = hv_find_link_op(h, "sb5@w", 0)
+  debug_assert(c.cancelled_connects.length() > 0 && c.pending.length() > 0 && h.owner.length() > 0, "state populated before reset")
+  let next_before_reset = c.next
+  h.reset()
+  debug_assert(c.pending.length() == 0 && h.owner.length() == 0 && h.links.length() == 0 && h.pending_drops.length() == 0, "reset clears active state")
+  debug_assert(c.cancelled_connects.contains(k4) && c.cancelled_connects.contains(k5) && c.next == next_before_reset, "reset keeps cancelled_connects for late answers")
+  // Queued success arriving after reset() is closed exactly once (duplicate ignored) and clears tracker.
+  the_gate.say(Said::{ id: k5, json: "{\"id\":123}", error: "", bytes: None })
+  let _ = h.step(0)
+  debug_assert(c.next == next_before_reset + 1L && !c.cancelled_connects.contains(k5), "post-reset queued connect closed once")
+  the_gate.say(Said::{ id: k5, json: "{\"id\":123}", error: "", bytes: None })
+  let _ = h.step(0)
+  debug_assert(c.next == next_before_reset + 1L, "duplicate post-reset answer does not close twice")
+  // (e) Idle wait_ms includes cancelled_connects deadline and step() prunes automatically without manual prune call.
+  let idle_wait = h.wait_ms()
+  debug_assert(idle_wait > 20000 && idle_wait <= CANCELLED_CONNECT_TTL_MS.to_int() + 100, "idle wait_ms reflects 30s TTL: " + idle_wait.to_string())
+  c.cancelled_connects.remove(k5)
+  c.cancelled_connects.set(k4, hub_now() + 20L)
+  let short_wait = h.wait_ms()
+  debug_assert(short_wait > 0 && short_wait <= 50, "idle wait_ms tracks earliest expiry: " + short_wait.to_string())
+  let _ = h.step(short_wait)
+  debug_assert(c.cancelled_connects.length() == 0 && h.wait_ms() == -1, "step prunes expired cancelled_connects automatically")
+  the_gate.set_open(false)
+}
+
+test "hub drop: pending_drops survives pre-stream disconnect redial and closes new link on ask finish" {
+  let c = MeshCaller::new()
+  let h = MeshHub::new(c, HV_EP)
+  h.hold("sb@w", "sb", [], [], "c1")
+  let l1 = hv_get(h, "sb@w")
+  l1.conn = 10L
+  l1.control = 11L
+  h.ready(l1)
+  let ask = MeshAsk::{ link: "sb@w", station: "sb", relays: [], ips: [], credential: "c1", method: "POST", path: "/shutdown", headers: [], body: Bytes::new(0), timeout_ms: 10000 }
+  h.ask(9, ask)
+  h.drop("sb@w")
+  debug_assert(!h.held.contains("sb@w") && h.pending_drops.contains("sb@w") && h.links.contains("sb@w"), "drop deferred while ask in flight")
+  // Old link disconnects before stream opens -> redials a brand-new Link.
+  match h.asks.get(9) {
+    Some(st) => match st.x { Some(x) => x.result = Some(Err(MeshError::new("disconnected", "went"))); None => () }
+    None => debug_assert(false, "ask 9 active")
+  }
+  h.check(9)
+  let l2 = hv_get(h, "sb@w")
+  debug_assert(l2.conn == -1L && h.pending_drops.contains("sb@w"), "redialed new link keeps pending drop by key")
+  let k_conn = hv_find_link_op(h, "sb@w", 0)
+  h.handle_answer(MeshAnswer::{ id: k_conn, json: json::Json::obj([("id", json::Json::Int(20L))]), error: "", bytes: None })
+  let k_open = hv_find_link_op(h, "sb@w", 1)
+  h.handle_answer(MeshAnswer::{ id: k_open, json: json::Json::obj([("id", json::Json::Int(21L))]), error: "", bytes: None })
+  let welcome = match mesh_encode_frame(mesh_control_json(MeshControl::Welcome)) { Ok(b) => b; Err(_) => Bytes::new(0) }
+  let k_read = hv_find_link_op(h, "sb@w", 3)
+  h.handle_answer(MeshAnswer::{ id: k_read, json: json::Json::Null, error: "", bytes: Some(welcome) })
+  debug_assert(hv_get(h, "sb@w").conn == 20L && hv_get(h, "sb@w").phase is LinkPhase::Ready, "redialed link ready")
+  let next_before_finish = c.next
+  h.finish(9, MeshOutcome::Answered(200, [], Bytes::new(0)))
+  debug_assert(c.next == next_before_finish + 1L && !h.links.contains("sb@w") && h.pending_drops.length() == 0, "new link closed immediately when ask finishes")
+}
+
+test "hub handshake: missing Welcome times out, closes conn, reports hold_event, and fails waiting ask" {
+  let c = MeshCaller::new()
+  let h = MeshHub::new(c, HV_EP)
+  h.hold("sb@w", "sb", [], [], "c1")
+  let ask = MeshAsk::{ link: "sb@w", station: "sb", relays: [], ips: [], credential: "c1", method: "GET", path: "/x", headers: [], body: Bytes::new(0), timeout_ms: 60000 }
+  h.ask(77, ask)
+  let k_conn = hv_find_link_op(h, "sb@w", 0)
+  h.handle_answer(MeshAnswer::{ id: k_conn, json: json::Json::obj([("id", json::Json::Int(70L))]), error: "", bytes: None })
+  let k_open = hv_find_link_op(h, "sb@w", 1)
+  h.handle_answer(MeshAnswer::{ id: k_open, json: json::Json::obj([("id", json::Json::Int(71L))]), error: "", bytes: None })
+  let dl = hv_get(h, "sb@w").handshake_deadline
+  debug_assert(dl != NO_DEADLINE && h.wait_ms() >= 0, "handshake deadline scheduled")
+  h.check_deadlines(dl - 1L)
+  debug_assert(h.links.contains("sb@w") && h.hold_events.length() == 0 && h.done.length() == 0, "not timed out before deadline")
+  let next_before = c.next
+  h.check_deadlines(dl)
+  debug_assert(c.next == next_before + 1L && !h.links.contains("sb@w") && h.owner.length() == 0, "timed out link closed and cleared")
+  debug_assert(h.take_hold_events() == [("sb@w", false, "timeout", "The station handshake timed out.")], "timeout hold_event emitted")
+  debug_assert(h.done.length() == 1 && h.done[0].0 == 77, "waiting ask failed on handshake timeout")
+  match h.done[0].1 {
+    MeshOutcome::Failed("timeout", _) => ()
+    _ => debug_assert(false, "waiting ask got timeout outcome")
+  }
+}
+
+test "hub credential: newer credential pushed during Hello or Renewing triggers Renew before Ready" {
+  let c = MeshCaller::new()
+  let h = MeshHub::new(c, HV_EP)
+  let ask = MeshAsk::{ link: "sb@w", station: "sb", relays: [], ips: [], credential: "c1", method: "GET", path: "/x", headers: [], body: Bytes::new(0), timeout_ms: 60000 }
+  h.ask(1, ask)
+  let k_conn = hv_find_link_op(h, "sb@w", 0)
+  h.handle_answer(MeshAnswer::{ id: k_conn, json: json::Json::obj([("id", json::Json::Int(80L))]), error: "", bytes: None })
+  let k_open = hv_find_link_op(h, "sb@w", 1)
+  h.handle_answer(MeshAnswer::{ id: k_open, json: json::Json::obj([("id", json::Json::Int(81L))]), error: "", bytes: None })
+  debug_assert(hv_get(h, "sb@w").phase is LinkPhase::Hello && hv_get(h, "sb@w").sent_credential == "c1", "Hello sent c1")
+  // Push c2 while Hello(c1) is in flight.
+  h.hold("sb@w", "sb", [], [], "c2")
+  debug_assert(hv_get(h, "sb@w").credential == "c2" && hv_get(h, "sb@w").sent_credential == "c1", "c2 queued without overwriting sent_credential")
+  let welcome = match mesh_encode_frame(mesh_control_json(MeshControl::Welcome)) { Ok(b) => b; Err(_) => Bytes::new(0) }
+  let k_read1 = hv_find_link_op(h, "sb@w", 3)
+  h.handle_answer(MeshAnswer::{ id: k_read1, json: json::Json::Null, error: "", bytes: Some(welcome) })
+  let l_after_w = hv_get(h, "sb@w")
+  debug_assert(l_after_w.phase is LinkPhase::Renewing && l_after_w.sent_credential == "c2", "stale Welcome renews with c2 instead of Ready")
+  match h.asks.get(1) {
+    Some(st) => debug_assert(st.x is None, "waiting ask held back until c2 Renewed")
+    None => debug_assert(false, "ask 1 still waiting")
+  }
+  // Push c3 while Renewing(c2) is in flight.
+  h.hold("sb@w", "sb", [], [], "c3")
+  let renewed = match mesh_encode_frame(mesh_control_json(MeshControl::Renewed)) { Ok(b) => b; Err(_) => Bytes::new(0) }
+  let k_read2 = hv_find_link_op(h, "sb@w", 3)
+  h.handle_answer(MeshAnswer::{ id: k_read2, json: json::Json::Null, error: "", bytes: Some(renewed) })
+  let l_after_r2 = hv_get(h, "sb@w")
+  debug_assert(l_after_r2.phase is LinkPhase::Renewing && l_after_r2.sent_credential == "c3", "stale Renewed renews again with c3")
+  match h.asks.get(1) {
+    Some(st) => debug_assert(st.x is None, "waiting ask held back until c3 Renewed")
+    None => debug_assert(false, "ask 1 still waiting")
+  }
+  let k_read3 = hv_find_link_op(h, "sb@w", 3)
+  h.handle_answer(MeshAnswer::{ id: k_read3, json: json::Json::Null, error: "", bytes: Some(renewed) })
+  debug_assert(hv_get(h, "sb@w").phase is LinkPhase::Ready && hv_get(h, "sb@w").sent_credential == "c3", "final Renewed marks Ready with c3")
+  match h.asks.get(1) {
+    Some(st) => debug_assert(st.x is Some(_), "waiting ask dispatched once c3 Renewed")
+    None => debug_assert(false, "ask 1 present")
+  }
+}
+
+test "hub credential: the hello goes with the open, so a credential that comes before the open is answered is renewed" {
+  the_gate.set_open(true)
+  let h = MeshHub::new(MeshCaller::new(), HV_EP)
+  h.hold("sb@w", "sb", [], [], "c1")
+  h.handle_answer(MeshAnswer::{ id: hv_find_link_op(h, "sb@w", 0), json: json::Json::obj([("id", json::Json::Int(90L))]), error: "", bytes: None })
+  h.hold("sb@w", "sb", [], [], "c2")
+  h.handle_answer(MeshAnswer::{ id: hv_find_link_op(h, "sb@w", 1), json: json::Json::obj([("id", json::Json::Int(91L))]), error: "", bytes: None })
+  if !(hv_get(h, "sb@w").sent_credential == "c1") { panic("the hello said c1") }
+  let welcome = match mesh_encode_frame(mesh_control_json(MeshControl::Welcome)) { Ok(b) => b; Err(_) => Bytes::new(0) }
+  h.handle_answer(MeshAnswer::{ id: hv_find_link_op(h, "sb@w", 3), json: json::Json::Null, error: "", bytes: Some(welcome) })
+  let l = hv_get(h, "sb@w")
+  if !(l.phase is LinkPhase::Renewing && l.sent_credential == "c2") { panic("welcomed with c1, renewed with c2") }
+  h.reset()
+  the_gate.set_open(false)
+}
+
+test "hub hold: pure-hold connect failure, refusal, via close report hold_events; Ready hold with new credential renews" {
+  let c = MeshCaller::new()
+  let h = MeshHub::new(c, HV_EP)
+  // (1) Dial failure with empty waiting reports hold_events.
+  h.hold("sb@w", "sb", [], [], "c1")
+  let mut k_conn = -1L
+  for k in h.owner.keys() {
+    match h.owner.get(k) {
+      Some(Op::OnLink("sb@w", LinkStep::Connect)) => k_conn = k
+      _ => ()
+    }
+  }
+  h.handle_answer(MeshAnswer::{ id: k_conn, json: json::Json::Null, error: "dial refused", bytes: None })
+  debug_assert(h.take_hold_events() == [("sb@w", false, "unreachable", "dial refused")], "pure-hold connect failure reported")
+  // (2) Ready held link receiving a new credential transitions to Renewing; Refused reports refused=true.
+  h.hold("sb@w", "sb", [], [], "c1")
+  let mut k_conn2 = -1L
+  for k in h.owner.keys() {
+    match h.owner.get(k) {
+      Some(Op::OnLink("sb@w", LinkStep::Connect)) => k_conn2 = k
+      _ => ()
+    }
+  }
+  h.handle_answer(MeshAnswer::{ id: k_conn2, json: json::Json::obj([("id", json::Json::Int(50L))]), error: "", bytes: None })
+  let mut k_open = -1L
+  for k in h.owner.keys() {
+    match h.owner.get(k) {
+      Some(Op::OnLink("sb@w", LinkStep::OpenControl)) => k_open = k
+      _ => ()
+    }
+  }
+  h.handle_answer(MeshAnswer::{ id: k_open, json: json::Json::obj([("id", json::Json::Int(51L))]), error: "", bytes: None })
+  let mut k_read = -1L
+  for k in h.owner.keys() {
+    match h.owner.get(k) {
+      Some(Op::OnLink("sb@w", LinkStep::ReadControl)) => k_read = k
+      _ => ()
+    }
+  }
+  let welcome = match mesh_encode_frame(mesh_control_json(MeshControl::Welcome)) { Ok(b) => b; Err(_) => Bytes::new(0) }
+  h.handle_answer(MeshAnswer::{ id: k_read, json: json::Json::Null, error: "", bytes: Some(welcome) })
+  debug_assert(hv_get(h, "sb@w").phase is LinkPhase::Ready, "hello welcome -> Ready")
+  // New credential triggers renewal on Ready held link (not ignored).
+  h.hold("sb@w", "sb", [], [], "c2")
+  let l_ren = hv_get(h, "sb@w")
+  debug_assert(l_ren.phase is LinkPhase::Renewing && l_ren.credential == "c2", "Ready hold with new credential starts Renewing")
+  let mut k_read2 = -1L
+  for k in h.owner.keys() {
+    match h.owner.get(k) {
+      Some(Op::OnLink("sb@w", LinkStep::ReadControl)) => k_read2 = k
+      _ => ()
+    }
+  }
+  let renewed = match mesh_encode_frame(mesh_control_json(MeshControl::Renewed)) { Ok(b) => b; Err(_) => Bytes::new(0) }
+  h.handle_answer(MeshAnswer::{ id: k_read2, json: json::Json::Null, error: "", bytes: Some(renewed) })
+  debug_assert(hv_get(h, "sb@w").phase is LinkPhase::Ready && h.take_hold_events().length() == 0, "Renewed -> Ready")
+  // (3) on_via closed while held reports disconnected hold_event and drops the link.
+  hv_say(h, "sb@w", "{\"via\":\"direct\",\"closed\":false}")
+  hv_say(h, "sb@w", "{\"via\":null,\"closed\":true}")
+  debug_assert(!h.links.contains("sb@w") && h.take_hold_events() == [("sb@w", false, "disconnected", "The link closed.")], "via closed on held link reports disconnected")
+  // (4) Refused during renewal with empty waiting reports refused=true.
+  h.hold("sb@w", "sb", [], [], "c3")
+  let mut k_conn3 = -1L
+  for k in h.owner.keys() {
+    match h.owner.get(k) {
+      Some(Op::OnLink("sb@w", LinkStep::Connect)) => k_conn3 = k
+      _ => ()
+    }
+  }
+  h.handle_answer(MeshAnswer::{ id: k_conn3, json: json::Json::obj([("id", json::Json::Int(60L))]), error: "", bytes: None })
+  let mut k_open3 = -1L
+  for k in h.owner.keys() {
+    match h.owner.get(k) {
+      Some(Op::OnLink("sb@w", LinkStep::OpenControl)) => k_open3 = k
+      _ => ()
+    }
+  }
+  h.handle_answer(MeshAnswer::{ id: k_open3, json: json::Json::obj([("id", json::Json::Int(61L))]), error: "", bytes: None })
+  let mut k_read_w3 = -1L
+  for k in h.owner.keys() {
+    match h.owner.get(k) {
+      Some(Op::OnLink("sb@w", LinkStep::ReadControl)) => k_read_w3 = k
+      _ => ()
+    }
+  }
+  h.handle_answer(MeshAnswer::{ id: k_read_w3, json: json::Json::Null, error: "", bytes: Some(welcome) })
+  debug_assert(hv_get(h, "sb@w").phase is LinkPhase::Ready, "hello welcome 3 -> Ready")
+  h.hold("sb@w", "sb", [], [], "c4")
+  let mut k_read3 = -1L
+  for k in h.owner.keys() {
+    match h.owner.get(k) {
+      Some(Op::OnLink("sb@w", LinkStep::ReadControl)) => k_read3 = k
+      _ => ()
+    }
+  }
+  let refused = match mesh_encode_frame(mesh_control_json(MeshControl::Refused("forbidden", "no access"))) { Ok(b) => b; Err(_) => Bytes::new(0) }
+  h.handle_answer(MeshAnswer::{ id: k_read3, json: json::Json::Null, error: "", bytes: Some(refused) })
+  debug_assert(!h.links.contains("sb@w") && h.take_hold_events() == [("sb@w", true, "forbidden", "no access")], "pure-hold refusal reported")
 }

@@ -265,3 +265,18 @@ test "People & Chat Sidebar journey: personal vs team Add button, Block/Unblock 
   debug_assert(m.sidebar_width.get() <= comma_app_state::chat_sidebar_max_width, "sidebar width clamped to max")
   t.dispose()
 }
+
+test "drive space rename collision matches DriveFolderNameDialog.tsx Unicode lowercase without NFKC" {
+  let spaces = [
+    comma_app_state::DriveSpace::{ id: "s1", name: "Café", remote: false, synced: false, writable: true },
+    comma_app_state::DriveSpace::{ id: "s2", name: "Docs", remote: false, synced: false, writable: true },
+    comma_app_state::DriveSpace::{ id: "s3", name: "FileBox", remote: false, synced: false, writable: true },
+  ]
+  debug_assert(drive_space_name_taken(spaces, "Docs", "café"), "lowercase accented collides with Café")
+  debug_assert(drive_space_name_taken(spaces, "Docs", "CAFÉ"), "uppercase accented collides with Café")
+  debug_assert(!drive_space_name_taken(spaces, "Docs", "Cafe\u{0301}"), "decomposed accent does not collide without NFKC")
+  debug_assert(!drive_space_name_taken(spaces, "Café", "Ｄｏｃｓ"), "fullwidth does not collide without NFKC")
+  debug_assert(!drive_space_name_taken(spaces, "Docs", "ﬁlebox"), "ligature does not collide without NFKC")
+  debug_assert(!drive_space_name_taken(spaces, "Café", "Café"), "current space own name is not taken")
+  debug_assert(!drive_space_name_taken(spaces, "Café", "Notes"), "distinct name is available")
+}

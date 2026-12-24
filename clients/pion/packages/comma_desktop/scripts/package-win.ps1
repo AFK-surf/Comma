@@ -27,9 +27,7 @@
 # clients/packages/ui/src/fonts' Inter and Geist Mono, made TrueType here (python with fontTools and brotli) unless
 # -FontDir holds them (InterVariable.ttf, GeistMono-Variable.ttf), with their licence; they go to `resources\fonts`
 # beside the program, where it looks first (src/main.pion `use_fonts`). makensis comes from PATH or NSIS's default
-# install folder. -MeshLib (COMMA_MESH_LIB): the clients' iroh the app reaches stations with (comma_mesh.dll, into
-# `resources\native\win32\x64`); without it R2's prebuilt one (systems/station/scripts/native.ts fetch client-mesh)
-# when there is one, else none, said so: that build reaches no station. -VelopackLibc (COMMA_VELOPACK_LIBC, inherit only):
+# install folder. -VelopackLibc (COMMA_VELOPACK_LIBC, inherit only):
 # Velopack 1.2.0's velopack_libc_1.2.0.zip, else downloaded from that release; checked against the pinned digests.
 # -DrillOnly (inherit only): a build for a local drill, packed with no feed base; otherwise an inheriting build needs
 # COMMA_FEED_BASE as an https:// base.
@@ -42,11 +40,9 @@ param(
   [string]$Version = "",
   [string]$VersionCode = "",
   [string]$SynchBin = "",
-  [string]$MeshLib = "",
   [string]$StationBundle = "",
   [string]$CuaDriverDir = "",
   [string]$SkydiveHost = "",
-  [string]$SkydiveRtc = "",
   [string]$VelopackLibc = "",
   [switch]$DrillOnly,
   [switch]$StagingFull,
@@ -322,8 +318,6 @@ $StationReq = $IsStagingFull -or ($env:COMMA_STATION_REQUIRED -eq "1")
 $SynchReq = $IsStagingFull -or ($env:COMMA_SYNCH_REQUIRED -eq "1")
 $CuaReq = $IsStagingFull -or ($env:COMMA_CUA_DRIVER_REQUIRED -eq "1")
 $SkydiveReq = $IsStagingFull -or ($env:COMMA_SKYDIVE_REQUIRED -eq "1")
-# (a Staging build people are moved to reaches their stations: its mesh library is required, never a note)
-$MeshReq = $IsStagingFull -or ($env:COMMA_MESH_REQUIRED -eq "1")
 
 # Where the station release and Cua Driver go. An inheriting build takes the Electron app's place (its `current\`), so it
 # lays them out as the Electron app did: Windows Firewall keeps a program's allow rule by its path, and a program moved
@@ -380,33 +374,10 @@ if ($SynchBin) {
 }
 
 $phase = [Diagnostics.Stopwatch]::StartNew()
-if (-not $MeshLib -and $env:COMMA_MESH_LIB) { $MeshLib = $env:COMMA_MESH_LIB }
-if (-not $MeshLib -and (Get-Command node -ErrorAction SilentlyContinue)) {
-  $meshDir = & node (Join-Path $Clients "../systems/station/scripts/native.ts") fetch client-mesh win32-x64 2>$null
-  if ($LASTEXITCODE -eq 0 -and $meshDir -and (Test-Path -LiteralPath (Join-Path $meshDir "comma_mesh.dll"))) { $MeshLib = Join-Path $meshDir "comma_mesh.dll" }
-  $global:LASTEXITCODE = 0
-}
-$MeshBytes = [long]0
-if ($MeshLib) {
-  if (-not (Test-Path -LiteralPath $MeshLib)) { throw "package-win: mesh library not found at $MeshLib" }
-  $nativeWin = Join-Path $Pkg "resources/native/win32/x64"
-  New-Item -ItemType Directory -Force -Path $nativeWin | Out-Null
-  $meshDst = Join-Path $nativeWin "comma_mesh.dll"
-  Copy-Item -LiteralPath $MeshLib -Destination $meshDst -Force
-  $MeshBytes = SizeOf $meshDst
-} elseif ($MeshReq) {
-  throw "package-win: COMMA_MESH_REQUIRED / -StagingFull set but no mesh library (-MeshLib / COMMA_MESH_LIB, or R2's prebuilt client-mesh through node): this build would reach no station"
-} else {
-  Write-Host "package-win: note: no mesh library (-MeshLib / COMMA_MESH_LIB): this build reaches no station"
-}
-
 if (-not $SkydiveHost -and $env:COMMA_SKYDIVE_HOST) { $SkydiveHost = $env:COMMA_SKYDIVE_HOST }
-if (-not $SkydiveRtc -and $env:COMMA_SKYDIVE_RTC) { $SkydiveRtc = $env:COMMA_SKYDIVE_RTC }
 $prebuiltSkydiveHost = Join-Path $Clients "apps/electron/dist/native/win32/x64/SkydiveHost.exe"
-$prebuiltSkydiveRtc = Join-Path $Clients "apps/electron/dist/native/win32/x64/skydive_rtc.dll"
 if (-not $SkydiveHost -and (Test-Path -LiteralPath $prebuiltSkydiveHost)) { $SkydiveHost = $prebuiltSkydiveHost }
-if (-not $SkydiveRtc -and (Test-Path -LiteralPath $prebuiltSkydiveRtc)) { $SkydiveRtc = $prebuiltSkydiveRtc }
-if ((-not $SkydiveHost -or -not $SkydiveRtc) -and $env:COMMA_SKYDIVE_FETCH -ne "0" -and (Get-Command node -ErrorAction SilentlyContinue)) {
+if (-not $SkydiveHost -and $env:COMMA_SKYDIVE_FETCH -ne "0" -and (Get-Command node -ErrorAction SilentlyContinue)) {
   $skydiveStage = Join-Path $OutDir "skydive-release"
   $fetchArgs = @(
     (Join-Path $Clients "scripts/fetch-skydive-release.mjs"),
@@ -414,31 +385,30 @@ if ((-not $SkydiveHost -or -not $SkydiveRtc) -and $env:COMMA_SKYDIVE_FETCH -ne "
     "--arch", "x64",
     "--out-dir", $skydiveStage
   )
-  if ($SkydiveHost) { $fetchArgs += @("--host", $SkydiveHost) }
-  if ($SkydiveRtc) { $fetchArgs += @("--rtc", $SkydiveRtc) }
   & node @fetchArgs
   if ($LASTEXITCODE -eq 0) {
     $SkydiveHost = Join-Path $skydiveStage "SkydiveHost.exe"
-    $SkydiveRtc = Join-Path $skydiveStage "skydive_rtc.dll"
   } elseif ($SkydiveReq) {
     throw "package-win: failed to fetch pinned Skydive release for win32/x64 (exit $LASTEXITCODE)"
   }
   $global:LASTEXITCODE = 0
 }
-if ($SkydiveHost -and $SkydiveRtc) {
+if ($SkydiveHost) {
   if (-not (Test-Path -LiteralPath $SkydiveHost)) { throw "package-win: SkydiveHost.exe not found at $SkydiveHost" }
-  if (-not (Test-Path -LiteralPath $SkydiveRtc)) { throw "package-win: skydive_rtc.dll not found at $SkydiveRtc" }
   $nativeWin = Join-Path $Pkg "resources/native/win32/x64"
   New-Item -ItemType Directory -Force -Path $nativeWin | Out-Null
   Copy-Item -LiteralPath $SkydiveHost -Destination (Join-Path $nativeWin "SkydiveHost.exe") -Force
-  Copy-Item -LiteralPath $SkydiveRtc -Destination (Join-Path $nativeWin "skydive_rtc.dll") -Force
+  $skydiveNotices = Join-Path (Split-Path -Parent $SkydiveHost) "THIRD_PARTY_NOTICES"
+  if (Test-Path -LiteralPath $skydiveNotices) {
+    Copy-Item -LiteralPath $skydiveNotices -Destination (Join-Path $nativeWin "THIRD_PARTY_NOTICES") -Force
+  }
 } elseif ($SkydiveReq) {
-  throw "package-win: COMMA_SKYDIVE_REQUIRED / -StagingFull set but SkydiveHost.exe + skydive_rtc.dll missing (pass -SkydiveHost/-SkydiveRtc or allow fetch-skydive-release.mjs)"
+  throw "package-win: COMMA_SKYDIVE_REQUIRED / -StagingFull set but SkydiveHost.exe missing (pass -SkydiveHost or allow fetch-skydive-release.mjs)"
 } else {
-  Write-Host "package-win: note: SkydiveHost not bundled (pass -SkydiveHost/-SkydiveRtc or run with fetch-skydive-release.mjs)"
+  Write-Host "package-win: note: SkydiveHost not bundled (pass -SkydiveHost or run with fetch-skydive-release.mjs)"
 }
 
-if ($env:GITHUB_ACTIONS) { Write-Host "package mesh $($phase.ElapsedMilliseconds)ms" }
+if ($env:GITHUB_ACTIONS) { Write-Host "package skydive $($phase.ElapsedMilliseconds)ms" }
 if (-not $CuaDriverDir -and $env:COMMA_CUA_DRIVER_DIR) { $CuaDriverDir = $env:COMMA_CUA_DRIVER_DIR }
 $CuaBytes = [long]0
 if ($CuaDriverDir) {
@@ -873,7 +843,6 @@ foreach ($f in Get-ChildItem -LiteralPath $Fonts -File) { Row "font $($f.Name)" 
 Row "icon.ico (in the program)" (SizeOf $Icon)
 if ($StationBytes -gt 0) { Row "comma-station bundle" $StationBytes }
 if ($SynchBytes -gt 0) { Row "synch.exe" $SynchBytes }
-if ($MeshBytes -gt 0) { Row "comma_mesh.dll" $MeshBytes }
 if ($VelopackBytes -gt 0) { Row $VelopackDllName $VelopackBytes }
 if ($CuaBytes -gt 0) { Row "cua-driver" $CuaBytes }
 Row "portable folder (all files)" ((Get-ChildItem -LiteralPath $Pkg -Recurse -File | Measure-Object -Sum Length).Sum)

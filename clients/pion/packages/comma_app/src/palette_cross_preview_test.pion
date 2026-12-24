@@ -1,0 +1,218 @@
+// W28b1 (P-460): UI-level command palette preview & SSOT FocusTaskPreview tests
+// driven through OpenPalette -> search/history -> real key/pointer events -> ClosePalette.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn w28b_msg(id : String, text : String) -> comma_app_state::Message {
+  comma_app_state::Message::{ id, from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Markdown(text)] }
+}
+
+fn w28b_open_palette(m : comma_app_state::AppModel) -> ui::Tester {
+  let t = page(m)
+  t.run_for(800.0)
+  m.act(comma_app_state::AppAction::OpenPalette)
+  t.run_for(800.0)
+  t
+}
+
+test "w28b1 ui: closed chat lingering in model.threads does not shadow fresh v2 preview slot" {
+  let m = comma_app_state::AppModel::new(
+    tasks=[prv_task("t_r4", "Task R4", "")],
+    threads=[("t_r4", [w28b_msg("m_v1", "old v1 text")])],
+  )
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::CurrentGroup("g_a"))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskGroups([("t_r4", "g_a")]))))
+  // Closed chat is omitted from thread_groups by Bridge::preview_groups_from_core.
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ThreadGroups([]))))
+  let slot_v2 = comma_app_state::TaskPreviewSlot::{
+    group: "g_a",
+    conv: "t_r4",
+    reveal: "",
+    state: comma_app_state::TaskPreviewState::PreviewReady("fresh v2 text"),
+    messages: Some([w28b_msg("m_v2", "fresh v2 text")]),
+    commit_seq: 2,
+  }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskPreviewContexts([slot_v2]))))
+  let t = w28b_open_palette(m)
+  debug_assert(ux_word_rect(t, "fresh v2 text") is Some(_), "fresh v2 preview text rendered")
+  debug_assert(ux_word_rect(t, "old v1 text") is None, "closed chat old v1 did NOT shadow fresh v2")
+  t.dispose()
+}
+
+test "w28b ui: cross-group history entry preserves group on browse" {
+  let m = comma_app_state::AppModel::new(tasks=[prv_task("t_hist_b", "History B", "")], threads=[])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::CurrentGroup("g_a"))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskGroups([("t_hist_b", "g_b")]))))
+  let fx = effects_of(m)
+  let t = w28b_open_palette(m)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::FocusTaskPreview(Some(("g_b", "t_hist_b", "", ""))))), "history row keeps g_b")
+  // First-row auto-preview followed immediately by ClosePalette cancels focus synchronously.
+  fx.clear()
+  m.act(comma_app_state::AppAction::ClosePalette)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::FocusTaskPreview(None))), "ClosePalette cancels first-row auto-preview")
+  t.dispose()
+}
+
+test "w28b ui: dual hits on same task use real keys, FocusTaskPreview switches, disjoint pages never flash skeleton" {
+  let m = comma_app_state::AppModel::new(tasks=[prv_task("t_dup", "Dual hit task", "")], threads=[])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::CurrentGroup("g_a"))))
+  let fx = effects_of(m)
+  let t = w28b_open_palette(m)
+
+  let count_focus = fn(slot : Option[(String, String, String, String)]) -> Int {
+    let mut n = 0
+    for e in fx { if e == comma_app_state::Effect::More(comma_app_state::MoreCmd::FocusTaskPreview(slot)) { n = n + 1 } }
+    n
+  }
+  m.act(comma_app_state::AppAction::PaletteType("step"))
+  let h1 = comma_app_state::TaskHit::{ id: "t_dup", group: "g_a", title: "Dual hit task", title_marks: [], excerpt: "Step 5", excerpt_marks: [(0, 4)], message: "a-5", updated_ms: 1700000000000L }
+  let h2 = comma_app_state::TaskHit::{ id: "t_dup", group: "g_a", title: "Dual hit task", title_marks: [], excerpt: "Step 30", excerpt_marks: [(0, 4)], message: "a-30", updated_ms: 1700000000000L }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(Some(comma_app_state::PaletteFound::{ query: "step", group: "g_a", status: "ready", hits: [h1, h2], files: [] })))))
+  debug_assert(count_focus(Some(("g_a", "t_dup", "a-5", "1700000000000"))) == 0, "a-5 not dispatched before tick")
+  t.key(ui::key_code_down)
+  t.run_for(200.0)
+  debug_assert(m.more.palette_preview.get() == comma_app_state::PalettePreviewTarget::{ group: "g_a", id: "t_dup", reveal: "a-30" }, "switched to a-30")
+  debug_assert(count_focus(Some(("g_a", "t_dup", "a-30", "1700000000000"))) == 1, "a-30 focused once")
+
+  let slot_30 = comma_app_state::TaskPreviewSlot::{ group: "g_a", conv: "t_dup", reveal: "a-30", state: comma_app_state::TaskPreviewState::PreviewReady("Hit thirty only"), messages: Some([w28b_msg("a-30", "Hit thirty only")]), commit_seq: 1 }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskPreviewContexts([slot_30]))))
+  t.run_for(400.0)
+  debug_assert(ux_word_rect(t, "Hit thirty only") is Some(_) && pmt_lit(t, "Hit thirty only"), "a-30 rendered and lit")
+
+  let a5_before = count_focus(Some(("g_a", "t_dup", "a-5", "1700000000000")))
+  t.key(ui::key_code_up)
+  for i in 0..<5 {
+    t.run_shown(16.0)
+    debug_assert(t.all(view::Role::Status, label=msg("common_loading")).length() == 0, "frame \{i}: no skeleton flash switching a-30 -> a-5")
+    debug_assert(ux_word_rect(t, "Hit thirty only") is Some(_), "frame \{i}: last shown a-30 stays visible")
+  }
+  debug_assert(count_focus(Some(("g_a", "t_dup", "a-5", "1700000000000"))) == a5_before + 1, "a-5 focused once on Up")
+
+  let slot_5 = comma_app_state::TaskPreviewSlot::{ group: "g_a", conv: "t_dup", reveal: "a-5", state: comma_app_state::TaskPreviewState::PreviewReady("Hit five only"), messages: Some([w28b_msg("a-5", "Hit five only")]), commit_seq: 2 }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskPreviewContexts([slot_30, slot_5]))))
+  t.run_for(400.0)
+  debug_assert(ux_word_rect(t, "Hit five only") is Some(_) && pmt_lit(t, "Hit five only") && ux_word_rect(t, "Hit thirty only") is None, "a-5 rendered and lit, a-30 replaced")
+
+  m.act(comma_app_state::AppAction::ClosePalette)
+  debug_assert(count_focus(None) >= 1, "ClosePalette sends FocusTaskPreview(None)")
+  t.dispose()
+}
+
+test "w28b ui: pointer hover debounce waits ms_pointer_intent before dispatching FocusTaskPreview" {
+  let m = comma_app_state::AppModel::new(tasks=[prv_task("t_h1", "First task", ""), prv_task("t_h2", "Hover target", "")], threads=[])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::CurrentGroup("g_a"))))
+  let fx = effects_of(m)
+  let t = w28b_open_palette(m)
+  let count_h2 = fn() -> Int {
+    let mut n = 0
+    for e in fx { if e == comma_app_state::Effect::More(comma_app_state::MoreCmd::FocusTaskPreview(Some(("g_a", "t_h2", "", "")))) { n = n + 1 } }
+    n
+  }
+  match ux_word_rect(t, "Hover target") {
+    Some(r) => t.move_to(r.0 + r.2 * 0.5, r.1 + r.3 * 0.5)
+    None => debug_assert(false, "Hover target row visible")
+  }
+  t.run_for(50.0)
+  debug_assert(count_h2() == 0, "0 requests before ms_pointer_intent debounce expires")
+  t.run_for(150.0)
+  debug_assert(count_h2() == 1, "1 request after ms_pointer_intent debounce expires")
+  t.dispose()
+}
+
+test "w28b ui: newer Home default v2 overrides stale ctx v1, failed shows Retry, updated_ms change refocuses" {
+  let m = comma_app_state::AppModel::new(tasks=[prv_task("t_e", "Fallback task", "")], threads=[])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::CurrentGroup("g_a"))))
+  let fx = effects_of(m)
+  let base_miss = comma_app_state::TaskPreviewSlot::{ group: "g_a", conv: "t_e", reveal: "", state: comma_app_state::TaskPreviewState::PreviewReady("Step 39"), messages: Some([w28b_msg("a-39", "Step 39 only")]), commit_seq: 1 }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskPreviewContexts([base_miss]))))
+  let t = w28b_open_palette(m)
+
+  m.act(comma_app_state::AppAction::PaletteType("step 10"))
+  let hit_v1 = comma_app_state::TaskHit::{ id: "t_e", group: "g_a", title: "Fallback task", title_marks: [], excerpt: "Step 10", excerpt_marks: [(0, 7)], message: "a-10", updated_ms: 1700000001000L }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(Some(comma_app_state::PaletteFound::{ query: "step 10", group: "g_a", status: "ready", hits: [hit_v1], files: [] })))))
+  t.run_for(200.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::FocusTaskPreview(Some(("g_a", "t_e", "a-10", "1700000001000"))))), "focused v1")
+
+  // Failed context while base lacks a-10 MUST show Retry (not a-39).
+  let ctx_failed = comma_app_state::TaskPreviewSlot::{ group: "g_a", conv: "t_e", reveal: "a-10", state: comma_app_state::TaskPreviewState::PreviewFailed, messages: None, commit_seq: 0 }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskPreviewContexts([ctx_failed, base_miss]))))
+  t.run_for(300.0)
+  debug_assert(t.all(view::Role::Button, label=msg("common_retry")).length() == 1, "Retry shown when context fails and base lacks target")
+
+  // m10 cached v1 (commit_seq=2), then Home default updates to v2 (commit_seq=3) holding m10 -> displays v2!
+  let ctx_v1 = comma_app_state::TaskPreviewSlot::{ group: "g_a", conv: "t_e", reveal: "a-10", state: comma_app_state::TaskPreviewState::PreviewReady("v1"), messages: Some([w28b_msg("a-10", "target version one")]), commit_seq: 2 }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskPreviewContexts([ctx_v1, base_miss]))))
+  t.run_for(200.0)
+  debug_assert(ux_word_rect(t, "target version one") is Some(_), "v1 shown")
+  let base_v2 = comma_app_state::TaskPreviewSlot::{ group: "g_a", conv: "t_e", reveal: "", state: comma_app_state::TaskPreviewState::PreviewReady("v2"), messages: Some([w28b_msg("a-10", "target version two")]), commit_seq: 3 }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskPreviewContexts([ctx_v1, base_v2]))))
+  t.run_for(200.0)
+  debug_assert(ux_word_rect(t, "target version two") is Some(_) && ux_word_rect(t, "target version one") is None, "newer Home default v2 beats stale ctx v1")
+
+  // Search hit updated_ms changes v1 -> v2 -> re-focuses Core with new ver_hint!
+  let hit_v2 = comma_app_state::TaskHit::{ ..hit_v1, updated_ms: 1700000002000L }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(Some(comma_app_state::PaletteFound::{ query: "step 10", group: "g_a", status: "ready", hits: [hit_v2], files: [] })))))
+  t.run_for(200.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::FocusTaskPreview(Some(("g_a", "t_e", "a-10", "1700000002000"))))), "updated_ms change refocuses Core with v2 hint")
+  t.dispose()
+}
+
+test "w28b1 R6 ui: late fallback missing target never overwrites newer default page also missing target" {
+  let m = comma_app_state::AppModel::new(tasks=[prv_task("t_fb", "Fallback order", "")], threads=[])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::CurrentGroup("g_a"))))
+  let t = w28b_open_palette(m)
+  m.act(comma_app_state::AppAction::PaletteType("missing"))
+  let hit = comma_app_state::TaskHit::{ id: "t_fb", group: "g_a", title: "Fallback order", title_marks: [], excerpt: "gone", excerpt_marks: [(0, 4)], message: "m_gone", updated_ms: 1700000001000L }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(Some(comma_app_state::PaletteFound::{ query: "missing", group: "g_a", status: "ready", hits: [hit], files: [] })))))
+  t.run_for(200.0)
+  let base_new = comma_app_state::TaskPreviewSlot::{ group: "g_a", conv: "t_fb", reveal: "", state: comma_app_state::TaskPreviewState::PreviewReady("newer default body"), messages: Some([w28b_msg("m_new", "newer default body")]), commit_seq: 2 }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskPreviewContexts([base_new]))))
+  t.run_for(200.0)
+  debug_assert(ux_word_rect(t, "newer default body") is Some(_), "newer default body rendered first")
+  // Late 404 fallback arrives with older commit_seq=1 and also lacks m_gone.
+  let ctx_old = comma_app_state::TaskPreviewSlot::{ group: "g_a", conv: "t_fb", reveal: "m_gone", state: comma_app_state::TaskPreviewState::PreviewReady("older fallback body"), messages: Some([w28b_msg("m_old", "older fallback body")]), commit_seq: 1 }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskPreviewContexts([ctx_old, base_new]))))
+  t.run_for(200.0)
+  debug_assert(ux_word_rect(t, "newer default body") is Some(_), "newer default body kept on screen")
+  debug_assert(ux_word_rect(t, "older fallback body") is None, "older fallback body never overwrote newer default")
+  // Newer empty default page (commit_seq=2) also beats older fallback (commit_seq=1): shows Empty, never m_old.
+  let base_empty = comma_app_state::TaskPreviewSlot::{ group: "g_a", conv: "t_fb", reveal: "", state: comma_app_state::TaskPreviewState::PreviewReady(""), messages: Some([]), commit_seq: 2 }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskPreviewContexts([ctx_old, base_empty]))))
+  t.run_for(200.0)
+  debug_assert(ux_word_rect(t, msg("task_no_messages")) is Some(_), "empty state shown for newer empty default")
+  debug_assert(ux_word_rect(t, "older fallback body") is None, "older fallback never beats newer empty default")
+  t.dispose()
+}
+
+test "w28b1 R7 ui: open chat v1 shows while Loading, then Ready v2 wins for both default and reveal previews" {
+  let m = comma_app_state::AppModel::new(
+    tasks=[prv_task("t_open", "Open Task", "")],
+    threads=[("t_open", [w28b_msg("m_r", "open v1 body")])],
+  )
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::CurrentGroup("g_a"))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskGroups([("t_open", "g_a")]))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ThreadGroups([("t_open", "g_a")]))))
+  let slot_loading = comma_app_state::TaskPreviewSlot::{ group: "g_a", conv: "t_open", reveal: "", state: comma_app_state::TaskPreviewState::PreviewLoading, messages: None, commit_seq: 0 }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskPreviewContexts([slot_loading]))))
+  let t = w28b_open_palette(m)
+  debug_assert(ux_word_rect(t, "open v1 body") is Some(_), "open v1 shown while Loading (no skeleton flash)")
+  debug_assert(t.all(view::Role::Status, label=msg("common_loading")).length() == 0, "no skeleton while borrowing open chat")
+  let slot_v2 = comma_app_state::TaskPreviewSlot::{ group: "g_a", conv: "t_open", reveal: "", state: comma_app_state::TaskPreviewState::PreviewReady("confirmed v2 body"), messages: Some([w28b_msg("m_r", "confirmed v2 body")]), commit_seq: 2 }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskPreviewContexts([slot_v2]))))
+  t.run_for(200.0)
+  debug_assert(ux_word_rect(t, "confirmed v2 body") is Some(_) && ux_word_rect(t, "open v1 body") is None, "default Ready v2 beats open v1")
+
+  // Reveal mode: open chat also holds same message ID `m_r` (v1), Ready v2 reveal slot wins!
+  m.act(comma_app_state::AppAction::PaletteType("open"))
+  let hit = comma_app_state::TaskHit::{ id: "t_open", group: "g_a", title: "Open Task", title_marks: [], excerpt: "open", excerpt_marks: [(0, 4)], message: "m_r", updated_ms: 1700000002000L }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(Some(comma_app_state::PaletteFound::{ query: "open", group: "g_a", status: "ready", hits: [hit], files: [] })))))
+  let slot_r_v2 = comma_app_state::TaskPreviewSlot::{ group: "g_a", conv: "t_open", reveal: "m_r", state: comma_app_state::TaskPreviewState::PreviewReady("reveal v2 body"), messages: Some([w28b_msg("m_r", "reveal v2 body")]), commit_seq: 3 }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskPreviewContexts([slot_r_v2]))))
+  t.run_for(200.0)
+  debug_assert(ux_word_rect(t, "reveal v2 body") is Some(_) && ux_word_rect(t, "open v1 body") is None, "reveal Ready v2 beats open v1 with same message id")
+  t.dispose()
+}

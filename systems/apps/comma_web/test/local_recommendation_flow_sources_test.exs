@@ -171,99 +171,28 @@ defmodule CommaWeb.LocalRecommendationFlowSourcesTest do
     @behaviour Plug
     def init(opts), do: opts
 
-    def call(conn, {owner, choice, prob}) do
+    def call(conn, owner) do
       {:ok, body, conn} = Plug.Conn.read_body(conn)
       request = Jason.decode!(body)
       SystemsRuntime.Proc.send(owner, {:jev_pregate_request, request})
 
-      answers =
-        if choice == "quiet" do
-          %{
-            "gate" => %{
-              "type" => "choice",
-              "choice" => "quiet",
-              "confidence" => prob,
-              "probabilities" => %{
-                "quiet" => prob,
-                "escalate" => Float.round(1.0 - prob, 4)
-              }
-            },
-            "role" => %{
-              "type" => "choice",
-              "choice" => "reference",
-              "confidence" => prob,
-              "probabilities" => %{
-                "act" => 0.01,
-                "waiting" => 0.01,
-                "calendar" => 0.01,
-                "someday" => 0.01,
-                "reference" => 0.96
-              }
-            },
-            "decision" => %{
-              "type" => "choice",
-              "choice" => "briefing",
-              "confidence" => prob,
-              "probabilities" => %{
-                "interrupt" => 0.01,
-                "ask" => 0.01,
-                "signal" => 0.01,
-                "briefing" => 0.92,
-                "resolved" => 0.04,
-                "unclear" => 0.01
-              }
-            },
-            "already_handled" => %{
-              "type" => "noul",
-              "noul" => 0.05
-            }
-          }
-        else
-          %{
-            "gate" => %{
-              "type" => "choice",
-              "choice" => choice,
-              "confidence" => prob,
-              "probabilities" => %{
-                "quiet" => Float.round(1.0 - prob, 4),
-                "escalate" => prob
-              }
-            },
-            "role" => %{
-              "type" => "choice",
-              "choice" => "act",
-              "confidence" => prob,
-              "probabilities" => %{
-                "act" => 0.96,
-                "waiting" => 0.01,
-                "calendar" => 0.01,
-                "someday" => 0.01,
-                "reference" => 0.01
-              }
-            },
-            "decision" => %{
-              "type" => "choice",
-              "choice" => "interrupt",
-              "confidence" => prob,
-              "probabilities" => %{
-                "interrupt" => 0.90,
-                "ask" => 0.02,
-                "signal" => 0.02,
-                "briefing" => 0.02,
-                "resolved" => 0.02,
-                "unclear" => 0.02
-              }
-            },
-            "already_handled" => %{
-              "type" => "noul",
-              "noul" => 0.05
-            }
-          }
-        end
-
       response = %{
         "model" => "fixture",
-        "answers" => answers,
+        "answers" => %{
+          "decision" => %{
+            "type" => "choice",
+            "choice" => "briefing",
+            "confidence" => 0.96,
+            "probabilities" => %{
+              "interrupt" => 0.01,
+              "ask" => 0.01,
+              "signal" => 0.01,
+              "briefing" => 0.92,
+              "resolved" => 0.04,
+              "unclear" => 0.01
+            }
+          }
+        },
         "usage" => %{"input_tokens" => 8, "output_tokens" => 1}
       }
 
@@ -292,24 +221,6 @@ defmodule CommaWeb.LocalRecommendationFlowSourcesTest do
 
           true ->
             %{
-              "gate" => %{
-                "type" => "choice",
-                "choice" => "escalate",
-                "confidence" => 0.9,
-                "probabilities" => %{"quiet" => 0.1, "escalate" => 0.9}
-              },
-              "role" => %{
-                "type" => "choice",
-                "choice" => "act",
-                "confidence" => 0.9,
-                "probabilities" => %{
-                  "act" => 0.9,
-                  "waiting" => 0.02,
-                  "calendar" => 0.02,
-                  "someday" => 0.03,
-                  "reference" => 0.03
-                }
-              },
               "decision" => %{
                 "type" => "choice",
                 "choice" => "interrupt",
@@ -322,10 +233,6 @@ defmodule CommaWeb.LocalRecommendationFlowSourcesTest do
                   "resolved" => 0.02,
                   "unclear" => 0.02
                 }
-              },
-              "already_handled" => %{
-                "type" => "noul",
-                "noul" => 0.05
               }
             }
         end
@@ -2459,7 +2366,7 @@ defmodule CommaWeb.LocalRecommendationFlowSourcesTest do
     base =
       SalixIM.TestSupport.BanditServer.serve_plug!(
         PregateDecidePlug,
-        {SystemsRuntime.Proc.self(), "quiet", 0.96}
+        SystemsRuntime.Proc.self()
       )
 
     SystemsRuntime.put_env(:salix_agent, :decide,
@@ -2522,7 +2429,10 @@ defmodule CommaWeb.LocalRecommendationFlowSourcesTest do
     before_count = length(DraftLLM.requests())
     assert :ok = perform_job(CommaWeb.ProactiveCheck, %{"profile_id" => profile.id})
 
-    assert_received {:jev_pregate_request, %{"state" => %{"title" => "Weekly product digest"}}}
+    assert_received {:jev_pregate_request,
+                     %{"state" => %{"title" => "Weekly product digest"}, "questions" => questions}}
+
+    assert Map.keys(questions) == ["decision"]
     refute_received {:jev_pregate_request, %{"state" => %{"title" => "Direct mention"}}}
 
     newsletter = Comma.Repo.get!(Comma.Data.MemberSourceItem, newsletter_item.id)

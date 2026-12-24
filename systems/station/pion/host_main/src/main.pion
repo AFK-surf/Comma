@@ -1,9 +1,25 @@
+import "fs"
 import "host_runtime"
 import "net"
 
 extern "C" fn open_control(name : Ptr) -> Int = "station_open"
 extern "C" fn read_byte() -> Int = "station_byte"
 extern "C" fn send_line(text : Ptr, n : Int) -> Int = "station_send"
+extern "C" fn station_cpu_ticks_probe(ints_out : Ptr) -> Int = "station_cpu_ticks_probe"
+extern "C" fn station_host_probe(
+  data_dir : Ptr,
+  ints_out : Ptr,
+  hostname_buf : Ptr,
+  hostname_cap : Int,
+  os_buf : Ptr,
+  os_cap : Int,
+  arch_buf : Ptr,
+  arch_cap : Int,
+  model_buf : Ptr,
+  model_cap : Int,
+) -> Int = "station_host_probe"
+
+let MAX_READ_FILE_BYTES : Int64 = 1048576L
 
 fn say(text : String) -> Bool {
   let line = text + "\n"
@@ -20,30 +36,479 @@ fn flag(args : Array[String], key : String) -> String {
   ""
 }
 
+fn read_dir_file_utf8(w : World, dir : fs::Dir, name : String) -> Option[String] {
+  let opts = fs::OpenOptions::{ ..fs::open_options(), nofollow: true, nonblock: true }
+  let f = match fs::dir_open_file(w, dir, name, opts) {
+    Ok(v) => v
+    Err(_) => return Option::None
+  }
+  let meta = match fs::file_metadata(w, f) {
+    Ok(m) => m
+    Err(_) => {
+      let _ = fs::close(w, f)
+      return Option::None
+    }
+  }
+  match meta.kind {
+    fs::FileKind::File => ()
+    _ => {
+      let _ = fs::close(w, f)
+      return Option::None
+    }
+  }
+  if meta.size > MAX_READ_FILE_BYTES {
+    let _ = fs::close(w, f)
+    return Option::None
+  }
+  let mut buf = Bytes::new(0)
+  let mut total = 0L
+  let mut ok = true
+  while true {
+    match fs::read(w, f, 65536) {
+      Ok(fs::ReadChunk::Eof) => break
+      Ok(fs::ReadChunk::Data(chunk)) => {
+        total = total + chunk.length().to_int64()
+        if total > MAX_READ_FILE_BYTES {
+          ok = false
+          break
+        }
+        let next = Bytes::new(buf.length() + chunk.length())
+        let mut i = 0
+        while i < buf.length() {
+          next[i] = buf[i]
+          i = i + 1
+        }
+        let mut j = 0
+        while j < chunk.length() {
+          next[buf.length() + j] = chunk[j]
+          j = j + 1
+        }
+        buf = next
+      }
+      Err(_) => {
+        ok = false
+        break
+      }
+    }
+  }
+  let _ = fs::close(w, f)
+  if !ok || !host_runtime::is_valid_utf8(buf) {
+    return Option::None
+  }
+  Option::Some(buf.view(0, buf.length()).to_string())
+}
+
+fn find_shared_meta(items : Array[host_runtime::SharedSkillMeta], name : String) -> Option[host_runtime::SharedSkillMeta] {
+  for item in items {
+    if item.name == name {
+      return Option::Some(item)
+    }
+  }
+  Option::None
+}
+
+fn read_cloud_station_name(w : World, data_dir : fs::Dir) -> String {
+  let mesh_dir = match fs::open_subdir(w, data_dir, "mesh") {
+    Ok(d) => d
+    Err(_) => return ""
+  }
+  let raw = match read_dir_file_utf8(w, mesh_dir, "cloud.json") {
+    Option::Some(s) => s
+    Option::None => ""
+  }
+  let _ = fs::dir_close(w, mesh_dir)
+  host_runtime::parse_cloud_station(raw)
+}
+
+fn read_memory_reply(w : World, data_dir_path : String, is_win : Bool) -> host_runtime::HttpReply {
+  let data_dir = match fs::open_dir(w, data_dir_path) {
+    Ok(d) => d
+    Err(_) => return host_runtime::json_reply(200, host_runtime::memory_json(host_runtime::join_display_path(data_dir_path, ["agent"], "MEMORY.md", is_win), "", []))
+  }
+  let raw_config = match read_dir_file_utf8(w, data_dir, "config.json") {
+    Option::Some(s) => s
+    Option::None => ""
+  }
+  let parts = match host_runtime::resolve_agent_home_parts(raw_config) {
+    Ok(p) => p
+    Err(msg) => {
+      let _ = fs::dir_close(w, data_dir)
+      return host_runtime::json_reply(403, host_runtime::error_json(msg))
+    }
+  }
+  let shared_meta = host_runtime::parse_shared_skills_meta(raw_config)
+  let host_station = if shared_meta.length() > 0 { read_cloud_station_name(w, data_dir) } else { "" }
+  let global_path = host_runtime::join_display_path(data_dir_path, parts, "MEMORY.md", is_win)
+  let mut home_dir = data_dir
+  let mut home_open = true
+  for part in parts {
+    match fs::open_subdir(w, home_dir, part) {
+      Ok(next) => {
+        let _ = fs::dir_close(w, home_dir)
+        home_dir = next
+      }
+      Err(_) => {
+        let _ = fs::dir_close(w, home_dir)
+        home_open = false
+        break
+      }
+    }
+  }
+  if !home_open {
+    return host_runtime::json_reply(200, host_runtime::memory_json(global_path, "", []))
+  }
+  let global_text = match read_dir_file_utf8(w, home_dir, "MEMORY.md") {
+    Option::Some(s) => s
+    Option::None => ""
+  }
+  let skills : Array[host_runtime::MemorySkillInput] = []
+  match fs::open_subdir(w, home_dir, "skills") {
+    Err(_) => ()
+    Ok(skills_dir) => {
+      match fs::dir_read_dir_meta(w, skills_dir) {
+        Err(_) => ()
+        Ok(entries) => {
+          for entry in entries {
+            if entry.name == "." || entry.name == ".." { continue }
+            match entry.kind {
+              fs::FileKind::Dir => ()
+              _ => continue
+            }
+            let skill_dir = match fs::open_subdir(w, skills_dir, entry.name) {
+              Ok(d) => d
+              Err(_) => continue
+            }
+            match read_dir_file_utf8(w, skill_dir, "SKILL.md") {
+              Option::None => ()
+              Option::Some(text) => {
+                let share = match find_shared_meta(shared_meta, entry.name) {
+                  Option::None => Option::None
+                  Option::Some(meta) => {
+                    let conflicts : Array[String] = []
+                    match fs::dir_read_dir_meta(w, skill_dir) {
+                      Err(_) => ()
+                      Ok(files) => {
+                        for f in files {
+                          if host_runtime::is_conflict_file(f.name) {
+                            conflicts.push(f.name)
+                          }
+                        }
+                      }
+                    }
+                    Option::Some(host_runtime::SkillShareInfo::{
+                      id: meta.id,
+                      role: "host",
+                      host: host_station,
+                      allow: meta.allow,
+                      conflicts: conflicts,
+                    })
+                  }
+                }
+                skills.push(host_runtime::MemorySkillInput::{
+                  name: entry.name,
+                  text: text,
+                  share: share,
+                })
+              }
+            }
+            let _ = fs::dir_close(w, skill_dir)
+          }
+        }
+      }
+      let _ = fs::dir_close(w, skills_dir)
+    }
+  }
+  let _ = fs::dir_close(w, home_dir)
+  host_runtime::json_reply(200, host_runtime::memory_json(global_path, global_text, skills))
+}
+
+struct ProbeResult {
+  sample : host_runtime::HostSample
+  ticks : Option[host_runtime::CpuTicks]
+}
+
+fn probe_cpu_ticks() -> Option[host_runtime::CpuTicks] {
+  let ints = ptr_alloc(32L)
+  let rc = station_cpu_ticks_probe(ints)
+  if rc != 1 {
+    ptr_free(ints)
+    return Option::None
+  }
+  let checked_at_ms = ptr_read_i64(ints, 0L)
+  let ticks_valid = ptr_read_i64(ints, 8L) != 0L
+  let busy_ticks = ptr_read_i64(ints, 16L)
+  let total_ticks = ptr_read_i64(ints, 24L)
+  ptr_free(ints)
+  if ticks_valid {
+    Option::Some(host_runtime::CpuTicks::{ busy: busy_ticks, total: total_ticks, at_ms: checked_at_ms })
+  } else {
+    Option::None
+  }
+}
+
+fn probe_host(data_dir : String, prev_ticks : Option[host_runtime::CpuTicks]) -> Option[ProbeResult] {
+  let ints = ptr_alloc(104L)
+  let hostname_buf = ptr_alloc(256L)
+  let os_buf = ptr_alloc(128L)
+  let arch_buf = ptr_alloc(32L)
+  let model_buf = ptr_alloc(256L)
+  let rc = station_host_probe(
+    data_dir.as_cstr(),
+    ints,
+    hostname_buf, 256,
+    os_buf, 128,
+    arch_buf, 32,
+    model_buf, 256,
+  )
+  if rc != 1 {
+    ptr_free(ints)
+    ptr_free(hostname_buf)
+    ptr_free(os_buf)
+    ptr_free(arch_buf)
+    ptr_free(model_buf)
+    return Option::None
+  }
+  let cpus = ptr_read_i64(ints, 0L).to_int()
+  let load_pct100 = ptr_read_i64(ints, 8L)
+  let uptime_sec = ptr_read_i64(ints, 16L)
+  let mem_total = ptr_read_i64(ints, 24L)
+  let mem_used = ptr_read_i64(ints, 32L)
+  let swap_raw = ptr_read_i64(ints, 40L)
+  let disk_total = ptr_read_i64(ints, 48L)
+  let disk_free = ptr_read_i64(ints, 56L)
+  let rss_bytes = ptr_read_i64(ints, 64L)
+  let checked_at_ms = ptr_read_i64(ints, 72L)
+  let ticks_valid = ptr_read_i64(ints, 80L) != 0L
+  let busy_ticks = ptr_read_i64(ints, 88L)
+  let total_ticks = ptr_read_i64(ints, 96L)
+  let hostname = cstr_to_str(hostname_buf)
+  let os_name = cstr_to_str(os_buf)
+  let arch_name = cstr_to_str(arch_buf)
+  let cpu_model = cstr_to_str(model_buf)
+  ptr_free(ints)
+  ptr_free(hostname_buf)
+  ptr_free(os_buf)
+  ptr_free(arch_buf)
+  ptr_free(model_buf)
+  let ticks = if ticks_valid {
+    Option::Some(host_runtime::CpuTicks::{ busy: busy_ticks, total: total_ticks, at_ms: checked_at_ms })
+  } else {
+    Option::None
+  }
+  let cpu_busy = match ticks {
+    Option::Some(now_t) => host_runtime::compute_cpu_busy_pct100(prev_ticks, now_t)
+    Option::None => Option::None
+  }
+  let sample = host_runtime::HostSample::{
+    hostname: hostname,
+    os: os_name,
+    arch: arch_name,
+    cpus: cpus,
+    cpu_model: cpu_model,
+    load_pct100: load_pct100,
+    cpu_busy_pct100: cpu_busy,
+    uptime_sec: uptime_sec,
+    mem_total_bytes: mem_total,
+    mem_used_bytes: mem_used,
+    swap_used_bytes: if swap_raw >= 0L { Option::Some(swap_raw) } else { Option::None },
+    disk_path: data_dir,
+    disk_total_bytes: disk_total,
+    disk_free_bytes: disk_free,
+    rss_bytes: rss_bytes,
+    checked_at_ms: checked_at_ms,
+  }
+  Option::Some(ProbeResult::{ sample: sample, ticks: ticks })
+}
+
+struct ServerState {
+  mut prev_ticks : Option[host_runtime::CpuTicks]
+  mut last_ticks : Option[host_runtime::CpuTicks]
+  mut cached_host : Option[host_runtime::HostCache]
+  mut host_wait_active : Bool
+  mut host_wait_baseline : Option[host_runtime::CpuTicks]
+  mut host_wait_start_ms : Int64
+  mut host_wait_next_ms : Int64
+  mut last_sample_ms : Int64
+}
+
 struct Client {
   fd : Int
   input : StringBuilder
   output : net::WriteQueue
-  until : Int64
+  mut until : Int64
+  mut waiting_host : Bool
+  mut drain_before_close : Bool
 }
 
-fn handle(w : World, p : net::Poller, client : Client, port : String) -> Bool {
-  let fd = client.fd
-  if !net::wq_is_empty(client.output) {
-    return net::wq_flush(w, fd, client.output) >= 0 && !net::wq_is_empty(client.output)
+fn record_ticks(state : ServerState, t : host_runtime::CpuTicks) -> Unit {
+  match state.last_ticks {
+    Option::None => {
+      state.last_ticks = Option::Some(t)
+      match state.prev_ticks {
+        Option::None => state.prev_ticks = Option::Some(t)
+        Option::Some(_) => ()
+      }
+    }
+    Option::Some(last) =>
+    if t.at_ms < last.at_ms || t.at_ms - last.at_ms >= host_runtime::CPU_WINDOW_MAX_MS {
+      state.prev_ticks = Option::Some(t)
+      state.last_ticks = Option::Some(t)
+    } else if t.total > last.total {
+      state.prev_ticks = Option::Some(last)
+      state.last_ticks = Option::Some(t)
+    }
   }
-  let n = tcp_read_nb(w, fd, client.input, 8192)
+}
+
+fn build_host_reply(
+  res : ProbeResult,
+  cpu_busy : Option[Int],
+  now_ms : Int64,
+  state : ServerState,
+) -> host_runtime::HttpReply {
+  let sample = host_runtime::HostSample::{ ..res.sample, cpu_busy_pct100: cpu_busy }
+  let body = host_runtime::host_json(sample)
+  state.cached_host = Option::Some(host_runtime::HostCache::{ at_ms: now_ms, body: body })
+  host_runtime::json_reply(200, body)
+}
+
+fn drain_unread_nb(w : World, fd : Int) -> Unit {
+  let mut drained = 0
+  while drained < 16384 {
+    let scratch = StringBuilder::new()
+    let n = tcp_read_nb(w, fd, scratch, 4096)
+    if n <= 0 { break }
+    drained = drained + n
+  }
+}
+
+fn pause_client_read(w : World, p : net::Poller, client : Client, now_ms : Int64) -> Unit {
+  if !client.waiting_host {
+    let _ = net::poller_del(w, p, client.fd)
+    client.waiting_host = true
+  }
+  client.until = now_ms + 3000L
+}
+
+fn send_reply_ex(
+  w : World,
+  p : net::Poller,
+  client : Client,
+  reply : host_runtime::HttpReply,
+  re_add : Bool,
+) -> Bool {
+  let wire = host_runtime::format_reply(reply)
+  client.drain_before_close = reply.status == 431
+  if net::wq_send(w, client.fd, client.output, wire) < 0 { return false }
+  if net::wq_is_empty(client.output) {
+    if client.drain_before_close { drain_unread_nb(w, client.fd) }
+    return false
+  }
+  if re_add {
+    net::poller_add(w, p, client.fd, net::EV_WRITE)
+  } else {
+    net::poller_mod(w, p, client.fd, net::EV_WRITE)
+  }
+}
+
+fn send_reply(w : World, p : net::Poller, client : Client, reply : host_runtime::HttpReply) -> Bool {
+  send_reply_ex(w, p, client, reply, false)
+}
+
+fn handle(
+  w : World,
+  p : net::Poller,
+  client : Client,
+  port : String,
+  data_dir : String,
+  is_win : Bool,
+  state : ServerState,
+  now_ms : Int64,
+) -> Bool {
+  let fd = client.fd
+  if client.waiting_host { return true }
+  if !net::wq_is_empty(client.output) {
+    if net::wq_flush(w, fd, client.output) < 0 { return false }
+    if net::wq_is_empty(client.output) {
+      if client.drain_before_close { drain_unread_nb(w, fd) }
+      return false
+    }
+    return true
+  }
+  let remaining = host_runtime::MAX_HEAD_BYTES + 1 - client.input.length()
+  if remaining <= 0 {
+    return send_reply(w, p, client, host_runtime::header_too_large_reply())
+  }
+  let n = tcp_read_nb(w, fd, client.input, remaining)
   if n == net::IO_AGAIN { return true }
   if n <= 0 { return false }
   let raw = client.input.to_string()
-  if raw.length() > 8192 { return false }
-  if !raw.contains("\r\n\r\n") { return true }
-  let status = if host_runtime::health(raw, port) { "200 OK" } else { "403 Forbidden" }
-  let line = "HTTP/1.1 " + status + "\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
-  net::wq_send(w, fd, client.output, line) >= 0 && !net::wq_is_empty(client.output) && net::poller_mod(w, p, fd, net::EV_WRITE)
+  let he = host_runtime::head_end_crlf(raw)
+  if he < 0 {
+    if raw.length() > host_runtime::MAX_HEAD_BYTES {
+      return send_reply(w, p, client, host_runtime::header_too_large_reply())
+    }
+    return true
+  }
+  if he + 4 > host_runtime::MAX_HEAD_BYTES {
+    return send_reply(w, p, client, host_runtime::header_too_large_reply())
+  }
+  let reply = match host_runtime::route_request(raw, port) {
+    host_runtime::RouteKind::Health => host_runtime::health_reply()
+    host_runtime::RouteKind::Footprint => host_runtime::json_reply(200, host_runtime::footprint_json())
+    host_runtime::RouteKind::Host => {
+      if host_runtime::host_cache_fresh(state.cached_host, now_ms) {
+        match state.cached_host {
+          Option::Some(c) => host_runtime::json_reply(200, c.body)
+          Option::None => host_runtime::json_reply(500, host_runtime::error_json("host cache missing"))
+        }
+      } else if state.host_wait_active {
+        pause_client_read(w, p, client, now_ms)
+        return true
+      } else {
+        match probe_cpu_ticks() {
+          Option::None =>
+          match probe_host(data_dir, Option::None) {
+            Option::None => host_runtime::json_reply(500, host_runtime::error_json("host probe failed"))
+            Option::Some(res) => build_host_reply(res, Option::None, now_ms, state)
+          }
+          Option::Some(now_t) => {
+            let baseline = host_runtime::select_cpu_baseline(state.prev_ticks, state.last_ticks, now_t)
+            match host_runtime::resolve_cpu_sample(baseline, now_t, 0L) {
+              host_runtime::CpuSampleOutcome::Ready(pct, next_t) => {
+                record_ticks(state, next_t)
+                match probe_host(data_dir, Option::None) {
+                  Option::None => host_runtime::json_reply(500, host_runtime::error_json("host probe failed"))
+                  Option::Some(res) => build_host_reply(res, Option::Some(pct), now_ms, state)
+                }
+              }
+              host_runtime::CpuSampleOutcome::Retry(new_base) => {
+                state.host_wait_active = true
+                state.host_wait_baseline = Option::Some(new_base)
+                state.host_wait_start_ms = now_ms
+                state.host_wait_next_ms = now_ms + host_runtime::CPU_RESAMPLE_DELAY_MS
+                pause_client_read(w, p, client, now_ms)
+                return true
+              }
+              host_runtime::CpuSampleOutcome::Exhausted(next_t) => {
+                record_ticks(state, next_t)
+                match probe_host(data_dir, Option::None) {
+                  Option::None => host_runtime::json_reply(500, host_runtime::error_json("host probe failed"))
+                  Option::Some(res) => build_host_reply(res, Option::None, now_ms, state)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    host_runtime::RouteKind::Memory => read_memory_reply(w, data_dir, is_win)
+    host_runtime::RouteKind::Direct(r) => r
+  }
+  send_reply(w, p, client, reply)
 }
 
-fn serve(w : World, p : net::Poller, pipe : Bool, port : String) -> Int {
+fn serve(w : World, p : net::Poller, pipe : Bool, port : String, data_dir : String) -> Int {
   let mcp = if pipe { tcp_listen(w, "127.0.0.1", 0) } else { 3 }
   let admin = if pipe { tcp_listen(w, "127.0.0.1", 0) } else { 4 }
   if !pipe && !net::poller_add(w, p, 5, net::EV_READ) { return 1 }
@@ -52,14 +517,32 @@ fn serve(w : World, p : net::Poller, pipe : Bool, port : String) -> Int {
   }
   let actual = tcp_local_port(w, admin).to_string()
   let authority = if pipe { port } else { actual }
+  let start_ms = clock_now_ms(w)
+  let init_ticks = probe_cpu_ticks()
+  let state = ServerState::{
+    prev_ticks: init_ticks,
+    last_ticks: init_ticks,
+    cached_host: Option::None,
+    host_wait_active: false,
+    host_wait_baseline: Option::None,
+    host_wait_start_ms: 0L,
+    host_wait_next_ms: 0L,
+    last_sample_ms: start_ms,
+  }
   if !say("{\"ready\":true,\"version\":\"0.1.0\",\"engine\":\"pion\"}") ||
   !say("{\"serving\":\"admin\",\"port\":" + actual + "}") ||
   !say("{\"serving\":\"mcp\",\"port\":" + tcp_local_port(w,mcp).to_string() + "}") { return 1 }
   let mut pending = StringBuilder::new()
   let mut clients : Array[Client] = []
   while true {
-    // One pipe per station on Windows. Unix sleeps until control or socket activity when idle.
-    let timeout = if pipe { 100 } else if clients.length() > 0 { 500 } else { -1 }
+    // Keep Unix waking periodically to refresh CPU ticks without blocking control messages.
+    let timeout = if state.host_wait_active || pipe {
+      100
+    } else if clients.length() > 0 {
+      500
+    } else {
+      host_runtime::CPU_SAMPLE_INTERVAL_MS.to_int()
+    }
     let n = net::poller_wait(w, p, timeout)
     if n < 0 { return 1 }
     while true {
@@ -87,26 +570,114 @@ fn serve(w : World, p : net::Poller, pipe : Bool, port : String) -> Int {
         let socket = tcp_accept_nb(w, fd)
         if socket >= 0 {
           if fd == admin && clients.length() < 64 && net::poller_add(w, p, socket, net::EV_READ) {
-            clients.push(Client::{ fd:socket, input:StringBuilder::new(), output:net::write_queue_new(), until:now+3000L })
+            clients.push(Client::{
+              fd: socket,
+              input: StringBuilder::new(),
+              output: net::write_queue_new(),
+              until: now + 3000L,
+              waiting_host: false,
+              drain_before_close: false,
+            })
           } else { tcp_close(w, socket) }
         }
       }
       i = i + 1
     }
     let keep : Array[Client] = []
+    let mut any_waiting = false
     for c in clients {
       let mut live = now < c.until
       let mut j = 0
       while j < n && live {
-        if p.fds[j] == c.fd { live = handle(w, p, c, authority) }
+        if p.fds[j] == c.fd { live = handle(w, p, c, authority, data_dir, pipe, state, now) }
         j = j + 1
       }
-      if live { keep.push(c) } else {
-        let _ = net::poller_del(w,p,c.fd)
-        tcp_close(w,c.fd)
+      if live {
+        if c.waiting_host { any_waiting = true }
+        keep.push(c)
+      } else {
+        if !c.waiting_host {
+          let _ = net::poller_del(w, p, c.fd)
+        }
+        tcp_close(w, c.fd)
       }
     }
-    clients = keep
+    if state.host_wait_active && !any_waiting {
+      state.host_wait_active = false
+      state.host_wait_baseline = Option::None
+    }
+    let mut resolved : Option[host_runtime::HttpReply] = Option::None
+    if state.host_wait_active && now >= state.host_wait_next_ms {
+      match probe_cpu_ticks() {
+        Option::None => {
+          state.host_wait_active = false
+          state.host_wait_baseline = Option::None
+          resolved = Option::Some(
+            match probe_host(data_dir, Option::None) {
+              Option::None => host_runtime::json_reply(500, host_runtime::error_json("host probe failed"))
+              Option::Some(res) => build_host_reply(res, Option::None, now, state)
+            }
+          )
+        }
+        Option::Some(now_t) => {
+          let elapsed = now - state.host_wait_start_ms
+          match host_runtime::resolve_cpu_sample(state.host_wait_baseline, now_t, elapsed) {
+            host_runtime::CpuSampleOutcome::Ready(pct, next_t) => {
+              record_ticks(state, next_t)
+              state.host_wait_active = false
+              state.host_wait_baseline = Option::None
+              resolved = Option::Some(
+                match probe_host(data_dir, Option::None) {
+                  Option::None => host_runtime::json_reply(500, host_runtime::error_json("host probe failed"))
+                  Option::Some(res) => build_host_reply(res, Option::Some(pct), now, state)
+                }
+              )
+            }
+            host_runtime::CpuSampleOutcome::Retry(_) => {
+              state.host_wait_next_ms = now + host_runtime::CPU_RESAMPLE_DELAY_MS
+            }
+            host_runtime::CpuSampleOutcome::Exhausted(next_t) => {
+              record_ticks(state, next_t)
+              state.host_wait_active = false
+              state.host_wait_baseline = Option::None
+              resolved = Option::Some(
+                match probe_host(data_dir, Option::None) {
+                  Option::None => host_runtime::json_reply(500, host_runtime::error_json("host probe failed"))
+                  Option::Some(res) => build_host_reply(res, Option::None, now, state)
+                }
+              )
+            }
+          }
+        }
+      }
+    } else if !state.host_wait_active && (now < state.last_sample_ms || now - state.last_sample_ms >= host_runtime::CPU_SAMPLE_INTERVAL_MS) {
+      state.last_sample_ms = now
+      match probe_cpu_ticks() {
+        Option::Some(t) => record_ticks(state, t)
+        Option::None => ()
+      }
+    }
+    clients = match resolved {
+      Option::None => keep
+      Option::Some(reply) => {
+        let next_clients : Array[Client] = []
+        for c in keep {
+          if c.waiting_host {
+            c.waiting_host = false
+            c.until = now + 3000L
+            if send_reply_ex(w, p, c, reply, true) {
+              next_clients.push(c)
+            } else {
+              let _ = net::poller_del(w, p, c.fd)
+              tcp_close(w, c.fd)
+            }
+          } else {
+            next_clients.push(c)
+          }
+        }
+        next_clients
+      }
+    }
   }
   0
 }
@@ -117,13 +688,14 @@ pub fn main(w : World) -> Int {
     io_println(w, "comma-station-pion 0.1.0 roles:full commands:run")
     return 0
   }
-  if args.length() < 2 || args[1] != "run" || flag(args,"--app") == "" || flag(args,"--data") == "" { return 2 }
+  let data_dir = flag(args, "--data")
+  if args.length() < 2 || args[1] != "run" || flag(args,"--app") == "" || data_dir == "" { return 2 }
   let name = flag(args, "--launcher-pipe")
   let ports = flag(args, "--launcher-ports").split(",")
   if name == "" && flag(args, "--launcher-fds") != "3,4,5" { return 2 }
   if open_control(name.as_cstr()) != 1 { return 1 }
   match net::poller_new(w) {
     Err(_) => 1
-    Ok(p) => serve(w, p, name != "", if ports.length() == 2 { ports[1] } else { "" })
+    Ok(p) => serve(w, p, name != "", if ports.length() == 2 { ports[1] } else { "" }, data_dir)
   }
 }

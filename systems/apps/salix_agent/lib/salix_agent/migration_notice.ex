@@ -28,6 +28,8 @@ defmodule SalixAgent.MigrationNotice do
     30,
     33,
     34,
+    36,
+    38,
     39,
     40,
     41,
@@ -36,8 +38,15 @@ defmodule SalixAgent.MigrationNotice do
     47,
     49,
     51,
+    53,
+    55,
+    56,
     57,
-    58
+    58,
+    60,
+    61,
+    63,
+    64
   ]
 
   @doc false

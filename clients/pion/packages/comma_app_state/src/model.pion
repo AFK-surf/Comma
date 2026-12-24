@@ -438,11 +438,11 @@ pub enum AppAction {
   ClosePalette
   PaletteType(String)
   PaletteMove(Int, Int)
-  // The palette's row lit by the keys (its index, and its Task: "" none, the preview kept), by the pointer (at once,
-  // the preview kept), the Task the pointer settled on shown in the preview.
-  PaletteLight(Int, String)
+  // The palette's row lit by the keys (its index, and its preview target), by the pointer (at once,
+  // the preview kept), the Task target the pointer settled on shown in the preview.
+  PaletteLight(Int, PalettePreviewTarget)
   PalettePoint(Int)
-  PalettePreview(String)
+  PalettePreview(PalettePreviewTarget)
   PaletteChoose(PaletteEntry)
   SetSidebarTab(SidebarTab)
   Sidebar(SidebarAct)
@@ -747,6 +747,8 @@ pub struct AppModel {
   // The host's local Drive node as it last said it (its state, its spaces and files): shown only where the workspace
   // may use it (drive/index.ts:278-281: otherwise `#useNode` false and `status: "off"`).
   local_drive_said : signals::Ref[Option[(DriveLocalState, Array[DriveSpace], Array[DriveFile])]]
+  // Monotonic version bumped whenever `DriveLocalSpacesLoaded` replaces `local_drive_said`'s spaces/files (O(1) cache key).
+  local_drive_ver : signals::Ref[Int]
   // Drive's spaces and files as the core last listed them (`DriveLoaded`: the hosted space and Task Files), kept apart
   // from the node's as drive/index.ts keeps `#hosted` and `#taskFiles` apart from `#nodeSpaces` and `#nodeFiles`: both
   // are shown through `show_drive` alone.
@@ -784,6 +786,8 @@ pub struct AppModel {
   pub mut update_asked : Bool
   // (each Check for Updates the person asks, a check under way joined too: what follows the updater says where it is)
   pub update_asks : signals::Signal[Int]
+  // (a check is in flight — tracked separately so ReadyOnRestart(v1) stays visible while checking for v2)
+  pub update_checking : signals::Signal[Bool]
   pub mut version : String
   mut link_held : Option[AppLink]
   mut tasks_known : Bool
@@ -829,6 +833,7 @@ pub struct AppModel {
   pref_by : Map[String, signals::Signal[Option[String]]]
   settings_query : signals::Signal[String]
   settings_dialog : signals::Signal[SettingsDialog]
+  shortcut_seq_state : signals::Signal[(String, Array[String])]
   // Settings › Model & API's page (models_page.pion): its rows, or one of its second-level pages in their place.
   models_page : signals::Signal[ModelsPage]
   // A picture picked for the avatar was not one it can be (Settings › Profile's avatar row says so).
@@ -1051,6 +1056,7 @@ pub fn AppModel::new(
     workspace_team: signals::signal(false),
     workspace_local_drive: signals::signal(local_drive),
     local_drive_said: signals::ref_new(None),
+    local_drive_ver: signals::ref_new(0),
     hosted_drive_said: signals::ref_new((spaces.copy(), files)),
     local_node_said: signals::signal_ref(Map::new()),
     asks_now: signals::signal(0L),
@@ -1075,6 +1081,7 @@ pub fn AppModel::new(
     update: signals::signal(update),
     update_asked: false,
     update_asks: signals::signal(0),
+    update_checking: signals::signal(false),
     version,
     link_held: None,
     tasks_known: false,
@@ -1102,6 +1109,7 @@ pub fn AppModel::new(
     pref_by: Map::new(),
     settings_query: signals::signal(""),
     settings_dialog: signals::signal(SettingsDialog::NoDialog),
+    shortcut_seq_state: signals::signal(("", [])),
     models_page: signals::signal(ModelsPage::ModelsRoot),
     avatar_refused: signals::signal(false),
     rev: signals::signal(0),
@@ -1257,8 +1265,35 @@ pub fn AppModel::forget_attachment_order(self : AppModel, key : String) -> Unit 
   }
 }
 
+///|
+/// Restores a previously recorded insertion order `seq` for attachment `key`, advancing the counter if needed.
+pub fn AppModel::restore_attachment_order(self : AppModel, key : String, seq : Int) -> Unit {
+  if key == "" || seq <= 0 {
+    return
+  }
+  self.attachment_order.set(key, seq)
+  if seq > self.attachment_order_seq {
+    self.attachment_order_seq = seq
+  }
+}
+
+fn AppModel::blocked_by_failed_attachment(self : AppModel, thread : String) -> Bool {
+  if !signals::untracked(fn() { self.has_failed_attachment(thread) }) {
+    return false
+  }
+  self.say("Remove failed attachments before sending", title_zh="请先移除失败附件后再发送", tone=NoticeTone::NoticeFailed)
+  true
+}
+
 // (send `words` with any staged attachments to an explicit `thread`, never depending on the background route)
 fn AppModel::send_to_thread(self : AppModel, thread : String, words : String) -> Array[Effect] {
+  if signals::untracked(fn() { self.chat_error_for(thread) }) == "cannot-open" {
+    return []
+  }
+  // Home suggestions and other direct sends consume the same draft as the composer.
+  if self.blocked_by_failed_attachment(thread) {
+    return []
+  }
   // (files AirDrop is still bringing to this draft: it is not sent without them (core `attachment_not_ready`))
   if self.intake_in_flight(thread) {
     self.say("Wait for the attachments to upload", title_zh="附件还在上传，请稍候")
@@ -1371,12 +1406,17 @@ fn AppModel::go(self : AppModel, r : Route) -> Unit {
 
 // (the palette closed with `words` typed in it: its preview and what was found let go, the host's search with them)
 fn AppModel::palette_let_go(self : AppModel, words : String) -> Array[Effect] {
-  self.more.palette_preview.set("")
+  let had_preview = signals::untracked(fn() { self.more.palette_preview.get().id != "" }) || self.more.palette_preview_focus_key != ""
+  self.more.palette_preview.set(palette_preview_none)
+  self.more.palette_preview_focus_key = ""
   let found = signals::untracked(fn() { self.more.palette_found.get() }) != None
   if found {
     self.more.palette_found.set(None)
   }
-  if found || words != "" { [Effect::More(MoreCmd::SearchPalette(""))] } else { [] }
+  let out : Array[Effect] = []
+  if found || words != "" { out.push(Effect::More(MoreCmd::SearchPalette(""))) }
+  if had_preview { out.push(Effect::More(MoreCmd::FocusTaskPreview(None))) }
+  out
 }
 
 ///|
@@ -1424,7 +1464,7 @@ pub fn AppModel::palette_menus(self : AppModel) -> Array[MenuCommand] {
   let tab_shown = self.sidebar_view().active() != ""
   for c in menu_commands() {
     let on = match c {
-      MenuCommand::CheckUpdates => self.update.get() != UpdateView::Checking
+      MenuCommand::CheckUpdates => self.update.get() != UpdateView::Checking && !self.update_checking.get()
       MenuCommand::RecordStart =>
         recording && (match meeting { MeetingRecorder::NotRecording | MeetingRecorder::Detected(_) | MeetingRecorder::UploadFailed(_, _) => true; _ => false })
       MenuCommand::RecordPause => recording && !paused && (match meeting { MeetingRecorder::Recording(_, _) => true; _ => false })
@@ -1441,6 +1481,29 @@ pub fn AppModel::palette_menus(self : AppModel) -> Array[MenuCommand] {
     }
   }
   out
+}
+
+// The dictation under way let go with the account or workspace it was in: its state idle, its microphone and its
+// transcription given up (a failed one only forgotten). A meeting's recording is not a dictation.
+fn AppModel::dictation_dropped(self : AppModel, effects : Array[Effect]) -> Unit {
+  let was = self.more.dictation.untracked()
+  let going = match was {
+    Dictation::DictationIdle | Dictation::DictationFailed(_) => false
+    _ => true
+  }
+  let listening = self.ui.voice.untracked() == VoiceState::VoiceListening
+  if was != Dictation::DictationIdle {
+    self.more.dictation.set(Dictation::DictationIdle)
+  }
+  if self.more.dictation_for.untracked() != 0 {
+    self.more.dictation_for.set(0)
+  }
+  if listening {
+    self.ui.voice.set(VoiceState::VoiceIdle)
+  }
+  if going || listening {
+    effects.push(Effect::More(MoreCmd::CancelDictation))
+  }
 }
 
 // (Settings › Voice left, for another category or Settings closed: the sample playing stops, as the page's unmounting
@@ -1697,7 +1760,16 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       if resolved == SettingsTab::Proactivity && !signals::untracked(fn() { self.settings_feed.get().proactivity_enabled }) {
         resolved = SettingsTab::General
       }
+      let prev_tab = signals::untracked(fn() { self.settings.get() })
       self.set_settings_tab(Some(resolved))
+      if prev_tab != Some(resolved) {
+        self.shortcut_seq_state.set(("", []))
+        match signals::untracked(fn() { self.settings_dialog.get() }) {
+          SettingsDialog::Recording(_) | SettingsDialog::ShortcutError(_, _) =>
+            self.settings_dialog.set(SettingsDialog::NoDialog)
+          _ => ()
+        }
+      }
       // (General's editor of `/new-task`'s choices lets the draft go with its page)
       if resolved != SettingsTab::General {
         let _ = self.new_task_choices(false)
@@ -1717,6 +1789,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       }
     AppAction::CloseSettings => {
       self.set_settings_tab(None)
+      self.shortcut_seq_state.set(("", []))
       self.settings_dialog.set(SettingsDialog::NoDialog)
       let _ = self.new_task_choices(false)
       self.voice_sample_left(None)
@@ -1751,8 +1824,8 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       }
       // (a shortcut's keys being recorded take every key: SettingsShortcut.tsx)
       match signals::untracked(fn() { self.settings_dialog.get() }) {
-        SettingsDialog::Recording(target) | SettingsDialog::ShortcutError(target, _) =>
-          if signals::untracked(fn() { self.settings.get() }) != None {
+        SettingsDialog::Recording(target) =>
+          if signals::untracked(fn() { self.settings.get() }) != None && signals::untracked(fn() { self.palette.get() }) == None {
             return self.record_key(target, press)
           }
         _ => ()
@@ -2077,15 +2150,33 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       // (nothing of the last account's Router threads stays; the first account signed in keeps a link it was opened with)
       let was = self.user_id.untracked()
       if was != "" && was != uid {
+        self.dictation_dropped(none)
+        // A direct account switch can keep the workspace id. Drop the previous composer's
+        // state before publishing the new user, even when no WorkspaceSwitched follows.
+        self.more.forget_drafts()
+        self.ui.attachments.set([])
+        self.ui.draft.set((0, ""))
+        self.ui.draft_queue.clear()
+        self.rich.quotes.set([])
+        self.rich.last_sent_quotes.clear()
+        self.attachment_order.clear()
         self.rt_signed_out()
         // (the Inbox's filters are the account's: the next one starts with none)
         self.inbox_filters.set(inbox_unfiltered())
         self.inbox_unread_only.set(false)
+        self.more.work.links.set([])
+        self.sidebar_forget()
       }
       // P1-5: Direct SignedIn(A) -> SignedIn(B) switch clears A's onboarding & assistant state BEFORE publishing B's user_id
       // so reactive onboarding triggers observe onboarding == None for B.
       self.more.onboarding.set(None)
       self.quick_chat.forget()
+      self.shortcut_seq_state.set(("", []))
+      match signals::untracked(fn() { self.settings_dialog.get() }) {
+        SettingsDialog::Recording(_) | SettingsDialog::ShortcutError(_, _) =>
+          self.settings_dialog.set(SettingsDialog::NoDialog)
+        _ => ()
+      }
       self.assistant_name.set(ASSISTANT_BRAND_NAME)
       self.onboarding_name_saving.set(false)
       self.onboarding_name_error.set("")
@@ -2206,6 +2297,8 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       fx
     }
     AppAction::SignedOut => {
+      // (before the state is let go: a dictation under way belongs to what is left)
+      self.dictation_dropped(none)
       if self.user_id.untracked() != "" {
         self.rt_signed_out()
       }
@@ -2230,6 +2323,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.onboarding_name_active_req.v = 0
       self.google_retry.set(false)
       self.set_settings_tab(None)
+      self.shortcut_seq_state.set(("", []))
       self.settings_dialog.set(SettingsDialog::NoDialog)
       self.settings_query.set("")
       self.settings_feed.set(settings_feed_empty)
@@ -2289,7 +2383,6 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.personal_meeting_joining_urls.set([])
       self.new_task_sandbox_run.set("")
       self.forget_deck()
-      self.ui.recent.set([])
       self.ui.draft.set((0, ""))
       self.ui.draft_queue.clear()
       self.ui.screen_recent.clear()
@@ -2319,6 +2412,8 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       none
     }
     AppAction::WorkspaceSwitched => {
+      // (before the state is let go: a dictation under way belongs to what is left)
+      self.dictation_dropped(none)
       self.more.forget(false)
       self.mac.forget(false)
       self.rich.forget()
@@ -2373,7 +2468,6 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.personal_meeting_joining_urls.set([])
       self.new_task_sandbox_run.set("")
       self.forget_deck()
-      self.ui.recent.set([])
       self.ui.draft.set((0, ""))
       self.ui.draft_queue.clear()
       self.ui.workspace_gen.set(signals::untracked(fn() { self.ui.workspace_gen.get() }) + 1)
@@ -2401,9 +2495,10 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     }
     AppAction::TasksLoaded(ts) => {
       // (each task that now needs review, and did not, is unread in the Inbox; the first load after sign-in only says
-      // what there is. No system notification: the Electron app posts none for a Task's state, message-notifications.ts)
+      // what there is; a station's Task is never in the Inbox. No system notification: the Electron app posts none for a
+      // Task's state, message-notifications.ts)
       if self.tasks_known {
-        for t in review_arrivals(signals::untracked(fn() { self.tasks.get() }), ts) {
+        for t in review_arrivals(signals::untracked(fn() { self.tasks.get() }), without_station_tasks(ts)) {
           self.mark(t.id, true)
         }
       }
@@ -2568,7 +2663,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         return none
       }
       self.palette.set(Some(Palette::{ query: "", active: 0 }))
-      self.more.palette_preview.set("")
+      self.more.palette_preview.set(palette_preview_none)
       none
     }
     AppAction::ClosePalette => {
@@ -2580,7 +2675,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       match signals::untracked(fn() { self.palette.get() }) {
         Some(p) => {
           self.palette.set(Some(Palette::{ query: q, active: 0 }))
-          self.more.palette_preview.set("")
+          self.more.palette_preview.set(palette_preview_none)
           // (each query is one search of the host's, which lets go of the one before: useTaskSearch)
           if palette_query(p.query) != palette_query(q) {
             return [Effect::More(MoreCmd::SearchPalette(palette_query(q)))]
@@ -2590,12 +2685,12 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       }
       none
     }
-    AppAction::PaletteLight(at, task) => {
+    AppAction::PaletteLight(at, target) => {
       match signals::untracked(fn() { self.palette.get() }) {
         Some(p) => {
           self.palette.set(Some(Palette::{ ..p, active: at }))
-          if task != "" {
-            self.more.palette_preview.set(task)
+          if target.id != "" {
+            self.more.palette_preview.set(target)
           }
         }
         None => ()
@@ -2609,9 +2704,9 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       }
       none
     }
-    AppAction::PalettePreview(task) => {
-      if signals::untracked(fn() { self.palette.get() }) != None && task != "" {
-        self.more.palette_preview.set(task)
+    AppAction::PalettePreview(target) => {
+      if signals::untracked(fn() { self.palette.get() }) != None && target.id != "" {
+        self.more.palette_preview.set(target)
       }
       none
     }
@@ -2633,29 +2728,29 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         fx.push(x)
       }
       let ran = match e {
-        PaletteEntry::PaletteTask(id) => self.dispatch(AppAction::Navigate(Route::Tasks(tasks_view, None, Some(id))))
+        PaletteEntry::PaletteTask(id, _) => self.dispatch(AppAction::Navigate(Route::Tasks(tasks_view, None, Some(id))))
         // (a Task found: opened at the Message that matched, its find bar on the words (`?message=…&q=…`))
-        PaletteEntry::PaletteHit(id) => {
+        PaletteEntry::PaletteHit(id, group, message) => {
           let more = self.dispatch(AppAction::Navigate(Route::Tasks(tasks_view, None, Some(id))))
-          match found_hit(found, id) {
-            Some(h) =>
-              if h.message != "" && words != "" {
-                let _ = self.apply_more(MoreAct::SearchOpen(id))
-                for x in self.apply_more(MoreAct::SearchType(words)) {
-                  more.push(x)
-                }
-                // (after the words, which let go of any Message shown before: the find's search answers after this)
-                self.more.search_reveal.set(h.message)
-              }
-            None => ()
+          let reveal = match found_hit_for(found, group, id, message) {
+            Some(h) => h.message
+            None => message
+          }
+          if reveal != "" && words != "" {
+            let _ = self.apply_more(MoreAct::SearchOpen(id))
+            for x in self.apply_more(MoreAct::SearchType(words)) {
+              more.push(x)
+            }
+            // (after the words, which let go of any Message shown before: the find's search answers after this)
+            self.more.search_reveal.set(reveal)
           }
           more
         }
         // (a file found: its Task opened, the file in that Task's Chat Sidebar preview)
-        PaletteEntry::PaletteTaskFile(task, message, index) => {
+        PaletteEntry::PaletteTaskFile(task, group, message, index) => {
           let more = self.dispatch(AppAction::Navigate(Route::Tasks(tasks_view, None, Some(task))))
           let key = task_file_key(message, index)
-          match found_file(found, task, message, index) {
+          match found_file_for(found, group, task, message, index) {
             Some(f) => self.note_preview_name(key, f.name)
             None => ()
           }
@@ -2908,21 +3003,38 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     AppAction::CheckUpdates =>
       match signals::untracked(fn() { self.update.get() }) {
         // (nothing to ask)
-        UpdateView::NoFeed | UpdateView::ReadyOnRestart(_) => none
+        UpdateView::NoFeed => none
         // (an automatic check or its download going: asked, it is said from now on, as `appUpdate.check` joins it)
         UpdateView::Checking | UpdateView::Downloading(_, _) => {
           self.update_asked = true
           self.update_asks.set(signals::untracked(fn() { self.update_asks.get() }) + 1)
           none
         }
+        // (ready on restart: keep v1 offered while checking for a newer release, deduping concurrent checks)
+        UpdateView::ReadyOnRestart(_) => {
+          self.update_asked = true
+          self.update_asks.set(signals::untracked(fn() { self.update_asks.get() }) + 1)
+          if signals::untracked(fn() { self.update_checking.get() }) {
+            none
+          } else {
+            self.update_checking.set(true)
+            [Effect::CheckUpdates]
+          }
+        }
         _ => {
           self.update_asked = true
           self.update_asks.set(signals::untracked(fn() { self.update_asks.get() }) + 1)
+          self.update_checking.set(true)
           self.update.set(UpdateView::Checking)
           [Effect::CheckUpdates]
         }
       }
     AppAction::UpdateState(u) => {
+      let was_checking = signals::untracked(fn() { self.update_checking.get() })
+      match u {
+        UpdateView::Checking => ()
+        _ => if was_checking { self.update_checking.set(false) }
+      }
       self.update.set(u)
       none
     }
@@ -3122,6 +3234,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     AppAction::DriveLocalSpacesLoaded(local_spaces, local_files, said) => {
       let state = match self.local_drive_said.v { Some((st, _, _)) => st; None => drive_local_off() }
       self.local_drive_said.v = Some((state, local_spaces, local_files))
+      self.local_drive_ver.v = self.local_drive_ver.v + 1
       let by_id : Map[String, (String, String)] = Map::new()
       for x in said {
         by_id.set(x.0, (x.1, x.2))
@@ -3264,8 +3377,25 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
 pub fn AppModel::inbox_tasks(self : AppModel) -> Array[TaskItem] {
   match self.inbox_feed.get() {
     Some(f) => f.rows
-    None => self.tasks.get()
+    None => self.salix_tasks()
   }
+}
+
+///|
+/// The Workspace's Tasks less those a station hosts: what every surface lists but the Tasks page and the Task strip over
+/// Home's composer, which read `tasks` (useWorkspaceTasks.ts without `stationTasks`, the topic without `hosted`).
+pub fn AppModel::salix_tasks(self : AppModel) -> Array[TaskItem] {
+  without_station_tasks(self.tasks.get())
+}
+
+fn without_station_tasks(tasks : Array[TaskItem]) -> Array[TaskItem] {
+  let out : Array[TaskItem] = []
+  for t in tasks {
+    if !comma_protocol::is_station_hosted_task_id(t.id) {
+      out.push(t)
+    }
+  }
+  out
 }
 
 // (a card's answer as the model holds it, Open when nothing was done to it)

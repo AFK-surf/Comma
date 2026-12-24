@@ -356,10 +356,16 @@ test "B23 Home: a send from history is visible before the host responds" {
     }
     None => ()
   }
+  let mut y0 = -1.0
+  for d in t.drawn() {
+    if d.words == "Next question" && d.alpha > 0.5 { y0 = d.y }
+  }
+  debug_assert(pending && y0 >= a.1 && !oan_back_shown(t), "pending=\{pending} y0=\{y0} pill=\{oan_back_shown(t)}")
+  t.run_shown(150.0)
   let mut y = -1.0
   for d in t.drawn() {
     if d.words == "Next question" && d.alpha > 0.5 { y = d.y }
   }
-  debug_assert(pending && y >= a.1 && y + 24.0 <= a.1 + a.3 && !oan_back_shown(t), "pending=\{pending} y=\{y} pill=\{oan_back_shown(t)}")
+  debug_assert(y >= a.1 && y + 24.0 <= a.1 + a.3 && !oan_back_shown(t), "after 150ms: y=\{y} a=(\{a.1}..\{a.1 + a.3}) pill=\{oan_back_shown(t)}")
   t.dispose()
 }

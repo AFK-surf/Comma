@@ -573,6 +573,20 @@ defmodule CommaWeb.RecommendationRenderer do
     }
 
     properties =
+      if opts[:reply_draft] do
+        Map.put(properties, "replyDraft", %{
+          "type" => ["object", "null"],
+          "additionalProperties" => false,
+          "description" =>
+            "Optional ready-to-send reply to the sender when the owner must act. Use verified facts only.",
+          "properties" => %{"body" => %{"type" => "string", "maxLength" => 500}},
+          "required" => ["body"]
+        })
+      else
+        properties
+      end
+
+    properties =
       if allow_investigate? do
         allowed_sources =
           case Keyword.get(opts, :allowed_research_sources) do
@@ -955,10 +969,11 @@ defmodule CommaWeb.RecommendationRenderer do
     member
     standingMemory
     notebook
-    desktopFocus
     matters
     conversation
   )
+
+  @attention_snapshot_keys ~w(desktopFocus)
 
   @attention_suffix_keys ~w(
     contentSchema
@@ -981,15 +996,11 @@ defmodule CommaWeb.RecommendationRenderer do
   The attention judgment's model messages for `input` (candidates and the Home
   conversation). The proactive replay sends the same messages.
 
-  The request is split into three messages: a round-invariant `system` message
-  (`canInvestigate` says whether this round may still ask for research), a
-  first `user` message holding only tick-invariant owner context keys
-  (`@attention_prefix_keys`), and a trailing `user` message
-  (`runtime_trailing: true`) holding per-matter, per-round, extra, and clock
-  keys. Keeping all untrusted owner and candidate data in `role: "user"` while
-  marking the second user message trailing lets Anthropic place a prompt cache
-  breakpoint at the end of the shared owner prefix without caching volatile
-  per-matter suffixes.
+  The system message stays fixed across rounds. The first `user` message
+  contains the stable owner fields, then `matters` and `conversation` when present.
+  Anthropic places the cache breakpoint at the end of this message.
+  The second `user` message (`runtime_trailing: true`) starts with `desktopFocus`
+  when present. Extra fields follow in key order, then the per-call fields.
   """
   def attention_messages(input, locale, timezone, now, opts \\ []) do
     allow_investigate? = Keyword.get(opts, :allow_investigate, false) == true
@@ -1012,6 +1023,7 @@ defmodule CommaWeb.RecommendationRenderer do
     [
       %{
         role: "system",
+        static_attention: true,
         content: with_language(instructions, locale, "the message")
       },
       %{
@@ -1027,24 +1039,20 @@ defmodule CommaWeb.RecommendationRenderer do
   end
 
   defp split_attention_payload(map) when is_map(map) do
-    prefix =
-      for key <- @attention_prefix_keys,
-          Map.has_key?(map, key),
-          do: {key, Map.fetch!(map, key)}
-
-    suffix =
-      for key <- @attention_suffix_keys,
-          Map.has_key?(map, key),
-          do: {key, Map.fetch!(map, key)}
-
-    known = MapSet.new(@attention_prefix_keys ++ @attention_suffix_keys)
+    prefix = attention_fields(map, @attention_prefix_keys)
+    snapshot = attention_fields(map, @attention_snapshot_keys)
+    suffix = attention_fields(map, @attention_suffix_keys)
 
     extras =
       map
-      |> Enum.reject(fn {k, _v} -> MapSet.member?(known, k) end)
+      |> Map.drop(@attention_prefix_keys ++ @attention_snapshot_keys ++ @attention_suffix_keys)
       |> Enum.sort_by(fn {k, _v} -> to_string(k) end)
 
-    {Jason.OrderedObject.new(prefix), Jason.OrderedObject.new(extras ++ suffix)}
+    {Jason.OrderedObject.new(prefix), Jason.OrderedObject.new(snapshot ++ extras ++ suffix)}
+  end
+
+  defp attention_fields(map, keys) do
+    for key <- keys, Map.has_key?(map, key), do: {key, Map.fetch!(map, key)}
   end
 
   @doc false

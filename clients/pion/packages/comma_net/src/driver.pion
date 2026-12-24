@@ -93,13 +93,16 @@ pub enum HostCall {
   MeshPace(Int, Int)
   MeshAckRead(Int, Int)
   MeshCancel(Int)
+  MeshHold(String, String, ImmArray[String], ImmArray[String], String)
+  MeshDrop(String)
   MeshReset(Int)
   // A socket through Salix (`Effect::MeshCarry`): id, URL, single-use ticket; its close.
   MeshCarry(Int, String, String)
   MeshUncarry(Int)
-  // Usage analytics (analytics_send.pion): one event's body to send to `<base>/i/v0/e/` under consent generation `gen`;
-  // and the consent turned off, its new generation: what is queued or under way of an older one is dropped.
-  AnalyticsCapture(Int, String, String)
+  // Usage analytics (analytics_send.pion): one event's body to send to `<base>/i/v0/e/` (generation, tag, base, body: a
+  // tag above 0 names a crash report, 0 none); and the consent turned off, its new generation: what is queued or under
+  // way of an older one is dropped.
+  AnalyticsCapture(Int, Int, String, String)
   AnalyticsStop(Int)
   // The system's idle seconds read for the core (`Effect::ReadIdle`), on this thread: never the render thread's.
   ReadIdle(Int)
@@ -159,6 +162,8 @@ pub fn host_call(base : String, e : comma_core::Effect) -> HostCall {
     comma_core::Effect::MeshPace(id, window) => HostCall::MeshPace(id, window)
     comma_core::Effect::MeshReadAck(id, n) => HostCall::MeshAckRead(id, n)
     comma_core::Effect::MeshCancel(id) => HostCall::MeshCancel(id)
+    comma_core::Effect::MeshHold(link, station, relays, ips, credential) => HostCall::MeshHold(link, station, relays.to_imm(), ips.to_imm(), credential)
+    comma_core::Effect::MeshDrop(link) => HostCall::MeshDrop(link)
     comma_core::Effect::MeshReset(n) => HostCall::MeshReset(n)
     comma_core::Effect::MeshCarry(id, url, ticket) => HostCall::MeshCarry(id, url, ticket)
     comma_core::Effect::MeshUncarry(id) => HostCall::MeshUncarry(id)
@@ -286,8 +291,11 @@ pub enum NetEvent {
   MeshCarryEnded(Int)
   // How a station link's connection runs now: its link, "direct", "relay" or "salix" ("" once it went), the reset after.
   MeshVia(String, String, Int)
-  // A usage analytics event's end (analytics_send.pion): its generation and status (0 not sent: dropped or failed).
-  AnalyticsDone(Int, Int)
+  // A held station link failed or refused with no ask waiting: (link, refused, code, message, epoch).
+  MeshHoldFailed(String, Bool, String, String, Int)
+  // A usage analytics event's end (analytics_send.pion): its generation, tag and status (0 not sent: dropped or
+  // failed).
+  AnalyticsDone(Int, Int, Int)
   // The system's idle seconds (`HostCall::ReadIdle`): -1 where it cannot be told.
   IdleRead(Int, Double)
   // A sign-in's listener open (id, port, PKCE verifier, its challenge, state), or not (id, why); a browser come back
@@ -355,6 +363,7 @@ pub fn to_input(ev : NetEvent) -> Option[comma_core::Input] {
     NetEvent::MeshCarried(id, ok, why) => Some(comma_core::Input::MeshCarried(id, if ok { Ok(()) } else { Err(why) }))
     NetEvent::MeshCarryEnded(id) => Some(comma_core::Input::MeshCarryEnded(id))
     NetEvent::MeshVia(link, via, epoch) => Some(comma_core::Input::MeshVia(link, via, epoch))
+    NetEvent::MeshHoldFailed(link, refused, code, msg, epoch) => Some(comma_core::Input::MeshHoldFailed(link, refused, code, msg, epoch))
     NetEvent::DeviceSetupDone(id, why) => Some(comma_core::Input::DeviceSetupDone(id, Err(why)))
     _ => None
   }
@@ -384,8 +393,8 @@ pub struct NetHost {
   // Desktop voice call WebSocket (`comma.voice.v1`, voice_ws.pion).
   voice_ws : VoiceSocketManager
   live_control_ws : VoiceSocketManager
-  // The clients' iroh (mesh_link.pion): where it is ("" none here), and its thread's inbox once it runs.
-  mut mesh_lib : String
+  // The mesh (mesh_link.pion): whether this app reaches stations, and its thread's inbox once it runs.
+  mut mesh_on : Bool
   mut mesh : Option[Channel[MeshJob]]
   // Where stations are known to be when the host knows (an end-to-end run's loopback station): id → `ip:port`s.
   mut mesh_peers : ImmArray[(String, ImmArray[String])]
@@ -396,7 +405,7 @@ pub struct NetHost {
   mut web_serve : ImmArray[(String, Int)]
   web_dials : AtomicInt
   // Usage analytics' sends (analytics_send.pion).
-  analytics : AnalyticsSends
+  mut analytics : AnalyticsSends
   // An end-to-end run's capture server (`set_analytics_fixture`): where events go whatever host they name.
   mut analytics_fixture : Option[Origin]
   // How the system's idle seconds are read here (`set_idle_reader`: the desktop's hostapi::system_idle_seconds); -1
@@ -428,7 +437,7 @@ pub fn NetHost::new(events : Channel[NetEvent], secrets : dyn SecretStore, store
     downloads: "", station_parts: Map::new(),
     voice_ws: VoiceSocketManager::new(),
     live_control_ws: VoiceSocketManager::new(),
-    mesh_lib: "",
+    mesh_on: false,
     mesh: None,
     mesh_peers: [].to_imm(),
     web_hosts: [].to_imm(),
@@ -445,8 +454,9 @@ pub fn NetHost::new(events : Channel[NetEvent], secrets : dyn SecretStore, store
 
 ///|
 /// An end-to-end run's usage analytics capture server (plain HTTP on this machine): every event goes there, its path
-/// and body as for the host it names.
-pub fn NetHost::set_analytics_fixture(self : NetHost, origin : Origin) -> Unit {
+/// and body as for the host it names, tried again after `backoff_ms`. Set before `run`.
+pub fn NetHost::set_analytics_fixture(self : NetHost, origin : Origin, backoff_ms~ : Int = ANALYTICS_BACKOFF_MS) -> Unit {
+  self.analytics = AnalyticsSends::new(backoff_ms~)
   self.analytics_fixture = Some(origin)
 }
 
@@ -487,21 +497,21 @@ pub fn NetHost::set_mesh_peers(self : NetHost, peers : Array[(String, Array[Stri
 }
 
 ///|
-/// Where the clients' iroh is (the desktop's package); "" none: every request to a station fails `unavailable`.
-pub fn NetHost::set_mesh_lib(self : NetHost, path : String) -> Unit {
-  self.mesh_lib = path
+/// Whether this app reaches stations (the desktop does); where not, every request to one fails `unavailable`.
+pub fn NetHost::set_mesh_on(self : NetHost, on : Bool) -> Unit {
+  self.mesh_on = on
 }
 
 /// The mesh's thread's inbox, the thread started on first use.
-fn NetHost::mesh_jobs(self : NetHost, s : Scope) -> Channel[MeshJob] {
+fn NetHost::mesh_jobs(self : NetHost, w : World, s : Scope) -> Channel[MeshJob] {
   match self.mesh {
     Some(j) => j
     None => {
       let jobs : Channel[MeshJob] = Channel::new(256)
       let events = self.events
-      let lib = self.mesh_lib
+      let on = self.mesh_on
       let peers = self.mesh_peers
-      spawn(s, fn() -> Unit { run_mesh(lib, jobs, events, peers~) })
+      spawn(s, fn() -> Unit { run_mesh(w, s, on, jobs, events, peers~) })
       self.mesh = Some(jobs)
       jobs
     }
@@ -557,8 +567,9 @@ fn NetHost::serve(self : NetHost, w : World, s : Scope, deliver : (NetEvent) -> 
 fn NetHost::shut(self : NetHost, w : World) -> Unit {
   for id in self.station_parts.keys() { self.discard_station_part(w, id) }
   let _ = self.clock.send(ClockOp::Stop)
-  // (usage analytics: nothing waiting or under way is sent, or tried again, once the host ends)
-  self.analytics.stop(ANALYTICS_ENDED)
+  // (usage analytics: nothing waiting or under way is sent, or tried again, once the host ends. Nobody hears the ends
+  // said from here on: what waits for one lets go by itself as the app quits, comma_desktop `desk_run`)
+  self.analytics.stop(ANALYTICS_ENDED, self.events)
   for id in self.cancels.keys() {
     match self.cancels.get(id) {
       Some(c) => c.fire()
@@ -673,7 +684,7 @@ pub fn NetHost::call(self : NetHost, w : World, s : Scope, c : HostCall) -> Unit
     HostCall::LiveControlSend(id, text) => self.live_control_ws.send_text(id, text)
     HostCall::LiveControlSendBinary(id, data) => self.live_control_ws.send_binary(id, data)
     HostCall::LiveControlClose(_) => self.live_control_ws.close_call(true)
-    HostCall::MeshOpen(id, key, relays, policy) => send_mesh_job(self.mesh_jobs(s), MeshJob::Open(id, key, relays, policy))
+    HostCall::MeshOpen(id, key, relays, policy) => send_mesh_job(self.mesh_jobs(w, s), MeshJob::Open(id, key, relays, policy))
     HostCall::MeshAsk(id, file, link, station, relays, ips, cred, method, path, hs, body, timeout, stream) => {
       let bytes = match file {
         Some(f) => match fs_read_range_nofollow(w, f.path, f.offset, f.length, f.size) {
@@ -682,10 +693,10 @@ pub fn NetHost::call(self : NetHost, w : World, s : Scope, c : HostCall) -> Unit
         }
         None => body
       }
-      send_mesh_job(self.mesh_jobs(s), MeshJob::Ask(id, link, station, relays, ips, cred, method, path, hs, bytes, timeout, stream))
+      send_mesh_job(self.mesh_jobs(w, s), MeshJob::Ask(id, link, station, relays, ips, cred, method, path, hs, bytes, timeout, stream))
     }
     HostCall::MeshDuplex(id, link, station, relays, ips, cred, method, path, hs, timeout) =>
-    send_mesh_job(self.mesh_jobs(s), MeshJob::Duplex(id, link, station, relays, ips, cred, method, path, hs, timeout))
+    send_mesh_job(self.mesh_jobs(w, s), MeshJob::Duplex(id, link, station, relays, ips, cred, method, path, hs, timeout))
     HostCall::MeshWrite(id, bytes) =>
     match self.mesh {
       Some(j) => send_mesh_job(j, MeshJob::Write(id, bytes))
@@ -711,18 +722,25 @@ pub fn NetHost::call(self : NetHost, w : World, s : Scope, c : HostCall) -> Unit
       Some(j) => send_mesh_job(j, MeshJob::Cancel(id))
       None => ()
     }
+    HostCall::MeshHold(link, station, relays, ips, credential) =>
+    send_mesh_job(self.mesh_jobs(w, s), MeshJob::Hold(link, station, relays, ips, credential))
+    HostCall::MeshDrop(link) =>
+    match self.mesh {
+      Some(j) => send_mesh_job(j, MeshJob::Drop(link))
+      None => ()
+    }
     HostCall::MeshReset(n) =>
     match self.mesh {
       Some(j) => send_mesh_job(j, MeshJob::Reset(n))
       None => ()
     }
-    HostCall::MeshCarry(id, url, ticket) => send_mesh_job(self.mesh_jobs(s), MeshJob::Carry(id, url, ticket))
+    HostCall::MeshCarry(id, url, ticket) => send_mesh_job(self.mesh_jobs(w, s), MeshJob::Carry(id, url, ticket))
     HostCall::MeshUncarry(id) =>
     match self.mesh {
       Some(j) => send_mesh_job(j, MeshJob::Uncarry(id))
       None => ()
     }
-    HostCall::AnalyticsCapture(gen, base, body) => self.analytics_capture(w, s, gen, base, body)
+    HostCall::AnalyticsCapture(gen, tag, base, body) => self.analytics_capture(w, s, gen, tag, base, body)
     HostCall::AnalyticsStop(gen) => self.analytics_stop(gen)
     HostCall::ReadIdle(id) => { let _ = self.events.send(NetEvent::IdleRead(id, (self.idle_reader)())) }
     HostCall::LoopbackListen(id, port, path, source, scheme) => self.loop_listen(w, s, id, port, path, source, scheme)
@@ -1473,10 +1491,9 @@ pub fn NetDriver::core(self : NetDriver) -> comma_core::Core {
   self.core
 }
 
-// Where its host finds the clients' iroh and, for an end-to-end run, its loopback stations (`NetHost::set_mesh_lib`,
-// `NetHost::set_mesh_peers`).
-pub fn NetDriver::set_mesh(self : NetDriver, lib : String, peers : Array[(String, Array[String])]) -> Unit {
-  self.host.set_mesh_lib(lib)
+// Its host reaches stations, for an end-to-end run its loopback ones (`NetHost::set_mesh_on`, `NetHost::set_mesh_peers`).
+pub fn NetDriver::set_mesh(self : NetDriver, peers : Array[(String, Array[String])]) -> Unit {
+  self.host.set_mesh_on(true)
   self.host.set_mesh_peers(peers)
 }
 

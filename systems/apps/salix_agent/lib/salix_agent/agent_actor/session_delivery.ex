@@ -152,23 +152,102 @@ defmodule SalixAgent.AgentActor.SessionDelivery do
 
   # The machine took the input: the Session's per-thread status surfaces show
   # its work in this input's thread while the machine's turn runs
-  # (`SalixAgent.ExternalTurnSources`).
+  # (`SalixAgent.ExternalTurnSources`). For one redelivery on idle, track human
+  # mentions, direct messages and inputs with no mention information.
   defp note_external_source(agent_id, session_id, entry) do
     case Map.get(entry, :source_message_id) do
       source_id when is_binary(source_id) and source_id != "" ->
+        origin = entry_trusted_origin(entry)
+
         SalixAgent.ExternalTurnSources.taken(
           agent_id,
           session_id,
           source_id,
-          trusted_origin: entry_trusted_origin(entry)
+          trusted_origin: origin
         )
 
+        maybe_owe_external_source(agent_id, session_id, source_id, entry, origin)
         SalixAgent.SessionActivity.notify(agent_id, session_id)
 
       _none ->
         :ok
     end
   end
+
+  defp maybe_owe_external_source(agent_id, session_id, source_id, entry, origin) do
+    payload = Map.get(entry, :payload) || Map.get(entry, "payload")
+
+    with true <- is_map(payload),
+         true <- user_message_payload?(payload),
+         true <- is_map(origin),
+         true <- asks_agent?(origin),
+         false <- Map.has_key?(origin, "triage_delegation"),
+         false <- SalixStore.ActingPerson.group_triage_source_id?(source_id),
+         false <- String.contains?(source_id, ":redelivery:"),
+         {:ok, redelivery_ref} <- external_redelivery_ref(entry, origin),
+         %{} = kernel_entry <- SalixAgent.InternalSession.source_entry(origin, source_id) do
+      SalixAgent.ExternalTurnSources.owe(
+        agent_id,
+        session_id,
+        source_id,
+        kernel_entry,
+        redelivery_ref
+      )
+    else
+      _ -> :ok
+    end
+  rescue
+    _ -> :ok
+  catch
+    :exit, _ -> :ok
+  end
+
+  defp asks_agent?(%{"provider_context" => %{"bot_mentioned" => mentioned}} = origin)
+       when mentioned in [false, "false"],
+       do: SalixAgent.Principal.direct_dm_origin?(origin)
+
+  defp asks_agent?(_origin), do: true
+
+  defp user_message_payload?(payload) do
+    kind = Map.get(payload, :kind, Map.get(payload, "kind"))
+    role = Map.get(payload, :role, Map.get(payload, "role"))
+    kind in [nil, "", "user", "message"] and role == "user"
+  end
+
+  defp external_redelivery_ref(entry, origin) do
+    conv_source = Map.get(entry, :conversation_source) || Map.get(entry, "conversation_source")
+
+    message_id =
+      Map.get(entry, :conversation_message_id) || Map.get(entry, "conversation_message_id")
+
+    with true <- is_map(conv_source),
+         group_id when is_binary(group_id) and group_id != "" <-
+           present_string(conv_source["group_id"] || conv_source[:group_id]) ||
+             present_string(origin["agent_group_id"]),
+         conversation_id when is_binary(conversation_id) and conversation_id != "" <-
+           present_string(conv_source["conversation_id"] || conv_source[:conversation_id]),
+         participant_id when is_binary(participant_id) and participant_id != "" <-
+           present_string(conv_source["participant_id"] || conv_source[:participant_id]),
+         message_id when is_binary(message_id) and message_id != "" <-
+           present_string(message_id) do
+      {:ok,
+       %{
+         group_id: group_id,
+         conversation_id: conversation_id,
+         message_id: message_id,
+         participant_id: participant_id
+       }}
+    else
+      _ -> :error
+    end
+  end
+
+  defp present_string(value) when is_binary(value) do
+    trimmed = String.trim(value)
+    if trimmed == "", do: nil, else: trimmed
+  end
+
+  defp present_string(_value), do: nil
 
   defp entry_trusted_origin(entry) when is_map(entry) do
     payload = Map.get(entry, :payload) || Map.get(entry, "payload")

@@ -1368,6 +1368,9 @@ defmodule CommaWeb.ProactiveResearchTest do
                  "text" => "Deployed Slack watcher",
                  "ts" => "1796200000.000100",
                  "permalink" => "https://acme.slack.com/archives/C1/p1",
+                 "source" => "slack",
+                 "direct" => false,
+                 "public" => true,
                  "channel" => "eng"
                }
              ], %{"handle" => "kai"}}
@@ -1377,6 +1380,8 @@ defmodule CommaWeb.ProactiveResearchTest do
              [
                %{
                  "source" => "feishu",
+                 "public" => true,
+                 "direct" => false,
                  "text" => "今晚我来跟进 ScreenReplay 发版",
                  "ts" => "2026-12-02T12:00:00Z",
                  "permalink" => "https://applink.feishu.cn/client/chat/open?openChatId=oc_ops",
@@ -1760,6 +1765,8 @@ defmodule CommaWeb.ProactiveResearchTest do
           "text" => "shipping comma-app fix #{i}",
           "ts" => "#{1_796_350_000 - i}.000100",
           "permalink" => "",
+          "source" => "slack",
+          "public" => true,
           "channel" => "comma-app",
           "direct" => false
         }
@@ -1771,6 +1778,8 @@ defmodule CommaWeb.ProactiveResearchTest do
           "text" => "station sync #{i}",
           "ts" => "#{1_796_340_000 - i}.000100",
           "permalink" => "",
+          "source" => "slack",
+          "public" => true,
           "channel" => "still-fail",
           "direct" => false
         }
@@ -1782,6 +1791,8 @@ defmodule CommaWeb.ProactiveResearchTest do
           "text" => "team announcement #{i}",
           "ts" => "#{1_796_330_000 - i}.000100",
           "permalink" => "",
+          "source" => "slack",
+          "public" => true,
           "channel" => "general",
           "direct" => false
         }

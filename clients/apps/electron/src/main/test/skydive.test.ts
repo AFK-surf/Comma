@@ -325,6 +325,64 @@ describe("SkydiveHost", () => {
 });
 
 describe("SkydiveClient and QuickCuaRouter", () => {
+  it.each(["macos", "windows"] as const)(
+    "offers sign-in recovery on %s",
+    async (platform) => {
+      const commands: QuickCuaCommand[] = [];
+      const onAction = vi.fn();
+      let snapshot!: (s: ReturnType<typeof parseSkydiveSnapshot>) => void;
+      const client = new SkydiveClient({
+        platform,
+        onAction,
+        host: {
+          available: true,
+          authState: async () => ({ revision: 1, status: "signed_out" }),
+          start: async () => true,
+          stop: vi.fn(),
+          confirmReply: vi.fn(),
+          onSnapshot: (listen) => {
+            snapshot = listen;
+            return () => {};
+          },
+        },
+        tell: (cmd) => commands.push(cmd),
+        dryRun: () => false,
+        workspace: () => undefined,
+      });
+      const open = { id: "open_debug_settings", label: "Open Settings", primary: true };
+      const back = { id: "switch_live_control", label: "Switch to Live Control" };
+      client.listen(1);
+      await Promise.resolve();
+      expect(commands.at(-1)).toMatchObject({
+        steps: [
+          {
+            text: expect.stringContaining(
+              platform === "macos" ? "Comma Live Control" : "to use Skydive"
+            ),
+          },
+        ],
+        actions: platform === "macos" ? [open, back] : [open],
+      });
+      client.action("switch_live_control");
+      client.action("open_debug_settings");
+      expect(onAction).toHaveBeenCalledExactlyOnceWith(
+        platform === "macos" ? back.id : open.id
+      );
+      for (const end of [
+        () => client.cancel(),
+        () => client.stop(),
+        () =>
+          snapshot(parseSkydiveSnapshot({ session_gen: 3, rev: 1, phase: "working" })),
+      ]) {
+        client.listen(2);
+        await Promise.resolve();
+        end();
+        client.action("open_debug_settings");
+      }
+      expect(onAction).toHaveBeenCalledOnce();
+    }
+  );
+
   it("translates Skydive snapshots into cuaStatus and forwards confirm replies", async () => {
     let listener: ((s: SkydiveSnapshot) => void) | undefined;
     const confirmReplies: Array<[string, string]> = [];
@@ -1260,8 +1318,10 @@ describe("SkydiveOverlayWindow", () => {
     };
     const onControl = vi.fn();
     const writeClipboard = vi.fn();
+    const onAction = vi.fn();
     const overlay = new SkydiveOverlayWindow({
       writeClipboard,
+      onAction,
       onControl,
       onCancel,
       onDismiss,
@@ -1352,6 +1412,23 @@ describe("SkydiveOverlayWindow", () => {
     );
     expect(preventDefault).toHaveBeenCalled();
     expect(onConfirmReply).toHaveBeenCalledWith("c1", true);
+
+    writeClipboard.mockClear();
+    overlay.apply({
+      type: "cuaStatus",
+      epoch: 3,
+      running: 0,
+      steps: [{ text: "Connect ChatGPT", state: "failed" }],
+      actions: [{ id: "open_debug_settings", label: "Open Settings", primary: true }],
+    });
+    expect(scripts.at(-1)).toContain("Open Settings");
+    for (const epoch of [2, 3])
+      navHandlers[0]?.(
+        { preventDefault },
+        `comma-skydive://action?type=cuaAction&epoch=${epoch}&action=open_debug_settings`
+      );
+    expect(onAction).toHaveBeenCalledExactlyOnceWith("open_debug_settings");
+    expect(writeClipboard).not.toHaveBeenCalled();
 
     navHandlers[0]?.({ preventDefault }, "comma-skydive://action?type=stop");
     expect(onCancel).toHaveBeenCalledTimes(1);

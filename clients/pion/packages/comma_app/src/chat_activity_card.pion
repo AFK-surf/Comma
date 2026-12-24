@@ -54,8 +54,8 @@ pub fn activity_card_titled(f : ActivityCardFocus) -> Array[comma_app_state::Tas
 /// an Agent's mention of one; a station's never. Each with the message that first announced it.
 pub fn home_running_tasks(m : comma_app_state::AppModel, messages : Array[comma_app_state::Message]) -> Array[(comma_app_state::TaskItem, Int)] {
   let by_id : Map[String, comma_app_state::TaskItem] = Map::new()
-  for t in m.tasks.get() {
-    if t.state == comma_app_state::TaskState::InProgress && !t.id.starts_with("station:") {
+  for t in m.salix_tasks() {
+    if t.state == comma_app_state::TaskState::InProgress {
       by_id.set(t.id, t)
     }
   }

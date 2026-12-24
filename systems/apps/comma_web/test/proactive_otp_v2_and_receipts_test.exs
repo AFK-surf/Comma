@@ -152,7 +152,10 @@ defmodule CommaWeb.ProactiveOtpV2AndReceiptsTest do
       assert is_map(code_msg)
       [block] = code_msg["content"]
       assert block["type"] == "text"
-      assert block["text"] == "#{zh_copy} [原邮件](#{url})"
+
+      assert block["text"] ==
+               "Acme Cloud 验证码：482910。如果不是你本人操作，请忽略并检查账号安全。 [原邮件](#{url})"
+
       refute String.contains?(block["text"], "\n\n[")
       refute String.contains?(block["text"], "请勿泄露")
 
@@ -364,7 +367,10 @@ defmodule CommaWeb.ProactiveOtpV2AndReceiptsTest do
         end)
 
       [delivered_block] = code_msg["content"]
-      assert String.contains?(delivered_block["text"], "[Original email](#{url_with_code})")
+
+      assert delivered_block["text"] ==
+               "Acme Cloud sent a sign-in security notice. [Original email](#{url_with_code})"
+
       refute Map.has_key?(delivered_block, "verification_code")
     end
   end

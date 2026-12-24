@@ -1,0 +1,470 @@
+// P-476: Dictation replaces the selected range (forward and reversed) in main composer and Point-to-Ask,
+// handles mention tokens, empty/whitespace dictation, CJK + surrogate-pair Emoji UTF-16 ranges, and collapsed caret.
+
+import "comma_app_state"
+import "signals"
+import "ui"
+import "view"
+
+fn ds_dictate(m : comma_app_state::AppModel, t : ui::Tester, words : String, use_button~ : Bool = true) -> Unit {
+  if use_button {
+    t.click(view::Role::Button, label=msg("ui_ai_voice_input"))
+  } else {
+    t.key(1000 + 100, mods=ui::mod_ctrl)
+  }
+  t.run_for(80.0)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Ticket)))
+  t.run_for(40.0)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Heard(words, true))))
+  t.run_for(40.0)
+  t.click(view::Role::Button, label=msg("ui_ai_confirm_voice_recording"))
+  t.run_for(40.0)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Ended(""))))
+  t.run_for(120.0)
+}
+
+fn ds_emit_dictated(m : comma_app_state::AppModel, t : ui::Tester, words : String) -> Unit {
+  m.more.serial = m.more.serial + 1
+  m.more.dictated.set((m.more.serial, words))
+  t.run_for(100.0)
+}
+
+test "P-476 chat composer: forward and reversed selection replaced by dictation with ASCII/CJK spacing" {
+  // Forward selection: "Hello old world" -> select "old" (6..9) via Home + Right + Shift+Right, click mic button
+  let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hi")], tasks=[])
+  let t = cp_page(m)
+  t.type_text("Hello old world")
+  t.key(ui::key_code_home)
+  for _ in 0..<6 { t.key(ui::key_code_right) }
+  for _ in 0..<3 { t.key(ui::key_code_right, mods=ui::mod_shift_key) }
+  t.run_for(80.0)
+  ds_dictate(m, t, "new")
+  debug_assert(cp_value(t) == "Hello new world", "chat forward select button: got '\{cp_value(t)}'")
+  t.type_text("!")
+  t.run_for(60.0)
+  debug_assert(cp_value(t) == "Hello new! world", "chat forward caret: got '\{cp_value(t)}'")
+  t.dispose()
+
+  // Reversed selection: "Hello old world" -> select "old" (9..6) via Shift+Left, Ctrl+D
+  let m2 = comma_app_state::AppModel::new(chat=[said_msg("m1", "hi")], tasks=[])
+  let t2 = cp_page(m2)
+  t2.type_text("Hello old world")
+  for _ in 0..<6 { t2.key(ui::key_code_left) }
+  for _ in 0..<3 { t2.key(ui::key_code_left, mods=ui::mod_shift_key) }
+  t2.run_for(80.0)
+  ds_dictate(m2, t2, "new", use_button=false)
+  debug_assert(cp_value(t2) == "Hello new world", "chat reversed select Ctrl+D: got '\{cp_value(t2)}'")
+  t2.type_text("!")
+  t2.run_for(60.0)
+  debug_assert(cp_value(t2) == "Hello new! world", "chat reversed caret: got '\{cp_value(t2)}'")
+  t2.dispose()
+
+  // Boundary spaces added when selected range included surrounding spaces; CJK gets no extra spaces
+  let m3 = comma_app_state::AppModel::new(chat=[said_msg("m1", "hi")], tasks=[])
+  let t3 = cp_page(m3)
+  t3.type_text("Hello old world")
+  t3.key(ui::key_code_home)
+  for _ in 0..<5 { t3.key(ui::key_code_right) }
+  for _ in 0..<5 { t3.key(ui::key_code_right, mods=ui::mod_shift_key) }
+  t3.run_for(80.0)
+  ds_dictate(m3, t3, "new")
+  debug_assert(cp_value(t3) == "Hello new world", "chat word-boundary spaces: got '\{cp_value(t3)}'")
+  t3.type_text("!")
+  t3.run_for(60.0)
+  debug_assert(cp_value(t3) == "Hello new! world", "chat caret before trailing space: got '\{cp_value(t3)}'")
+  t3.dispose()
+
+  let m4 = comma_app_state::AppModel::new(chat=[said_msg("m1", "hi")], tasks=[])
+  let t4 = cp_page(m4)
+  t4.type_text("请看旧内容吧")
+  for _ in 0..<1 { t4.key(ui::key_code_left) }
+  for _ in 0..<3 { t4.key(ui::key_code_left, mods=ui::mod_shift_key) }
+  t4.run_for(80.0)
+  ds_dictate(m4, t4, "新内容")
+  debug_assert(cp_value(t4) == "请看新内容吧", "chat CJK no extra space: got '\{cp_value(t4)}'")
+  t4.dispose()
+}
+
+test "P-476 point_ask: forward and reversed selection replaced by dictation" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+  let state = signals::signal(PointAskUiState::{
+    ..point_ask_closed_ui,
+    bundle_id: "com.apple.Notes",
+    app_name: "Notes",
+    summary: "Budget",
+  })
+  let t = ui::Tester::tree(fn(root) {
+    point_ask_panel_node(root, state, fn(_) { () }, fn() { () }, fn() { () }, model=Some(m))
+  }, w=548.0, h=580.0)
+  t.run_for(80.0)
+  t.click(view::Role::TextField, label=msg("point_to_ask_question"))
+  t.type_text("Check old notes")
+  t.key(ui::key_code_home)
+  for _ in 0..<6 { t.key(ui::key_code_right) }
+  for _ in 0..<3 { t.key(ui::key_code_right, mods=ui::mod_shift_key) }
+  t.run_for(80.0)
+  ds_dictate(m, t, "fresh")
+  let got = t.get(view::Role::TextField, label=msg("point_to_ask_question")).value
+  debug_assert(got == "Check fresh notes", "point_ask forward select: got '\{got}'")
+  t.type_text("!")
+  t.run_for(60.0)
+  let after = t.get(view::Role::TextField, label=msg("point_to_ask_question")).value
+  debug_assert(after == "Check fresh! notes", "point_ask forward caret: got '\{after}'")
+  t.dispose()
+
+  // Reversed selection in Point-to-Ask
+  let m2 = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+  let t2 = ui::Tester::tree(fn(root) {
+    point_ask_panel_node(root, state, fn(_) { () }, fn() { () }, fn() { () }, model=Some(m2))
+  }, w=548.0, h=580.0)
+  t2.run_for(80.0)
+  t2.click(view::Role::TextField, label=msg("point_to_ask_question"))
+  t2.type_text("Check old notes")
+  for _ in 0..<6 { t2.key(ui::key_code_left) }
+  for _ in 0..<3 { t2.key(ui::key_code_left, mods=ui::mod_shift_key) }
+  t2.run_for(80.0)
+  ds_dictate(m2, t2, "fresh")
+  let got2 = t2.get(view::Role::TextField, label=msg("point_to_ask_question")).value
+  debug_assert(got2 == "Check fresh notes", "point_ask reversed select: got '\{got2}'")
+  t2.type_text("!")
+  t2.run_for(60.0)
+  let after2 = t2.get(view::Role::TextField, label=msg("point_to_ask_question")).value
+  debug_assert(after2 == "Check fresh! notes", "point_ask reversed caret: got '\{after2}'")
+  t2.dispose()
+}
+
+test "P-476 chat composer: selection covering or adjacent to mention token updates wire accurately" {
+  // 1. Covering Mia Chen with "Bob" removes Mia Chen and shifts Ship v2
+  let m = mention_home()
+  let fx = effects_of(m)
+  let t = cp_page(m)
+  t.type_text("Ask @Mia")
+  t.run_for(250.0)
+  t.key(ui::key_enter)
+  t.run_for(150.0)
+  t.type_text("and @Ship")
+  t.run_for(250.0)
+  t.key(ui::key_enter)
+  t.run_for(150.0)
+  t.key(ui::key_code_home)
+  for _ in 0..<4 { t.key(ui::key_code_right) }
+  for _ in 0..<8 { t.key(ui::key_code_right, mods=ui::mod_shift_key) }
+  t.run_for(80.0)
+  ds_dictate(m, t, "Bob")
+  debug_assert(cp_value(t) == "Ask Bob and Ship v2 ", "mention replaced: '\{cp_value(t)}'")
+  t.key(ui::key_enter)
+  t.run_for(150.0)
+  debug_assert(fx.contains(comma_app_state::Effect::SendMessage("home", "Ask Bob and [Ship v2](comma:task/t-1)")), "wire removes Mia and shifts Ship v2")
+  t.dispose()
+
+  // 2. Covering Mia Chen with prefix-matching plain text "Mia Chen Sr" still removes the mention token
+  let m2 = mention_home()
+  let fx2 = effects_of(m2)
+  let t2 = cp_page(m2)
+  t2.type_text("Ask @Mia")
+  t2.run_for(250.0)
+  t2.key(ui::key_enter)
+  t2.run_for(150.0)
+  t2.type_text("and @Ship")
+  t2.run_for(250.0)
+  t2.key(ui::key_enter)
+  t2.run_for(150.0)
+  t2.key(ui::key_code_home)
+  for _ in 0..<4 { t2.key(ui::key_code_right) }
+  for _ in 0..<8 { t2.key(ui::key_code_right, mods=ui::mod_shift_key) }
+  t2.run_for(80.0)
+  ds_dictate(m2, t2, "Mia Chen Sr")
+  debug_assert(cp_value(t2) == "Ask Mia Chen Sr and Ship v2 ", "mention prefix replacement text: '\{cp_value(t2)}'")
+  t2.key(ui::key_enter)
+  t2.run_for(150.0)
+  debug_assert(fx2.contains(comma_app_state::Effect::SendMessage("home", "Ask Mia Chen Sr and [Ship v2](comma:task/t-1)")), "prefix-matching dictation drops covered Mia token and shifts Ship v2")
+  t2.dispose()
+
+  // 3. Adjacent selection before and after Mia Chen keeps the token and shifts it properly
+  let m3 = mention_home()
+  let fx3 = effects_of(m3)
+  let t3 = cp_page(m3)
+  t3.type_text("Hi @Mia")
+  t3.run_for(250.0)
+  t3.key(ui::key_enter)
+  t3.run_for(150.0)
+  t3.type_text("now")
+  // Replace "Hi " (0..3) with "Ping" -> space inserted before token Mia Chen -> "Ping Mia Chen now"
+  t3.key(ui::key_code_home)
+  for _ in 0..<3 { t3.key(ui::key_code_right, mods=ui::mod_shift_key) }
+  t3.run_for(80.0)
+  ds_dictate(m3, t3, "Ping")
+  debug_assert(cp_value(t3) == "Ping Mia Chen now", "adjacent before text: '\{cp_value(t3)}'")
+  // Replace "now" (end-3..end) with "soon" -> Mia Chen kept before edit
+  t3.key(ui::key_code_end)
+  for _ in 0..<3 { t3.key(ui::key_code_left, mods=ui::mod_shift_key) }
+  t3.run_for(80.0)
+  ds_dictate(m3, t3, "soon")
+  debug_assert(cp_value(t3) == "Ping Mia Chen soon", "adjacent after text: '\{cp_value(t3)}'")
+  t3.key(ui::key_enter)
+  t3.run_for(150.0)
+  let mut sent_ok = false
+  for e in fx3 {
+    match e {
+      comma_app_state::Effect::SendMessage("home", w) => if w.starts_with("Ping [Mia Chen](comma:") && w.ends_with(") soon") { sent_ok = true }
+      _ => ()
+    }
+  }
+  debug_assert(sent_ok, "adjacent edits preserve Mia Chen token wire")
+  t3.dispose()
+}
+
+test "P-476 empty/whitespace dictation preserves text, tokens, and places caret at range end" {
+  debug_assert(insert_dictation_range("Hello old world", 6, 9, "") == ("Hello old world", 9), "empty forward")
+  debug_assert(insert_dictation_range("Hello old world", 9, 6, "   \t\r\n") == ("Hello old world", 9), "whitespace reversed")
+  debug_assert(insert_dictation_range("Hello", -3, 99, "  ") == ("Hello", 5), "whitespace clamped hi")
+  debug_assert(insert_dictation_range("Hello", -5, -1, "") == ("Hello", 0), "empty clamped lo")
+
+  // Real chat composer whitespace dictation keeps text and mention token and puts caret at range end (9)
+  let m = mention_home()
+  let fx = effects_of(m)
+  let t = cp_page(m)
+  t.type_text("Ask @Mia")
+  t.run_for(250.0)
+  t.key(ui::key_enter)
+  t.run_for(150.0)
+  t.key(ui::key_code_home)
+  for _ in 0..<4 { t.key(ui::key_code_right) }
+  for _ in 0..<8 { t.key(ui::key_code_right, mods=ui::mod_shift_key) }
+  t.run_for(80.0)
+  ds_emit_dictated(m, t, "   ")
+  debug_assert(cp_value(t) == "Ask Mia Chen ", "whitespace leaves chat text unchanged: '\{cp_value(t)}'")
+  t.type_text("!")
+  t.run_for(60.0)
+  debug_assert(cp_value(t) == "Ask Mia Chen! ", "whitespace puts chat caret at range end 12: '\{cp_value(t)}'")
+  t.key(ui::key_enter)
+  t.run_for(150.0)
+  let mut kept = false
+  for e in fx {
+    match e {
+      comma_app_state::Effect::SendMessage("home", w) => if w.contains("Mia Chen") && w.contains("comma:") && w.contains("!") { kept = true }
+      _ => ()
+    }
+  }
+  debug_assert(kept, "whitespace dictation preserves covered token")
+  t.dispose()
+
+  // Real Point-to-Ask whitespace dictation keeps text and puts caret at range end (9)
+  let m2 = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+  let state = signals::signal(PointAskUiState::{ ..point_ask_closed_ui, bundle_id: "com.apple.Notes", app_name: "Notes", summary: "Budget" })
+  let t2 = ui::Tester::tree(fn(root) {
+    point_ask_panel_node(root, state, fn(_) { () }, fn() { () }, fn() { () }, model=Some(m2))
+  }, w=548.0, h=580.0)
+  t2.run_for(80.0)
+  t2.click(view::Role::TextField, label=msg("point_to_ask_question"))
+  t2.type_text("Check old notes")
+  for _ in 0..<6 { t2.key(ui::key_code_left) }
+  for _ in 0..<3 { t2.key(ui::key_code_left, mods=ui::mod_shift_key) }
+  t2.run_for(80.0)
+  // Start dictation via the real mic button so point_ask owns dictation_for, then deliver whitespace-only result
+  t2.click(view::Role::Button, label=msg("ui_ai_voice_input"))
+  t2.run_for(60.0)
+  m2.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Ticket)))
+  t2.run_for(40.0)
+  ds_emit_dictated(m2, t2, "  \t ")
+  m2.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Cancel)))
+  t2.run_for(40.0)
+  let pa_val = t2.get(view::Role::TextField, label=msg("point_to_ask_question")).value
+  debug_assert(pa_val == "Check old notes", "whitespace leaves point_ask text unchanged: '\{pa_val}'")
+  t2.type_text("!")
+  t2.run_for(60.0)
+  let pa_val2 = t2.get(view::Role::TextField, label=msg("point_to_ask_question")).value
+  debug_assert(pa_val2 == "Check old! notes", "whitespace puts point_ask caret at hi=9: '\{pa_val2}'")
+  t2.dispose()
+}
+
+test "P-476 Unicode CJK + surrogate-pair Emoji UTF-16 ranges never go out of bounds or split pairs" {
+  // "🚀你好world": 🚀 = [0,2), 你 = [2,3), 好 = [3,4), world = [4,9)
+  let s = "🚀你好world"
+  debug_assert(insert_dictation_range(s, 0, 2, "✨") == ("✨你好world", 1), "replace emoji forward")
+  debug_assert(insert_dictation_range(s, 2, 0, "✨") == ("✨你好world", 1), "replace emoji reversed")
+  debug_assert(insert_dictation_range(s, 2, 4, "世界") == ("🚀世界world", 4), "replace CJK")
+  debug_assert(insert_dictation_range(s, 4, 9, "朋友") == ("🚀你好朋友", 6), "replace ASCII after CJK")
+  debug_assert(insert_dictation_range(s, 4, 9, "hi") == ("🚀你好hi", 6), "ASCII after CJK no leading space")
+  // Mid-surrogate bounds snap outward for selection (never splitting 🚀) and left for collapsed caret
+  debug_assert(insert_dictation_range(s, 0, 1, "ok") == ("ok你好world", 2), "mid-surrogate end snaps right")
+  debug_assert(insert_dictation_range(s, 1, 4, "ok") == ("ok world", 2), "mid-surrogate start snaps left")
+  debug_assert(insert_dictation_range(s, 1, 1, "ok") == ("ok🚀你好world", 2), "mid-surrogate collapsed snaps left")
+  debug_assert(insert_dictation_range(s, 0, 1, "") == (s, 2), "empty mid-surrogate end snaps right")
+  debug_assert(insert_dictation_range(s, 1, 1, "") == (s, 0), "empty mid-surrogate collapsed snaps left")
+  debug_assert(insert_dictation_range(s, -5, 99, "done") == ("done", 4), "out-of-range clamped")
+  debug_assert(insert_dictation_range("a🚀b", 1, 3, "x") == ("a x b", 3), "spaces around ASCII replacing emoji")
+  debug_assert(insert_dictation_range("a b", 1, 2, "🚀hi🚀") == ("a🚀hi🚀b", 7), "surrogate-bounded word adds no space")
+
+  // Real chat composer with surrogate-pair Emoji + CJK
+  let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hi")], tasks=[])
+  let t = cp_page(m)
+  t.type_text("🚀你好world")
+  t.key(ui::key_code_home)
+  t.key(ui::key_code_right)
+  t.key(ui::key_code_right, mods=ui::mod_shift_key)
+  t.key(ui::key_code_right, mods=ui::mod_shift_key)
+  t.run_for(80.0)
+  ds_dictate(m, t, "世界")
+  debug_assert(cp_value(t) == "🚀世界world", "composer Emoji+CJK replace: got '\{cp_value(t)}'")
+  t.dispose()
+}
+
+test "P-476 collapsed caret and insert_dictation delegation preserve exact Electron spacing rules" {
+  debug_assert(insert_dictation("", 0, "你好世界") == ("你好世界", 4), "empty draft CJK")
+  debug_assert(insert_dictation("Hello", 5, "world") == ("Hello world", 11), "append ASCII")
+  debug_assert(insert_dictation("帮我查一下", 5, "会议纪要") == ("帮我查一下会议纪要", 9), "append CJK")
+  debug_assert(insert_dictation("Start end", 6, "middle") == ("Start middle end", 12), "middle ASCII")
+  debug_assert(insert_dictation("foo_bar", 4, "x") == ("foo_x bar", 5), "underscore is not ASCII word char")
+  debug_assert(insert_dictation("Hello", -3, "world") == ("world Hello", 5), "negative caret clamped to 0")
+  debug_assert(insert_dictation("Hello", 99, "world") == ("Hello world", 11), "past-end caret clamped to len")
+  debug_assert(insert_dictation("Hello", 2, "  ") == ("Hello", 2), "collapsed whitespace keeps caret")
+
+  // Collapsed insert immediately before a token whose label shares a prefix shifts the token instead of dropping it
+  let mia = ComposerToken::{ from: 4, to: 7, label: "Mia", wire: "[Mia](comma:share/u1)", detail: "" }
+  let (s1, _) = insert_dictation_range("Ask Mia now", 4, 4, "M")
+  debug_assert(s1 == "Ask M Mia now", "insert M before Mia: '\{s1}'")
+  let t1 = tokens_after_dictation([mia], "Ask Mia now", 4, 4, s1, "M")
+  debug_assert(t1.length() == 1 && t1[0].from == 6 && t1[0].to == 9, "Mia shifted to 6..9")
+  // Replacing Mia with exact same label "Mia" drops token to plain text
+  let (s2, _) = insert_dictation_range("Ask Mia now", 4, 7, "Mia")
+  let t2 = tokens_after_dictation([mia], "Ask Mia now", 4, 7, s2, "Mia")
+  debug_assert(s2 == "Ask Mia now" && t2.length() == 0, "replacing Mia with plain 'Mia' drops token")
+}
+
+test "P-476 R2 Unicode whitespace trims like JS String.prototype.trim" {
+  let js_ws = "\u{0009}\u{000A}\u{000B}\u{000C}\u{000D}\u{0020}\u{00A0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}"
+  debug_assert(trim_dictation_words(js_ws) == "", "all ECMAScript whitespace trims empty")
+  debug_assert(trim_dictation_words("\u{3000}new\u{00A0}") == "new", "U+3000/NBSP trimmed around word")
+  debug_assert(insert_dictation_range("Hello old world", 6, 9, "\u{3000}") == ("Hello old world", 9), "U+3000 keeps text and moves caret to hi")
+  debug_assert(insert_dictation_range("Hello old world", 6, 9, "\u{00A0}") == ("Hello old world", 9), "NBSP keeps text and moves caret to hi")
+  debug_assert(insert_dictation_range("Hello old world", 6, 9, js_ws) == ("Hello old world", 9), "all JS ws keeps text")
+  debug_assert(insert_dictation_range("Hello old world", 6, 9, "\u{3000}new\u{00A0}") == ("Hello new world", 9), "trimmed edges replace selection")
+  debug_assert(insert_dictation_range("请看旧内容吧", 2, 5, "\u{3000}新\u{00A0}") == ("请看新吧", 3), "CJK trimmed edges add no extra space")
+  let mia = ComposerToken::{ from: 4, to: 7, label: "Mia", wire: "[Mia](comma:share/u1)", detail: "" }
+  debug_assert(tokens_after_dictation([mia], "Ask Mia now", 4, 7, "Ask Mia now", "\u{3000}").length() == 1, "U+3000 keeps covered token")
+  debug_assert(tokens_after_dictation([mia], "Ask Mia now", 4, 7, "Ask Mia now", "\u{00A0}").length() == 1, "NBSP keeps covered token")
+
+  // Real chat composer: U+3000 and NBSP leave text & mention token intact, and trimmed edges replace cleanly
+  let m = mention_home()
+  let fx = effects_of(m)
+  let t = cp_page(m)
+  t.type_text("Ask @Mia")
+  t.run_for(250.0)
+  t.key(ui::key_enter)
+  t.run_for(150.0)
+  t.key(ui::key_code_home)
+  for _ in 0..<4 { t.key(ui::key_code_right) }
+  for _ in 0..<8 { t.key(ui::key_code_right, mods=ui::mod_shift_key) }
+  t.run_for(80.0)
+  ds_dictate(m, t, "\u{3000}")
+  debug_assert(cp_value(t) == "Ask Mia Chen ", "U+3000 leaves chat text intact: '\{cp_value(t)}'")
+  t.key(ui::key_code_home)
+  for _ in 0..<4 { t.key(ui::key_code_right) }
+  for _ in 0..<8 { t.key(ui::key_code_right, mods=ui::mod_shift_key) }
+  t.run_for(80.0)
+  ds_dictate(m, t, "\u{00A0}")
+  debug_assert(cp_value(t) == "Ask Mia Chen ", "NBSP leaves chat text intact: '\{cp_value(t)}'")
+  t.key(ui::key_enter)
+  t.run_for(150.0)
+  let mut kept = false
+  for e in fx {
+    match e {
+      comma_app_state::Effect::SendMessage("home", w) => if w.contains("[Mia Chen](comma:") { kept = true }
+      _ => ()
+    }
+  }
+  debug_assert(kept, "U+3000 and NBSP preserve mention token wire")
+  t.dispose()
+
+  let m2 = comma_app_state::AppModel::new(chat=[said_msg("m1", "hi")], tasks=[])
+  let t2 = cp_page(m2)
+  t2.type_text("Hello old world")
+  t2.key(ui::key_code_home)
+  for _ in 0..<6 { t2.key(ui::key_code_right) }
+  for _ in 0..<3 { t2.key(ui::key_code_right, mods=ui::mod_shift_key) }
+  t2.run_for(80.0)
+  ds_dictate(m2, t2, "\u{3000}new\u{00A0}")
+  debug_assert(cp_value(t2) == "Hello new world", "composer trims U+3000/NBSP edges: '\{cp_value(t2)}'")
+  t2.dispose()
+}
+
+test "P-476 R2 chat composer: freezes keys and snapshots selection during dictation, restores after cancel" {
+  // 1. "old tail", select "old", Ctrl+D, attempt End + Shift+Left x4 + Backspace + typing while recording, confirm -> "new tail"
+  let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hi")], tasks=[])
+  let t = cp_page(m)
+  t.type_text("old tail")
+  t.key(ui::key_code_home)
+  for _ in 0..<3 { t.key(ui::key_code_right, mods=ui::mod_shift_key) }
+  t.run_for(80.0)
+  t.key(1000 + 100, mods=ui::mod_ctrl)
+  t.run_for(80.0)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Ticket)))
+  t.run_for(40.0)
+  t.key(ui::key_code_end)
+  for _ in 0..<4 { t.key(ui::key_code_left, mods=ui::mod_shift_key) }
+  t.key(ui::key_code_backspace)
+  t.type_text("x")
+  t.run_for(40.0)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Heard("new", true))))
+  t.run_for(40.0)
+  t.key(ui::key_enter)
+  t.run_for(40.0)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Ended(""))))
+  t.run_for(120.0)
+  debug_assert(cp_value(t) == "new tail", "snapshot prevents selection drift: got '\{cp_value(t)}'")
+  t.type_text("!")
+  t.run_for(60.0)
+  debug_assert(cp_value(t) == "new! tail", "caret after replaced selection: got '\{cp_value(t)}'")
+  t.dispose()
+
+  // 2. Programmatic click drift on a tall 2-line composer while recording still uses start_voice snapshot
+  let m2 = comma_app_state::AppModel::new(chat=[said_msg("m1", "hi")], tasks=[])
+  let t2 = cp_page(m2)
+  t2.type_text("old tail")
+  t2.key(ui::key_enter, mods=ui::mod_shift_key)
+  t2.type_text("line2")
+  t2.key(ui::key_code_up)
+  t2.key(ui::key_code_home)
+  for _ in 0..<3 { t2.key(ui::key_code_right, mods=ui::mod_shift_key) }
+  t2.run_for(80.0)
+  t2.key(1000 + 100, mods=ui::mod_ctrl)
+  t2.run_for(80.0)
+  m2.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Ticket)))
+  t2.run_for(40.0)
+  // Click inside the upper line's right end to bypass on_key_first and move field selection directly
+  let r = t2.get(view::Role::TextField, label=msg("chat_composer_placeholder")).rect
+  t2.tap(r.0 + r.2 - 4.0, r.1 + 8.0)
+  t2.run_for(40.0)
+  m2.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Heard("new", true))))
+  t2.run_for(40.0)
+  t2.click(view::Role::Button, label=msg("ui_ai_confirm_voice_recording"))
+  t2.run_for(40.0)
+  m2.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Ended(""))))
+  t2.run_for(120.0)
+  debug_assert(cp_value(t2) == "new tail\nline2", "snapshot beats pointer selection drift: got '\{cp_value(t2)}'")
+  t2.dispose()
+
+  // 3. Escape cancel clears snapshot and restores normal typing & selection edits
+  let m3 = comma_app_state::AppModel::new(chat=[said_msg("m1", "hi")], tasks=[])
+  let t3 = cp_page(m3)
+  t3.type_text("old tail")
+  t3.key(ui::key_code_home)
+  for _ in 0..<3 { t3.key(ui::key_code_right, mods=ui::mod_shift_key) }
+  t3.run_for(80.0)
+  t3.key(1000 + 100, mods=ui::mod_ctrl)
+  t3.run_for(80.0)
+  m3.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Ticket)))
+  t3.run_for(40.0)
+  t3.key(ui::key_code_end)
+  for _ in 0..<4 { t3.key(ui::key_code_left, mods=ui::mod_shift_key) }
+  t3.key(ui::key_escape)
+  t3.run_for(80.0)
+  t3.key(ui::key_code_end)
+  t3.type_text("!")
+  t3.run_for(60.0)
+  debug_assert(cp_value(t3) == "old tail!", "normal keys resume after Escape cancel: got '\{cp_value(t3)}'")
+  ds_emit_dictated(m3, t3, "end")
+  debug_assert(cp_value(t3) == "old tail!end", "cancelled snapshot cleared before later dictation: got '\{cp_value(t3)}'")
+  t3.dispose()
+}

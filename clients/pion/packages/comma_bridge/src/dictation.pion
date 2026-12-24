@@ -1,7 +1,8 @@
 // Dictation's recording into words, for the apps that record one (the desktop's microphone): the recording a stopped
 // dictation leaves goes to the core's transcription (comma_core dictation.pion) only while the model waits on its words
-// (finishing or transcribing: a cancelled one's is let go), and the words or why there are none step the model's
-// dictation (`DictationEvent::Transcribed`, `TranscribeFailed`): the words go in at the composer's caret, never as a file.
+// (finishing or transcribing: a cancelled one's is let go, `Bridge::cancel_dictation`), and the words or why there are
+// none step the model's dictation (`DictationEvent::Transcribed`, `TranscribeFailed`): the words go in at the composer's
+// caret, never as a file.
 
 import "comma_app_state"
 import "comma_core"
@@ -23,6 +24,48 @@ pub fn Bridge::transcribe_dictation(self : Bridge, wav : Bytes) -> Bool {
   true
 }
 
+// The transcription waited on let go: its request given up in the core (its slot free), its words never read.
+fn Bridge::drop_transcription(self : Bridge) -> Unit {
+  let key = self.more.dictating
+  if key != "" {
+    self.more.dictating = ""
+    (self.ports.dispatch)(comma_core::CoreCmd::CancelDictation(key))
+  }
+}
+
+// The dictation given up (`MoreCmd::CancelDictation`): its transcription let go, the voice idle here and as last seen
+// (so `dictation_from_model` never takes it for a capture that ended with words to wait on), the host's microphone told
+// to keep nothing.
+fn Bridge::cancel_dictation(self : Bridge) -> Unit {
+  self.drop_transcription()
+  if signals::untracked(fn() { self.model.ui.voice.get() }) != comma_app_state::VoiceState::VoiceIdle {
+    self.model.ui.voice.set(comma_app_state::VoiceState::VoiceIdle)
+  }
+  self.wire.voice = comma_app_state::VoiceState::VoiceIdle
+  self.effect(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::CancelVoice))
+  self.again = true
+}
+
+// The dictation under way given up by the bridge itself, in whatever state it is; nothing where there is none.
+fn Bridge::give_up_dictation(self : Bridge) -> Unit {
+  match signals::untracked(fn() { self.model.more.dictation.get() }) {
+    comma_app_state::Dictation::DictationIdle | comma_app_state::Dictation::DictationFailed(_) =>
+      if signals::untracked(fn() { self.model.ui.voice.get() }) == comma_app_state::VoiceState::VoiceListening {
+        self.cancel_dictation()
+      } else {
+        self.drop_transcription()
+      }
+    _ => self.model_do(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(comma_app_state::DictationEvent::Cancel)))
+  }
+}
+
+///|
+/// `f` told as a dictation's transcription ends by itself, with its words or why there are none (never one given up):
+/// the host's recording of it is no longer waited on.
+pub fn Bridge::on_dictation_ended(self : Bridge, f : () -> Unit) -> Unit {
+  self.dictation_ended = f
+}
+
 // The transcription the model waits on, once it is done: its words or why there are none, said to the model once.
 fn Bridge::dictation_from_core(self : Bridge) -> Unit {
   let x = self.more
@@ -35,5 +78,6 @@ fn Bridge::dictation_from_core(self : Bridge) -> Unit {
     _ => return
   }
   x.dictating = ""
+  (self.dictation_ended)()
   self.model_do(comma_app_state::AppAction::More(comma_app_state::MoreAct::Dictate(ev)))
 }

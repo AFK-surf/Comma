@@ -28,11 +28,15 @@ enum StationPurpose {
   NewTaskMade(String, String, String, Array[json::Json], Array[String])
   // A station chat's read (station_chat.pion): its conversation, the opening that asked, what is read.
   ChatRead(String, Int, StationChatRead)
+  // A one-shot station preview read: (group, conv, reveal, ws_gen, group_gen, seq, is_context, is_fallback, origin_seq).
+  TaskPreview(String, String, String, Int, Int, Int, Bool, Bool, Int)
   // A message sent to a station chat: its conversation, its client request id.
   ChatSend(String, String)
   // A runtime's update started or read (runtime_update.pion): the key it was asked under, the runtime.
   RuntimeUpdate(String, String)
   RuntimeStatus(String, String)
+  // A Task the station hosts changed from here (task_places.pion): which one, asked under which account, and the change.
+  TaskChange(StationTaskAt, StationTaskChange)
   // A followed station's event stream and its chats' read (station_activity.pion): the station, the pass.
   Events(String, Int)
   Rows(String, Int)
@@ -142,10 +146,20 @@ pub struct StationsState {
   vias : Map[String, String]
   // How many times every link was let go (`MeshReset`): what a link said before the last is the other account's.
   mut mesh_epoch : Int
+  // Screen-view station holds (`holdComputer`): link -> refcount; delayed releases: timer_id -> (mesh_epoch, ws, station).
+  computer_holds : Map[String, Int]
+  computer_hold_targets : Map[String, (String, String)]
+  computer_mesh_held : Map[String, Bool]
+  computer_hold_retried : Map[String, Bool]
+  computer_release_timers : Map[Int, (Int, String, String)]
+  computer_linked : Map[String, String]
+  computer_hold_pending : Map[String, (String, String)]
+  computer_reconnect_timers : Map[String, Int]
+  computer_reconnect_tries : Map[String, Int]
 }
 
 pub fn new_stations_state() -> StationsState {
-  StationsState::{ key: "", endpoint: "", opening: -1, me: None, me_reading: false, creds: Map::new(), creds_reading: Map::new(), refusing: Map::new(), queue: [], uploads: Map::new(), upload_queue: [], saves: Map::new(), asked: Map::new(), profiles: Map::new(), runtime_updates: Map::new(), sent_as: Map::new(), outboxes: Map::new(), firsts: Map::new(), open: Map::new(), opens: 0, lists: Map::new(), lists_made: 0, mesh: false, listed: Map::new(), rehold: [], held: Map::new(), followed: Map::new(), attempts: 0, unwritten: Map::new(), write_timer: -1, always: false, always_held: Map::new(), always_seen: "", ver: 0, relays: Map::new(), relay_asked: Map::new(), relay_carries: Map::new(), relay_gone: Map::new(), duplexes: Map::new(), duplex_ver: 0, duplex_gen: 0, vias: Map::new(), mesh_epoch: 0 }
+  StationsState::{ key: "", endpoint: "", opening: -1, me: None, me_reading: false, creds: Map::new(), creds_reading: Map::new(), refusing: Map::new(), queue: [], uploads: Map::new(), upload_queue: [], saves: Map::new(), asked: Map::new(), profiles: Map::new(), runtime_updates: Map::new(), sent_as: Map::new(), outboxes: Map::new(), firsts: Map::new(), open: Map::new(), opens: 0, lists: Map::new(), lists_made: 0, mesh: false, listed: Map::new(), rehold: [], held: Map::new(), followed: Map::new(), attempts: 0, unwritten: Map::new(), write_timer: -1, always: false, always_held: Map::new(), always_seen: "", ver: 0, relays: Map::new(), relay_asked: Map::new(), relay_carries: Map::new(), relay_gone: Map::new(), duplexes: Map::new(), duplex_ver: 0, duplex_gen: 0, vias: Map::new(), mesh_epoch: 0, computer_holds: Map::new(), computer_hold_targets: Map::new(), computer_mesh_held: Map::new(), computer_hold_retried: Map::new(), computer_release_timers: Map::new(), computer_linked: Map::new(), computer_hold_pending: Map::new(), computer_reconnect_timers: Map::new(), computer_reconnect_tries: Map::new() }
 }
 
 pub enum StationsReq {
@@ -162,6 +176,8 @@ pub enum StationsReq {
   // The station a computer runs, read to update a runtime there (runtime_update.pion): the update's key, workspace,
   // runtime and language.
   Device(String, String, String, String, RequestMark)
+  // The station a computer runs, read to run a station-hosted Task there (task_places.pion).
+  TaskRunDevice(StationTaskAt, comma_protocol::TaskRunChoice, RequestMark)
   // The station a computer runs, read to view its screen (station_duplex.pion): the view's key and number.
   ScreenDevice(String, Int, RequestMark)
   // A Task's sandbox asked for its screen for a view of it (station_duplex.pion): the view's key and number.
@@ -192,11 +208,30 @@ fn Core::stations_forget(self : Core) -> Unit {
     self.emit(Effect::MeshReset(st.mesh_epoch))
   }
   self.forget_station_activity()
+  for t in st.computer_release_timers.keys() {
+    self.cancel_timer(t)
+  }
+  st.computer_release_timers.clear()
+  for link in st.computer_reconnect_timers.keys() {
+    match st.computer_reconnect_timers.get(link) {
+      Some(t) => self.cancel_timer(t)
+      None => ()
+    }
+  }
+  st.computer_reconnect_timers.clear()
+  st.computer_reconnect_tries.clear()
+  st.computer_hold_pending.clear()
+  st.computer_linked.clear()
+  st.computer_mesh_held.clear()
+  st.computer_hold_retried.clear()
+  st.computer_hold_targets.clear()
+  st.computer_holds.clear()
   self.duplex_forget()
   st.uploads.clear()
   st.upload_queue.clear()
   st.saves.clear()
   st.asked.clear()
+  self.forget_station_task_changes()
   for conv in st.open.keys() {
     match st.open.get(conv) {
       Some(o) => if o.poll >= 0 { self.cancel_timer(o.poll) }
@@ -226,6 +261,8 @@ fn Core::on_mesh_via(self : Core, link : String, via : String, epoch : Int) -> U
   if via == "" {
     self.stations.vias.remove(link)
   } else {
+    self.stations.computer_reconnect_tries.remove(link)
+    self.stations.computer_hold_retried.remove(link)
     self.stations.vias.set(link, via)
   }
   self.sdev_bump()
@@ -319,7 +356,7 @@ fn Core::station_ask(
 /// What waits is sent once what it needs is there; what is missing is asked for, once.
 fn Core::stations_pump(self : Core) -> Unit {
   let st = self.stations
-  if st.queue.length() == 0 {
+  if st.queue.length() == 0 && st.computer_hold_pending.length() == 0 {
     return
   }
   let me = match st.me {
@@ -356,22 +393,38 @@ fn Core::stations_pump(self : Core) -> Unit {
       Some(cred) => self.station_send(call, cred, me)
       None => {
         st.queue.push(call)
-        if !(st.creds_reading.get(call.ws) is Some(_)) {
-          let body = comma_protocol::station_credential_body(st.endpoint)
-          let sent = match self.lease() {
-            Some(lease) => {
-              let mark = self.request_mark(lease)
-              self.api_request("POST", comma_protocol::station_credential_path(call.ws), Some(body), Pending::Stations(mark.gen, StationsReq::Credential(call.ws, mark)))
-            }
-            None => None
-          }
-          match sent {
-            Some(_) => st.creds_reading.set(call.ws, true)
-            None => ()
-          }
-        }
+        self.request_station_credential(call.ws, st.endpoint)
       }
     }
+  }
+  self.pump_computer_holds(me)
+}
+
+fn Core::request_station_credential(self : Core, ws : String, endpoint : String) -> Unit {
+  let st = self.stations
+  if st.creds_reading.get(ws) is Some(_) {
+    return
+  }
+  let body = comma_protocol::station_credential_body(endpoint)
+  let sent = match self.lease() {
+    Some(lease) => {
+      let mark = self.request_mark(lease)
+      self.api_request("POST", comma_protocol::station_credential_path(ws), Some(body), Pending::Stations(mark.gen, StationsReq::Credential(ws, mark)))
+    }
+    None => None
+  }
+  match sent {
+    Some(_) => st.creds_reading.set(ws, true)
+    None => ()
+  }
+}
+
+fn Core::station_link_reach(self : Core, ws : String, station : String, me : comma_protocol::StationsMe) -> (Array[String], Array[String]) {
+  // An enrolled station is dialed where the control plane says it is (its home relay and addresses); a computer's
+  // station announces nothing and is in no list: it keeps to the control plane's first relay (`#linkTo`).
+  match self.listed_station(ws, station) {
+    Some(es) => ((if es.home_relay != "" { [es.home_relay] } else { [] }), es.addrs)
+    None => ((if me.relay_urls.length() > 0 { [me.relay_urls[0]] } else { [] }), [])
   }
 }
 
@@ -401,12 +454,7 @@ fn Core::station_send(self : Core, call : StationCall, cred : String, me : comma
       headers.push(("idempotency-key", if call.once_key != "" { call.once_key } else { self.random_id("once") }))
     }
   }
-  // An enrolled station is dialed where the control plane says it is (its home relay and addresses); a computer's
-  // station announces nothing and is in no list: it keeps to the control plane's first relay (`#linkTo`).
-  let (relays, ips) = match self.listed_station(call.ws, call.station) {
-    Some(es) => ((if es.home_relay != "" { [es.home_relay] } else { [] }), es.addrs)
-    None => ((if me.relay_urls.length() > 0 { [me.relay_urls[0]] } else { [] }), [])
-  }
+  let (relays, ips) = self.station_link_reach(call.ws, call.station, me)
   // (a station asked in this workspace: its socket through Salix is kept from now on)
   self.station_relay_asked(call.ws)
   let id = self.fresh_id()
@@ -421,6 +469,19 @@ fn Core::station_send(self : Core, call : StationCall, cred : String, me : comma
 }
 
 fn Core::stations_fail_all(self : Core, code : String, message : String) -> Unit {
+  let pending = self.stations.computer_hold_pending.copy()
+  self.stations.computer_hold_pending.clear()
+  if self.lease().is_some() && code != "signed_out" && code != "unavailable" {
+    for link in pending.keys() {
+      match pending.get(link) {
+        Some((ws, station)) =>
+          if self.stations.computer_holds.get(link).unwrap_or(0) > 0 && !self.stations.refusing.contains(link) {
+            self.schedule_computer_reconnect(ws, station)
+          }
+        None => ()
+      }
+    }
+  }
   let waiting = self.stations.queue.copy()
   self.stations.queue.clear()
   for call in waiting {
@@ -446,6 +507,7 @@ fn Core::on_stations_http(self : Core, _gen : Int, req : StationsReq, r : HttpRe
     StationsReq::List(ws, id, mark) => self.station_list_read(ws, id, mark, r, timed_out)
     StationsReq::Relay(ws, turn, mark) => self.on_station_relay_ticket(ws, turn, mark, r, timed_out)
     StationsReq::Device(key, ws, runtime, lang, mark) => self.on_runtime_device(key, ws, runtime, lang, mark, r, timed_out)
+    StationsReq::TaskRunDevice(at, choice, mark) => self.on_station_task_run_device(at, choice, mark, r, timed_out)
     StationsReq::ScreenDevice(key, gen, mark) => self.on_screen_device(key, gen, mark, r, timed_out)
     StationsReq::SandboxScreen(key, gen, mark) =>
     self.on_product_alive(mark, r, timed_out, fn(v : json::Json) {
@@ -465,6 +527,22 @@ fn Core::on_stations_http(self : Core, _gen : Int, req : StationsReq, r : HttpRe
                 call.issued = true
               }
             }
+            match st.me {
+              Some(me) if st.endpoint != "" => {
+                for link in st.computer_linked.keys() {
+                  match (st.computer_hold_targets.get(link), st.computer_linked.get(link)) {
+                    (Some((hws, station)), Some(old_cred)) if hws == ws && old_cred != c.credential && st.computer_holds.get(link).unwrap_or(0) > 0 && !st.refusing.contains(link) => {
+                      st.computer_linked.set(link, c.credential)
+                      st.computer_mesh_held.set(link, true)
+                      let (relays, ips) = self.station_link_reach(ws, station, me)
+                      self.emit(Effect::MeshHold(link, station, relays, ips, c.credential))
+                    }
+                    _ => ()
+                  }
+                }
+              }
+              _ => ()
+            }
             self.stations_pump()
           }
           Err(_) => self.stations_fail_ws(ws, "bad_response", "")
@@ -475,6 +553,21 @@ fn Core::on_stations_http(self : Core, _gen : Int, req : StationsReq, r : HttpRe
 }
 
 fn Core::stations_fail_ws(self : Core, ws : String, code : String, message : String) -> Unit {
+  let drop_holds : Array[(String, String)] = []
+  for link in self.stations.computer_hold_pending.keys() {
+    match self.stations.computer_hold_pending.get(link) {
+      Some((hws, station)) if hws == ws => drop_holds.push((link, station))
+      _ => ()
+    }
+  }
+  let terminal = code == "signed_out" || code == "forbidden" || code == "unauthorized" || self.lease().is_none()
+  for pair in drop_holds {
+    let (link, station) = pair
+    self.stations.computer_hold_pending.remove(link)
+    if !terminal && self.stations.computer_holds.get(link).unwrap_or(0) > 0 && !self.stations.refusing.contains(link) {
+      self.schedule_computer_reconnect(ws, station)
+    }
+  }
   let waiting = self.stations.queue.copy()
   self.stations.queue.clear()
   for call in waiting {
@@ -616,6 +709,8 @@ fn Core::station_answered(self : Core, call : StationCall, r : Result[json::Json
       Ok(_) => self.station_file_fail(q, "bad_response")
     }
     StationPurpose::ChatRead(conv, id, read) => self.station_chat_answered(conv, id, read, r)
+    StationPurpose::TaskPreview(group, conv, reveal, ws_gen, group_gen, seq, is_context, is_fallback, origin_seq) =>
+      self.on_station_task_preview(group, conv, reveal, ws_gen, group_gen, seq, is_context, is_fallback, origin_seq, r)
     StationPurpose::ChatSend(conv, crid) => self.station_chat_sent(conv, crid, r)
     // (a stream that could not open: its pass is over)
     StationPurpose::Events(station, attempt) => self.followed_ended(station, attempt)
@@ -638,6 +733,7 @@ fn Core::station_answered(self : Core, call : StationCall, r : Result[json::Json
     }
     StationPurpose::RuntimeUpdate(key, runtime) => self.runtime_update_answered(key, call.station, runtime, false, r)
     StationPurpose::RuntimeStatus(key, runtime) => self.runtime_update_answered(key, call.station, runtime, true, r)
+    StationPurpose::TaskChange(at, change) => self.station_task_answered(at, change, r)
     StationPurpose::Profiles(ws, station) => {
       let k = profiles_key(ws, station)
       let kept = match self.stations.profiles.get(k) {
@@ -690,11 +786,7 @@ fn Core::station_task_made(self : Core, key : String, conv : String) -> Unit {
   }
   self.live.starts.set(key, StartState::Started(group, conv))
   self.bump_starts()
-  if self.tasks.station_loading {
-    self.tasks.station_dirty = true
-  } else {
-    self.refresh_station_tasks()
-  }
+  self.refresh_station_tasks(changed=true)
 }
 
 fn Core::station_start_failed(self : Core, key : String, code : String, message : String) -> Unit {

@@ -4,6 +4,8 @@
 // preview's Task, the shortcut again closing it, a hit opened at its Message, a found file opened in its Task's Chat
 // Sidebar, and the application menu's commands as their owners enable and run them.
 
+import "comma_protocol"
+
 fn en_title(s : Shortcut) -> String {
   match s {
     Shortcut::GoInbox => "Go to Inbox"
@@ -21,7 +23,7 @@ fn ms(xs : Array[(Int, Int)]) -> String {
 }
 
 fn hit(id : String, title : String, message : String) -> TaskHit {
-  TaskHit::{ id, title, title_marks: [], excerpt: "", excerpt_marks: [], message, updated_ms: 0L }
+  TaskHit::{ id, group: "", title, title_marks: [], excerpt: "", excerpt_marks: [], message, updated_ms: 0L }
 }
 
 test "marks: each word of the query wherever it is, any case, longest first, a span meeting the one before joined" {
@@ -56,43 +58,46 @@ test "excerpt: the first span 12 characters from the start, 36 after, an ellipsi
 test "groups: the server's Tasks and files for the words shown only; none known, the titles matched here" {
   let found = Some(PaletteFound::{
     query: "bluebird",
+    group: "",
     status: "ready",
     hits: [hit("c_weekly", "周报", "m_7")],
-    files: [TaskFileHit::{ task: "c_t", task_title: "T", message: "m_1", index: 0, name: "bluebird.xlsx", image: false, mime: "", size: 1L, created_ms: 0L }],
+    files: [TaskFileHit::{ task: "c_t", group: "", task_title: "T", message: "m_1", index: 0, name: "bluebird.xlsx", image: false, mime: "", size: 1L, created_ms: 0L }],
   })
   let g = palette_groups("bluebird", fixture_tasks(), fixture_files(), en_title, found~)
-  debug_assert(g.length() == 2 && g[0].heading == "search_palette_tasks" && g[0].entries == [PaletteEntry::PaletteHit("c_weekly")], "the hit")
-  debug_assert(g[1].heading == "search_palette_files" && g[1].entries == [PaletteEntry::PaletteTaskFile("c_t", "m_1", 0)], "the file")
+  debug_assert(g.length() == 2 && g[0].heading == "search_palette_tasks" && g[0].entries == [PaletteEntry::PaletteHit("c_weekly", "", "m_7")], "the hit")
+  debug_assert(g[1].heading == "search_palette_files" && g[1].entries == [PaletteEntry::PaletteTaskFile("c_t", "", "m_1", 0)], "the file")
   // (other words typed since: what was found for the words before is not listed)
   debug_assert(palette_groups("bluebirds", fixture_tasks(), fixture_files(), en_title, found~).length() == 0, "stale found not listed")
   // (no search here: the titles matched as before)
   let local = palette_groups("冒烟", fixture_tasks(), fixture_files(), en_title)
-  debug_assert(local.length() == 1 && local[0].entries == [PaletteEntry::PaletteTask("t-smoke")], "matched here")
+  debug_assert(local.length() == 1 && local[0].entries == [PaletteEntry::PaletteTask("t-smoke", "")], "matched here")
 }
 
 test "shows: the Comma mark while searching with no action; unavailable, invalid or no results with nothing" {
-  let searching = Some(PaletteFound::{ query: "zzz", status: "searching", hits: [], files: [] })
+  let searching = Some(PaletteFound::{ query: "zzz", group: "", status: "searching", hits: [], files: [] })
   let g = palette_groups("zzz", [], [], en_title, found=searching)
   debug_assert(palette_shows("zzz", g, searching) == PaletteShows::PaletteWaits, "waits")
   // (an action named: the action shows at once, no waiting)
-  let drive = palette_groups("drive", [], [], en_title, found=Some(PaletteFound::{ query: "drive", status: "searching", hits: [], files: [] }))
-  debug_assert(palette_shows("drive", drive, Some(PaletteFound::{ query: "drive", status: "searching", hits: [], files: [] })) == PaletteShows::PaletteRows, "actions show")
-  let failed = Some(PaletteFound::{ query: "zzz", status: "error", hits: [], files: [] })
+  let drive = palette_groups("drive", [], [], en_title, found=Some(PaletteFound::{ query: "drive", group: "", status: "searching", hits: [], files: [] }))
+  debug_assert(palette_shows("drive", drive, Some(PaletteFound::{ query: "drive", group: "", status: "searching", hits: [], files: [] })) == PaletteShows::PaletteRows, "actions show")
+  let failed = Some(PaletteFound::{ query: "zzz", group: "", status: "error", hits: [], files: [] })
   debug_assert(palette_shows("zzz", palette_groups("zzz", [], [], en_title, found=failed), failed) == PaletteShows::PaletteEmpty("search_palette_unavailable"), "unavailable")
-  let invalid = Some(PaletteFound::{ query: "zzz", status: "invalid", hits: [], files: [] })
+  let invalid = Some(PaletteFound::{ query: "zzz", group: "", status: "invalid", hits: [], files: [] })
   debug_assert(palette_shows("zzz", [], invalid) == PaletteShows::PaletteEmpty("search_palette_invalid_query"), "invalid")
-  let none = Some(PaletteFound::{ query: "zzz", status: "ready", hits: [], files: [] })
+  let none = Some(PaletteFound::{ query: "zzz", group: "", status: "ready", hits: [], files: [] })
   debug_assert(palette_shows("zzz", [], none) == PaletteShows::PaletteEmpty("search_palette_no_results"), "none")
   // (words the search has not answered yet: still waiting)
   debug_assert(palette_shows("zzzz", [], none) == PaletteShows::PaletteWaits, "older words' answer: waiting")
 }
 
 test "preview: the rested-on or keyed Task while listed, else the first row's, else the first Task" {
-  let rows = [PaletteEntry::PaletteTask("a"), PaletteEntry::PaletteAction(Shortcut::GoInbox), PaletteEntry::PaletteHit("b")]
-  debug_assert(palette_preview(rows, "") == "a" && palette_preview(rows, "b") == "b", "the first row's, else the chosen one")
-  let action_first = [PaletteEntry::PaletteAction(Shortcut::GoInbox), PaletteEntry::PaletteHit("b")]
-  debug_assert(palette_preview(action_first, "") == "b", "an action first: the first Task")
-  debug_assert(palette_preview(rows, "gone") == "a", "one no longer listed is let go")
+  let rows = [PaletteEntry::PaletteTask("a", "g_a"), PaletteEntry::PaletteAction(Shortcut::GoInbox), PaletteEntry::PaletteHit("b", "g_b", "m_1")]
+  let ta = PalettePreviewTarget::{ group: "g_a", id: "a", reveal: "" }
+  let tb = PalettePreviewTarget::{ group: "g_b", id: "b", reveal: "m_1" }
+  debug_assert(palette_preview_target(rows, palette_preview_none) == ta && palette_preview_target(rows, tb) == tb, "the first row's, else the chosen one")
+  let action_first = [PaletteEntry::PaletteAction(Shortcut::GoInbox), PaletteEntry::PaletteHit("b", "g_b", "m_1")]
+  debug_assert(palette_preview_target(action_first, palette_preview_none) == tb, "an action first: the first Task")
+  debug_assert(palette_preview_target(rows, PalettePreviewTarget::{ group: "g_a", id: "gone", reveal: "" }) == ta, "one no longer listed is let go")
 }
 
 test "the shortcut again closes the palette; typing asks the host to search the words, closing lets go" {
@@ -101,7 +106,7 @@ test "the shortcut again closes the palette; typing asks the host to search the 
   debug_assert(fx == [Effect::OpenSearch] && m.palette.get() != None, "opens")
   let typed = m.dispatch(AppAction::PaletteType(" abc "))
   debug_assert(typed == [Effect::More(MoreCmd::SearchPalette("abc"))], "asked")
-  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::PaletteFound(Some(PaletteFound::{ query: "abc", status: "searching", hits: [], files: [] })))))
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::PaletteFound(Some(PaletteFound::{ query: "abc", group: "", status: "searching", hits: [], files: [] })))))
   let fx2 = m.dispatch(AppAction::Key(key("KeyK", mods="cmd"), 1000.0, true))
   debug_assert(m.palette.get() == None && fx2 == [Effect::More(MoreCmd::SearchPalette(""))] && m.more.palette_found.get() == None, "closed, the search let go")
 }
@@ -110,8 +115,8 @@ test "a hit opens its Task at the Message that matched: the find bar on the word
   let m = AppModel::new()
   let _ = m.dispatch(AppAction::OpenPalette)
   let _ = m.dispatch(AppAction::PaletteType("bluebird"))
-  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::PaletteFound(Some(PaletteFound::{ query: "bluebird", status: "ready", hits: [hit("c_weekly", "周报", "m_7")], files: [] })))))
-  let fx = m.dispatch(AppAction::PaletteChoose(PaletteEntry::PaletteHit("c_weekly")))
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::PaletteFound(Some(PaletteFound::{ query: "bluebird", group: "", status: "ready", hits: [hit("c_weekly", "周报", "m_7")], files: [] })))))
+  let fx = m.dispatch(AppAction::PaletteChoose(PaletteEntry::PaletteHit("c_weekly", "", "m_7")))
   debug_assert(m.palette.get() == None && m.route.get() == Route::Tasks(m.tasks_view.get(), None, Some("c_weekly")), "routed")
   debug_assert(fx.contains(Effect::More(MoreCmd::Search("c_weekly", "bluebird"))), "the Task's Messages searched")
   debug_assert(m.more.search_for.get() == "c_weekly" && m.more.search_query.get() == "bluebird", "the find bar on the words")
@@ -124,8 +129,8 @@ test "a hit opens its Task at the Message that matched: the find bar on the word
 fn reveal_chosen(m : AppModel) -> Unit {
   let _ = m.dispatch(AppAction::OpenPalette)
   let _ = m.dispatch(AppAction::PaletteType("bluebird"))
-  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::PaletteFound(Some(PaletteFound::{ query: "bluebird", status: "ready", hits: [hit("c_weekly", "周报", "m_7")], files: [] })))))
-  let _ = m.dispatch(AppAction::PaletteChoose(PaletteEntry::PaletteHit("c_weekly")))
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::PaletteFound(Some(PaletteFound::{ query: "bluebird", group: "", status: "ready", hits: [hit("c_weekly", "周报", "m_7")], files: [] })))))
+  let _ = m.dispatch(AppAction::PaletteChoose(PaletteEntry::PaletteHit("c_weekly", "", "m_7")))
   debug_assert(m.more.search_reveal.get() == "m_7", "the hit's Message to show")
 }
 
@@ -156,13 +161,55 @@ test "a hit's Message is let go once the find moves on without it: other words, 
   debug_assert(again == [] && m.search_hit() == Some("m_4"), "a later search shows its own first match")
 }
 
+test "an unmatched revealed Message stays until stepped; Up jumps to last and Down to first synced with core (P-451)" {
+  let m = AppModel::new()
+  // Up from unmatched hit list (core at 0, 3 hits): jumps to index 2 with step -1
+  reveal_chosen(m)
+  let fx = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Search(Some(SearchFeed::{ thread: "c_weekly", query: "bluebird", hits: ["m_2", "m_5", "m_9"], at: 0, status: "ready" })))))
+  debug_assert(fx == [] && m.more.search_reveal.get() == "m_7" && (match m.more.search.get() { Some(s) => s.at; None => -9 }) == -1, "kept revealed Message with at=-1")
+  let up = m.dispatch(AppAction::More(MoreAct::SearchMove(-1)))
+  debug_assert(up == [Effect::More(MoreCmd::SearchStep("c_weekly", -1))] && m.search_hit() == Some("m_9") && m.more.search_reveal.get() == "", "Up jumped to last hit synced with core")
+  // Down from unmatched hit list (core at 0): jumps to index 0 with no extra core step
+  reveal_chosen(m)
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Search(Some(SearchFeed::{ thread: "c_weekly", query: "bluebird", hits: ["m_2", "m_5", "m_9"], at: 0, status: "ready" })))))
+  let down = m.dispatch(AppAction::More(MoreAct::SearchMove(1)))
+  debug_assert(down == [] && m.search_hit() == Some("m_2") && m.more.search_reveal.get() == "", "Down jumped to first hit without double-stepping core")
+  // Down from unmatched hit list when core started at index 1: adjusts core delta by -1
+  reveal_chosen(m)
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Search(Some(SearchFeed::{ thread: "c_weekly", query: "bluebird", hits: ["m_2", "m_5", "m_9"], at: 1, status: "ready" })))))
+  let down_adj = m.dispatch(AppAction::More(MoreAct::SearchMove(1)))
+  debug_assert(down_adj == [Effect::More(MoreCmd::SearchStep("c_weekly", -1))] && m.search_hit() == Some("m_2"), "Down synced core from 1 to 0")
+  // Empty ready hit list also keeps the revealed Message
+  reveal_chosen(m)
+  let empty = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Search(Some(SearchFeed::{ thread: "c_weekly", query: "bluebird", hits: [], at: -1, status: "ready" })))))
+  debug_assert(empty == [] && m.more.search_reveal.get() == "m_7" && (match m.more.search.get() { Some(s) => s.at; None => -9 }) == -1, "empty hits keep revealed Message")
+  // Included hit still locates directly and handles core at=-1
+  reveal_chosen(m)
+  let found = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Search(Some(SearchFeed::{ thread: "c_weekly", query: "bluebird", hits: ["m_2", "m_7", "m_9"], at: -1, status: "ready" })))))
+  debug_assert(found == [Effect::More(MoreCmd::SearchStep("c_weekly", 2))] && m.search_hit() == Some("m_7") && m.more.search_reveal.get() == "", "included hit from at=-1 steps directly to m_7")
+  // Repeated identical unmatched feed -> move Up -> feed back stays on last hit
+  reveal_chosen(m)
+  let unmatched = MoreFeed::Search(Some(SearchFeed::{ thread: "c_weekly", query: "bluebird", hits: ["m_2", "m_5", "m_9"], at: 0, status: "ready" }))
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(unmatched)))
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(unmatched)))
+  debug_assert(m.more.search_reveal.get() == "m_7" && (match m.more.search.get() { Some(s) => s.at; None => -9 }) == -1, "repeated unmatched feed stays at -1")
+  let _ = m.dispatch(AppAction::More(MoreAct::SearchMove(-1)))
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Search(Some(SearchFeed::{ thread: "c_weekly", query: "bluebird", hits: ["m_2", "m_5", "m_9"], at: 2, status: "ready" })))))
+  debug_assert(m.search_hit() == Some("m_9") && (match m.more.search.get() { Some(s) => s.at; None => -9 }) == 2, "feed back after Up stays on last hit")
+  // Refresh where revealed Message re-enters hits locates to it and clears search_reveal
+  reveal_chosen(m)
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(unmatched)))
+  let reentered = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Search(Some(SearchFeed::{ thread: "c_weekly", query: "bluebird", hits: ["m_2", "m_7", "m_9"], at: 0, status: "ready" })))))
+  debug_assert(reentered == [Effect::More(MoreCmd::SearchStep("c_weekly", 1))] && m.search_hit() == Some("m_7") && m.more.search_reveal.get() == "", "re-entered hit locates directly and clears reveal")
+}
+
 test "a found file opens its Task with the file in the Chat Sidebar's preview" {
   let m = AppModel::new()
   let _ = m.dispatch(AppAction::OpenPalette)
   let _ = m.dispatch(AppAction::PaletteType("q3"))
-  let f = TaskFileHit::{ task: "t-q4", task_title: "整理 Q4 季度报告", message: "m_1", index: 2, name: "q3.xlsx", image: false, mime: "", size: 1L, created_ms: 0L }
-  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::PaletteFound(Some(PaletteFound::{ query: "q3", status: "ready", hits: [], files: [f] })))))
-  let _ = m.dispatch(AppAction::PaletteChoose(PaletteEntry::PaletteTaskFile("t-q4", "m_1", 2)))
+  let f = TaskFileHit::{ task: "t-q4", group: "", task_title: "整理 Q4 季度报告", message: "m_1", index: 2, name: "q3.xlsx", image: false, mime: "", size: 1L, created_ms: 0L }
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::PaletteFound(Some(PaletteFound::{ query: "q3", group: "", status: "ready", hits: [], files: [f] })))))
+  let _ = m.dispatch(AppAction::PaletteChoose(PaletteEntry::PaletteTaskFile("t-q4", "", "m_1", 2)))
   debug_assert(m.route.get() == Route::Tasks(m.tasks_view.get(), None, Some("t-q4")), "its Task")
   debug_assert(m.right_sidebar_open.get() && m.sidebar_tab.get() == SidebarTab::Files && m.more.preview_tabs.get().active == Some("att:m_1:2"), "its tab shown")
   debug_assert(m.more.preview_names.get().contains(("att:m_1:2", "q3.xlsx")), "its name known")
@@ -194,4 +241,220 @@ test "menu commands: none without the application menu; enabled as their owners 
   debug_assert(found.length() == 1 && found[0].entries == [PaletteEntry::PaletteMenu(MenuCommand::CheckUpdates)], "by English")
   debug_assert(palette_groups("更新", [], [], en_title, menus~)[0].entries == [PaletteEntry::PaletteMenu(MenuCommand::CheckUpdates)], "by Chinese")
   debug_assert(palette_groups("会议录音", [], [], en_title, menus~)[0].entries == [PaletteEntry::PaletteMenu(MenuCommand::RecordStart)], "by keyword")
+}
+
+test "palette query key: ES trim, NFKC parity, deduplication, and 128-scalar truncation" {
+  let fw = "  \u{3000}ＺＸ９９\u{3000} "
+  debug_assert(palette_query(fw) == "ZX99", "fullwidth trimmed and NFKC-normalized")
+  let ws = "\u{3000}\u{00A0}\t\n"
+  debug_assert(palette_query(ws) == "", "pure ES whitespace becomes empty")
+  debug_assert(palette_query("\u{2007}") == "", "U+2007 figure space trims to empty")
+  debug_assert(palette_query("\u{00A8}") == "\u{0308}", "U+00A8 matches core's second bounded_search_query pass")
+  debug_assert(palette_query("\u{309B}") == "\u{3099}", "U+309B matches core's second bounded_search_query pass")
+  let spaces127 = StringBuilder::new()
+  for _ in 0..<127 {
+    spaces127.write_string(" ")
+  }
+  let trunc_tail = "a" + spaces127.to_string() + "b"
+  debug_assert(palette_query(trunc_tail) == "a", "trailing spaces exposed by 128-scalar truncation are trimmed")
+  debug_assert(palette_query("e\u{0301}") == "\u{00E9}" && palette_query("\u{00E9}") == "\u{00E9}", "combining mark composes")
+  let fi65 = StringBuilder::new()
+  let fi64 = StringBuilder::new()
+  for _ in 0..<65 {
+    fi65.write_string("ﬁ")
+  }
+  for _ in 0..<64 {
+    fi64.write_string("fi")
+  }
+  let raw_fi = "  \u{3000}" + fi65.to_string() + "\u{3000}  "
+  let exp_fi = fi64.to_string()
+  debug_assert(palette_query(raw_fi) == exp_fi && exp_fi.length() == 128, "NFKC expansion truncated at 128 scalars")
+  for s in [fw, ws, "\u{2007}", "\u{00A8}", "\u{309B}", raw_fi, trunc_tail] {
+    let k = palette_query(s)
+    debug_assert(comma_protocol::bounded_search_query(k) == k, "palette_query is idempotent with comma_core")
+  }
+
+  let m = AppModel::new(tasks=fixture_tasks(), files=fixture_files())
+  let _ = m.dispatch(AppAction::OpenPalette)
+  let fx1 = m.dispatch(AppAction::PaletteType(fw))
+  debug_assert(fx1 == [Effect::More(MoreCmd::SearchPalette("ZX99"))], "normalized search emitted")
+  debug_assert(m.dispatch(AppAction::PaletteType("ZX99")) == [], "equivalent ASCII query deduplicated")
+  let _ = m.dispatch(AppAction::PaletteType(fw))
+  let found_zx = Some(PaletteFound::{
+    query: "ZX99",
+    group: "",
+    status: "ready",
+    hits: [hit("c_zx", "Fullwidth hit", "m_1")],
+    files: [TaskFileHit::{ task: "c_zx", group: "", task_title: "Fullwidth hit", message: "m_1", index: 0, name: "zx99.txt", image: false, mime: "", size: 1L, created_ms: 0L }],
+  })
+  let g_zx = palette_groups(fw, fixture_tasks(), fixture_files(), en_title, found=found_zx)
+  debug_assert(g_zx.length() == 2 && g_zx[0].heading == "search_palette_tasks" && g_zx[0].entries == [PaletteEntry::PaletteHit("c_zx", "", "m_1")], "fullwidth query matches task hit")
+  debug_assert(g_zx[1].heading == "search_palette_files" && g_zx[1].entries == [PaletteEntry::PaletteTaskFile("c_zx", "", "m_1", 0)], "fullwidth query matches file hit")
+  debug_assert(palette_shows(fw, g_zx, found_zx) == PaletteShows::PaletteRows, "fullwidth query shows rows instead of waiting")
+
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::PaletteFound(found_zx))))
+  let choose_fx = m.dispatch(AppAction::PaletteChoose(PaletteEntry::PaletteHit("c_zx", "", "m_1")))
+  debug_assert(choose_fx.contains(Effect::More(MoreCmd::Search("c_zx", "ZX99"))), "choosing fullwidth hit searches normalized query")
+
+  // Pure ES whitespace falls back to default recent tasks and never waits
+  let g_ws = palette_groups(ws, fixture_tasks(), fixture_files(), en_title, found=found_zx)
+  debug_assert(g_ws.length() == 2 && g_ws[0].heading == "search_palette_tasks" && g_ws[1].heading == "search_palette_actions", "pure ES whitespace keeps default group order")
+  match g_ws[0].entries[0] {
+    PaletteEntry::PaletteTask(_, _) => ()
+    _ => debug_assert(false, "pure ES whitespace lists recent task, not stale hit")
+  }
+  let searching_zx = Some(PaletteFound::{ query: "ZX99", group: "", status: "searching", hits: [], files: [] })
+  debug_assert(palette_shows(ws, g_ws, searching_zx) == PaletteShows::PaletteRows, "pure ES whitespace with rows never waits")
+  debug_assert(palette_shows(ws, [], searching_zx) == PaletteShows::PaletteEmpty("search_palette_no_results"), "pure ES whitespace with empty list never waits")
+  debug_assert(palette_shows("\u{2007}", [], searching_zx) == PaletteShows::PaletteEmpty("search_palette_no_results"), "U+2007 with empty list never waits")
+
+  let _ = m.dispatch(AppAction::OpenPalette)
+  debug_assert(m.dispatch(AppAction::PaletteType(ws)) == [], "pure ES whitespace emits no search")
+  debug_assert(m.dispatch(AppAction::ClosePalette) == [], "closing pure ES whitespace emits no cancel")
+  let _ = m.dispatch(AppAction::OpenPalette)
+  debug_assert(m.dispatch(AppAction::PaletteType(fw)) == [Effect::More(MoreCmd::SearchPalette("ZX99"))], "start fullwidth search")
+  debug_assert(m.dispatch(AppAction::PaletteType(ws)) == [Effect::More(MoreCmd::SearchPalette(""))], "pure ES whitespace cancels active search")
+
+  // Combining character equivalence and NFKC truncation dedup
+  debug_assert(m.dispatch(AppAction::PaletteType("e\u{0301}")) == [Effect::More(MoreCmd::SearchPalette("\u{00E9}"))], "combining sequence normalized")
+  debug_assert(m.dispatch(AppAction::PaletteType("\u{00E9}")) == [], "precomposed equivalent deduplicated")
+  let found_e = Some(PaletteFound::{ query: "\u{00E9}", group: "", status: "ready", hits: [hit("c_cafe", "cafe", "m_2")], files: [] })
+  let g_e = palette_groups("e\u{0301}", [], [], en_title, found=found_e)
+  debug_assert(g_e.length() == 1 && palette_shows("e\u{0301}", g_e, found_e) == PaletteShows::PaletteRows, "combining query accepts precomposed response")
+  debug_assert(m.dispatch(AppAction::PaletteType(raw_fi)) == [Effect::More(MoreCmd::SearchPalette(exp_fi))], "expanded NFKC truncated query emitted")
+  debug_assert(m.dispatch(AppAction::PaletteType(exp_fi)) == [], "truncated equivalent deduplicated")
+  let sent_query_of = fn(fx : Array[Effect]) -> String {
+    if fx.length() == 1 {
+      match fx[0] {
+        Effect::More(MoreCmd::SearchPalette(q)) => q
+        _ => ""
+      }
+    } else {
+      ""
+    }
+  }
+  let fx_d = m.dispatch(AppAction::PaletteType("\u{00A8}"))
+  debug_assert(fx_d == [Effect::More(MoreCmd::SearchPalette("\u{0308}"))], "U+00A8 sends idempotent NFKC key")
+  let core_d = comma_protocol::bounded_search_query(sent_query_of(fx_d))
+  let found_d = Some(PaletteFound::{ query: core_d, group: "", status: "ready", hits: [hit("c_d", "diaeresis", "m_3")], files: [] })
+  let g_d = palette_groups("\u{00A8}", [], [], en_title, found=found_d)
+  debug_assert(g_d.length() == 1 && palette_shows("\u{00A8}", g_d, found_d) == PaletteShows::PaletteRows, "U+00A8 accepts core-rebounded NFKC response")
+  let fx_t = m.dispatch(AppAction::PaletteType(trunc_tail))
+  debug_assert(fx_t == [Effect::More(MoreCmd::SearchPalette("a"))], "truncated trailing-space query sends trimmed key")
+  let core_t = comma_protocol::bounded_search_query(sent_query_of(fx_t))
+  let found_t = Some(PaletteFound::{ query: core_t, group: "", status: "ready", hits: [hit("c_t", "trimmed", "m_4")], files: [] })
+  let g_t = palette_groups(trunc_tail, [], [], en_title, found=found_t)
+  let mut has_t_hit = false
+  for g in g_t {
+    if g.heading == "search_palette_tasks" && g.entries == [PaletteEntry::PaletteHit("c_t", "", "m_4")] {
+      has_t_hit = true
+    }
+  }
+  debug_assert(has_t_hit && palette_shows(trunc_tail, g_t, found_t) == PaletteShows::PaletteRows, "truncated trailing-space query accepts core-rebounded response")
+  let found_t_empty = Some(PaletteFound::{ query: core_t, group: "", status: "ready", hits: [], files: [] })
+  debug_assert(palette_shows(trunc_tail, [], found_t_empty) == PaletteShows::PaletteEmpty("search_palette_no_results"), "truncated trailing-space query with empty ready response never waits")
+
+  // A -> B -> A round-trip, stale late response rejection, and ClosePalette cancel before response arrives
+  let _ = m.dispatch(AppAction::ClosePalette)
+  let _ = m.dispatch(AppAction::OpenPalette)
+  debug_assert(m.dispatch(AppAction::PaletteType("ＺＸ９９")) == [Effect::More(MoreCmd::SearchPalette("ZX99"))], "A")
+  debug_assert(m.dispatch(AppAction::PaletteType("foo")) == [Effect::More(MoreCmd::SearchPalette("foo"))], "B")
+  debug_assert(m.dispatch(AppAction::PaletteType("ZX99")) == [Effect::More(MoreCmd::SearchPalette("ZX99"))], "back to A")
+  debug_assert(m.dispatch(AppAction::PaletteType("ＺＸ９９")) == [], "still A (fullwidth)")
+  let late_foo = Some(PaletteFound::{ query: "foo", group: "", status: "ready", hits: [hit("c_foo", "stale", "m_9")], files: [] })
+  let g_stale = palette_groups("ＺＸ９９", [], [], en_title, found=late_foo)
+  debug_assert(g_stale.length() == 0, "late B response rejected while on A")
+  debug_assert(palette_shows("ＺＸ９９", g_stale, late_foo) == PaletteShows::PaletteWaits, "waits for A while only stale B arrived")
+  let close_fx = m.dispatch(AppAction::ClosePalette)
+  debug_assert(m.palette.get() == None && close_fx == [Effect::More(MoreCmd::SearchPalette(""))], "closing in-flight normalized query cancels host search")
+}
+
+fn is_utf8_boundary(s : String, off : Int) -> Bool {
+  off >= 0 && off <= s.length() && (off == s.length() || starts_point(s.code_unit_at(off)))
+}
+
+test "P-450: fullwidth, ES whitespace tokenization, Unicode case highlights map to valid original UTF-8 spans" {
+  // title_matches: fullwidth English/digits, ideographic space + tab, accented case, Turkish I, sharp s
+  debug_assert(title_matches("Ｓｅｔｔｉｎｇｓ", ["Settings", "设置"]), "fullwidth command matches English title")
+  debug_assert(title_matches("go\u{3000}to\tsettings", ["Go to Settings"]), "U+3000 and tab tokenize")
+  debug_assert(title_matches("０１", ["Task 01"]), "fullwidth digits match")
+  debug_assert(title_matches("É", ["café"]), "accented uppercase matches lowercase")
+  debug_assert(title_matches("CAFE\u{0301}", ["Café"]), "decomposed accent matches precomposed")
+  debug_assert(title_matches("İ", ["i\u{0307}stanbul"]), "Turkish dotted I matches")
+  debug_assert(title_matches("ẞ", ["straße"]), "capital sharp s matches ß")
+  debug_assert(title_matches("ﬁle", ["File"]), "ligature matches ASCII")
+  debug_assert(!title_matches("missing", ["Settings"]), "non-matching token fails")
+
+  // find_text_highlights: exact original UTF-8 byte spans across width, case, ligature, and composition changes
+  let t_fw = "打开 Ｓｅｔｔｉｎｇｓ 面板"
+  let m_fw = find_text_highlights(t_fw, "set\u{3000}ｔｉｎｇ")
+  debug_assert(m_fw.length() == 1, "adjacent fullwidth tokens merge: \{ms(m_fw)}")
+  let (s_fw, e_fw) = m_fw[0]
+  debug_assert(is_utf8_boundary(t_fw, s_fw) && is_utf8_boundary(t_fw, e_fw) && t_fw.view(s_fw, e_fw).to_string() == "Ｓｅｔｔｉｎｇ", "fullwidth slice exact: \{t_fw.view(s_fw, e_fw).to_string()}")
+
+  let t_ws = "foo\u{3000}bar\tbaz"
+  let m_ws = find_text_highlights(t_ws, "bar\u{3000}\tbaz")
+  debug_assert(m_ws.length() == 2 && t_ws.view(m_ws[0].0, m_ws[0].1).to_string() == "bar" && t_ws.view(m_ws[1].0, m_ws[1].1).to_string() == "baz", "ES whitespace tokens highlight separately")
+
+  let t_acc = "Café and cafe\u{0301}"
+  let m_acc = find_text_highlights(t_acc, "É")
+  debug_assert(m_acc.length() == 2, "both precomposed and decomposed é matched: \{ms(m_acc)}")
+  debug_assert(t_acc.view(m_acc[0].0, m_acc[0].1).to_string() == "é" && t_acc.view(m_acc[1].0, m_acc[1].1).to_string() == "e\u{0301}", "exact accented slices")
+
+  let t_tur = "İstanbul"
+  let m_tur = find_text_highlights(t_tur, "i")
+  debug_assert(m_tur.length() == 1 && m_tur[0] == (0, 2) && t_tur.view(0, 2).to_string() == "İ", "İ match keeps full 2-byte UTF-8 char")
+  let m_tur2 = find_text_highlights(t_tur, "i\u{0307}")
+  debug_assert(m_tur2.length() == 1 && m_tur2[0] == (0, 2), "i+U+0307 matches full İ")
+
+  let t_ss = "Straße"
+  let m_ss = find_text_highlights(t_ss, "ẞ")
+  debug_assert(m_ss.length() == 1 && t_ss.view(m_ss[0].0, m_ss[0].1).to_string() == "ß", "ẞ highlights ß")
+
+  let t_lig = "ﬁle"
+  let m_lig = find_text_highlights(t_lig, "f")
+  debug_assert(m_lig.length() == 1 && m_lig[0] == (0, 3) && t_lig.view(0, 3).to_string() == "ﬁ", "partial ligature expands to full UTF-8 char")
+
+  let t_reo = "a\u{0300}\u{0323}z"
+  let m_reo = find_text_highlights(t_reo, "a\u{0323}")
+  debug_assert(m_reo.length() == 1 && is_utf8_boundary(t_reo, m_reo[0].0) && is_utf8_boundary(t_reo, m_reo[0].1), "reordered CCC spans stay on UTF-8 boundaries")
+  debug_assert(m_reo[0] == (0, 5), "reordered CCC span encloses participating bytes")
+  // Astra R1 P1-1: out-of-order CCC matches must sort ascending and merge without swallowing unmatched marks
+  let m_r1 = find_text_highlights("q\u{0315}\u{0334}\u{0300}\u{0323}", "q \u{0315} \u{0334} \u{0323}")
+  debug_assert(m_r1 == [(0, 5), (7, 9)], "CCC reorder keeps unmatched U+0300 unhighlighted: \{ms(m_r1)}")
+  let m_r2 = find_text_highlights("x\u{0300}\u{0323}", "x \u{0300} \u{0323}")
+  debug_assert(m_r2 == [(0, 5)], "adjacent reordered CCC spans merge into one: \{ms(m_r2)}")
+  debug_assert(find_text_highlights("abc", " \u{3000}\t ").length() == 0, "ES-whitespace-only query yields no marks")
+}
+
+test "P-450: first_highlight_excerpt never splits combining marks, variation selectors, ZWJ, skin tones, or flag pairs" {
+  // Leading cut right at e + U+0301: 12 graphemes before "HIT" starts at e\u{0301} (not separating U+0301)
+  let lead_comb = "0123456789ab" + "e\u{0301}" + "cdefghijklm" + "HIT" + "0123456789"
+  let hit_at = lead_comb.index_of("HIT")
+  let (ex_c, m_c) = first_highlight_excerpt(lead_comb, [(hit_at, hit_at + 3)])
+  debug_assert(ex_c.starts_with("…e\u{0301}") && ex_c.view(m_c[0].0, m_c[0].1).to_string() == "HIT", "leading combining cluster preserved: \{ex_c}")
+  // Trailing cut right after e + U+0301: 35 ASCII + e\u{0301} = 36 graphemes after "HIT"
+  let trail35 = "0123456789abcdefghijklmnopqrstuvwxyz"
+  let trail_comb = "HIT" + trail35.slice(0, 35).to_string() + "e\u{0301}" + "TAIL"
+  let (ex_t, m_t) = first_highlight_excerpt(trail_comb, [(0, 3)])
+  debug_assert(ex_t.ends_with("e\u{0301}…") && ex_t.view(m_t[0].0, m_t[0].1).to_string() == "HIT", "trailing combining cluster preserved: \{ex_t}")
+  // Intra-cluster mark boundary + invalid first spans
+  let intra = "XXXX" + "e\u{0301}" + "0123456789a" + "e\u{0301}" + "z"
+  let (ex_in, m_in) = first_highlight_excerpt(intra, [(19, 21)])
+  debug_assert(ex_in.starts_with("…e\u{0301}") && m_in == [(18, 20)] && ex_in.view(m_in[0].0, m_in[0].1).to_string() == "\u{0301}", "intra-cluster mark keeps both clusters whole: \{ex_in}")
+  for bad in [(-1, 2), (2, 2), (4, 2), (1, 100)] {
+    let (tx, mx) = first_highlight_excerpt("abcdef", [bad])
+    debug_assert(tx == "abcdef" && mx.length() == 0, "invalid span returns original text unchanged")
+  }
+
+  // Emoji ZWJ family, variation selector heart, skin-tone wave, regional indicator flag pair at trailing cut
+  for cluster in ["👨\u{200D}👩\u{200D}👧\u{200D}👦", "❤\u{FE0F}", "👋🏽", "🇨🇳"] {
+    let s = "HIT" + trail35.slice(0, 35).to_string() + cluster + "AFTER"
+    let (ex, ms_out) = first_highlight_excerpt(s, [(0, 3)])
+    debug_assert(ex.ends_with(cluster + "…") && ex.view(ms_out[0].0, ms_out[0].1).to_string() == "HIT", "cluster kept whole at trailing edge: \{ex}")
+    let s_lead = "XXXX" + cluster + "0123456789a" + "HIT"
+    let hat = s_lead.index_of("HIT")
+    let (ex_l, ms_l) = first_highlight_excerpt(s_lead, [(hat, hat + 3)])
+    debug_assert(ex_l.starts_with("…" + cluster) && ex_l.view(ms_l[0].0, ms_l[0].1).to_string() == "HIT", "cluster kept whole at leading edge: \{ex_l}")
+  }
 }

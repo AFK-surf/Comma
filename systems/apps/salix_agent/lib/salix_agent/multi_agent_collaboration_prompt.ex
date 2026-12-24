@@ -9,8 +9,13 @@ defmodule SalixAgent.MultiAgentCollaborationPrompt do
   - Delegators also attach the source files/images needed for delegated work to a Task Message; fetching them into their own VFS or describing them in text does not hand those inputs to the Worker.
   """
 
-  @worker """
+  @worker_internal """
   - If the requester needs a final text answer in Comma, put the complete answer in a separate plain-text Task Message. Put internal execution notes in end_turn.reason.
+  - Do not reply to a Task with only a path or upload through an external provider. If asked to attach an already-produced file, reuse the existing VFS file; do not regenerate unchanged output merely to change its delivery format.
+  """
+
+  @worker_external """
+  - If the requester needs a final text answer in Comma, put the complete answer in a separate plain-text Task Message. Keep internal execution notes out of the final user-facing Task Message.
   - Do not reply to a Task with only a path or upload through an external provider. If asked to attach an already-produced file, reuse the existing VFS file; do not regenerate unchanged output merely to change its delivery format.
   """
 
@@ -21,10 +26,18 @@ defmodule SalixAgent.MultiAgentCollaborationPrompt do
   """
 
   @spec section(String.t() | nil, atom()) :: String.t() | nil
-  def section(role, _runtime_kind) when role in ["router", "worker"] do
-    role_prompt = if role == "router", do: @router, else: @worker
+  def section("router", _runtime_kind) do
+    (@common <> "\n" <> @router)
+    |> String.trim()
+  end
 
-    (@common <> "\n" <> role_prompt)
+  def section("worker", :external) do
+    (@common <> "\n" <> @worker_external)
+    |> String.trim()
+  end
+
+  def section("worker", _runtime_kind) do
+    (@common <> "\n" <> @worker_internal)
     |> String.trim()
   end
 

@@ -463,3 +463,143 @@ test "meeting e2e: a transient read failure during recovery keeps the entry and 
   debug_assert(h2.respond("POST", "/v1/comma/groups/g_1/meeting-tasks/" + occ, 200, mt_receipt(occ, "processing", 2)), "accepted")
   debug_assert(mt_state(h2) == "synced/", mt_state(h2))
 }
+
+let MT_UPLOADS : String = "/v1/comma/groups/g_1/uploads"
+
+fn mt_journal_error(h : FakeHost) -> Bool {
+  match h.core.meeting_state(MT_KEY) {
+    Some(s) => s.status == "error" && s.error.contains("journal")
+    None => false
+  }
+}
+
+test "meeting journal: failed discard keeps the recording and its current key" {
+  let h = mt_host()
+  mt_record(h)
+  let id = mt_occ(h)
+  mt_finalize(h, true)
+  debug_assert(h.respond("POST", MT_UPLOADS, 403, "{}"), "upload refused")
+  h.store_fails = true
+  h.cmd(CoreCmd::Meeting(MeetingCmd::DiscardPending(id)))
+  debug_assert(mt_occ(h) == id && h.core.meeting_pending().length() == 1, "failed discard lost the recording")
+  debug_assert(mt_journal_error(h) && h.core.meeting_pending()[0].error.contains("journal"), mt_state(h))
+}
+
+test "meeting journal: failed finalize sends no upload and can be saved again" {
+  let h = mt_host()
+  mt_record(h)
+  h.store_fails = true
+  mt_finalize(h, true)
+  debug_assert(mt_count(h, "POST", MT_UPLOADS) == 0, "upload before save: " + mt_count(h, "POST", MT_UPLOADS).to_string())
+  debug_assert(mt_journal_error(h), mt_state(h))
+  h.store_fails = false
+  mt_finalize(h, true)
+  debug_assert(mt_count(h, "POST", MT_UPLOADS) == 1, "saved on retry")
+}
+
+test "meeting journal: held finalize waits, held discard blocks retry and survives a restart" {
+  let h = mt_host()
+  mt_record(h)
+  let id = mt_occ(h)
+  h.store_keep_held = true
+  mt_finalize(h, true)
+  debug_assert(mt_count(h, "POST", MT_UPLOADS) == 0 && mt_state(h) == "saving/" && h.core.meeting_pending().length() == 0, "waiting for the journal")
+  h.answer_kept()
+  debug_assert(mt_count(h, "POST", MT_UPLOADS) == 1, "upload after save")
+  debug_assert(h.respond("POST", MT_UPLOADS, 503, "{}"), "retry scheduled")
+  h.store_keep_held = true
+  h.cmd(CoreCmd::Meeting(MeetingCmd::DiscardPending(id)))
+  h.advance(5000L)
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Retry(true, id, false)))
+  debug_assert(mt_occ(h) == id && h.core.meeting_pending().length() == 1 && mt_count(h, "POST", MT_UPLOADS) == 1, "still visible, no retry")
+  h.answer_kept()
+  debug_assert(mt_occ(h) == "" && h.core.meeting_pending().length() == 0 && mt_count(h, "POST", MT_UPLOADS) == 1, "discard wins")
+  let restart = FakeHost::new(test_host_info())
+  for k in h.store.keys() { restart.store.set(k, h.store.get(k).unwrap_or("")) }
+  restart.files.set(MT_WAV, MT_SIZE)
+  restart.start()
+  mt_sign_in(restart, "u_1")
+  restart.cmd(CoreCmd::Meeting(MeetingCmd::Retry(false, "", false)))
+  debug_assert(restart.core.meeting_entries().length() == 0 && mt_count(restart, "POST", MT_UPLOADS) == 0, "no upload after restart")
+}
+
+test "meeting journal: discard during an upload holds its response and advances the next meeting" {
+  let h = mt_host()
+  mt_record(h)
+  mt_finalize(h, true)
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Enter("manual:2:1", "", 0, false)))
+  h.store_keep_held = true
+  h.cmd(CoreCmd::Meeting(MeetingCmd::DiscardPending(mt_occ(h))))
+  debug_assert(h.respond("POST", MT_UPLOADS, 201, "{\"upload_id\":\"up_1\",\"part_size\":8388608}"), "in-flight reply")
+  debug_assert(mt_count(h, "PUT", MT_UPLOADS) == 0 && mt_occ(h) != "", "no part before discard")
+  h.answer_kept()
+  debug_assert(mt_count(h, "PUT", MT_UPLOADS) == 0 && mt_occ(h) == "", "no part after discard")
+  debug_assert(mt_last_body(h, "POST", "/v1/comma/groups/g_1/meeting-tasks").get_str("occurrence_id") == Some(h.core.meeting_occurrence("manual:2:1")), "next meeting starts")
+}
+
+test "meeting journal: a late failed discard cannot erase another session's commands for the same key" {
+  let h = mt_host()
+  mt_record(h)
+  let old = mt_occ(h)
+  mt_finalize(h, true)
+  h.store_keep_held = true
+  h.store_fails = true
+  h.cmd(CoreCmd::Meeting(MeetingCmd::DiscardPending(old)))
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Retry(true, old, false)))
+  h.store_fails = false
+  h.store_keep_held = false
+  h.cmd(CoreCmd::SignOut)
+  let _ = h.respond("POST", "/v1/comma/auth/logout", 200, "{\"signed_out\":true}")
+  mt_sign_in(h, "u_2")
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Enter(MT_KEY, "", 0, false)))
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Change(MT_KEY, "recording", MT_WAV)))
+  h.answer_kept()
+  debug_assert(mt_occ(h) != old && mt_occ(h) != "" && mt_state(h) == "pending/", "new key belongs to the new session")
+  debug_assert(h.core.meeting_interrupted() == [(MT_KEY, MT_WAV)] && h.core.meeting_entries().length() == 2, "both records retained")
+  debug_assert(mt_count(h, "POST", MT_UPLOADS) == 1 && h.core.meeting_pending().length() == 0, "no old session retry or failure")
+}
+
+test "meeting journal: failed enter, change and recovery remain retryable without sending unsaved actions" {
+  let h = mt_host()
+  h.store_fails = true
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Enter(MT_KEY, "", 0, false)))
+  debug_assert(mt_occ(h) == "" && mt_journal_error(h) && mt_count(h, "POST", "/v1/comma/groups/g_1/meeting-tasks") == 0, "failed entry")
+  h.store_fails = false
+  mt_record(h)
+  h.store_fails = true
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Change(MT_KEY, "paused", "")))
+  debug_assert(mt_journal_error(h) && mt_count(h, "POST", "/v1/comma/groups/g_1/meeting-tasks/") == 1, "no pause sent")
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Recover(MT_WAV, MT_NAME, MT_SIZE, MT_MS, 1, 16000, true)))
+  h.store_fails = false
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Settle("", true, [].to_imm())))
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Retry(false, "", false)))
+  debug_assert(mt_journal_error(h) && h.core.meeting_interrupted() == [(MT_KEY, MT_WAV)] && mt_count(h, "POST", MT_UPLOADS) == 0, "automatic cleanup preserves the recording")
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Retry(true, mt_occ(h), false)))
+  debug_assert(mt_count(h, "POST", MT_UPLOADS) == 1, "explicit retry saved the recovered file")
+  h.store_fails = true
+  debug_assert(h.respond("POST", MT_UPLOADS, 201, "{\"upload_id\":\"up_1\",\"part_size\":8388608}"), "upload started")
+  debug_assert(mt_count(h, "PUT", MT_UPLOADS) == 0 && mt_journal_error(h), "no part after a failed checkpoint")
+}
+
+test "meeting journal: stale and unrelated answers cannot release a queued discard" {
+  let h = mt_host()
+  mt_record(h)
+  let id = mt_occ(h)
+  h.store_keep_held = true
+  mt_finalize(h, true)
+  h.cmd(CoreCmd::Meeting(MeetingCmd::DiscardPending(id)))
+  let saved = h.held_keeps.remove(0)
+  let other = h.core.keep_batch([StoreOp::Put("other", "value")])
+  flush(h)
+  h.inputs.push(h.held_keeps.remove(0))
+  h.pump()
+  debug_assert(h.core.take_kept(other) == Some(true) && h.core.meeting_pending().length() == 0, "unrelated answer")
+  h.inputs.push(saved)
+  h.pump()
+  debug_assert(h.core.meeting_pending().length() == 1 && mt_count(h, "POST", MT_UPLOADS) == 0, "discard waiting")
+  h.inputs.push(saved)
+  h.pump()
+  debug_assert(mt_occ(h) == id, "duplicate finalize answer has no effect")
+  h.answer_kept()
+  debug_assert(mt_occ(h) == "" && mt_count(h, "POST", MT_UPLOADS) == 0, "discarded before any upload")
+}

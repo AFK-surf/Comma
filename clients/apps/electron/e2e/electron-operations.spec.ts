@@ -51,7 +51,7 @@ test.afterAll(async () => {
 });
 test.afterEach(async () => {
   if (app !== sharedApp) return closeElectronTestApp(app);
-  if (!page.isClosed()) await destroyElectronWindow(app, await app.browserWindow(page));
+  if (page && !page.isClosed()) await destroyElectronWindow(app, page);
 });
 
 async function launch<Arg = undefined>(options: ElectronLaunchOptions<Arg> = {}) {
@@ -163,6 +163,8 @@ test("a destroyed window takes the window server's late report", async () => {
   await hideElectronWindow(app, window);
   expect(await window.evaluate((hidden) => hidden.isVisible())).toBe(false);
   await destroyElectronWindow(app, window);
+  expect(page.isClosed()).toBe(true);
+  expect(app.windows()).not.toContain(page);
   expect(
     await window.evaluate((gone) => {
       try {
@@ -189,6 +191,8 @@ test("a close reports whether the app kept its window", async () => {
     (globalThis as unknown as { keep: boolean }).keep = false;
   });
   expect(await closeElectronWindow(app, page)).toBe("closed");
+  expect(page.isClosed()).toBe(true);
+  expect(app.windows()).not.toContain(page);
   expect(
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length)
   ).toBe(0);

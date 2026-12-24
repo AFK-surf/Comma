@@ -123,16 +123,19 @@ pub fn ProactivityHost::list_drafts(self : ProactivityHost, workspace_id : Strin
   if workspace_id == "" {
     return
   }
+  // (the worker drops it, or its answer, once another account is in)
+  self.sync_live()
   match self.api_worker {
-    Some(w) => { let _ = w.send(ProactivityApiCmd::ListDrafts(workspace_id)) }
+    Some(w) => { let _ = w.send(ProactivityApiCmd::ListDrafts(workspace_id, self.service.governance.auth_epoch)) }
     None => ()
   }
 }
 
 ///|
-/// The drafts of `workspace_id` read (`ok`): kept while that is still the workspace asked about.
-pub fn ProactivityHost::drafts_listed(self : ProactivityHost, workspace_id : String, ok : Bool, drafts : ImmArray[comma_app_state::ProactivityReadyDraft]) -> Unit {
-  if ok && workspace_id == self.drafts_ws {
+/// The drafts of `workspace_id` read (`ok`): kept while that is still the workspace asked about, and `auth_epoch` the
+/// account it was asked for.
+pub fn ProactivityHost::drafts_listed(self : ProactivityHost, workspace_id : String, auth_epoch : Int, ok : Bool, drafts : ImmArray[comma_app_state::ProactivityReadyDraft]) -> Unit {
+  if ok && workspace_id == self.drafts_ws && auth_epoch == self.service.governance.auth_epoch {
     self.ready_drafts = drafts.to_array()
   }
 }

@@ -161,7 +161,7 @@ fn reel_items(m : comma_app_state::AppModel) -> Array[ReelItem] {
 /// `home-reel.css:354-416`): `Enter` sends to Router Chat with the card's title and link while the card stays.
 fn home_card_ask_node(
   parent : view::View,
-  on_send : (String) -> Unit,
+  on_send : (String) -> Bool,
   field_ref? : signals::Ref[Option[ui::Field]],
   view_ref? : signals::Ref[Option[view::View]],
 ) -> view::View {
@@ -178,7 +178,9 @@ fn home_card_ask_node(
     if words == "" {
       return
     }
-    on_send(words)
+    if !on_send(words) {
+      return
+    }
     field.set("")
     comma_ui::cause(fn() {
       text_sig.set("")
@@ -1428,12 +1430,17 @@ pub fn home_reel_node(
                         routine_fn,
                         local=lc,
                         on_ask=fn(words : String) {
+                          if signals::untracked(fn() { m.has_failed_attachment("home") }) {
+                            m.act(comma_app_state::AppAction::SendTo("home", words))
+                            return false
+                          }
                           let (ct, rit) = signals::untracked(routine_fn)
                           let latest_title = if rit.title != "" { rit.title } else { ct }
                           let latest_url = rit.detail.link_href
                           let zh = signals::untracked(fn() { locale() == comma_i18n::Locale::ZhCn })
                           m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterInteract))
                           m.act(comma_app_state::AppAction::SendTo("home", ask_about_card(latest_title, latest_url, words, zh)))
+                          true
                         },
                         ask_field_ref~,
                         ask_view_ref~,

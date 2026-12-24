@@ -1,0 +1,539 @@
+// W28b (P-460): command palette `(group, conv, reveal)` preview isolation, SSOT FocusTaskPreview,
+// cloud + station context loading, 404 / missing-target fallback with monotonic default-page seq fence,
+// LRU + active-page protection, cancellation, version/TTL freshness, 401 sign-out safety, and workspace pruning.
+
+fn w28b_link(h : FakeHost, ws : String, cred : String) -> Unit {
+  if h.has_request("GET", "/v1/comma/stations/me") {
+    let _ = h.respond("GET", "/v1/comma/stations/me", 200, ME)
+  }
+  if h.mesh_opens.length() > 0 {
+    let open = h.mesh_opens[h.mesh_opens.length() - 1]
+    h.mesh_opened(open.0, Ok(("ep_w28b", KEY64)))
+  }
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/" + ws + "/station-credential", 200, "{\"credential\":\"" + cred + "\",\"expires_at\":9999999999}"), "credential for " + ws)
+}
+
+fn w28b_status_for(h : FakeHost, group : String, conv : String, reveal : String) -> Option[TaskPreviewStatus] {
+  for e in h.core.task_preview_entries() {
+    if e.group == group && e.conv == conv && e.reveal == reveal {
+      return Some(e.status)
+    }
+  }
+  None
+}
+
+fn w28b_msg_ids(h : FakeHost, group : String, conv : String, reveal : String) -> Array[String] {
+  let out : Array[String] = []
+  for m in h.core.task_preview_messages_for(group, conv, reveal) {
+    out.push(m.message_id)
+  }
+  out
+}
+
+fn w28b_station_entry(n : Int, text : String) -> String {
+  "{\"thread\":9,\"n\":" + n.to_string() + ",\"kind\":\"message\",\"target\":null,\"ts\":\"100" + n.to_string() + ".0\",\"authorKind\":\"agent\",\"author\":\"ag_1\",\"authorName\":\"Worker\",\"text\":\"" + text + "\",\"attachments\":[],\"quotes\":[],\"declared\":false,\"at\":170000000" + n.to_string() + "}"
+}
+
+fn w28b_reread_ws(h : FakeHost, list_json : String) -> Unit {
+  h.cmd(CoreCmd::Team(TeamCmd::AcceptInvitation("b_" + h.sent.length().to_string(), 1L)))
+  let _ = h.respond("POST", "/v1/comma/me/team-workspace-invitations/", 200, "{\"workspace\":{\"group_id\":\"g_x\",\"id\":\"ws_x\",\"name\":\"X\"}}")
+  debug_assert(respond_exact(h, "GET", "/v1/comma/workspaces", 200, list_json), "workspaces reread")
+}
+
+fn w28b_count_mesh_cancels(h : FakeHost, id : Int) -> Int {
+  let mut n = 0
+  for c in h.mesh_cancels { if c == id { n = n + 1 } }
+  n
+}
+
+fn w28b_focus(h : FakeHost, group : String, conv : String, reveal : String, ver~ : String = "") -> Unit {
+  h.cmd(CoreCmd::FocusTaskPreview(Some((group, conv, reveal, ver))))
+}
+
+fn w28b_task_row(group : String, id : String, status : String, updated : Double) -> comma_protocol::TaskConversation {
+  comma_protocol::TaskConversation::{
+    group_id: group, id, kind: "agent_task", status, title: id,
+    activity_status: None, origin: None, labels: [], requested_by: None,
+    requested_by_id: None, requested_by_avatar: None, review_version: None,
+    parent_message_id: None, created_at: Some(updated), updated_at: Some(updated),
+    loop_state: None, client_platform: None, last_message_role: None,
+    last_message_text: None, latest_agent_text: None, origin_thread_preview: None,
+    origin_thread_root_message_id: None, latest_collab_message: None,
+    together: [], together_count: None, task_loop: None, pull_request: None,
+    runs_on: None, station_host: None, run_started_at: None,
+  }
+}
+
+test "w28b core: (group, conv, reveal) isolates same conv across cloud & station and keeps Home default projection clean" {
+  let h = fu_host_two_ws()
+  h.cmd(CoreCmd::OpenTaskIn("g_1", "t_same"))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t_same", 200, "{\"group_id\":\"g_1\",\"id\":\"t_same\",\"title\":\"A\",\"status\":\"active\",\"kind\":\"agent_task\",\"messages\":[" + fu_msg("a1", 1, "agent", "") + "]}"), "open A")
+
+  w28b_focus(h, "g_2", "t_same", "")
+  debug_assert(h.core.current_workspace() == Some("ws_1"), "active workspace stays ws_1")
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_2/conversations/t_same/messages?limit=20"), "requests B default page")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_2/conversations/t_same/messages?limit=20", 200, fu_page([fu_msg("b1", 1, "agent", "")])), "B default replied")
+
+  w28b_focus(h, "g_2", "t_same", "m_ctx")
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_2/conversations/t_same/messages/m_ctx/context"), "requests B context")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_2/conversations/t_same/messages/m_ctx/context", 200, fu_page([fu_msg("m_ctx", 10, "agent", "")])), "B context replied")
+
+  w28b_focus(h, "g_1", "t_same", "")
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/conversations/t_same/messages?limit=20"), "requests A default page (no unverified open-chat shortcut)")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t_same/messages?limit=20", 200, fu_page([fu_msg("a1", 1, "agent", "")])), "A default replied")
+  w28b_focus(h, "g_1", "t_same", "a_ctx")
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/conversations/t_same/messages/a_ctx/context"), "requests A context")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t_same/messages/a_ctx/context", 200, fu_page([fu_msg("a_ctx", 9, "agent", "")])), "A context replied")
+
+  debug_assert(w28b_msg_ids(h, "g_1", "t_same", "") == ["a1"], "g_1 default holds A message")
+  debug_assert(w28b_msg_ids(h, "g_2", "t_same", "") == ["b1"], "g_2 default holds B message")
+  debug_assert(w28b_msg_ids(h, "g_2", "t_same", "m_ctx") == ["m_ctx"], "g_2 context holds m_ctx")
+  debug_assert(w28b_msg_ids(h, "g_1", "t_same", "a_ctx") == ["a_ctx"], "g_1 context holds a_ctx")
+  debug_assert(h.core.task_previews().length() == 1 && h.core.task_previews()[0].0 == "t_same", "default projection contains only g_1 default")
+  debug_assert(h.core.task_preview_messages("t_same").length() == 1 && h.core.task_preview_messages("t_same")[0].message_id == "a1", "default messages unpolluted")
+
+  w28b_focus(h, "g_2", "station:st_1:9", "station:st_1:9:7")
+  debug_assert(h.core.current_workspace() == Some("ws_1"), "station preview does not switch ws_1")
+  w28b_link(h, "ws_2", "cred_b")
+  let (id_b, req_b) = last_ask(h)
+  debug_assert(req_b.credential == "cred_b" && req_b.path == "/threads/9/entries?from=1&to=31", "B station context uses B credential and range: " + req_b.path)
+  h.mesh_done(id_b, MeshResult::MeshAnswered(200, [], ("{\"last\":10,\"entries\":[" + w28b_station_entry(7, "from B station") + "]}").to_bytes()))
+  debug_assert(w28b_msg_ids(h, "g_2", "station:st_1:9", "station:st_1:9:7") == ["station:st_1:9:7"], "g_2 station context stored")
+  debug_assert(w28b_status_for(h, "g_1", "station:st_1:9", "station:st_1:9:7") is None, "g_1 station slot untouched")
+}
+
+test "w28b core: cloud 404 fallback and station missing-target fallback fence late replies against newer default seq" {
+  let h = fu_host_two_ws()
+  w28b_focus(h, "g_1", "t_404", "m_gone")
+  debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations/t_404/messages/m_gone/context", 404, "{\"error\":\"not_found\"}"), "404 on context")
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/conversations/t_404/messages?limit=20"), "fallback requested")
+  // Home starts a newer default read while fallback is still pending.
+  h.cmd(CoreCmd::LoadTaskPreview("g_1", "t_404"))
+  let mut fallback_idx = -1
+  let mut default_idx = -1
+  for i, s in h.sent {
+    if s.req.method == "GET" && s.req.path == "/v1/comma/groups/g_1/conversations/t_404/messages?limit=20" {
+      if fallback_idx < 0 { fallback_idx = i } else { default_idx = i }
+    }
+  }
+  debug_assert(fallback_idx >= 0 && default_idx > fallback_idx, "both fallback and newer default sent")
+  h.answer_id(h.sent[default_idx].id, 200, [], fu_page([fu_msg("m_new", 20, "agent", "")]).to_bytes())
+  debug_assert(w28b_status_for(h, "g_1", "t_404", "") == Some(TaskPreviewStatus::Ready("words m_new")), "newer default committed")
+  h.answer_id(h.sent[fallback_idx].id, 200, [], fu_page([fu_msg("m_old", 5, "agent", "")]).to_bytes())
+  debug_assert(w28b_status_for(h, "g_1", "t_404", "") == Some(TaskPreviewStatus::Ready("words m_new")), "late 404 fallback MUST NOT overwrite newer default")
+  debug_assert(w28b_status_for(h, "g_1", "t_404", "m_gone") == Some(TaskPreviewStatus::Ready("words m_old")), "context slot settles cleanly")
+
+  w28b_focus(h, "g_1", "t_404b", "m_gone")
+  h.cmd(CoreCmd::LoadTaskPreview("g_1", "t_404b"))
+  debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations/t_404b/messages?limit=20", 200, fu_page([fu_msg("m_fresh", 30, "agent", "")])), "default first")
+  debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations/t_404b/messages/m_gone/context", 404, "{\"error\":\"not_found\"}"), "older context 404 later")
+  debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations/t_404b/messages?limit=20", 200, fu_page([fu_msg("m_stale", 1, "agent", "")])), "fallback arrives later")
+  debug_assert(w28b_status_for(h, "g_1", "t_404b", "") == Some(TaskPreviewStatus::Ready("words m_fresh")), "older 404 fallback fenced out")
+
+  w28b_focus(h, "g_1", "station:st_1:9", "station:st_1:9:7")
+  w28b_link(h, "ws_1", "cred_a")
+  let (st_ctx_id, st_ctx_req) = last_ask(h)
+  debug_assert(st_ctx_req.path == "/threads/9/entries?from=1&to=31", "station context asked")
+  h.mesh_done(st_ctx_id, MeshResult::MeshAnswered(200, [], ("{\"last\":9,\"entries\":[" + w28b_station_entry(9, "other") + "]}").to_bytes()))
+  let (st_fb_id, st_fb_req) = last_ask(h)
+  debug_assert(st_fb_req.path == "/threads/9/entries?limit=50", "station missing target fell back to latest")
+  h.mesh_done(st_fb_id, MeshResult::MeshAnswered(200, [], ("{\"last\":9,\"entries\":[" + w28b_station_entry(9, "latest station") + "]}").to_bytes()))
+  debug_assert(w28b_status_for(h, "g_1", "station:st_1:9", "") == Some(TaskPreviewStatus::Ready("latest station")), "station fallback updated empty default")
+  debug_assert(w28b_msg_ids(h, "g_1", "station:st_1:9", "station:st_1:9:7") == ["station:st_1:9:9"], "station context settled on fallback")
+}
+
+test "w28b core: ordinary default D1 pending -> C2 404 -> fallback D2 lands -> late D1 never rolls back D2 (cloud & station)" {
+  let h = fu_host_two_ws()
+  h.cmd(CoreCmd::LoadTaskPreview("g_1", "t_ord"))
+  let mut d1_id = -1
+  for s in h.sent {
+    if s.req.method == "GET" && s.req.path == "/v1/comma/groups/g_1/conversations/t_ord/messages?limit=20" { d1_id = s.id }
+  }
+  debug_assert(d1_id >= 0, "D1 sent")
+  w28b_focus(h, "g_1", "t_ord", "m_c2")
+  debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations/t_ord/messages/m_c2/context", 404, "{\"error\":\"not_found\"}"), "C2 404")
+  let mut d2_id = -1
+  for s in h.sent {
+    if s.req.method == "GET" && s.req.path == "/v1/comma/groups/g_1/conversations/t_ord/messages?limit=20" && s.id != d1_id { d2_id = s.id }
+  }
+  debug_assert(d2_id >= 0, "D2 fallback sent")
+  h.answer_id(d2_id, 200, [], fu_page([fu_msg("m_d2", 20, "agent", "")]).to_bytes())
+  debug_assert(w28b_status_for(h, "g_1", "t_ord", "") == Some(TaskPreviewStatus::Ready("words m_d2")), "D2 committed")
+  h.answer_id(d1_id, 200, [], fu_page([fu_msg("m_d1", 1, "agent", "")]).to_bytes())
+  debug_assert(w28b_status_for(h, "g_1", "t_ord", "") == Some(TaskPreviewStatus::Ready("words m_d2")), "late D1 did not overwrite D2")
+  debug_assert(w28b_msg_ids(h, "g_1", "t_ord", "") == ["m_d2"], "D2 messages preserved")
+
+  h.cmd(CoreCmd::LoadTaskPreview("g_1", "station:st_1:12"))
+  w28b_link(h, "ws_1", "cred_s")
+  let (st_d1, _) = last_ask(h)
+  w28b_focus(h, "g_1", "station:st_1:12", "station:st_1:12:8")
+  let (st_c2, _) = last_ask(h)
+  h.mesh_done(st_c2, MeshResult::MeshAnswered(200, [], ("{\"last\":9,\"entries\":[" + w28b_station_entry(9, "miss") + "]}").to_bytes()))
+  let (st_d2, _) = last_ask(h)
+  h.mesh_done(st_d2, MeshResult::MeshAnswered(200, [], ("{\"last\":20,\"entries\":[" + w28b_station_entry(20, "station D2") + "]}").to_bytes()))
+  debug_assert(w28b_status_for(h, "g_1", "station:st_1:12", "") == Some(TaskPreviewStatus::Ready("station D2")), "station D2 committed")
+  h.mesh_done(st_d1, MeshResult::MeshAnswered(200, [], ("{\"last\":1,\"entries\":[" + w28b_station_entry(1, "stale station D1") + "]}").to_bytes()))
+  debug_assert(w28b_status_for(h, "g_1", "station:st_1:12", "") == Some(TaskPreviewStatus::Ready("station D2")), "late station D1 did not overwrite D2")
+}
+
+test "w28b core: removing workspace prunes only its cache, cancels its station preview, and fences late replies even after re-add" {
+  let h = fu_host_two_ws()
+  w28b_focus(h, "g_1", "t_a", "")
+  debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations/t_a/messages?limit=20", 200, fu_page([fu_msg("a1", 1, "agent", "")])), "A ready")
+  // Keep B cloud and B station in-flight concurrently via Home + Focus.
+  w28b_focus(h, "g_2", "station:st_2:9", "station:st_2:9:4")
+  w28b_link(h, "ws_2", "cred_b")
+  let (mid_b, req_b) = last_ask(h)
+  debug_assert(req_b.credential == "cred_b" && req_b.path == "/threads/9/entries?from=1&to=28", "B station in flight")
+  h.cmd(CoreCmd::LoadTaskPreview("g_2", "t_b_old"))
+  let mut old_req_id = -1
+  for s in h.sent {
+    if s.req.method == "GET" && s.req.path == "/v1/comma/groups/g_2/conversations/t_b_old/messages?limit=20" { old_req_id = s.id }
+  }
+  debug_assert(old_req_id >= 0, "t_b_old sent before removal")
+
+  let only_ws1 = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"WS A\",\"status\":\"ready\"}]}"
+  w28b_reread_ws(h, only_ws1)
+  debug_assert(w28b_status_for(h, "g_1", "t_a", "") == Some(TaskPreviewStatus::Ready("words a1")), "ws_1 cache preserved")
+  debug_assert(w28b_status_for(h, "g_2", "t_b_old", "") is None, "ws_2 t_b_old preview cleared")
+  debug_assert(w28b_status_for(h, "g_2", "station:st_2:9", "station:st_2:9:4") is None, "ws_2 station preview cleared")
+  debug_assert(w28b_count_mesh_cancels(h, mid_b) == 1, "in-flight ws_2 station preview cancelled")
+
+  h.mesh_done(mid_b, MeshResult::MeshAnswered(200, [], ("{\"last\":4,\"entries\":[" + w28b_station_entry(4, "late station") + "]}").to_bytes()))
+  debug_assert(w28b_status_for(h, "g_2", "station:st_2:9", "station:st_2:9:4") is None, "late station dropped while removed")
+
+  let both = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"WS A\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"WS B\",\"status\":\"ready\"}]}"
+  w28b_reread_ws(h, both)
+  h.answer_id(old_req_id, 200, [], fu_page([fu_msg("b_stale_after_readd", 1, "agent", "")]).to_bytes())
+  debug_assert(w28b_status_for(h, "g_2", "t_b_old", "") is None, "pre-removal reply fenced after re-add")
+  let ver_before = h.core.version_task_previews()
+  w28b_focus(h, "g_2", "t_b_fresh", "")
+  debug_assert(h.core.version_task_previews() > ver_before, "re-added ws_2 can preview again")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_2/conversations/t_b_fresh/messages?limit=20", 200, fu_page([fu_msg("b_ok", 2, "agent", "")])), "re-added ws_2 succeeds")
+  debug_assert(w28b_status_for(h, "g_2", "t_b_fresh", "") == Some(TaskPreviewStatus::Ready("words b_ok")), "fresh B preview works")
+}
+
+test "w28b core: SSOT FocusTaskPreview version/TTL (real self.now), unlisted updated_at refresh, default v2 beats ctx v1, failed retry" {
+  let h = fu_host_two_ws()
+  h.core.tasks.items = [
+    w28b_task_row("g_1", "t_act", "active", 1700000000.0),
+    w28b_task_row("g_1", "t_end", "completed", 1700000000.0),
+  ]
+  w28b_focus(h, "g_1", "t_act", "")
+  debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations/t_act/messages?limit=20", 200, fu_page([fu_msg("a1", 1, "agent", "")])), "active loaded")
+  w28b_focus(h, "g_1", "t_end", "")
+  debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations/t_end/messages?limit=20", 200, fu_page([fu_msg("e1", 1, "agent", "")])), "ended loaded")
+  h.advance(10_000L)
+  w28b_focus(h, "g_1", "t_act", "")
+  w28b_focus(h, "g_1", "t_end", "")
+  debug_assert(!h.has_request("GET", "/v1/comma/groups/g_1/conversations/t_act/messages?limit=20"), "active fresh at 10s")
+  debug_assert(!h.has_request("GET", "/v1/comma/groups/g_1/conversations/t_end/messages?limit=20"), "ended fresh at 10s")
+  // Past 20s using real Core clock: switching back refreshes active task, keeps old page, leaves ended cached.
+  h.advance(11_000L)
+  w28b_focus(h, "g_1", "t_act", "")
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/conversations/t_act/messages?limit=20"), "active refreshed after 20s")
+  debug_assert(w28b_status_for(h, "g_1", "t_act", "") == Some(TaskPreviewStatus::Ready("words a1")), "active keeps old page while refreshing")
+  // Expired refresh cancelled when switching to another row; late 404 on expired context triggers no 2nd GET.
+  w28b_focus(h, "g_1", "t_exp_ctx", "m_x")
+  debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations/t_exp_ctx/messages/m_x/context", 200, fu_page([fu_msg("m_x", 1, "agent", "")])), "ctx loaded")
+  h.advance(21_000L)
+  w28b_focus(h, "g_1", "t_exp_ctx", "m_x")
+  let mut ref_id = -1
+  for s in h.sent {
+    if s.req.method == "GET" && s.req.path == "/v1/comma/groups/g_1/conversations/t_exp_ctx/messages/m_x/context" { ref_id = s.id }
+  }
+  debug_assert(ref_id >= 0, "expired refresh GET sent")
+  w28b_focus(h, "g_1", "t_end", "")
+  debug_assert(!h.has_request("GET", "/v1/comma/groups/g_1/conversations/t_end/messages?limit=20"), "ended still fresh at 42s")
+  h.answer_id(ref_id, 404, [], "{\"error\":\"not_found\"}".to_bytes())
+  debug_assert(!h.has_request("GET", "/v1/comma/groups/g_1/conversations/t_exp_ctx/messages?limit=20"), "cancelled expired refresh 404 sends NO fallback GET")
+
+  // Unlisted hit updated_at v1 -> v2 triggers refresh immediately even inside 20s TTL.
+  w28b_focus(h, "g_1", "t_unlist", "m_u", ver="1700000000000")
+  debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations/t_unlist/messages/m_u/context", 200, fu_page([fu_msg("m_u", 1, "agent", "")])), "unlisted v1 loaded")
+  w28b_focus(h, "g_1", "t_unlist", "m_u", ver="1700000000000")
+  debug_assert(!h.has_request("GET", "/v1/comma/groups/g_1/conversations/t_unlist/messages/m_u/context"), "same unlisted ver_hint sends 0 GETs")
+  w28b_focus(h, "g_1", "t_unlist", "m_u", ver="1700000050000")
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/conversations/t_unlist/messages/m_u/context"), "changed unlisted ver_hint refreshes")
+  debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations/t_unlist/messages/m_u/context", 200, fu_page([fu_msg("m_u", 2, "agent", "")])), "unlisted v2 answered")
+
+  // m10 cached v1 -> Home default page updated to v2 holding m10 -> re-focusing m10 touches v2 default (no redundant GET).
+  h.core.tasks.items = [w28b_task_row("g_1", "t_m10", "active", 1700000001.0)]
+  w28b_focus(h, "g_1", "t_m10", "m10")
+  debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations/t_m10/messages/m10/context", 200, fu_page([fu_msg("m10", 1, "agent", "")])), "m10 v1 loaded")
+  h.core.tasks.items = [w28b_task_row("g_1", "t_m10", "active", 1700000002.0)]
+  h.cmd(CoreCmd::LoadTaskPreview("g_1", "t_m10"))
+  debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations/t_m10/messages?limit=20", 200, fu_page([fu_msg("m10", 2, "agent", "")])), "Home default v2 holds m10")
+  w28b_focus(h, "g_1", "t_m10", "m10")
+  debug_assert(!h.has_request("GET", "/v1/comma/groups/g_1/conversations/t_m10/messages/m10/context"), "reuses newer fresh Home default v2 without redundant GET")
+
+  // Failed preview retries immediately on next FocusTaskPreview.
+  w28b_focus(h, "g_1", "t_fail", "m_1")
+  debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations/t_fail/messages/m_1/context", 500, "{\"error\":\"boom\"}"), "500 fail")
+  debug_assert(w28b_status_for(h, "g_1", "t_fail", "m_1") == Some(TaskPreviewStatus::Failed), "marked Failed")
+  w28b_focus(h, "g_1", "t_fail", "m_1")
+  debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations/t_fail/messages/m_1/context", 200, fu_page([fu_msg("m_1", 1, "agent", "")])), "retry succeeded")
+  debug_assert(w28b_status_for(h, "g_1", "t_fail", "m_1") == Some(TaskPreviewStatus::Ready("words m_1")), "recovered from Failed")
+}
+
+test "w28b core: FocusTaskPreview(None) cancels first-row auto-preview & station GET while protecting Home default read" {
+  let h = fu_host_two_ws()
+  w28b_focus(h, "g_1", "t_cxl", "m_gone")
+  let mut cxl_id = -1
+  for s in h.sent {
+    if s.req.method == "GET" && s.req.path == "/v1/comma/groups/g_1/conversations/t_cxl/messages/m_gone/context" { cxl_id = s.id }
+  }
+  debug_assert(cxl_id >= 0, "context GET sent")
+  h.cmd(CoreCmd::FocusTaskPreview(None))
+  debug_assert(!h.has_request("GET", "/v1/comma/groups/g_1/conversations/t_cxl/messages/m_gone/context"), "aborted")
+  debug_assert(w28b_status_for(h, "g_1", "t_cxl", "m_gone") is None, "Loading cleared on cancel")
+  h.answer_id(cxl_id, 404, [], "{\"error\":\"not_found\"}".to_bytes())
+  debug_assert(!h.has_request("GET", "/v1/comma/groups/g_1/conversations/t_cxl/messages?limit=20"), "no fallback GET after cancel")
+
+  w28b_focus(h, "g_1", "station:st_1:3", "station:st_1:3:2")
+  w28b_link(h, "ws_1", "cred_c")
+  let (mid, _) = last_ask(h)
+  h.cmd(CoreCmd::FocusTaskPreview(None))
+  debug_assert(w28b_count_mesh_cancels(h, mid) == 1, "station call cancelled")
+  h.mesh_done(mid, MeshResult::MeshAnswered(200, [], ("{\"last\":1,\"entries\":[]}").to_bytes()))
+  debug_assert(h.mesh_asks.length() == 0, "no station fallback after cancel: \{h.mesh_asks.length()}")
+
+  h.cmd(CoreCmd::LoadTaskPreview("g_1", "t_shared"))
+  w28b_focus(h, "g_1", "t_shared", "")
+  h.cmd(CoreCmd::FocusTaskPreview(None))
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/conversations/t_shared/messages?limit=20"), "Home default read survives palette close")
+  debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations/t_shared/messages?limit=20", 200, fu_page([fu_msg("hs", 1, "agent", "")])), "Home default answered")
+  debug_assert(w28b_status_for(h, "g_1", "t_shared", "") == Some(TaskPreviewStatus::Ready("words hs")), "Home received result")
+}
+
+test "w28b core: 24 pages full -> FocusTaskPreview cache hit promotes oldest page -> Home new page never evicts active page" {
+  let h = fu_host_two_ws()
+  h.cmd(CoreCmd::LoadTaskPreview("g_1", "t_home"))
+  debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations/t_home/messages?limit=20", 200, fu_page([fu_msg("hm", 1, "agent", "")])), "home ready")
+  for i in 0..<24 {
+    let r = "m_" + i.to_string()
+    w28b_focus(h, "g_1", "t_lru", r)
+    debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations/t_lru/messages/" + r + "/context", 200, fu_page([fu_msg(r, i + 1, "agent", "")])), "loaded " + r)
+  }
+  // Cache hit via FocusTaskPreview (0 HTTP!) promotes m_0 to MRU and marks it active.
+  w28b_focus(h, "g_1", "t_lru", "m_0")
+  debug_assert(!h.has_request("GET", "/v1/comma/groups/g_1/conversations/t_lru/messages/m_0/context"), "m_0 cache hit sends 0 GETs")
+  // Home loads new pages: m_0 stays protected and m_1 is evicted first!
+  h.cmd(CoreCmd::LoadTaskPreview("g_1", "t_new_home"))
+  debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations/t_new_home/messages?limit=20", 200, fu_page([fu_msg("nh", 1, "agent", "")])), "new home loaded")
+  debug_assert(h.core.task_preview_kept_for("g_1", "t_lru", "m_0"), "active m_0 protected from Home eviction")
+  w28b_focus(h, "g_1", "t_lru", "m_24")
+  debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations/t_lru/messages/m_24/context", 200, fu_page([fu_msg("m_24", 25, "agent", "")])), "loaded m_24")
+  debug_assert(w28b_status_for(h, "g_1", "t_lru", "m_1") is None && !h.core.task_preview_kept_for("g_1", "t_lru", "m_1"), "LRU m_1 evicted completely")
+  debug_assert(w28b_status_for(h, "g_1", "t_lru", "m_0") is Some(_) && h.core.task_preview_kept_for("g_1", "t_lru", "m_0"), "promoted m_0 kept")
+  debug_assert(w28b_status_for(h, "g_1", "t_home", "") == Some(TaskPreviewStatus::Ready("words hm")), "Home default kept")
+  let mut ctx_count = 0
+  for e in h.core.task_preview_entries() { if e.reveal != "" { ctx_count = ctx_count + 1 } }
+  debug_assert(ctx_count <= 25, "inactive contexts bounded (24 + active): \{ctx_count}")
+}
+
+test "w28b core: web cookie 401 signs out synchronously without writing Failed back, and new account reloads cleanly" {
+  let web_info = HostInfo::{
+    ..test_host_info(),
+    client: comma_protocol::ClientIdentity::{ kind: "web", platform: "macos", version: Some("1.0") },
+    client_kind: comma_protocol::ClientKind::Web,
+    google: true,
+  }
+  let h = FakeHost::new(web_info)
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 401, "{\"error\":\"unauthorized\"}"), "probe 401")
+  let _ = h.respond("GET", "/v1/comma/auth/guest", 200, "{\"enabled\":true}")
+  h.cmd(CoreCmd::SignInWithGoogle)
+  debug_assert(h.respond("POST", "/v1/comma/auth/google/attempt", 200, "{\"attempt_id\":\"gla_1\",\"client_id\":\"cid\",\"nonce\":\"n1\",\"platform\":\"web\"}"), "attempt")
+  debug_assert(h.grant_google_id_token("tok-1"), "token 1")
+  debug_assert(h.respond("POST", "/v1/comma/auth/google", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_w1\",\"user\":{\"id\":\"u_1\",\"email\":\"a@example.com\"}}"), "signed in 1")
+  let _ = h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"a@example.com\",\"name\":\"A\",\"locale\":\"en\"}")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"WS A\",\"status\":\"ready\"}]}"), "ws 1")
+  w28b_focus(h, "g_1", "t_401", "m_1")
+  debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations/t_401/messages/m_1/context", 401, "{\"error\":\"unauthorized\"}"), "preview 401")
+  debug_assert(phase(h) == "signed_out", "web cookie 401 signed out synchronously")
+  debug_assert(h.core.task_preview_entries().length() == 0, "NO Failed entry written back after 401")
+  h.cmd(CoreCmd::SignInWithGoogle)
+  debug_assert(h.respond("POST", "/v1/comma/auth/google/attempt", 200, "{\"attempt_id\":\"gla_2\",\"client_id\":\"cid\",\"nonce\":\"n2\",\"platform\":\"web\"}"), "attempt 2")
+  debug_assert(h.grant_google_id_token("tok-2"), "token 2")
+  debug_assert(h.respond("POST", "/v1/comma/auth/google", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_w2\",\"user\":{\"id\":\"u_2\",\"email\":\"b@example.com\"}}"), "signed in 2")
+  let _ = h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_2\",\"email\":\"b@example.com\",\"name\":\"B\",\"locale\":\"en\"}")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"WS A\",\"status\":\"ready\"}]}"), "ws 2")
+  w28b_focus(h, "g_1", "t_401", "m_1")
+  debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations/t_401/messages/m_1/context", 200, fu_page([fu_msg("m_1", 1, "agent", "")])), "new account preview succeeded")
+  debug_assert(w28b_status_for(h, "g_1", "t_401", "m_1") == Some(TaskPreviewStatus::Ready("words m_1")), "new account slot Ready")
+}
+
+test "w28b core R4: closed chat never masquerades as fresh v2; in-flight v1 upgrades to v2; on_task_list proactively refreshes" {
+  let h = fu_host_two_ws()
+  let list_v1 = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"t_r4\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"T\",\"updated_at\":1700000001}],\"next_cursor\":null}"
+  let list_v2 = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"t_r4\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"T\",\"updated_at\":1700000002}],\"next_cursor\":null}"
+  debug_assert(respond_exact(h, "GET", comma_protocol::task_list_path("g_1", None), 200, list_v1), "list v1")
+  // P1-2: open T and read v1, close T, advance 31s, list becomes v2, refocus T -> MUST send GET!
+  h.cmd(CoreCmd::OpenTaskIn("g_1", "t_r4"))
+  debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations/t_r4", 200, "{\"group_id\":\"g_1\",\"id\":\"t_r4\",\"title\":\"T\",\"status\":\"active\",\"kind\":\"agent_task\",\"messages\":[" + fu_msg("v1_msg", 1, "agent", "") + "]}"), "open t_r4 v1")
+  h.cmd(CoreCmd::CloseChat("t_r4"))
+  h.advance(31_000L)
+  h.cmd(CoreCmd::RefreshTasks)
+  debug_assert(respond_exact(h, "GET", comma_protocol::task_list_path("g_1", None), 200, list_v2), "list v2")
+  w28b_focus(h, "g_1", "t_r4", "")
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/conversations/t_r4/messages?limit=20"), "closed chat v1 did NOT masquerade as fresh v2")
+  debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations/t_r4/messages?limit=20", 200, fu_page([fu_msg("v2_msg", 2, "agent", "")])), "v2 preview loaded")
+  debug_assert(w28b_msg_ids(h, "g_1", "t_r4", "") == ["v2_msg"], "fresh v2 stored")
+
+  // P1-3 (proactive): while focus stays on t_r4, on_task_list pushing v3 immediately triggers refresh!
+  let list_v3 = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"t_r4\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"T\",\"updated_at\":1700000003}],\"next_cursor\":null}"
+  h.cmd(CoreCmd::RefreshTasks)
+  debug_assert(respond_exact(h, "GET", comma_protocol::task_list_path("g_1", None), 200, list_v3), "list v3")
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/conversations/t_r4/messages?limit=20"), "on_task_list v3 proactively refreshed active preview")
+  debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations/t_r4/messages?limit=20", 200, fu_page([fu_msg("v3_msg", 3, "agent", "")])), "v3 preview loaded")
+
+  // P1-3 (in-flight upgrade): v1 GET in flight -> Focus(v2) cancels v1 and sends v2; late v1 reply dropped!
+  w28b_focus(h, "g_1", "t_upg", "m_u", ver="1700000010000")
+  let mut req_v1 = -1
+  for s in h.sent { if s.req.path == "/v1/comma/groups/g_1/conversations/t_upg/messages/m_u/context" { req_v1 = s.id } }
+  debug_assert(req_v1 >= 0, "v1 GET sent")
+  w28b_focus(h, "g_1", "t_upg", "m_u", ver="1700000020000")
+  let mut req_v2 = -1
+  for s in h.sent { if s.req.path == "/v1/comma/groups/g_1/conversations/t_upg/messages/m_u/context" && s.id != req_v1 { req_v2 = s.id } }
+  debug_assert(req_v2 >= 0, "v2 GET issued immediately")
+  h.answer_id(req_v1, 200, [], "{\"data\":[{\"message_id\":\"m_u\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"content\":[{\"type\":\"text\",\"text\":\"v1 body\"}]}]}".to_bytes())
+  debug_assert(w28b_status_for(h, "g_1", "t_upg", "m_u") == Some(TaskPreviewStatus::Loading), "late v1 reply dropped")
+  h.answer_id(req_v2, 200, [], "{\"data\":[{\"message_id\":\"m_u\",\"seq\":2,\"kind\":\"message\",\"actor_type\":\"agent\",\"content\":[{\"type\":\"text\",\"text\":\"v2 body\"}]}]}".to_bytes())
+  debug_assert(w28b_status_for(h, "g_1", "t_upg", "m_u") == Some(TaskPreviewStatus::Ready("v2 body")), "v2 reply committed")
+}
+
+test "w28b core R4: 409 same-account refresh recovers preview; borrowed v2 default protected; SelectWorkspace cancels cloud GET" {
+  // P2-1: Web cookie 409 session_changed -> same account lease 2 -> reopen_streams re-issues preview GET.
+  let web_info = HostInfo::{
+    ..test_host_info(),
+    client: comma_protocol::ClientIdentity::{ kind: "web", platform: "macos", version: Some("1.0") },
+    client_kind: comma_protocol::ClientKind::Web,
+    google: true,
+  }
+  let hw = FakeHost::new(web_info)
+  hw.start()
+  debug_assert(hw.respond("GET", "/v1/comma/auth/session", 401, "{\"error\":\"unauthorized\"}"), "probe 401")
+  let _ = hw.respond("GET", "/v1/comma/auth/guest", 200, "{\"enabled\":true}")
+  hw.cmd(CoreCmd::SignInWithGoogle)
+  debug_assert(hw.respond("POST", "/v1/comma/auth/google/attempt", 200, "{\"attempt_id\":\"gla_r4\",\"client_id\":\"cid\",\"nonce\":\"nr4\",\"platform\":\"web\"}"), "attempt")
+  debug_assert(hw.grant_google_id_token("tok-r4"), "token")
+  debug_assert(hw.respond("POST", "/v1/comma/auth/google", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_r4_1\",\"user\":{\"id\":\"u_r4\",\"email\":\"r4@example.com\"}}"), "signed in 1")
+  let _ = hw.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_r4\",\"email\":\"r4@example.com\",\"name\":\"R4\",\"locale\":\"en\"}")
+  debug_assert(hw.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"WS A\",\"status\":\"ready\"}]}"), "ws 1")
+  w28b_focus(hw, "g_1", "t_409", "m_409")
+  debug_assert(respond_exact(hw, "GET", "/v1/comma/groups/g_1/conversations/t_409/messages/m_409/context", 409, "{\"error\":\"session_changed\"}"), "409 closes lease")
+  debug_assert(hw.respond("GET", "/v1/comma/auth/session", 200, "{\"status\":\"signed_in\",\"expires_at\":2000000000,\"session_id\":\"s_r4_2\",\"user\":{\"id\":\"u_r4\",\"email\":\"r4@example.com\"}}"), "same account lease 2")
+  debug_assert(hw.has_request("GET", "/v1/comma/groups/g_1/conversations/t_409/messages/m_409/context"), "409 same-account recovery re-issued preview GET")
+  debug_assert(respond_exact(hw, "GET", "/v1/comma/groups/g_1/conversations/t_409/messages/m_409/context", 200, fu_page([fu_msg("m_409", 1, "agent", "")])), "recovered GET answered")
+  debug_assert(w28b_status_for(hw, "g_1", "t_409", "m_409") == Some(TaskPreviewStatus::Ready("words m_409")), "preview Ready after 409 recovery")
+
+  // P2-2: old ctx (m10 v1) and newer default page (m10 v2) coexist; focusing m10 borrows v2 default without
+  // redundant context GET, and landing 26 other Home default pages via real requests NEVER evicts v2 default.
+  let h = fu_host_two_ws()
+  let list_v1_b = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"t_b\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"B\",\"updated_at\":1700000001}],\"next_cursor\":null}"
+  let list_v2_b = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"t_b\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"B\",\"updated_at\":1700000002}],\"next_cursor\":null}"
+  debug_assert(respond_exact(h, "GET", comma_protocol::task_list_path("g_1", None), 200, list_v1_b), "list v1 for t_b")
+  let m10_v1 = "{\"data\":[{\"message_id\":\"m10\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"content\":[{\"type\":\"text\",\"text\":\"v1 body\"}]}]}"
+  let m10_v2 = "{\"data\":[{\"message_id\":\"m10\",\"seq\":2,\"kind\":\"message\",\"actor_type\":\"agent\",\"content\":[{\"type\":\"text\",\"text\":\"v2 body\"}]}]}"
+  w28b_focus(h, "g_1", "t_b", "m10")
+  debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations/t_b/messages/m10/context", 200, m10_v1), "old ctx m10 v1 loaded")
+  debug_assert(w28b_status_for(h, "g_1", "t_b", "m10") == Some(TaskPreviewStatus::Ready("v1 body")), "ctx holds v1")
+  h.cmd(CoreCmd::FocusTaskPreview(None))
+  h.cmd(CoreCmd::RefreshTasks)
+  debug_assert(respond_exact(h, "GET", comma_protocol::task_list_path("g_1", None), 200, list_v2_b), "list v2 for t_b")
+  h.cmd(CoreCmd::LoadTaskPreview("g_1", "t_b"))
+  debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations/t_b/messages?limit=20", 200, m10_v2), "newer default m10 v2 loaded")
+  debug_assert(w28b_status_for(h, "g_1", "t_b", "") == Some(TaskPreviewStatus::Ready("v2 body")), "default holds v2")
+  w28b_focus(h, "g_1", "t_b", "m10")
+  debug_assert(!h.has_request("GET", "/v1/comma/groups/g_1/conversations/t_b/messages/m10/context"), "borrowed v2 default without redundant GET")
+  for i in 0..<26 {
+    let tid = "t_home_" + i.to_string()
+    h.cmd(CoreCmd::LoadTaskPreview("g_1", tid))
+    debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations/" + tid + "/messages?limit=20", 200, fu_page([fu_msg("hp_" + i.to_string(), i + 1, "agent", "")])), "home page " + i.to_string() + " loaded")
+  }
+  debug_assert(!h.core.task_preview_kept_for("g_1", "t_home_0", ""), "real eviction ran past 24 pages")
+  debug_assert(h.core.task_preview_kept_for("g_1", "t_b", ""), "borrowed v2 default protected across 26 Home pages")
+  debug_assert(w28b_status_for(h, "g_1", "t_b", "") == Some(TaskPreviewStatus::Ready("v2 body")), "v2 default NOT rolled back to v1")
+  debug_assert(w28b_status_for(h, "g_1", "t_b", "m10") == Some(TaskPreviewStatus::Ready("v1 body")), "ctx slot stayed distinct v1")
+
+  // P2-3: SelectWorkspace cancels cloud in-flight preview req_id (leaves h.waiting()).
+  w28b_focus(h, "g_1", "t_ws_cxl", "m_c")
+  let mut waiting_before = false
+  for w in h.waiting() { if w.req.path == "/v1/comma/groups/g_1/conversations/t_ws_cxl/messages/m_c/context" { waiting_before = true } }
+  debug_assert(waiting_before, "cloud preview GET is waiting before workspace switch")
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  let mut waiting_after = false
+  for w in h.waiting() { if w.req.path == "/v1/comma/groups/g_1/conversations/t_ws_cxl/messages/m_c/context" { waiting_after = true } }
+  debug_assert(!waiting_after, "SelectWorkspace cancelled cloud in-flight preview req_id")
+}
+
+test "w28b1 R6 core: live open chat never stamps v1 with v2 TTL; cancelled Loading & Failed never evict 24 Ready contexts" {
+  // P1-2: open T live on v1 -> task list bumps to v2 (detail/SSE deferred) -> preview GET must fire,
+  // never caching v1 under v2; switching away while GET pending still never hits v1 within 20s.
+  let h = fu_host_two_ws()
+  let list_v1 = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"t_live\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Live\",\"updated_at\":1700000001}],\"next_cursor\":null}"
+  let list_v2 = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"t_live\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Live\",\"updated_at\":1700000002}],\"next_cursor\":null}"
+  debug_assert(respond_exact(h, "GET", comma_protocol::task_list_path("g_1", None), 200, list_v1), "list v1")
+  h.cmd(CoreCmd::OpenTaskIn("g_1", "t_live"))
+  debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations/t_live", 200, "{\"group_id\":\"g_1\",\"id\":\"t_live\",\"title\":\"Live\",\"status\":\"active\",\"kind\":\"agent_task\",\"messages\":[{\"message_id\":\"v1_msg\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"content\":[{\"type\":\"text\",\"text\":\"old v1\"}]}]}"), "open t_live v1")
+  h.cmd(CoreCmd::RefreshTasks)
+  debug_assert(respond_exact(h, "GET", comma_protocol::task_list_path("g_1", None), 200, list_v2), "list v2 before detail/SSE")
+  w28b_focus(h, "g_1", "t_live", "")
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/conversations/t_live/messages?limit=20"), "live open chat v1 must NOT skip v2 preview GET")
+  debug_assert(w28b_status_for(h, "g_1", "t_live", "") == Some(TaskPreviewStatus::Loading), "v1 not committed under v2")
+  // Close palette & switch to U while v2 GET still deferred, then refocus within 20s -> still asks GET, never hits v1.
+  h.cmd(CoreCmd::FocusTaskPreview(None))
+  h.cmd(CoreCmd::CloseChat("t_live"))
+  h.cmd(CoreCmd::OpenTaskIn("g_1", "t_u"))
+  h.advance(10_000L)
+  w28b_focus(h, "g_1", "t_live", "")
+  debug_assert(h.has_request("GET", "/v1/comma/groups/g_1/conversations/t_live/messages?limit=20"), "refocus within 20s still requests v2 GET")
+  debug_assert(respond_exact(h, "GET", "/v1/comma/groups/g_1/conversations/t_live/messages?limit=20", 200, "{\"data\":[{\"message_id\":\"v2_msg\",\"seq\":2,\"kind\":\"message\",\"actor_type\":\"agent\",\"content\":[{\"type\":\"text\",\"text\":\"fresh v2\"}]}]}"), "v2 preview replied")
+  debug_assert(w28b_msg_ids(h, "g_1", "t_live", "") == ["v2_msg"], "fresh v2 cached")
+  h.cmd(CoreCmd::FocusTaskPreview(None))
+  h.advance(10_000L)
+  w28b_focus(h, "g_1", "t_live", "")
+  debug_assert(!h.has_request("GET", "/v1/comma/groups/g_1/conversations/t_live/messages?limit=20"), "re-focus hits fresh v2 with 0 GETs")
+  debug_assert(w28b_msg_ids(h, "g_1", "t_live", "") == ["v2_msg"], "still v2, never v1")
+
+  // P2-2: warm 24 Ready context hits -> focus & cancel 24 new in-flight hits + close palette ->
+  // all 24 Ready hits remain cached (0 GET on both earliest m_0 and newest m_23).
+  let h2 = fu_host_two_ws()
+  for i in 0..<24 {
+    let r = "m_" + i.to_string()
+    w28b_focus(h2, "g_1", "t_ready24", r)
+    debug_assert(respond_exact(h2, "GET", "/v1/comma/groups/g_1/conversations/t_ready24/messages/" + r + "/context", 200, fu_page([fu_msg(r, i + 1, "agent", "")])), "warm " + r)
+  }
+  for i in 0..<24 {
+    let r = "cxl_" + i.to_string()
+    w28b_focus(h2, "g_1", "t_cancel24", r)
+    debug_assert(h2.has_request("GET", "/v1/comma/groups/g_1/conversations/t_cancel24/messages/" + r + "/context"), "started " + r)
+  }
+  h2.cmd(CoreCmd::FocusTaskPreview(None))
+  for i in 0..<24 {
+    let r = "m_" + i.to_string()
+    debug_assert(w28b_status_for(h2, "g_1", "t_ready24", r) == Some(TaskPreviewStatus::Ready("words " + r)), "Ready preserved: " + r)
+    debug_assert(h2.core.task_preview_kept_for("g_1", "t_ready24", r), "Ready page kept: " + r)
+  }
+  w28b_focus(h2, "g_1", "t_ready24", "m_0")
+  debug_assert(!h2.has_request("GET", "/v1/comma/groups/g_1/conversations/t_ready24/messages/m_0/context"), "earliest m_0 hits with 0 GET")
+  w28b_focus(h2, "g_1", "t_ready24", "m_23")
+  debug_assert(!h2.has_request("GET", "/v1/comma/groups/g_1/conversations/t_ready24/messages/m_23/context"), "newest m_23 hits with 0 GET")
+  // Also verify 26 Failed context entries never evict Ready entries and unprotected Failed entries are capped at 24.
+  for i in 0..<26 {
+    let r = "fail_" + i.to_string()
+    w28b_focus(h2, "g_1", "t_fail26", r)
+    debug_assert(respond_exact(h2, "GET", "/v1/comma/groups/g_1/conversations/t_fail26/messages/" + r + "/context", 500, "{\"error\":\"boom\"}"), "fail " + r)
+  }
+  h2.cmd(CoreCmd::FocusTaskPreview(None))
+  for i in 0..<24 {
+    let r = "m_" + i.to_string()
+    debug_assert(h2.core.task_preview_kept_for("g_1", "t_ready24", r), "Ready survived 26 Failed: " + r)
+  }
+  let mut failed_kept = 0
+  for e in h2.core.task_preview_entries() {
+    if e.reveal != "" && e.status == TaskPreviewStatus::Failed { failed_kept = failed_kept + 1 }
+  }
+  debug_assert(failed_kept <= 24, "Failed context entries bounded: \{failed_kept}")
+}

@@ -29,5 +29,6 @@ char *comma_point_app_icon(const char *bundle_id, long long *len) {
   *len = 0; return NULL;
 }
 void comma_point_free(void *p) { free(p); }
+void comma_point_release_key(void) {}
 
 int comma_point_display(double x, double y, double *out) { (void)x; (void)y; (void)out; return 0; }

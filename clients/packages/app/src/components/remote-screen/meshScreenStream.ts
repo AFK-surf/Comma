@@ -168,7 +168,8 @@ async function decodable(): Promise<string[]> {
  * Shows a view of a computer's screen: the core has its frames from the station over the mesh, WebCodecs decodes them
  * here and the stream `onStream` gives carries them, so a `<video>` shows them. Each frame
  * shown is acknowledged, which is what the station paces the next by. `onUnavailable` runs when this page, this app or
- * the computer has no such views, or the mesh does not reach it, before anything was shown: another way may.
+ * the computer has no such views, or the mesh does not reach it, before anything was shown: another way may. Its code
+ * says which.
  */
 export function openMeshScreenStream(options: {
   /** Whether it drives as it opens (none: it watches); `control` changes it on the open view. */
@@ -179,7 +180,7 @@ export function openMeshScreenStream(options: {
   onState(state: ScreenStreamState): void;
   /** What it says, and its code when it has one: the code says whether trying again can help. */
   onFailure(message: string, code?: string): void;
-  onUnavailable(): void;
+  onUnavailable(code: string): void;
   /** The apps it really shows, and how many of their windows are on screen. */
   onTarget?(target: { apps: readonly string[]; windows: number }): void;
   /** How a device stands, as that changes. */
@@ -497,7 +498,7 @@ export function openMeshScreenStream(options: {
       if (!decoding && !shown && typeof code === "string" && NOT_HERE.has(code)) {
         closed = true;
         end();
-        options.onUnavailable();
+        options.onUnavailable(code);
         return;
       }
       // It was showing: the connection went (a blip, its credential's end). A refusal to the next view ends this.

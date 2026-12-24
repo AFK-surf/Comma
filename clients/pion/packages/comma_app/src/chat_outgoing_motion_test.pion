@@ -5,6 +5,7 @@
 
 import "comma_app_state"
 import "comma_ui"
+import "signals"
 import "ui"
 import "view"
 
@@ -16,17 +17,34 @@ fn com_send(m : comma_app_state::AppModel, base : Array[comma_app_state::Message
   rows
 }
 
-// (the drawn words `words` and the box drawn round them on the brand's ground)
-fn com_bubble(t : ui::Tester, words : String) -> Option[(view::Drawn, Option[view::Drawn])] {
+// (the drawn words `words` and the brand-colored rounded rect drawn round them — whether from `b.rects` while flying
+// or `b.ground` at rest — inspected directly in the GPU kind-0 instance list)
+fn com_bubble_colored(t : ui::Tester, words : String, color : Int64) -> Option[(view::Drawn, Option[(Double, Double, Double, Double, Int64, (Double, Double, Double, Double))])] {
   let w = match cas_drawn(t, words) { Some(d) => d; None => return None }
-  let brand = comma_ui_brand()
-  let mut box : Option[view::Drawn] = None
-  for d in t.drawn() {
-    if (d.ground & 0xFFFFFF00L) == (brand & 0xFFFFFF00L) && d.x <= w.x && d.x + d.w >= w.x + w.w && d.y <= w.y && d.y + d.h >= w.y + w.h {
-      box = Some(d)
+  let mut box : Option[(Double, Double, Double, Double, Int64, (Double, Double, Double, Double))] = None
+  for r in t.drawn_rect_corners() {
+    let (rx, ry, rw, rh, rc, _) = r
+    if (rc & 0xFFFFFF00L) == (color & 0xFFFFFF00L) && (rc & 0xFFL) > 0L && rx <= w.x + 1.0 && rx + rw >= w.x + w.w - 1.0 && ry <= w.y + 1.0 && ry + rh >= w.y + w.h - 1.0 {
+      box = Some(r)
     }
   }
   Some((w, box))
+}
+
+fn com_bubble(t : ui::Tester, words : String) -> Option[(view::Drawn, Option[(Double, Double, Double, Double, Int64, (Double, Double, Double, Double))])] {
+  com_bubble_colored(t, words, comma_ui_brand())
+}
+
+fn com_brand_rect_count(t : ui::Tester, w : view::Drawn) -> Int {
+  let brand = comma_ui_brand()
+  let mut n = 0
+  for r in t.drawn_rect_corners() {
+    let (rx, ry, rw, rh, rc, _) = r
+    if (rc & 0xFFFFFF00L) == (brand & 0xFFFFFF00L) && (rc & 0xFFL) > 0L && rx <= w.x + 1.0 && rx + rw >= w.x + w.w - 1.0 && ry <= w.y + 1.0 && ry + rh >= w.y + w.h - 1.0 {
+      n += 1
+    }
+  }
+  n
 }
 
 // (how far under the reply above it the bubble's words are: the column's own moves taken out)
@@ -85,18 +103,22 @@ test "Outgoing bubble: a send made here rises from the foot, its material fading
   let early_under = com_under(t, words)
   let early = match com_bubble(t, words) { Some(x) => x; None => { debug_assert(false, "drawn as it sets off"); return } }
   debug_assert(com_count(t, words) == 1, "one bubble of it")
-  match early.1 {
-    Some(b) => debug_assert((b.ground & 0xFFL) < 0xFFL && b.w > early.0.w + 26.0, "its material fading in (\{b.ground & 0xFFL}), wider than the words: \{b.w} vs \{early.0.w}")
-    None => debug_assert(false, "its material drawn round the words as it sets off")
+  let er = match early.1 {
+    Some(r) => r
+    None => { debug_assert(false, "its material drawn round the words as it sets off"); return }
   }
   t.run_for(1200.0)
   let rest = match com_bubble(t, words) { Some(x) => x; None => { debug_assert(false, "drawn at rest"); return } }
   let rest_under = com_under(t, words)
   debug_assert(early_under > rest_under + 8.0 && rest_under > 0.0, "it rose from under its place: \{early_under} -> \{rest_under}")
   match rest.1 {
-    Some(b) => debug_assert((b.ground & 0xFFL) == (comma_ui_brand() & 0xFFL), "its material whole at rest")
+    Some((_rx, _ry, rr_w, _rh, rc, _)) => {
+      debug_assert((rc & 0xFFL) == (comma_ui_brand() & 0xFFL), "its material whole at rest")
+      debug_assert((er.4 & 0xFFL) < 0xFFL && er.2 > rr_w + 20.0, "its material fading in (\{er.4 & 0xFFL}) and wider than resting bubble: \{er.2} vs \{rr_w}")
+    }
     None => debug_assert(false, "its bubble drawn at rest")
   }
+  debug_assert(com_brand_rect_count(t, rest.0) == 1, "one resting bubble rect (no leftover flight rect)")
   // (the server's message for the same send: in place at once)
   let sent = [comma_app_state::Message::{ id: "sent-1", from: "", at_ms: comma_app_state::fixture_now_ms + 1000L, parts: [comma_app_state::Part::Said(words)] }]
   m.act(comma_app_state::AppAction::SentRows("home", [("sent-1", "cr-1", 1)]))
@@ -147,7 +169,7 @@ test "Outgoing bubble: two quick sends each fly once and one bubble each; with m
   let settled_under = com_under(t2, "Calm send")
   debug_assert(first_under > 0.0 && (first_under - settled_under).abs() <= 1.0, "in place under the reply at once: \{first_under} vs \{settled_under}")
   match first.1 {
-    Some(bx) => debug_assert((bx.ground & 0xFFL) == (comma_ui_brand() & 0xFFL), "its material whole at once")
+    Some((_rx, _ry, _rw, _rh, rc, _)) => debug_assert((rc & 0xFFL) == (comma_ui_brand() & 0xFFL), "its material whole at once")
     None => debug_assert(false, "its bubble drawn at once")
   }
   ui::set_reduced_motion(None)
@@ -216,4 +238,1114 @@ test "Outgoing bubble: rows told in two steps, 2 alone then 1 and 2: the second 
   m.act(comma_app_state::AppAction::SentRows("home", [("cr-1", "cr-1", 1), ("cr-2", "cr-2", 2)]))
   debug_assert(outgoing_takes_off(m, "home", "cr-1", flown) == Some("cr-1"), "1 flies as it comes after")
   debug_assert(outgoing_takes_off(m, "home", "cr-2", flown) is None && outgoing_takes_off(m, "home", "cr-1", flown) is None, "neither again")
+}
+
+// Helper: find the composer pill outer rect by locating the textbox and walking up to the enclosing rounded border rect.
+fn com_composer_pill(t : ui::Tester) -> (Double, Double, Double, Double) {
+  let fields = t.all(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  let f = fields[fields.length() - 1].rect
+  let mut best : (Double, Double, Double, Double) = (f.0 - 42.0, f.1 - 8.0, f.2 + 84.0, f.3 + 16.0)
+  let mut best_area = 1.0e18
+  for r in t.drawn_rect_corners() {
+    let (rx, ry, rw, rh, _rc, corners) = r
+    if corners.0 >= 18.0 && rw >= f.2 && rh >= f.3 && rh <= 220.0 && rx <= f.0 && rx + rw >= f.0 + f.2 && ry <= f.1 && ry + rh >= f.1 + f.3 {
+      let area = rw * rh
+      if area < best_area {
+        best_area = area
+        best = (rx, ry, rw, rh)
+      }
+    }
+  }
+  best
+}
+
+test "Outgoing bubble: zero flex relayout across entire flight and idle 2s after settling" {
+  let base = cas_messages(2)
+  let m = comma_app_state::AppModel::new(tasks=[], chat=base)
+  let (t, _) = cas_tester(m)
+  ui::set_reduced_motion(Some(false))
+  t.run_for(100.0)
+  let words = "Zero relayout gate"
+  let _ = com_send(m, base, "cr-rl", "cr-rl", 1, words)
+  // Frame 1 performs initial mount + layout of the new row.
+  t.frame(ms=16.0)
+  t.tree_frames_from_now()
+  let mut max_laid = 0
+  let mut early_mat : Option[(Double, Double, Double, Double, Int64, (Double, Double, Double, Double))] = None
+  for i in 0..<55 {
+    t.frame(ms=16.0)
+    if i == 2 {
+      match com_bubble(t, words) {
+        Some((_, Some(r))) => early_mat = Some(r)
+        _ => ()
+      }
+    }
+    let fs = t.tree_frames()
+    let f = fs[fs.length() - 1]
+    if f.laid > max_laid {
+      max_laid = f.laid
+    }
+    debug_assert(f.laid == 0, "flight frame \{i + 2} laid out: laid=\{f.laid} made=\{f.made} let_go=\{f.let_go}")
+  }
+  debug_assert(max_laid == 0, "zero relayout across all flight frames: max_laid=\{max_laid}")
+  // Idle 2s after settling: zero layout, zero node churn.
+  t.tree_frames_from_now()
+  t.run_for(2000.0)
+  let rest_rl = match com_bubble(t, words) { Some(x) => x; None => { debug_assert(false, "drawn at rest"); return } }
+  let rr_rl = match rest_rl.1 { Some(r) => r; None => { debug_assert(false, "resting rect"); return } }
+  match early_mat {
+    Some(er) => debug_assert(er.2 > rr_rl.2 + 20.0 && (er.4 & 0xFFL) < 0xFFL, "material morphed width and faded early (64ms < 150ms): er=\{er.2} rr=\{rr_rl.2} alpha=\{er.4 & 0xFFL}")
+    None => debug_assert(false, "early material rect captured")
+  }
+  for i, f in t.tree_frames() {
+    debug_assert(f.laid == 0 && f.made == 0 && f.let_go == 0, "idle frame \{i} did work: laid=\{f.laid} made=\{f.made} let_go=\{f.let_go}")
+  }
+  ui::set_reduced_motion(None)
+  cas_done(t)
+}
+
+test "Outgoing bubble: zero first-frame flash (frame 0/1/2 start at composer, never at resting y)" {
+  let base = cas_messages(2)
+  let m = comma_app_state::AppModel::new(tasks=[], chat=base)
+  let (t, _) = cas_tester(m)
+  ui::set_reduced_motion(Some(false))
+  t.run_for(100.0)
+  let pill = com_composer_pill(t)
+  let words = "No first frame flash"
+  let _ = com_send(m, base, "cr-ff", "cr-ff", 1, words)
+  // Frame 0 right after append (elapsed ~ 0ms).
+  t.frame(ms=0.0)
+  let w0 = match cas_drawn(t, words) { Some(d) => d; None => { debug_assert(false, "drawn on frame 0"); return } }
+  t.frame(ms=16.0)
+  let w1 = match cas_drawn(t, words) { Some(d) => d; None => { debug_assert(false, "drawn on frame 1"); return } }
+  t.frame(ms=16.0)
+  let w2 = match cas_drawn(t, words) { Some(d) => d; None => { debug_assert(false, "drawn on frame 2"); return } }
+  t.run_for(1200.0)
+  let wrest = match cas_drawn(t, words) { Some(d) => d; None => { debug_assert(false, "drawn at rest"); return } }
+  // Frame 0, 1, 2 must all be far below the resting row, near the composer pill, never jumping downward from rest!
+  debug_assert(w0.y > wrest.y + 8.0, "frame 0 starts near composer, not resting y: w0=\{w0.y} rest=\{wrest.y} pill_y=\{pill.1}")
+  debug_assert(w1.y <= w0.y + 0.5 && w2.y <= w1.y + 0.5, "no downward jump from frame 0->1->2: w0=\{w0.y} w1=\{w1.y} w2=\{w2.y}")
+  debug_assert((w0.y + w0.h + user_bubble_pad_y - pill.1).abs() <= 4.0, "frame 0 bottom aligns with composer pill top: w0_bot=\{w0.y + w0.h + user_bubble_pad_y} pill_y=\{pill.1}")
+  ui::set_reduced_motion(None)
+  cas_done(t)
+}
+
+test "Outgoing bubble: long conversation gliding under follow_send rises monotonically without locking dy=0 or double-displacement" {
+  let base = cas_messages(32)
+  let m = comma_app_state::AppModel::new(tasks=[], chat=base)
+  let (t, made) = cas_tester(m, h=520.0)
+  let sc = made[made.length() - 1]
+  ui::set_reduced_motion(Some(false))
+  t.run_for(100.0)
+  // Step 1: send turn 1 with a long reply so the viewport caps at turn 1 (within glide distance of the foot).
+  let r1 = com_send(m, base, "cr-g1", "cr-g1", 1, "Turn one")
+  let reply = comma_app_state::Message::{ id: "rep-1", from: "Worker", at_ms: comma_app_state::fixture_now_ms + 2000L, parts: [comma_app_state::Part::Markdown("A\n\nB\n\nC\n\nD\n\nE\n\nF\n\nG\n\nH\n\nI\n\nJ")] }
+  let rows1 = cas_join(r1, [reply])
+  m.act(comma_app_state::AppAction::ChatLoaded("home", rows1))
+  t.run_for(900.0)
+  debug_assert(sc.most() - sc.drawn_now() > 40.0, "capped above the foot before turn 2: gap=\{sc.most() - sc.drawn_now()}")
+  // Step 2: real composer-style send triggers follow_send(ts) glide!
+  let ts_gap_before = sc.most() - sc.drawn_now()
+  let pill = com_composer_pill(t)
+  let words = "Glide launch"
+  let fields = t.all(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  let frect = fields[fields.length() - 1].rect
+  t.tap(frect.0 + frect.2 * 0.5, frect.1 + frect.3 * 0.5)
+  t.type_text(words)
+  t.frame(ms=8.0)
+  t.click(view::Role::Button, label=msg("ui_ai_send_message"))
+  let rows2 = com_send(m, rows1, "cr-g2", "cr-g2", 2, words)
+  let ys : Array[Double] = []
+  t.frame(ms=0.0)
+  match cas_drawn(t, words) { Some(d) => ys.push(d.y); None => () }
+  for i in 0..<50 {
+    t.frame(ms=16.0)
+    // Inject a streaming reply mid-flight at frame 15 (~240ms) to prove future reply growth never teleports the bubble.
+    if i == 14 {
+      let stream_rep = comma_app_state::Message::{ id: "draft:g2", from: "Worker", at_ms: comma_app_state::fixture_now_ms + 3000L, parts: [comma_app_state::Part::Markdown("Line 1\n\nLine 2\n\nLine 3\n\nLine 4\n\nLine 5\n\nLine 6\n\nLine 7\n\nLine 8\n\nLine 9\n\nLine 10")] }
+      m.act(comma_app_state::AppAction::ChatLoaded("home", cas_join(rows2, [stream_rep])))
+    }
+    match cas_drawn(t, words) { Some(d) => ys.push(d.y); None => () }
+  }
+  t.run_for(800.0)
+  let wrest = match cas_drawn(t, words) { Some(d) => d; None => { debug_assert(false, "drawn at rest"); return } }
+  debug_assert(ys.length() >= 30, "sampled flight frames: \{ys.length()}")
+  debug_assert(ys[0] > wrest.y + 8.0, "did not lock dy=0 while gliding (gap_before=\{ts_gap_before}): y0=\{ys[0]} rest=\{wrest.y} pill_y=\{pill.1}")
+  // No frame may drop below the launch line or violently jump backward (downward > 2px, or upward > 40px in 16ms).
+  let mut prev = ys[0]
+  for i in 1..<ys.length() {
+    let cur = ys[i]
+    debug_assert(cur <= ys[0] + 1.0, "never sank below launch line at frame \{i}: cur=\{cur} y0=\{ys[0]}")
+    debug_assert(cur <= prev + 2.0, "no downward reversal at frame \{i}: prev=\{prev} cur=\{cur}")
+    debug_assert(prev - cur <= 60.0, "no violent upward double-jump at frame \{i}: prev=\{prev} cur=\{cur}")
+    prev = cur
+  }
+  ui::set_reduced_motion(None)
+  cas_done(t)
+}
+
+test "Outgoing bubble: launches from real composer pill when Task Dock sits above it" {
+  let base = cas_messages(2)
+  let task = comma_app_state::TaskItem::{
+    ..comma_app_state::fixture_tasks()[0],
+    id: "t-dock-run",
+    title: "Running build task",
+    state: comma_app_state::TaskState::NeedsReview,
+  }
+  let m = comma_app_state::AppModel::new(tasks=[task], chat=base)
+  let (t, _) = cas_tester(m)
+  ui::set_reduced_motion(Some(false))
+  t.run_for(100.0)
+  let area = t.get(view::Role::ScrollArea, label=msg("chat_region")).rect
+  let pill = com_composer_pill(t)
+  // Confirm the Task Dock is actually pushing the composer pill below the transcript viewport bottom.
+  debug_assert(pill.1 > area.1 + area.3 + 20.0, "Task Dock sits above composer pill: area_bot=\{area.1 + area.3} pill_y=\{pill.1}")
+  let words = "From real composer"
+  let _ = com_send(m, base, "cr-dock", "cr-dock", 1, words)
+  t.frame(ms=0.0)
+  let w0 = match cas_drawn(t, words) { Some(d) => d; None => { debug_assert(false, "drawn on frame 0"); return } }
+  let launch_bot = w0.y + w0.h + user_bubble_pad_y
+  debug_assert((launch_bot - pill.1).abs() <= 4.0, "launches from composer pill top (\{pill.1}), not scroll area bottom (\{area.1 + area.3}): got \{launch_bot}")
+  ui::set_reduced_motion(None)
+  cas_done(t)
+}
+
+test "Outgoing bubble: server ack (cr-1 -> sent-1) and second send flipping run_last never tear down or teleport the flying row" {
+  let base = cas_messages(2)
+  let m = comma_app_state::AppModel::new(tasks=[], chat=base)
+  let (t, _) = cas_tester(m)
+  ui::set_reduced_motion(Some(false))
+  t.run_for(100.0)
+  let words1 = "Flight survives ack"
+  let made0 = thread_rows_made.v
+  let rows1 = com_send(m, base, "cr-ack", "cr-ack", 1, words1)
+  t.frame(ms=0.0)
+  debug_assert(thread_rows_made.v == made0 + 1, "one row mounted for send 1")
+  let w0_ack = match cas_drawn(t, words1) { Some(d) => d; None => { debug_assert(false, "drawn on frame 0"); return } }
+  // Advance ~112ms into flight (7 * 16ms).
+  for _ in 0..<7 {
+    t.frame(ms=16.0)
+  }
+  let before_ack = match com_bubble(t, words1) { Some(x) => x; None => { debug_assert(false, "flying before ack"); return } }
+  let made_before_ack = thread_rows_made.v
+  // Server ack swaps message id cr-ack -> sent-ack and nudges server timestamp by +2s.
+  let acked = comma_app_state::Message::{ id: "sent-ack", from: "", at_ms: comma_app_state::fixture_now_ms + 3000L, parts: [comma_app_state::Part::Said(words1)] }
+  let rows_ack = cas_join(base, [acked])
+  m.act(comma_app_state::AppAction::SentRows("home", [("sent-ack", "cr-ack", 1)]))
+  m.act(comma_app_state::AppAction::ChatLoaded("home", rows_ack))
+  t.tree_frames_from_now()
+  t.frame(ms=16.0)
+  let ack_fs = t.tree_frames()
+  let f_ack = ack_fs[ack_fs.length() - 1]
+  debug_assert(f_ack.laid == 0 && f_ack.let_go == 0, "server ack must cause zero relayout/teardown: laid=\{f_ack.laid} let_go=\{f_ack.let_go}")
+  debug_assert(thread_rows_made.v == made_before_ack, "server ack must NOT destroy/recreate flying row: \{made_before_ack} -> \{thread_rows_made.v}")
+  let after_ack = match com_bubble(t, words1) { Some(x) => x; None => { debug_assert(false, "still flying after ack"); return } }
+  let step_ack = before_ack.0.y - after_ack.0.y
+  let ack_rect = match after_ack.1 {
+    Some(r) => r
+    None => { debug_assert(false, "material rect still visible after ack"); return }
+  }
+  // Rapid second send flips send 1's `run_last()` true -> false mid-flight!
+  let made_before_2 = thread_rows_made.v
+  let _ = com_send(m, rows_ack, "cr-ack-2", "cr-ack-2", 2, "Second rapid")
+  t.frame(ms=16.0)
+  // Only the new row #2 should be mounted; row #1 must NOT be rebuilt!
+  debug_assert(thread_rows_made.v == made_before_2 + 1, "second send must NOT rebuild row 1: \{made_before_2} -> \{thread_rows_made.v}")
+  let after_2 = match com_bubble(t, words1) { Some(x) => x; None => { debug_assert(false, "row 1 still alive after send 2"); return } }
+  let after_2_rect = match after_2.1 {
+    Some(r) => r
+    None => { debug_assert(false, "row 1 material rect still alive after run_last flip"); return }
+  }
+  let step_2 = after_ack.0.y - after_2.0.y
+  debug_assert(after_2.0.y <= after_ack.0.y + 1.0, "row 1 continues smoothly after send 2: \{after_ack.0.y} -> \{after_2.0.y}")
+  let _ = rows1
+  t.run_for(1200.0)
+  let rest_ack = match cas_drawn(t, words1) { Some(d) => d; None => { debug_assert(false, "row 1 at rest"); return } }
+  let rest_bubble = match com_bubble(t, words1) { Some(x) => x; None => { debug_assert(false, "row 1 bubble at rest"); return } }
+  let rr = match rest_bubble.1 { Some(r) => r; None => { debug_assert(false, "row 1 resting rect"); return } }
+  debug_assert(ack_rect.2 > rr.2 + 20.0 && (ack_rect.4 & 0xFFL) < 0xFFL, "still morphing and fading after ack (128ms < 150ms): rw=\{ack_rect.2} rr=\{rr.2} alpha=\{ack_rect.4 & 0xFFL}")
+  debug_assert(after_2_rect.2 > rr.2 + 20.0 && (after_2_rect.4 & 0xFFL) < 0xFFL, "still morphing and fading after run_last flip (144ms < 150ms): rw=\{after_2_rect.2} rr=\{rr.2} alpha=\{after_2_rect.4 & 0xFFL}")
+  // Assert frames across ack and run_last flip match the exact analytic spring deltas (zero teleport / inner rebuild!).
+  let dy_ack = w0_ack.y - rest_ack.y
+  let expected_step = outgoing_rise(dy_ack, 112.0) - outgoing_rise(dy_ack, 128.0)
+  let expected_step_2 = outgoing_rise(dy_ack, 128.0) - outgoing_rise(dy_ack, 144.0)
+  debug_assert(dy_ack > 50.0 && (step_ack - expected_step).abs() <= 2.0, "server ack matches analytic spring step: got=\{step_ack} expected=\{expected_step} dy=\{dy_ack}")
+  debug_assert((step_2 - expected_step_2).abs() <= 2.0, "run_last flip matches analytic spring step: got=\{step_2} expected=\{expected_step_2} dy=\{dy_ack}")
+  // Still only one row mounted for each send across the whole flight.
+  debug_assert(com_count(t, words1) == 1 && com_count(t, "Second rapid") == 1, "both bubbles settled cleanly once each")
+  ui::set_reduced_motion(None)
+  cas_done(t)
+}
+
+test "Outgoing bubble: narrow viewport keeps material rect within column and aligned to bubble right edge" {
+  let base = cas_messages(2)
+  let m = comma_app_state::AppModel::new(tasks=[], chat=base)
+  let (t, _) = cas_tester(m, w=500.0, h=700.0)
+  m.act(comma_app_state::AppAction::Resized(500.0, 700.0, m.clock.get().to_double()))
+  m.act(comma_app_state::AppAction::ResizeSettled)
+  ui::set_reduced_motion(Some(false))
+  t.run_for(100.0)
+  let pill = com_composer_pill(t)
+  let words = "Narrow check"
+  let _ = com_send(m, base, "cr-nw", "cr-nw", 1, words)
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  let early = match com_bubble(t, words) { Some(x) => x; None => { debug_assert(false, "drawn early"); return } }
+  let er = match early.1 { Some(r) => r; None => { debug_assert(false, "material rect early"); return } }
+  t.run_for(1200.0)
+  let rest = match com_bubble(t, words) { Some(x) => x; None => { debug_assert(false, "drawn at rest"); return } }
+  let rr = match rest.1 { Some(r) => r; None => { debug_assert(false, "rest rect"); return } }
+  let area = t.get(view::Role::ScrollArea, label=msg("chat_region")).rect
+  let fields = t.all(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  let frect = fields[fields.length() - 1].rect
+  debug_assert(area.2 >= 300.0 && frect.2 > 100.0, "narrow viewport still fits scroll area and composer: area=\{area.2} f=\{frect.2}")
+  debug_assert(er.2 > rr.2 + 20.0 && (er.4 & 0xFFL) < 0xFFL, "material morphed width and faded in narrow viewport: er=\{er.2} rr=\{rr.2} alpha=\{er.4 & 0xFFL}")
+  debug_assert(er.0 >= area.0 - 1.5, "material left never overflows scroll area: mat_left=\{er.0} area_left=\{area.0} pill=\{pill.0},\{pill.2} f=\{frect.0},\{frect.2} rr=\{rr.0},\{rr.2}")
+  debug_assert((er.0 + er.2 - (rr.0 + rr.2)).abs() <= 1.5, "material right edge aligned with resting bubble right edge: \{er.0 + er.2} vs \{rr.0 + rr.2}")
+  ui::set_reduced_motion(None)
+  cas_done(t)
+}
+
+test "Outgoing bubble: rapid consecutive sends while gliding preserve SentRows and stay monotonic with zero gaps_steady fault" {
+  let base = cas_messages(30)
+  let m = comma_app_state::AppModel::new(tasks=[], chat=base)
+  let (t, made) = cas_tester(m, h=460.0)
+  let sc = made[made.length() - 1]
+  ui::set_reduced_motion(Some(false))
+  t.run_for(100.0)
+  let send_via_composer = fn(words : String) {
+    let fields = t.all(view::Role::TextField, label=msg("chat_composer_placeholder"))
+    let frect = fields[fields.length() - 1].rect
+    t.tap(frect.0 + frect.2 * 0.5, frect.1 + frect.3 * 0.5)
+    t.type_text(words)
+    t.frame(ms=8.0)
+    t.click(view::Role::Button, label=msg("ui_ai_send_message"))
+  }
+  let r1 = comma_app_state::Message::{ id: "cr-1", from: "", at_ms: comma_app_state::fixture_now_ms + 90L * 60000L, parts: [comma_app_state::Part::Said("First")] }
+  let rows1 = cas_join(base, [r1])
+  m.act(comma_app_state::AppAction::SentRows("home", [("cr-1", "cr-1", 1)]))
+  m.act(comma_app_state::AppAction::ChatLoaded("home", rows1))
+  let mut body = "Reply:"
+  for i in 0..<8 {
+    body = body + "\n\nSection \{i}\n\nMore words here."
+  }
+  let rep = comma_app_state::Message::{ id: "draft:1", from: "Worker", at_ms: comma_app_state::fixture_now_ms + 90L * 60000L + 1000L, parts: [comma_app_state::Part::Markdown(body)] }
+  let rows_rep = cas_join(rows1, [rep])
+  m.act(comma_app_state::AppAction::ChatLoaded("home", rows_rep))
+  t.run_shown(800.0)
+  let a = t.get(view::Role::ScrollArea, label=msg("chat_region")).rect
+  send_via_composer("Second")
+  let r2 = comma_app_state::Message::{ id: "cr-2", from: "", at_ms: comma_app_state::fixture_now_ms + 180L * 60000L, parts: [comma_app_state::Part::Said("Second")] }
+  let rows2 = cas_join(rows_rep, [r2])
+  m.act(comma_app_state::AppAction::SentRows("home", [("cr-1", "cr-1", 1), ("cr-2", "cr-2", 2)]))
+  m.act(comma_app_state::AppAction::ChatLoaded("home", rows2))
+  t.move_to(a.0 + 8.0, a.1 + a.3 * 0.5)
+  debug_assert(sc.glides_to_foot(), "gliding to foot after second send")
+  t.frame(ms=8.0)
+  send_via_composer("Third")
+  let r3 = comma_app_state::Message::{ id: "cr-3", from: "", at_ms: comma_app_state::fixture_now_ms + 270L * 60000L, parts: [comma_app_state::Part::Said("Third")] }
+  let rows3 = cas_join(rows2, [r3])
+  m.act(comma_app_state::AppAction::SentRows("home", [("cr-1", "cr-1", 1), ("cr-2", "cr-2", 2), ("cr-3", "cr-3", 3)]))
+  m.act(comma_app_state::AppAction::ChatLoaded("home", rows3))
+  t.move_to(a.0 + 8.0, a.1 + a.3 * 0.5)
+  debug_assert(sc.glides_to_foot(), "gliding to foot after third send")
+  t.frame(ms=16.0)
+  t.tree_frames_from_now()
+  let mut prev_y2 = 1.0e9
+  let mut prev_y3 = 1.0e9
+  let mut prev_gap = -1.0
+  let mut both_frames = 0
+  let mut flight_frames_checked = 0
+  for i in 0..<45 {
+    t.frame(ms=16.0)
+    let fs = t.tree_frames()
+    let f = fs[fs.length() - 1]
+    if f.made == 0 && f.let_go == 0 {
+      debug_assert(f.laid == 0, "double-flight frame \{i} relaid out without mount/unmount: laid=\{f.laid}")
+      flight_frames_checked += 1
+    }
+    let y2 = cas_drawn(t, "Second")
+    let y3 = cas_drawn(t, "Third")
+    match (y2, y3) {
+      (Some(d2), Some(d3)) => {
+        both_frames += 1
+        debug_assert(d2.y <= prev_y2 + 1.5, "Second moves monotonically up at frame \{i}: \{prev_y2} -> \{d2.y}")
+        debug_assert(d3.y <= prev_y3 + 1.5, "Third moves monotonically up at frame \{i}: \{prev_y3} -> \{d3.y}")
+        debug_assert(d2.y + d2.h <= d3.y + 0.5, "Second and Third must not overlap at frame \{i}: d2_bot=\{d2.y + d2.h} d3_top=\{d3.y}")
+        let gap = d3.y - (d2.y + d2.h)
+        if prev_gap >= 0.0 {
+          debug_assert(gap >= prev_gap - 0.5, "gap between Second and Third must not rubber-band shut at frame \{i}: \{prev_gap} -> \{gap}")
+        }
+        prev_gap = gap
+        prev_y2 = d2.y
+        prev_y3 = d3.y
+      }
+      _ => ()
+    }
+  }
+  debug_assert(both_frames >= 10 && flight_frames_checked >= 30, "both observed >=10 frames (\{both_frames}) and >=30 zero-layout frames (\{flight_frames_checked})")
+  t.run_shown(800.0)
+  debug_assert(com_count(t, "Second") == 1 && com_count(t, "Third") == 1, "both rapid sends rendered once")
+  ui::set_reduced_motion(None)
+  cas_done(t)
+}
+
+test "Outgoing bubble: P1-1 ack reveals formal-id file attachment and platform badge without rebuilding flying row" {
+  let base = cas_messages(2)
+  let m = comma_app_state::AppModel::new(tasks=[], chat=base)
+  let (t, _) = cas_tester(m)
+  ui::set_reduced_motion(Some(false))
+  t.run_for(100.0)
+  let words = "File survives ack"
+  let _ = com_send(m, base, "cr-f1", "cr-f1", 1, words)
+  for _ in 0..<4 {
+    t.frame(ms=16.0)
+  }
+  let made_before = thread_rows_made.v
+  let acked = comma_app_state::Message::{ id: "sent-f1", from: "", at_ms: comma_app_state::fixture_now_ms + 2000L, parts: [comma_app_state::Part::Said(words)] }
+  m.act(comma_app_state::AppAction::SentRows("home", [("sent-f1", "cr-f1", 1)]))
+  m.act(comma_app_state::AppAction::ChatLoaded("home", cas_join(base, [acked])))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatFiles([
+    comma_app_state::ChatFile::{ message: "sent-f1", index: 0, name: "report.pdf", mime: "application/pdf", kind: "file", path: "", size: 2048L, local: false, hosted: false },
+  ]))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatSources([
+    comma_app_state::ChatSource::{ message: "sent-f1", platform: "slack", screen_app_bundle_id: "", screen_app_name: "", client_source: "" },
+  ]))))
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  debug_assert(thread_rows_made.v == made_before, "ack with formal-id file/source must not rebuild flying row: \{made_before} -> \{thread_rows_made.v}")
+  let after = match com_bubble_colored(t, words, 0x611F69FFL) { Some(x) => x; None => { debug_assert(false, "still flying with Slack platform tint"); return } }
+  let after_r = match after.1 {
+    Some(r) => r
+    None => { debug_assert(false, "Slack-tinted material rect still visible after ack"); return }
+  }
+  debug_assert(cas_drawn(t, "report.pdf") is Some(_), "formal-id file attachment report.pdf must become visible after ack")
+  debug_assert(t.all(view::Role::Image, label="Slack").length() == 1, "formal-id Slack platform badge must appear after ack")
+  t.run_for(1200.0)
+  let rest = match com_bubble_colored(t, words, 0x611F69FFL) { Some(x) => x; None => { debug_assert(false, "Slack-tinted bubble at rest"); return } }
+  let rr = match rest.1 { Some(r) => r; None => { debug_assert(false, "Slack-tinted resting rect"); return } }
+  debug_assert(after_r.2 > rr.2 + 20.0 && (after_r.4 & 0xFFL) < 0xFFL, "still morphing and fading after ack with Slack tint (96ms < 150ms): rw=\{after_r.2} rr=\{rr.2} alpha=\{after_r.4 & 0xFFL}")
+  ui::set_reduced_motion(None)
+  cas_done(t)
+}
+
+test "Outgoing bubble: P1-2 FlightStack detaches entries and clears state_now/below on settle and mid-flight unmount" {
+  let st = FlightStack::new()
+  let make_scene = fn(root : view::View, order : Int, fl : FlownOrders) {
+    let launch = OutgoingLaunch::{
+      foot: fn() { 500.0 },
+      composer_rect: fn() { Some((20.0, 460.0, 400.0, 40.0)) },
+      scroll: None,
+      top_limit: None,
+      stack: Some(st),
+      requeue: Some((fl, order)),
+    }
+    let _ = root.box(fn(row : view::View) -> Unit {
+      let _ = row.over(view::Live::Is(true), edges=(Some(20.0), Some(100.0), None, None)).width(view::Live::Is(Some(400.0))).height(view::Live::Is(Some(40.0)))
+      let _ = row.box(fn(b : view::View) -> Unit {
+        let _ = b.width(view::Live::Is(Some(120.0))).height(view::Live::Is(Some(36.0)))
+        let _ = outgoing_flight(b, row, 18.0, 400.0, launch, fn() { 0x0A84FFFFL })
+      })
+    })
+  }
+  ui::set_reduced_motion(Some(false))
+  // (a) settle path clears FlightStack and nulls state_now/below
+  let t1 = ui::Tester::tree(fn(root : view::View) { make_scene(root, 1, FlownOrders::new(0)) }, w=500.0, h=600.0, scale=1.0, theme=comma_ui::ui_theme, platform=0)
+  t1.frame(ms=16.0)
+  debug_assert(st.items.length() == 1, "active entry registered during flight")
+  let e1 = st.items[0]
+  debug_assert(e1.active && e1.state_now is Some(_), "e1 active with state_now during flight")
+  t1.run_for(1200.0)
+  debug_assert(st.items.length() == 0, "FlightStack emptied after settle: \{st.items.length()}")
+  debug_assert(!e1.active && e1.state_now is None && e1.below is None, "e1 detached on settle")
+  t1.dispose()
+  // (b) mid-flight unmount path clears FlightStack and nulls state_now/below
+  let t2 = ui::Tester::tree(fn(root : view::View) { make_scene(root, 2, FlownOrders::new(0)) }, w=500.0, h=600.0, scale=1.0, theme=comma_ui::ui_theme, platform=0)
+  t2.frame(ms=16.0)
+  debug_assert(st.items.length() == 1, "second entry registered mid-flight")
+  let e2 = st.items[0]
+  debug_assert(e2.active && e2.state_now is Some(_), "e2 active mid-flight")
+  t2.dispose()
+  debug_assert(st.items.length() == 0, "FlightStack emptied on mid-flight unmount: \{st.items.length()}")
+  debug_assert(!e2.active && e2.state_now is None && e2.below is None, "e2 detached on mid-flight unmount")
+  ui::set_reduced_motion(None)
+}
+
+test "Outgoing bubble: P1-3 ack crossing 60s timestamp boundary keeps flying with zero row teardown" {
+  let base = cas_messages(2)
+  let m = comma_app_state::AppModel::new(tasks=[], chat=base)
+  let (t, _) = cas_tester(m)
+  ui::set_reduced_motion(Some(false))
+  t.run_for(100.0)
+  let t0 = comma_app_state::fixture_now_ms + 600000L
+  let pre = comma_app_state::Message::{ id: "pre-1", from: "", at_ms: t0, parts: [comma_app_state::Part::Said("Earlier anchor")] }
+  let rows0 = cas_join(base, [pre])
+  m.act(comma_app_state::AppAction::ChatLoaded("home", rows0))
+  t.run_for(100.0)
+  let words = "Crosses minute stamp"
+  let cr = comma_app_state::Message::{ id: "cr-st", from: "", at_ms: t0 + 59000L, parts: [comma_app_state::Part::Said(words)] }
+  m.act(comma_app_state::AppAction::SentRows("home", [("cr-st", "cr-st", 1)]))
+  m.act(comma_app_state::AppAction::ChatLoaded("home", cas_join(rows0, [cr])))
+  t.frame(ms=0.0)
+  let made_before = thread_rows_made.v
+  let stamp_before = comma_app_state::message_stamp(t0 + 59000L, m.clock.get(), false)
+  let stamp_after = comma_app_state::message_stamp(t0 + 61000L, m.clock.get(), false)
+  debug_assert(!thread_stamp_flags([("id:pre-1", pre), ("send:cr-st", cr)])[1], "59s delta does not open stamp yet")
+  for _ in 0..<4 {
+    t.frame(ms=16.0)
+  }
+  let before = match com_bubble(t, words) { Some(x) => x; None => { debug_assert(false, "flying before 60s stamp ack"); return } }
+  let before_y = before.0.y
+  let area = t.get(view::Role::ScrollArea, label=msg("chat_region")).rect
+  let ack = comma_app_state::Message::{ id: "sent-st", from: "", at_ms: t0 + 61000L, parts: [comma_app_state::Part::Said(words)] }
+  debug_assert(thread_stamp_flags([("id:pre-1", pre), ("send:cr-st", ack)])[1], "61s delta opens stamp")
+  let _ = stamp_before
+  m.act(comma_app_state::AppAction::SentRows("home", [("sent-st", "cr-st", 1)]))
+  m.act(comma_app_state::AppAction::ChatLoaded("home", cas_join(rows0, [ack])))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatFiles([
+    comma_app_state::ChatFile::{ message: "sent-st", index: 0, name: "above.png", mime: "image/png", kind: "image", path: "", size: 1024L, local: false, hosted: false },
+  ]))))
+  t.tree_frames_from_now()
+  t.frame(ms=16.0)
+  let fs = t.tree_frames()
+  let f = fs[fs.length() - 1]
+  debug_assert(f.let_go == 0, "crossing 60s stamp boundary must not tear down row: let_go=\{f.let_go}")
+  debug_assert(thread_rows_made.v == made_before, "crossing 60s stamp boundary must not rebuild flying row: \{made_before} -> \{thread_rows_made.v}")
+  let after = match com_bubble(t, words) { Some(x) => x; None => { debug_assert(false, "still flying"); return } }
+  let after_r = match after.1 {
+    Some(r) => r
+    None => { debug_assert(false, "material rect still visible across 60s stamp ack"); return }
+  }
+  debug_assert(after.0.y <= before_y + 1.0, "60s stamp + above attachment must not push flying bubble downward: \{before_y} -> \{after.0.y}")
+  debug_assert(after.0.y >= area.1 - 1.0 && after.0.y + after.0.h <= area.1 + area.3 + 40.0, "bubble stays within transcript viewport after 60s stamp ack: y=\{after.0.y} h=\{after.0.h} area=\{area.1}..\{area.1 + area.3}")
+  debug_assert(cas_drawn(t, stamp_after) is Some(_), "timestamp header must appear above flying row: \{stamp_after}")
+  let above_btns = t.all(view::Role::Button, label="above.png")
+  debug_assert(above_btns.length() == 1, "above.png image attachment must mount for formal id sent-st")
+  let ab = above_btns[0].rect
+  debug_assert(ab.3 > 0.0 && ab.1 + ab.3 <= after.0.y + 0.5, "above.png must render strictly above the bubble: ab_y=\{ab.1} ab_h=\{ab.3} bubble_y=\{after.0.y}")
+  t.run_for(1200.0)
+  let rest = match com_bubble(t, words) { Some(x) => x; None => { debug_assert(false, "at rest after 60s stamp ack"); return } }
+  let rr = match rest.1 { Some(r) => r; None => { debug_assert(false, "resting rect"); return } }
+  debug_assert(after_r.2 > rr.2 + 20.0 && (after_r.4 & 0xFFL) < 0xFFL, "still morphing and fading across 60s stamp ack (80ms < 150ms): rw=\{after_r.2} rr=\{rr.2} alpha=\{after_r.4 & 0xFFL}")
+  ui::set_reduced_motion(None)
+  cas_done(t)
+}
+
+test "Outgoing bubble: P2-1 ack reveals folded Router thread bar on formal id without rebuilding row" {
+  let base = cas_messages(2)
+  let m = comma_app_state::AppModel::new(tasks=[], chat=base)
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::router_threads_pref, "true"))))
+  let _ = m.dispatch(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Target("ws-1/g-1/c-1", "ws-1")))
+  let (t, _) = cas_tester(m)
+  ui::set_reduced_motion(Some(false))
+  t.run_for(100.0)
+  let words = "Thread bar on ack"
+  let _ = com_send(m, base, "cr-rt", "cr-rt", 1, words)
+  for _ in 0..<4 {
+    t.frame(ms=16.0)
+  }
+  let made_before = thread_rows_made.v
+  let ack = comma_app_state::Message::{ id: "sent-rt", from: "", at_ms: comma_app_state::fixture_now_ms + 2000L, parts: [comma_app_state::Part::Said(words)] }
+  m.act(comma_app_state::AppAction::SentRows("home", [("sent-rt", "cr-rt", 1)]))
+  m.act(comma_app_state::AppAction::ChatLoaded("home", cas_join(base, [ack])))
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Bars([
+    comma_app_state::ThreadBar::{ root: "sent-rt", replies: 2, last_reply_at_ms: comma_app_state::fixture_now_ms + 2000L, last_reply: "rep-last", last_reply_seq: 2L, read_seq: 2L, unread: false, muted: false, pending_card: false, faces: [] },
+  ])))
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  debug_assert(thread_rows_made.v == made_before, "ack with thread bar must not rebuild flying row: \{made_before} -> \{thread_rows_made.v}")
+  let after = match com_bubble(t, words) { Some(x) => x; None => { debug_assert(false, "still flying"); return } }
+  let after_r = match after.1 {
+    Some(r) => r
+    None => { debug_assert(false, "material rect still visible"); return }
+  }
+  let bar_label = thread_bar_label(m.rt_bar("sent-rt"), false, m.clock.get())
+  debug_assert(t.all(view::Role::Button, label=bar_label).length() == 1, "folded thread bar button must appear for formal id: \{bar_label}")
+  t.run_for(1200.0)
+  let rest = match com_bubble(t, words) { Some(x) => x; None => { debug_assert(false, "at rest after thread bar mount"); return } }
+  let rr = match rest.1 { Some(r) => r; None => { debug_assert(false, "resting rect"); return } }
+  debug_assert(after_r.2 > rr.2 + 20.0 && (after_r.4 & 0xFFL) < 0xFFL, "still morphing and fading after thread bar mount (96ms < 150ms): rw=\{after_r.2} rr=\{rr.2} alpha=\{after_r.4 & 0xFFL}")
+  ui::set_reduced_motion(None)
+  cas_done(t)
+}
+
+test "Outgoing bubble: P2-2 TaskMention user message flies from composer" {
+  let base = cas_messages(2)
+  let tasks = comma_app_state::fixture_tasks()
+  let tid = tasks[0].id
+  let m = comma_app_state::AppModel::new(tasks=tasks, chat=base)
+  let (t, _) = cas_tester(m)
+  ui::set_reduced_motion(Some(false))
+  t.run_for(100.0)
+  let pill = com_composer_pill(t)
+  let row = comma_app_state::Message::{ id: "cr-tm", from: "", at_ms: comma_app_state::fixture_now_ms + 1000L, parts: [comma_app_state::Part::TaskMention("Check ", tid, " now")] }
+  m.act(comma_app_state::AppAction::SentRows("home", [("cr-tm", "cr-tm", 1)]))
+  m.act(comma_app_state::AppAction::ChatLoaded("home", cas_join(base, [row])))
+  let find_mention_rect = fn() -> Option[(Double, Double, Double, Double, Int64, (Double, Double, Double, Double))] {
+    let brand = comma_ui_brand()
+    let mut best : Option[(Double, Double, Double, Double, Int64, (Double, Double, Double, Double))] = None
+    for r in t.drawn_rect_corners() {
+      let (rx, ry, rw, rh, rc, _) = r
+      if (rc & 0xFFFFFF00L) == (brand & 0xFFFFFF00L) && (rc & 0xFFL) > 0L && ry < pill.1 + 4.0 && rh >= 24.0 && rh <= 60.0 && rw >= 80.0 {
+        best = Some(r)
+      }
+    }
+    best
+  }
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  let early = match find_mention_rect() { Some(r) => r; None => { debug_assert(false, "TaskMention bubble rect drawn mid-flight"); return } }
+  t.run_for(1200.0)
+  let rest = match find_mention_rect() { Some(r) => r; None => { debug_assert(false, "TaskMention bubble rect drawn at rest"); return } }
+  debug_assert(early.1 > rest.1 + 8.0, "TaskMention bubble rose from composer: early_y=\{early.1} rest_y=\{rest.1}")
+  debug_assert(early.2 > rest.2 + 20.0 && (early.4 & 0xFFL) < 0xFFL, "TaskMention bubble morphed width and faded early: early_w=\{early.2} rest_w=\{rest.2} alpha=\{early.4 & 0xFFL}")
+  ui::set_reduced_motion(None)
+  cas_done(t)
+}
+
+test "Outgoing bubble: P2-3 out-of-order FlightStack mounts keep order ascending (1.below == Some(2))" {
+  let st = FlightStack::new()
+  let fl = FlownOrders::new(0)
+  ui::set_reduced_motion(Some(false))
+  let mount_one = fn(parent : view::View, order : Int, y : Double) {
+    let launch = OutgoingLaunch::{
+      foot: fn() { 500.0 },
+      composer_rect: fn() { Some((20.0, 460.0, 400.0, 40.0)) },
+      scroll: None,
+      top_limit: None,
+      stack: Some(st),
+      requeue: Some((fl, order)),
+    }
+    let _ = parent.box(fn(row : view::View) -> Unit {
+      let _ = row.over(view::Live::Is(true), edges=(Some(20.0), Some(y), None, None)).width(view::Live::Is(Some(400.0))).height(view::Live::Is(Some(40.0)))
+      let _ = row.box(fn(b : view::View) -> Unit {
+        let _ = b.width(view::Live::Is(Some(120.0))).height(view::Live::Is(Some(36.0)))
+        let _ = outgoing_flight(b, row, 18.0, 400.0, launch, fn() { 0x0A84FFFFL })
+      })
+    })
+  }
+  let show_one = signals::signal(false)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    mount_one(root, 2, 160.0)
+    root.show(fn() { show_one.get() }, fn(s : view::View) -> Unit { mount_one(s, 1, 110.0) }, at_once=true)
+  }, w=500.0, h=600.0, scale=1.0, theme=comma_ui::ui_theme, platform=0)
+  t.frame(ms=16.0)
+  debug_assert(st.items.length() == 1 && st.items[0].order == 2, "order 2 mounted alone first")
+  show_one.set(true)
+  t.frame(ms=16.0)
+  debug_assert(st.items.length() == 2 && st.items[0].order == 1 && st.items[1].order == 2, "FlightStack sorted ascending: len=\{st.items.length()}")
+  match st.items[0].below {
+    Some(nf) => debug_assert(physical_equal(nf, st.items[1]), "1.below must point to 2")
+    None => debug_assert(false, "1.below must be Some(2)")
+  }
+  debug_assert(st.items[1].below is None, "2.below must be None")
+  t.dispose()
+  debug_assert(st.items.length() == 0, "FlightStack emptied after dispose")
+  ui::set_reduced_motion(None)
+}
+
+test "Outgoing bubble: P2-4 stamped send: row opens its own reply-line run instead of merging" {
+  let root = comma_app_state::Message::{ id: "u-root", from: "", at_ms: 1000L, parts: [comma_app_state::Part::Said("Root")] }
+  let w1 = comma_app_state::Message::{ id: "a-1", from: "Worker", at_ms: 2000L, parts: [comma_app_state::Part::Markdown("First answer")] }
+  let u2 = comma_app_state::Message::{ id: "u-2", from: "", at_ms: 3000L, parts: [comma_app_state::Part::Said("Reply A")] }
+  let u3 = comma_app_state::Message::{ id: "sent-2", from: "", at_ms: 70000L, parts: [comma_app_state::Part::Said("Reply B")] }
+  let replies = [
+    comma_app_state::ReplyLink::{ message: "a-1", reply_to: "u-root", thread_root: "u-root" },
+    comma_app_state::ReplyLink::{ message: "u-2", reply_to: "u-root", thread_root: "u-root" },
+    comma_app_state::ReplyLink::{ message: "sent-2", reply_to: "u-root", thread_root: "u-root" },
+  ]
+  let senders = [
+    comma_app_state::ChatSender::{ message: "u-root", role: "self", actor: "me", participant: "", name: "Lin", platform: false, root: "" },
+    comma_app_state::ChatSender::{ message: "a-1", role: "worker", actor: "w", participant: "", name: "Worker", platform: false, root: "u-root" },
+    comma_app_state::ChatSender::{ message: "u-2", role: "self", actor: "me", participant: "", name: "Lin", platform: false, root: "u-root" },
+    comma_app_state::ChatSender::{ message: "sent-2", role: "self", actor: "me", participant: "", name: "Lin", platform: false, root: "u-root" },
+  ]
+  let without_key = compute_reply_presentations([root, w1, u2, u3], replies, senders, ["send:cr-2"], true)
+  debug_assert(without_key.get("sent-2") is None, "without key_of, send:cr-2 stamp is missed and sent-2 merges into u-2's run")
+  let with_key = compute_reply_presentations(
+    [root, w1, u2, u3],
+    replies,
+    senders,
+    ["send:cr-2"],
+    true,
+    key_of=fn(id : String) { if id == "sent-2" { "send:cr-2" } else { "id:" + id } },
+  )
+  debug_assert(with_key.get("sent-2") is Some(_), "with key_of, stamped send:cr-2 row opens its own reply-line run")
+}
+
+test "Outgoing bubble: R3 P2-1 late-mounted order 1 never drops back down when order 2 settles" {
+  let st = FlightStack::new()
+  let fl = FlownOrders::new(0)
+  ui::set_reduced_motion(Some(false))
+  let mount_one = fn(parent : view::View, order : Int, y : Double, col : Int64, marker : Int64) {
+    let launch = OutgoingLaunch::{
+      foot: fn() { 500.0 },
+      composer_rect: fn() { Some((20.0, 460.0, 400.0, 40.0)) },
+      scroll: None,
+      top_limit: None,
+      stack: Some(st),
+      requeue: Some((fl, order)),
+    }
+    let _ = parent.box(fn(row : view::View) -> Unit {
+      let _ = row.over(view::Live::Is(true), edges=(Some(20.0), Some(y), None, None)).width(view::Live::Is(Some(400.0))).height(view::Live::Is(Some(40.0)))
+      let _ = row.box(fn(b : view::View) -> Unit {
+        let _ = b.width(view::Live::Is(Some(120.0))).height(view::Live::Is(Some(36.0)))
+        let (own_g, _) = outgoing_flight(b, row, 18.0, 400.0, launch, fn() { col })
+        let _ = b.ground(view::Live::By(own_g))
+        // Opaque inner marker representing the bubble's words, visible from t=0 even while material fades in.
+        let _ = b.box(fn(inner : view::View) -> Unit {
+          let _ = inner.width(view::Live::Is(Some(80.0))).height(view::Live::Is(Some(36.0))).ground(view::Live::Is(marker))
+        })
+      })
+    })
+  }
+  let rect_of = fn(t : ui::Tester, col : Int64) -> Option[(Double, Double, Double, Double)] {
+    let mut best : Option[(Double, Double, Double, Double)] = None
+    for r in t.drawn_rect_corners() {
+      let (rx, ry, rw, rh, rc, _) = r
+      if (rc & 0xFFFFFF00L) == (col & 0xFFFFFF00L) && (rc & 0xFFL) > 0L {
+        best = Some((rx, ry, rw, rh))
+      }
+    }
+    best
+  }
+  let col1 = 0x1144AAFFL
+  let col2 = 0x22AA55FFL
+  let mark1 = 0xAA1144FFL
+  let mark2 = 0x44CC22FFL
+  let show_one = signals::signal(false)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    mount_one(root, 2, 200.0, col2, mark2)
+    root.show(fn() { show_one.get() }, fn(s : view::View) -> Unit { mount_one(s, 1, 140.0, col1, mark1) }, at_once=true)
+  }, w=500.0, h=600.0, scale=1.0, time=1000.0, theme=comma_ui::ui_theme, platform=0)
+  // Advance order 2 to 12ms before `chat_send_duration_ms` (order 2's clock started at `time=1000.0`).
+  let t0 = 1000.0
+  let target_at = t0 + chat_send_duration_ms - 12.0
+  t.frame(ms=0.0)
+  while t.time() + 20.0 < target_at {
+    t.frame(ms=16.0)
+  }
+  t.frame_at(target_at)
+  debug_assert(st.items.length() == 1 && st.items[0].order == 2, "order 2 still active 12ms before settle: len=\{st.items.length()} dt=\{t.time() - t0} dur=\{chat_send_duration_ms}")
+  show_one.set(true)
+  t.frame_at(target_at)
+  let r1_before = match rect_of(t, mark1) { Some(r) => r; None => { debug_assert(false, "order 1 drawn before order 2 settles"); return } }
+  // Advance 16ms so order 2 settles and detaches from `FlightStack`.
+  t.frame_at(target_at + 16.0)
+  debug_assert(st.items.length() == 1 && st.items[0].order == 1, "order 2 settled and detached, order 1 still flying: len=\{st.items.length()} dt=\{t.time() - t0} dur=\{chat_send_duration_ms}")
+  let r1_after = match rect_of(t, mark1) { Some(r) => r; None => { debug_assert(false, "order 1 drawn after order 2 settles"); return } }
+  let r2_rest = match rect_of(t, mark2) { Some(r) => r; None => { debug_assert(false, "order 2 drawn at rest"); return } }
+  debug_assert(r1_after.1 <= r1_before.1 + 1.0, "order 1 must not drop back down when order 2 settles: \{r1_before.1} -> \{r1_after.1}")
+  debug_assert(r1_after.1 + r1_after.3 <= r2_rest.1 + 0.5, "order 1 stays above order 2: \{r1_after.1 + r1_after.3} vs \{r2_rest.1}")
+  let mut prev_y1 = r1_after.1
+  for _ in 0..<5 {
+    t.frame(ms=16.0)
+    match rect_of(t, mark1) {
+      Some(r) => {
+        debug_assert(r.1 <= prev_y1 + 1.0, "order 1 continues monotonically up: \{prev_y1} -> \{r.1}")
+        debug_assert(r.1 + r.3 <= r2_rest.1 + 0.5, "order 1 stays above order 2 while settling")
+        prev_y1 = r.1
+      }
+      None => ()
+    }
+  }
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "Outgoing bubble: R3 P2-2 cross-frame jump straight to resting never re-queues on unmount" {
+  let m = comma_app_state::AppModel::new(tasks=[], chat=[])
+  m.act(comma_app_state::AppAction::SentRows("home", [("cr-jmp", "cr-jmp", 1)]))
+  let fl = FlownOrders::new(0)
+  let first_take = outgoing_takes_off_order(m, "home", "cr-jmp", fl)
+  debug_assert(first_take is Some(_), "first take succeeds")
+  let st = FlightStack::new()
+  ui::set_reduced_motion(Some(false))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let launch = OutgoingLaunch::{
+      foot: fn() { 500.0 },
+      composer_rect: fn() { Some((20.0, 460.0, 400.0, 40.0)) },
+      scroll: None,
+      top_limit: None,
+      stack: Some(st),
+      requeue: Some((fl, 1)),
+    }
+    let _ = root.box(fn(row : view::View) -> Unit {
+      let _ = row.over(view::Live::Is(true), edges=(Some(20.0), Some(100.0), None, None)).width(view::Live::Is(Some(400.0))).height(view::Live::Is(Some(40.0)))
+      let _ = row.box(fn(b : view::View) -> Unit {
+        let _ = b.width(view::Live::Is(Some(120.0))).height(view::Live::Is(Some(36.0)))
+        let _ = outgoing_flight(b, row, 18.0, 400.0, launch, fn() { 0x0A84FFFFL })
+      })
+    })
+  }, w=500.0, h=600.0, scale=1.0, theme=comma_ui::ui_theme, platform=0)
+  t.frame(ms=0.0)
+  // Jump straight past `chat_send_duration_ms` without any intermediate positive-t frame.
+  t.frame(ms=chat_send_duration_ms + 50.0)
+  debug_assert(st.items.length() == 0, "settled and detached after cross-frame jump")
+  t.dispose()
+  debug_assert(outgoing_takes_off_order(m, "home", "cr-jmp", fl) is None, "settled row must not be re-queued to fly a second time")
+  ui::set_reduced_motion(None)
+}
+
+test "Outgoing bubble: R3 P2-1/P2-4 ack updates question reply preview and real thread_scroller stamped send opens its own reply-line run" {
+  // (a) Question reply preview on formal id after ack without rebuilding flying row.
+  let q_prompt = "Ship release v2?"
+  let q_part = comma_app_state::Part::Card(comma_app_state::Card::Question("q-card", q_prompt, [
+    comma_app_state::Choice::{ id: "yes", label: "Yes", detail: "", recommended: true },
+    comma_app_state::Choice::{ id: "no", label: "No", detail: "", recommended: false },
+  ], comma_app_state::QuestionMeta::{ multi: false, allow_other: true, dismiss: true }))
+  let q_msg = comma_app_state::Message::{ id: "q-1", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [q_part] }
+  let base_q = [q_msg]
+  let mq = comma_app_state::AppModel::new(tasks=[], chat=base_q)
+  let (tq, _) = cas_tester(mq)
+  ui::set_reduced_motion(Some(false))
+  tq.run_for(100.0)
+  let ans_words = "Yes, ship it"
+  let _ = com_send(mq, base_q, "cr-q", "cr-q", 1, ans_words)
+  for _ in 0..<4 {
+    tq.frame(ms=16.0)
+  }
+  let q_btn_label = msg("chat_reply_view", args=[("message", q_prompt)])
+  debug_assert(tq.all(view::Role::Button, label=q_btn_label).length() == 0, "question reply preview button absent before ack")
+  let made_q = thread_rows_made.v
+  let ack_q = comma_app_state::Message::{ id: "sent-q", from: "", at_ms: comma_app_state::fixture_now_ms + 2000L, parts: [comma_app_state::Part::Said(ans_words)] }
+  mq.act(comma_app_state::AppAction::SentRows("home", [("sent-q", "cr-q", 1)]))
+  mq.act(comma_app_state::AppAction::ChatLoaded("home", [q_msg, ack_q]))
+  mq.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies([
+    comma_app_state::ReplyLink::{ message: "sent-q", reply_to: "q-1", thread_root: "q-1" },
+  ]))))
+  tq.frame(ms=16.0)
+  tq.frame(ms=16.0)
+  debug_assert(thread_rows_made.v == made_q, "question reply preview on formal id must not rebuild flying row: \{made_q} -> \{thread_rows_made.v}")
+  let cited_hits = tq.all(view::Role::Button, label=q_btn_label)
+  let ans_drawn = match cas_drawn(tq, ans_words) { Some(d) => d; None => { debug_assert(false, "answer bubble drawn"); return } }
+  debug_assert(cited_hits.length() == 1 && cited_hits[0].rect.1 < ans_drawn.y, "question reply preview button must appear above answer bubble for formal id sent-q: count=\{cited_hits.length()} btn_y=\{if cited_hits.length() > 0 { cited_hits[0].rect.1 } else { -1.0 }} ans_y=\{ans_drawn.y}")
+  cas_done(tq)
+
+  // (b) Real thread_scroller: stamped send:cr-2 crossing 60s opens its own reply-line run instead of merging into u-2.
+  let t0 = comma_app_state::fixture_now_ms + 600000L
+  let u_root = comma_app_state::Message::{ id: "u-root", from: "", at_ms: t0, parts: [comma_app_state::Part::Said("Root request")] }
+  let a1 = comma_app_state::Message::{ id: "a-1", from: "Worker", at_ms: t0 + 1000L, parts: [comma_app_state::Part::Markdown("First answer")] }
+  let u2 = comma_app_state::Message::{ id: "u-2", from: "", at_ms: t0 + 2000L, parts: [comma_app_state::Part::Said("Reply A")] }
+  let ack2 = comma_app_state::Message::{ id: "sent-2", from: "", at_ms: t0 + 70000L, parts: [comma_app_state::Part::Said("Reply B")] }
+  let mp = comma_app_state::AppModel::new(tasks=[], chat=[u_root, a1, u2])
+  mp.act(comma_app_state::AppAction::SentRows("home", [("sent-2", "cr-2", 1)]))
+  mp.act(comma_app_state::AppAction::ChatLoaded("home", [u_root, a1, u2, ack2]))
+  mp.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies([
+    comma_app_state::ReplyLink::{ message: "a-1", reply_to: "u-root", thread_root: "u-root" },
+    comma_app_state::ReplyLink::{ message: "u-2", reply_to: "u-root", thread_root: "u-root" },
+    comma_app_state::ReplyLink::{ message: "sent-2", reply_to: "u-root", thread_root: "u-root" },
+  ]))))
+  let seen : Map[String, Bool] = Map::new()
+  reply_line_probe[0] = Some(fn(mid : String, _ov : view::View, _x0 : Double, _y0 : Double, _x1 : Double, _y1 : Double) {
+    seen.set(mid, true)
+  })
+  let (tp, _) = cas_tester(mp, h=900.0)
+  tp.run_for(200.0)
+  reply_line_probe[0] = None
+  debug_assert(seen.get("sent-2") is Some(_), "real thread_scroller must draw a reply-line run for stamped send:cr-2 acked as sent-2")
+  ui::set_reduced_motion(None)
+  cas_done(tp)
+}
+
+test "Outgoing bubble: R4 P1-1 late 480ms ack inserting 60s stamp causes zero single-frame drop and eases smoothly to rest" {
+  let base = cas_messages(2)
+  let m = comma_app_state::AppModel::new(tasks=[], chat=base)
+  let (t, _) = cas_tester(m)
+  ui::set_reduced_motion(Some(false))
+  t.run_for(100.0)
+  let t0 = comma_app_state::fixture_now_ms + 600000L
+  let pre = comma_app_state::Message::{ id: "pre-late", from: "", at_ms: t0, parts: [comma_app_state::Part::Said("Anchor")] }
+  let rows0 = cas_join(base, [pre])
+  m.act(comma_app_state::AppAction::ChatLoaded("home", rows0))
+  t.run_for(100.0)
+  let words = "Late stamp ack"
+  let cr = comma_app_state::Message::{ id: "cr-late", from: "", at_ms: t0 + 59000L, parts: [comma_app_state::Part::Said(words)] }
+  m.act(comma_app_state::AppAction::SentRows("home", [("cr-late", "cr-late", 1)]))
+  m.act(comma_app_state::AppAction::ChatLoaded("home", cas_join(rows0, [cr])))
+  // Advance to 480ms (30 * 16ms) where remaining position spring displacement is smaller than the stamp height.
+  for _ in 0..<30 {
+    t.frame(ms=16.0)
+  }
+  let before = match com_bubble(t, words) { Some(x) => x; None => { debug_assert(false, "drawn at 480ms"); return } }
+  let ack = comma_app_state::Message::{ id: "sent-late", from: "", at_ms: t0 + 61000L, parts: [comma_app_state::Part::Said(words)] }
+  let stamp_after = comma_app_state::message_stamp(t0 + 61000L, m.clock.get(), false)
+  m.act(comma_app_state::AppAction::SentRows("home", [("sent-late", "cr-late", 1)]))
+  m.act(comma_app_state::AppAction::ChatLoaded("home", cas_join(rows0, [ack])))
+  t.frame(ms=16.0)
+  let after = match com_bubble(t, words) { Some(x) => x; None => { debug_assert(false, "drawn at 496ms"); return } }
+  debug_assert(cas_drawn(t, stamp_after) is Some(_), "60s stamp appeared on late ack")
+  debug_assert(after.0.y <= before.0.y + 2.0, "late 480->496ms stamp must not jump bubble down: \{before.0.y} -> \{after.0.y}")
+  let mut prev_y = after.0.y
+  for i in 0..<18 {
+    t.frame(ms=16.0)
+    match cas_drawn(t, words) {
+      Some(d) => {
+        debug_assert(d.y >= prev_y - 2.0 && d.y - prev_y <= 14.0, "smoothly eases down to stamped rest at step \{i}: \{prev_y} -> \{d.y}")
+        prev_y = d.y
+      }
+      None => {
+        debug_assert(false, "bubble must remain drawn at step \{i}")
+        return
+      }
+    }
+  }
+  t.run_for(400.0)
+  let rest = match cas_drawn(t, words) { Some(d) => d; None => { debug_assert(false, "settled at rest"); return } }
+  debug_assert((prev_y - rest.y).abs() <= 2.0, "settled smoothly at stamped rest after 180ms: \{prev_y} vs \{rest.y}")
+  ui::set_reduced_motion(None)
+  cas_done(t)
+  // Cross-check settled y against a reduced-motion reference mounted with the exact final message list.
+  let final_rows = cas_join(rows0, [ack])
+  let mr = comma_app_state::AppModel::new(tasks=[], chat=final_rows)
+  let (tr, _) = cas_tester(mr)
+  ui::set_reduced_motion(Some(true))
+  tr.run_for(200.0)
+  let rm_rest = match cas_drawn(tr, words) { Some(d) => d; None => { debug_assert(false, "reduced-motion reference drawn"); return } }
+  debug_assert((rest.y - rm_rest.y).abs() <= 1.0, "settled y matches reduced-motion reference: \{rest.y} vs \{rm_rest.y}")
+  ui::set_reduced_motion(None)
+  cas_done(tr)
+}
+
+test "Outgoing bubble: R4 P1-2 convoyed upper bubble never drops downward when 60s stamp inserts mid-flight" {
+  let base = cas_messages(2)
+  let m = comma_app_state::AppModel::new(tasks=[], chat=base)
+  let (t, _) = cas_tester(m)
+  ui::set_reduced_motion(Some(false))
+  t.run_for(100.0)
+  let t0 = comma_app_state::fixture_now_ms + 600000L
+  let pre = comma_app_state::Message::{ id: "pre-c", from: "", at_ms: t0, parts: [comma_app_state::Part::Said("Anchor")] }
+  let rows0 = cas_join(base, [pre])
+  m.act(comma_app_state::AppAction::ChatLoaded("home", rows0))
+  t.run_for(100.0)
+  let w1 = "Upper convoy"
+  let w2 = "Lower convoy"
+  let cr1 = comma_app_state::Message::{ id: "cr-c1", from: "", at_ms: t0 + 59000L, parts: [comma_app_state::Part::Said(w1)] }
+  let cr2 = comma_app_state::Message::{ id: "cr-c2", from: "", at_ms: t0 + 59500L, parts: [comma_app_state::Part::Said(w2)] }
+  m.act(comma_app_state::AppAction::SentRows("home", [("cr-c1", "cr-c1", 1)]))
+  m.act(comma_app_state::AppAction::ChatLoaded("home", cas_join(rows0, [cr1])))
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  m.act(comma_app_state::AppAction::SentRows("home", [("cr-c1", "cr-c1", 1), ("cr-c2", "cr-c2", 2)]))
+  m.act(comma_app_state::AppAction::ChatLoaded("home", cas_join(rows0, [cr1, cr2])))
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  let before1 = match cas_drawn(t, w1) { Some(d) => d; None => { debug_assert(false, "upper drawn before stamp"); return } }
+  // Ack upper bubble across 60s stamp boundary while both are in convoy!
+  let ack1 = comma_app_state::Message::{ id: "sent-c1", from: "", at_ms: t0 + 61000L, parts: [comma_app_state::Part::Said(w1)] }
+  let cr2_b = comma_app_state::Message::{ id: "cr-c2", from: "", at_ms: t0 + 61500L, parts: [comma_app_state::Part::Said(w2)] }
+  let stamp_after = comma_app_state::message_stamp(t0 + 61000L, m.clock.get(), false)
+  m.act(comma_app_state::AppAction::SentRows("home", [("sent-c1", "cr-c1", 1), ("cr-c2", "cr-c2", 2)]))
+  m.act(comma_app_state::AppAction::ChatLoaded("home", cas_join(rows0, [ack1, cr2_b])))
+  let mut prev_y1 = before1.y
+  for i in 0..<8 {
+    t.frame(ms=16.0)
+    let d1 = match cas_drawn(t, w1) { Some(d) => d; None => { debug_assert(false, "upper bubble must remain drawn at frame \{i}"); return } }
+    let d2 = match cas_drawn(t, w2) { Some(d) => d; None => { debug_assert(false, "lower bubble must remain drawn at frame \{i}"); return } }
+    debug_assert(d1.y <= prev_y1 + 1.5, "upper convoy bubble must not jump downward after stamp at frame \{i}: \{prev_y1} -> \{d1.y}")
+    debug_assert(d1.y + d1.h <= d2.y + 0.5, "upper convoy bubble stays above lower at frame \{i}: \{d1.y + d1.h} vs \{d2.y}")
+    prev_y1 = d1.y
+  }
+  debug_assert(cas_drawn(t, stamp_after) is Some(_), "60s stamp appeared above upper convoy bubble: \{stamp_after}")
+  ui::set_reduced_motion(None)
+  cas_done(t)
+}
+
+test "Outgoing bubble: R4 P2-1 older order 1 mounted after order 2 settled stands still instead of flying past it" {
+  let m = comma_app_state::AppModel::new(tasks=[], chat=[])
+  let fl = FlownOrders::new(0)
+  let st = FlightStack::new()
+  ui::set_reduced_motion(Some(false))
+  m.act(comma_app_state::AppAction::SentRows("home", [("cr-s2", "cr-s2", 2)]))
+  debug_assert(outgoing_takes_off_order(m, "home", "cr-s2", fl) == Some(("cr-s2", 2)), "order 2 takes off first")
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let launch = OutgoingLaunch::{
+      foot: fn() { 500.0 },
+      composer_rect: fn() { Some((20.0, 460.0, 400.0, 40.0)) },
+      scroll: None,
+      top_limit: None,
+      stack: Some(st),
+      requeue: Some((fl, 2)),
+    }
+    let _ = root.box(fn(row : view::View) -> Unit {
+      let _ = row.over(view::Live::Is(true), edges=(Some(20.0), Some(200.0), None, None)).width(view::Live::Is(Some(400.0))).height(view::Live::Is(Some(40.0)))
+      let _ = row.box(fn(b : view::View) -> Unit {
+        let _ = b.width(view::Live::Is(Some(120.0))).height(view::Live::Is(Some(36.0)))
+        let _ = outgoing_flight(b, row, 18.0, 400.0, launch, fn() { 0x0A84FFFFL })
+      })
+    })
+  }, w=500.0, h=600.0, scale=1.0, time=1000.0, theme=comma_ui::ui_theme, platform=0)
+  // Run past order 2 settle + 12ms.
+  t.run_for(chat_send_duration_ms + 12.0)
+  debug_assert(st.items.length() == 0, "order 2 settled and detached")
+  debug_assert(fl.settled_floor >= 2, "settled_floor advanced to 2: \{fl.settled_floor}")
+  m.act(comma_app_state::AppAction::SentRows("home", [("cr-s1", "cr-s1", 1), ("cr-s2", "cr-s2", 2)]))
+  debug_assert(outgoing_takes_off_order(m, "home", "cr-s1", fl) is None, "late older order 1 must not fly past settled order 2")
+  fl.put_back(1)
+  debug_assert(outgoing_takes_off_order(m, "home", "cr-s1", fl) is None, "put_back must not re-arm order 1 <= settled_floor")
+  t.dispose()
+  // Also confirm mark_settled prunes pre-existing stale requeue entries <= settled_floor.
+  let fl2 = FlownOrders::new(0)
+  debug_assert(fl2.take(1), "fl2 takes order 1")
+  fl2.put_back(1)
+  debug_assert(fl2.requeue.length() == 1, "fl2 requeued order 1 before order 2 settled")
+  debug_assert(fl2.take(2), "fl2 takes order 2")
+  fl2.mark_settled(2)
+  debug_assert(fl2.requeue.length() == 0, "mark_settled(2) pruned stale requeue order 1: len=\{fl2.requeue.length()}")
+  ui::set_reduced_motion(None)
+}
+
+test "Outgoing bubble: R5 P1 twin bubbles shifting +50px at 480ms keep screen coordinates without popping upward" {
+  let fl = FlownOrders::new(0)
+  let st = FlightStack::new()
+  ui::set_reduced_motion(Some(false))
+  let pos_y = signals::signal(0.0)
+  let mark1 = 0xAA2255FFL
+  let mark2 = 0x22AA88FFL
+  let mount_one = fn(parent : view::View, order : Int, col : Int64, marker : Int64) {
+    let launch = OutgoingLaunch::{
+      foot: fn() { 500.0 },
+      composer_rect: fn() { Some((20.0, 460.0, 400.0, 40.0)) },
+      scroll: None,
+      top_limit: None,
+      stack: Some(st),
+      requeue: Some((fl, order)),
+    }
+    let _ = parent.box(fn(row : view::View) -> Unit {
+      let _ = row.width(view::Live::Is(Some(400.0))).height(view::Live::Is(Some(36.0)))
+      let _ = row.box(fn(b : view::View) -> Unit {
+        let _ = b.width(view::Live::Is(Some(120.0))).height(view::Live::Is(Some(36.0)))
+        let (own_g, _) = outgoing_flight(b, row, 18.0, 400.0, launch, fn() { col })
+        let _ = b.ground(view::Live::By(own_g))
+        let _ = b.box(fn(inner : view::View) -> Unit {
+          let _ = inner.width(view::Live::Is(Some(80.0))).height(view::Live::Is(Some(36.0))).ground(view::Live::Is(marker))
+        })
+      })
+    })
+  }
+  let rect_of = fn(t : ui::Tester, col : Int64) -> Option[(Double, Double, Double, Double)] {
+    let mut best : Option[(Double, Double, Double, Double)] = None
+    for r in t.drawn_rect_corners() {
+      let (rx, ry, rw, rh, rc, _) = r
+      if (rc & 0xFFFFFF00L) == (col & 0xFFFFFF00L) && (rc & 0xFFL) > 0L {
+        best = Some((rx, ry, rw, rh))
+      }
+    }
+    best
+  }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    // Rows rest at y=140 and y=182 (h=36, gap=6) before shift; +50 moves them to y=190 and y=232.
+    let _ = root.box(fn(col_wrap : view::View) -> Unit {
+      let _ = col_wrap.padding(view::Live::By(fn() { (20.0, 140.0 + pos_y.get(), 0.0, 0.0) })).gap(view::Live::Is(6.0))
+      mount_one(col_wrap, 1, 0x1144AAFFL, mark1)
+      mount_one(col_wrap, 2, 0x22AA55FFL, mark2)
+    })
+  }, w=500.0, h=600.0, scale=1.0, time=1000.0, theme=comma_ui::ui_theme, platform=0)
+  for _ in 0..<30 {
+    t.frame(ms=16.0)
+  }
+  let r1_pre = match rect_of(t, mark1) { Some(r) => r; None => { debug_assert(false, "upper bubble drawn at 480ms"); return } }
+  let r2_pre = match rect_of(t, mark2) { Some(r) => r; None => { debug_assert(false, "lower bubble drawn at 480ms"); return } }
+  debug_assert(r1_pre.1 + r1_pre.3 <= r2_pre.1 + 0.5, "upper above lower at 480ms")
+  pos_y.set(50.0)
+  t.frame(ms=16.0)
+  let r1_post = match rect_of(t, mark1) { Some(r) => r; None => { debug_assert(false, "upper bubble drawn at 496ms"); return } }
+  let r2_post = match rect_of(t, mark2) { Some(r) => r; None => { debug_assert(false, "lower bubble drawn at 496ms"); return } }
+  debug_assert(r1_post.1 >= r1_pre.1 - 2.0, "upper bubble must not pop upward on shared +50px shift: \{r1_pre.1} -> \{r1_post.1}")
+  debug_assert(r1_post.1 <= r1_pre.1 + 2.0, "upper bubble must not drop downward on shared +50px shift: \{r1_pre.1} -> \{r1_post.1}")
+  debug_assert(r2_post.1 >= r2_pre.1 - 2.0 && r2_post.1 <= r2_pre.1 + 2.0, "lower bubble holds position on shared +50px shift: \{r2_pre.1} -> \{r2_post.1}")
+  debug_assert(r1_post.1 + r1_post.3 <= r2_post.1 + 0.5, "upper stays above lower after shared +50px shift: \{r1_post.1 + r1_post.3} vs \{r2_post.1}")
+  t.run_for(400.0)
+  let r1_rest = match rect_of(t, mark1) { Some(r) => r; None => { debug_assert(false, "upper settled"); return } }
+  let r2_rest = match rect_of(t, mark2) { Some(r) => r; None => { debug_assert(false, "lower settled"); return } }
+  debug_assert((r1_rest.1 - 190.0).abs() <= 1.0 && (r2_rest.1 - 232.0).abs() <= 1.0, "twin bubbles settled at shifted rests: r1=\{r1_rest.1} r2=\{r2_rest.1}")
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "Outgoing bubble: R6 P2 late order 1 mounted while order 2 finishes negative shift never rebounds past order 2" {
+  let fl = FlownOrders::new(0)
+  let st = FlightStack::new()
+  ui::set_reduced_motion(Some(false))
+  let pos2 = signals::signal(0.0)
+  let show_one = signals::signal(false)
+  let mark1 = 0xCC3366FFL
+  let mark2 = 0x33AA77FFL
+  let mount_one = fn(parent : view::View, order : Int, y_fn : () -> Double, col : Int64, marker : Int64) {
+    let launch = OutgoingLaunch::{
+      foot: fn() { 500.0 },
+      composer_rect: fn() { Some((20.0, 460.0, 400.0, 40.0)) },
+      scroll: None,
+      top_limit: None,
+      stack: Some(st),
+      requeue: Some((fl, order)),
+    }
+    let _ = parent.box(fn(row : view::View) -> Unit {
+      let _ = row.padding(view::Live::By(fn() { (20.0, y_fn(), 0.0, 0.0) })).width(view::Live::Is(Some(420.0)))
+      let _ = row.box(fn(inner_row : view::View) -> Unit {
+        let _ = inner_row.width(view::Live::Is(Some(400.0))).height(view::Live::Is(Some(36.0)))
+        let _ = inner_row.box(fn(b : view::View) -> Unit {
+          let _ = b.width(view::Live::Is(Some(120.0))).height(view::Live::Is(Some(36.0)))
+          let (own_g, _) = outgoing_flight(b, inner_row, 18.0, 400.0, launch, fn() { col })
+          let _ = b.ground(view::Live::By(own_g))
+          let _ = b.box(fn(mark : view::View) -> Unit {
+            let _ = mark.width(view::Live::Is(Some(80.0))).height(view::Live::Is(Some(36.0))).ground(view::Live::Is(marker))
+          })
+        })
+      })
+    })
+  }
+  let rect_of = fn(t : ui::Tester, col : Int64) -> Option[(Double, Double, Double, Double)] {
+    let mut best : Option[(Double, Double, Double, Double)] = None
+    for r in t.drawn_rect_corners() {
+      let (rx, ry, rw, rh, rc, _) = r
+      if (rc & 0xFFFFFF00L) == (col & 0xFFFFFF00L) && (rc & 0xFFL) > 0L {
+        best = Some((rx, ry, rw, rh))
+      }
+    }
+    best
+  }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    // Order 2 starts at y=132 (h=36) and shifts +50 to y=182 at S = dur - 32ms; order 1 mounts at y=140 at S + 168ms.
+    let _ = root.box(fn(wrap : view::View) -> Unit {
+      let _ = wrap.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+      mount_one(wrap, 2, fn() { 132.0 + pos2.get() }, 0x22AA55FFL, mark2)
+    })
+    root.show(fn() { show_one.get() }, fn(s : view::View) -> Unit {
+      let _ = s.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+      mount_one(s, 1, fn() { 140.0 }, 0x1144AAFFL, mark1)
+    }, at_once=true)
+  }, w=500.0, h=600.0, scale=1.0, time=1000.0, theme=comma_ui::ui_theme, platform=0)
+  let t0 = 1000.0
+  let s_at = t0 + chat_send_duration_ms - 32.0
+  t.frame(ms=0.0)
+  while t.time() + 20.0 < s_at {
+    t.frame(ms=16.0)
+  }
+  pos2.set(50.0)
+  t.frame_at(s_at)
+  // Advance to S + 168ms: order 2's main spring has ended, while its 180ms negative shift still has ~12ms left.
+  let mount_at = s_at + 168.0
+  while t.time() + 20.0 < mount_at {
+    t.frame(ms=16.0)
+  }
+  t.frame_at(mount_at)
+  debug_assert(st.items.length() == 1 && st.items[0].order == 2, "order 2 still finishing shift at S+168ms: len=\{st.items.length()}")
+  show_one.set(true)
+  t.frame_at(mount_at)
+  let r1_0 = match rect_of(t, mark1) { Some(r) => r; None => { debug_assert(false, "order 1 drawn at S+168ms"); return } }
+  let r2_0 = match rect_of(t, mark2) { Some(r) => r; None => { debug_assert(false, "order 2 drawn at S+168ms"); return } }
+  debug_assert(r1_0.1 <= 141.0 && r1_0.1 + r1_0.3 <= r2_0.1 + 0.5, "order 1 clears order 2 on mount frame: r1=\{r1_0.1} r2=\{r2_0.1}")
+  // Advance to S + 184ms so order 2's 180ms shift finishes and order 2 detaches.
+  t.frame_at(s_at + 184.0)
+  debug_assert(st.items.length() == 1 && st.items[0].order == 1, "order 2 detached at S+184ms: len=\{st.items.length()}")
+  let r1_1 = match rect_of(t, mark1) { Some(r) => r; None => { debug_assert(false, "order 1 drawn at S+184ms"); return } }
+  debug_assert((r1_1.1 - 140.0).abs() <= 2.0 && r1_1.1 + r1_1.3 <= 182.0 + 0.5, "order 1 stays at y~=140 without rebounding past order 2 at S+184ms: r1=\{r1_1.1}")
+  for i in 0..<10 {
+    t.frame(ms=16.0)
+    let r1 = match rect_of(t, mark1) { Some(r) => r; None => { debug_assert(false, "order 1 drawn at step \{i}"); return } }
+    debug_assert((r1.1 - 140.0).abs() <= 2.0 && r1.1 + r1.3 <= 182.0 + 0.5, "order 1 stays at y~=140 at step \{i}: r1=\{r1.1}")
+  }
+  t.dispose()
+  ui::set_reduced_motion(None)
 }

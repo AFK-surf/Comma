@@ -50,6 +50,7 @@ fn cmd_name(c : comma_core::CoreCmd) -> String {
     comma_core::CoreCmd::InstallPlugin(_) => "InstallPlugin"
     comma_core::CoreCmd::Connector(comma_core::ConnectorCmd::DisconnectWeChat) => "DisconnectWeChat"
     comma_core::CoreCmd::OpenTask(_) => "OpenTask"
+    comma_core::CoreCmd::OpenTaskIn(_, _) => "OpenTaskIn"
     comma_core::CoreCmd::CloseChat(_) => "CloseChat"
     comma_core::CoreCmd::StartTask(_, _) => "StartTask"
     comma_core::CoreCmd::StartCollaboration(_, _, _, _) => "StartCollaboration"
@@ -838,10 +839,11 @@ test "Chat polish bridge: filters system/context messages, decodes Home workspac
   let chat = b.model.chat.get()
   debug_assert(chat.length() == 2, "hidden system & context messages filtered out: got \{chat.length()}")
   debug_assert(chat[0].id == "m_user" && chat[1].id == "m_reply", "visible user & reply messages kept")
-  // User message decoded into Quote + formatted mention Said; agent reply stripped protocol markers.
-  debug_assert(chat[0].parts.length() == 2, "user message has Quote + Said")
+  // User message decoded into Quote + formatted mention Said + raw CopyBody; agent reply stripped protocol markers.
+  debug_assert(chat[0].parts.length() == 3, "user message has Quote + Said + CopyBody")
   debug_assert(match chat[0].parts[0] { comma_app_state::Part::Quote(q) => q == "Prev quote"; _ => false }, "quote extracted")
   debug_assert(match chat[0].parts[1] { comma_app_state::Part::Said(s) => s == "@Lin review this"; _ => false }, "mention formatted and workspace attachment block stripped")
+  debug_assert(match chat[0].parts[2] { comma_app_state::Part::CopyBody(raw) => raw == "[Lin](comma:share/u1) review this"; _ => false }, "raw display.body preserved for Copy")
   debug_assert(match chat[1].parts[0] { comma_app_state::Part::Markdown(md) => md == "Looks great!"; _ => false }, "protocol marker stripped from agent reply")
   // Home chat workspace attachments, structured worker file blocks (kept on att:), and local_file display_name.
   let cfiles = b.model.more.chat_files.get()

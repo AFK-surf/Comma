@@ -1402,8 +1402,13 @@ defmodule SalixAgent.Tools do
     calls
     |> normalize_calls()
     |> call_envelopes(ctx[:llm_tool_envelope] == true)
-    |> Enum.map(&normalize_tool_input/1)
-    |> Enum.map(&enforce_disclosed_tool(&1, acting_context(&1, ctx)))
+    |> Enum.map(fn call ->
+      call_ctx = acting_context(call, ctx)
+
+      call
+      |> normalize_tool_input(call_ctx)
+      |> enforce_disclosed_tool(call_ctx)
+    end)
   end
 
   # The first step of every call: the person it acts for. Disclosure and
@@ -1490,19 +1495,23 @@ defmodule SalixAgent.Tools do
         {calls, envelope?}
       )
 
-  # `env.exec.description` is presentation metadata, not operational input.
-  # Canonicalize it before disclosed-schema validation so a verbose label does
-  # not turn an otherwise valid command into model-only repair guidance.
-  defp normalize_tool_input(call) when is_map(call) do
+  # Canonicalize ergonomic parameter defaults/aliases before disclosed-schema
+  # validation so routine omissions or aliases do not turn valid calls into
+  # model-only repair guidance.
+  defp normalize_tool_input(call, ctx) when is_map(call) do
     name = to_string(call[:name] || call["name"] || "")
     args = call[:args] || call["args"]
 
-    if name == "env.exec" and is_map(args) do
-      normalized_args = normalize_tool_params(name, args)
+    if not guidance_call?(call) and is_map(args) do
+      normalized_args = normalize_tool_params(name, args, ctx)
 
-      call
-      |> Map.put(:args, normalized_args)
-      |> Map.put("args", normalized_args)
+      if normalized_args != args do
+        call
+        |> Map.put(:args, normalized_args)
+        |> Map.put("args", normalized_args)
+      else
+        call
+      end
     else
       call
     end
@@ -2200,7 +2209,7 @@ defmodule SalixAgent.Tools do
   def validate_tool_params(target, args, ctx)
 
   def validate_tool_params(target, args, ctx) when is_map(args) do
-    args = normalize_tool_params(target, args)
+    args = normalize_tool_params(target, args, ctx)
 
     case SalixAgent.ToolDisclosure.find_disclosure_entry(ctx, target) do
       nil ->
@@ -2217,7 +2226,8 @@ defmodule SalixAgent.Tools do
   def validate_tool_params(_target, _args, _ctx),
     do: {:error, "params must be an object"}
 
-  defp normalize_tool_params("env.exec", args) when is_map(args) do
+  @doc false
+  def normalize_tool_params("env.exec", args) when is_map(args) do
     case raw_arg(args, "description") do
       description when is_binary(description) ->
         args
@@ -2229,7 +2239,74 @@ defmodule SalixAgent.Tools do
     end
   end
 
-  defp normalize_tool_params(_target, args), do: args
+  def normalize_tool_params("im_api.internal." <> _rest, args) when is_map(args) do
+    if is_nil(Map.get(args, "connect_id")) and is_nil(Map.get(args, :connect_id)) do
+      args
+      |> Map.delete(:connect_id)
+      |> Map.put("connect_id", "internal")
+    else
+      args
+    end
+  end
+
+  def normalize_tool_params("im_api.slack.get_thread_replies", args) when is_map(args),
+    do: normalize_string_alias(args, "ts", :ts, "thread_ts", :thread_ts)
+
+  def normalize_tool_params("im_api.slack.get_user_info", args) when is_map(args),
+    do: normalize_string_alias(args, "user_id", :user_id, "user", :user)
+
+  def normalize_tool_params(_target, args), do: args
+
+  defp normalize_string_alias(args, target_key, target_atom, alias_key, alias_atom) do
+    if is_nil(Map.get(args, target_key)) and is_nil(Map.get(args, target_atom)) do
+      case non_empty_string_arg(args, alias_key, alias_atom) do
+        {:ok, value} ->
+          args
+          |> Map.delete(target_atom)
+          |> Map.delete(alias_atom)
+          |> Map.delete(alias_key)
+          |> Map.put(target_key, value)
+
+        :none ->
+          args
+      end
+    else
+      args
+    end
+  end
+
+  @doc false
+  def normalize_tool_params(target, args, ctx) when is_map(args) and is_map(ctx) do
+    args = normalize_tool_params(target, args)
+
+    if is_binary(target) and String.starts_with?(target, "im_api.") and
+         is_nil(Map.get(args, "connect_id")) and is_nil(Map.get(args, :connect_id)) do
+      case SalixAgent.Tools.ImRouter.sole_visible_read_connect_id(target, ctx) do
+        {:ok, connect_id} ->
+          args
+          |> Map.delete(:connect_id)
+          |> Map.put("connect_id", connect_id)
+
+        :none ->
+          args
+      end
+    else
+      args
+    end
+  end
+
+  def normalize_tool_params(target, args, _ctx), do: normalize_tool_params(target, args)
+
+  defp non_empty_string_arg(args, string_key, atom_key) do
+    value =
+      case Map.fetch(args, string_key) do
+        {:ok, nil} -> Map.get(args, atom_key)
+        {:ok, v} -> v
+        :error -> Map.get(args, atom_key)
+      end
+
+    if is_binary(value) and String.trim(value) != "", do: {:ok, value}, else: :none
+  end
 
   @doc false
   def guidance_tool_result(call, reason, target \\ nil) when is_map(call) do

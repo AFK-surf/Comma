@@ -1,5 +1,6 @@
 import { BrowserWindow, clipboard, globalShortcut, screen } from "electron";
 import type {
+  QuickCuaAction,
   QuickCuaCommand,
   QuickCuaConfirm,
   QuickCuaStep,
@@ -48,6 +49,7 @@ export interface SkydiveShortcutRegistrar {
 }
 
 export interface SkydiveOverlayOptions {
+  onAction?(id: QuickCuaAction["id"]): void;
   onCancel(): void;
   onDismiss(): void;
   writeClipboard?(text: string): void;
@@ -64,6 +66,7 @@ export interface SkydiveOverlayOptions {
 }
 
 interface OverlayPayload {
+  actions: QuickCuaAction[];
   draft?: string;
   draftNonce?: number;
   drafts?: string[];
@@ -300,6 +303,11 @@ export function buildSkydiveOverlayHtml(): string {
     gap: 8px;
     padding-top: 2px;
   }
+  .recovery { flex-wrap: wrap-reverse; margin: 6px 0; }
+  .recovery .btn { max-width: 100%; overflow-wrap: anywhere; }
+  .recovery .btn:hover { filter: brightness(0.92); }
+  .recovery .btn:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+  .recovery .btn:active { opacity: 0.75; }
   .btn {
     border: 0.5px solid var(--border);
     border-radius: 999px;
@@ -470,6 +478,11 @@ export function buildSkydiveOverlayHtml(): string {
       }
       return;
     }
+    if (current.actions?.length && e.key === "Escape") {
+      e.preventDefault();
+      if (!e.repeat) send({type:"dismiss"});
+      return;
+    }
     if(current.confirm?.id && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && ["Enter","Tab","Escape"].includes(e.key)){
       e.preventDefault();
       if(!e.repeat) send({type:"confirm",id:current.confirm.id,continue:e.key==="Escape"?"0":"1"});
@@ -521,6 +534,9 @@ export function buildSkydiveOverlayHtml(): string {
   }
   window.__skydiveUpdate = function(state) {
     if (!state) {
+      current = undefined;
+      interactiveOn = false;
+      previousSteps = "";
       resetComposer();
       document.getElementById("bubbles").replaceChildren();
       document.getElementById("confirm-slot").replaceChildren();
@@ -544,7 +560,7 @@ export function buildSkydiveOverlayHtml(): string {
 
     const bubbles = document.getElementById("bubbles");
     const position = bubbles.scrollTop;
-    const stepsKey=JSON.stringify(state.steps); if(stepsKey!==previousSteps){ previousSteps=stepsKey;
+    const stepsKey=JSON.stringify([state.epoch,state.steps,state.actions]); if(stepsKey!==previousSteps){ previousSteps=stepsKey;
     bubbles.innerHTML = "";
     const steps = Array.isArray(state.steps) ? state.steps.slice(-${MAX_VISIBLE_STEPS}) : [];
     for (const [idx, step] of steps.entries()) {
@@ -557,7 +573,19 @@ export function buildSkydiveOverlayHtml(): string {
       const text = document.createElement("span");
       text.textContent = step.text || "";
       if(step.state==="working") icon.innerHTML='<svg class="spin" width="14" height="14" viewBox="0 0 16 16"><path d="M8 2a6 6 0 1 1-6 6" stroke="currentColor" fill="none" stroke-width="2" stroke-linecap="round"/></svg>';
-      if(step.state==="failed"){
+      if(idx === steps.length-1 && state.actions?.length) {
+        const buttons = document.createElement("div");
+        buttons.className = "confirm-buttons recovery";
+        for (const action of state.actions.slice().reverse()) {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.className = action.primary ? "btn primary" : "btn";
+          button.textContent = action.label;
+          button.onclick = () => send({type:"cuaAction",epoch:String(state.epoch),action:action.id});
+          buttons.append(button);
+        }
+        text.append(buttons);
+      } else if(step.state==="failed"){
         el.style.cursor="copy";
         let timer;
         el.onclick = () => {
@@ -673,6 +701,7 @@ export class SkydiveOverlayWindow {
       },
       running: 0,
       level: 0,
+      actions: [],
       steps: [],
       speech: "",
       statusLabel: "",
@@ -717,6 +746,7 @@ export class SkydiveOverlayWindow {
       level: command.level ?? 0,
       speech: command.speech ?? "",
       statusLabel: command.statusLabel ?? "",
+      actions: command.actions ?? [],
       steps: command.steps.slice(-MAX_VISIBLE_STEPS),
       confirm: command.confirm ?? null,
     };
@@ -800,7 +830,7 @@ export class SkydiveOverlayWindow {
       return;
     }
     const type = parsed.searchParams.get("type");
-    if (type === "interactive") {
+    if (type === "interactive" && this.#visible) {
       const on = parsed.searchParams.get("on") === "1";
       if (this.#win && !this.#win.isDestroyed()) {
         this.#win.setIgnoreMouseEvents(!on, on ? undefined : { forward: true });
@@ -826,6 +856,18 @@ export class SkydiveOverlayWindow {
         parsed.searchParams.get("action") ?? "",
         parsed.searchParams.get("value") ?? ""
       );
+      return;
+    }
+    if (type === "cuaAction") {
+      const action = this.#payload?.actions?.find(
+        (item) => item.id === parsed.searchParams.get("action")
+      );
+      if (
+        action &&
+        this.#visible &&
+        parsed.searchParams.get("epoch") === String(this.#epoch)
+      )
+        this.opts.onAction?.(action.id);
       return;
     }
     if (type === "copy") {

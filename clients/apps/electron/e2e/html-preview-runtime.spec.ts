@@ -1,6 +1,7 @@
 /* eslint-disable unicorn/require-post-message-target-origin -- Messages target a MessagePort, not a Window. */
 /* eslint-disable no-underscore-dangle -- Checks the actual private preload sentinel. */
 import { closeElectronTestApp } from "./close-electron-test-app";
+import { waitForElectronPointerRouting } from "./electron-operations";
 import { type ElectronApplication, type Page } from "@playwright/test";
 import { test, expect, electron, electronTestDirectory } from "./electron-test";
 import {
@@ -200,7 +201,9 @@ ${padding}
   ).toBeVisible();
   await expect(frame.locator("#chart rect")).toBeVisible();
   await expect(frame.locator("#status")).toHaveText("electron-script-ready");
-  await frame.getByRole("button", { name: "Switch" }).click();
+  const switchButton = frame.getByRole("button", { name: "Switch" });
+  await waitForElectronPointerRouting(switchButton);
+  await switchButton.click();
   await expect(frame.locator("#status")).toHaveText("electron-toggled");
 
   const blockedNavigation = page.waitForEvent("framenavigated", (candidate) =>

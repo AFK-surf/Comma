@@ -15,13 +15,74 @@ struct AscState {
   mut xc_seq : Int
   mut action_seq : Int
   mut review_action : String
+  mut country : String
+  mut pending_country : String
 }
 
 fn new_asc(ws : String) -> AscState {
-  AscState::{ value: comma_protocol::asc_empty(ws), locale: "", request: None, flight: "", fresh: false, payload: None, rollback: None, xc_reqs: [], xc_seq: 0, action_seq: 0, review_action: "" }
+  AscState::{ value: comma_protocol::asc_empty(ws), locale: "", request: None, flight: "", fresh: false, payload: None, rollback: None, xc_reqs: [], xc_seq: 0, action_seq: 0, review_action: "", country: "us", pending_country: "" }
 }
 
-fn is_asc_mutation(op : String) -> Bool { op == "xc-builds" || op == "clip-edit" || op == "review-act" }
+fn is_asc_mutation(op : String) -> Bool { ["xc-builds", "clip-edit", "review-act", "aso-metadata", "aso-reply", "aso-analytics", "aso-keywords"].contains(op) }
+fn aso_locale_ok(s : String) -> Bool {
+  let b = s.to_bytes(); if b.length() == 0 || b.length() > 32 { return false }
+  for i in 0..<b.length() {
+    let c = b[i].to_int() & 0xFF; let alpha = (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
+    if (i == 0 && !alpha) || !(alpha || (c >= 0x30 && c <= 0x39) || c == 0x2D || c == 0x5F) { return false }
+  }
+  true
+}
+fn aso_sanitize_body(op : String, app : String, country : String, detail : Option[comma_protocol::AscDetail], body : json::Json) -> Option[json::Json] {
+  guard detail is Some(comma_protocol::AscDetail::Aso(aso)) && app != "" else { return None }
+  match op {
+    "aso-metadata" => {
+      let vid = asc_trim(body.get_str("version_id").unwrap_or("")); let loc = asc_trim(body.get_str("locale").unwrap_or(""))
+      let mut ok_ver = false
+      if aso.metadata is Some(md) { for ver in md.versions { if ver.id == vid && ver.editable { ok_ver = true } } }
+      if !asc_id_ok(vid) || !aso_locale_ok(loc) || !ok_ver { return None }
+      let out : Array[(String, json::Json)] = [("app_id", comma_protocol::jstr(app)), ("version_id", comma_protocol::jstr(vid)), ("locale", comma_protocol::jstr(loc))]
+      for pair in [("name", 30), ("subtitle", 30), ("keywords", 100)] {
+        match body.get(pair.0) {
+          None => ()
+          Some(json::Json::Str(raw)) => { let t = asc_trim(raw); if comma_protocol::asc_utf16_len(t) > pair.1 || (pair.0 == "keywords" && t.to_bytes().length() > pair.1) { return None }; out.push((pair.0, comma_protocol::jstr(t))) }
+          _ => return None
+        }
+      }
+      if out.length() == 3 { None } else { Some(comma_protocol::jobj(out)) }
+    }
+    "aso-reply" => {
+      let rid = asc_trim(body.get_str("review_id").unwrap_or("")); let rb = asc_trim(body.get_str("response_body").unwrap_or(""))
+      let mut ok_rev = false
+      if aso.reviews is Some(revs) { for r in revs { if r.id == rid && (match r.response { Some(rp) => asc_trim(rp.response_body) == ""; None => true }) { ok_rev = true } } }
+      if asc_id_ok(rid) && rb != "" && comma_protocol::asc_utf16_len(rb) <= 5970 && ok_rev {
+        Some(comma_protocol::jobj([("review_id", comma_protocol::jstr(rid)), ("response_body", comma_protocol::jstr(rb))]))
+      } else { None }
+    }
+    "aso-analytics" => {
+      if aso.analytics is Some(an) && an.ongoing_enabled { return None }
+      let out : Array[(String, json::Json)] = [("app_id", comma_protocol::jstr(app))]
+      match body.get("access_type") {
+        None | Some(json::Json::Null) => ()
+        Some(json::Json::Str(at)) if aso_locale_ok(asc_trim(at)) => out.push(("access_type", comma_protocol::jstr(asc_trim(at))))
+        _ => return None
+      }
+      Some(comma_protocol::jobj(out))
+    }
+    "aso-keywords" => {
+      let cc = comma_protocol::ascii_lower(asc_trim(body.get_str("country").unwrap_or("")))
+      guard comma_protocol::asc_markets.contains(cc) && cc == country && body.get("keywords") is Some(json::Json::Array(xs)) else { return None }
+      let kws : Array[json::Json] = []; let seen : Array[String] = []
+      for x in xs {
+        guard x is json::Json::Str(raw) else { return None }
+        let t = asc_trim(raw); if t == "" { continue }; if comma_protocol::asc_utf16_len(t) > 100 { return None }
+        if !seen.contains(t) { seen.push(t); kws.push(comma_protocol::jstr(t)) }
+      }
+      if kws.is_empty() || kws.length() > 10 { None }
+      else { Some(comma_protocol::jobj([("app_id", comma_protocol::jstr(app)), ("country", comma_protocol::jstr(cc)), ("keywords", json::Json::Array(kws))])) }
+    }
+    _ => None
+  }
+}
 
 let asc_ws : String = " \t\r\n\u{000B}\u{000C}\u{00A0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}"
 fn asc_trim(s : String) -> String { s.trim(asc_ws).to_string() }
@@ -130,10 +191,32 @@ fn Core::asc_command(self : Core, ws : String, locale : String, op : String, arg
     }
     return
   }
+  if op == "aso-country" {
+    let cc = comma_protocol::ascii_lower(asc_trim(arg))
+    if v.view != "aso" || v.acting != "" || !comma_protocol::asc_markets.contains(cc) { return }
+    if cc == a.country {
+      if a.pending_country != "" {
+        if a.request is Some(id) { self.cancel_request(id) }
+        a.request = None; a.flight = ""; a.pending_country = ""
+        a.value = comma_protocol::AscSnapshot::{ ..v, reading: false, aso_pending_country: "" }
+      }
+      return
+    }
+    let app = match v.status { Some(s) => match s.app() { Some(x) => x.id; None => "" }; None => "" }
+    if app == "" { return }
+    a.pending_country = cc
+    a.value = comma_protocol::AscSnapshot::{ ..v, reading: true, aso_pending_country: cc, failed_action: if is_asc_mutation(v.failed_action) { v.failed_action } else { "" } }
+    self.asc_send("aso-country", app, None)
+    return
+  }
   if is_asc_mutation(op) {
-    let want_view = match op { "xc-builds" => "xcode-cloud"; "clip-edit" => "app-clips"; _ => "app-review" }
-    if v.view != want_view { return }
-    guard comma_protocol::parse_body(arg.to_bytes()) is Some(body) else { return }
+    let want_view = match op { "xc-builds" => "xcode-cloud"; "clip-edit" => "app-clips"; "review-act" => "app-review"; _ => "aso" }
+    if v.view != want_view || a.pending_country != "" || (op == "aso-keywords" && v.reading) { return }
+    guard comma_protocol::parse_body(arg.to_bytes()) is Some(raw_body) else { return }
+    let app = match v.status { Some(s) => match s.app() { Some(x) => x.id; None => "" }; None => "" }
+    let body = if op.starts_with("aso-") {
+      match aso_sanitize_body(op, app, a.country, a.payload, raw_body) { Some(b) => b; None => return }
+    } else { raw_body }
     let ra = if op == "review-act" {
       match review_act_valid(body) { Some(x) => x; None => return }
     } else { "" }
@@ -153,7 +236,7 @@ fn Core::asc_command(self : Core, ws : String, locale : String, op : String, arg
     a.rollback = a.payload
     a.payload = asc_optimistic(a.payload, op, body)
     a.value = comma_protocol::AscSnapshot::{ ..v, acting: op, failed_action: "", action_done: "" }
-    self.asc_send(op, "", Some(body))
+    self.asc_send(op, if op.starts_with("aso-") { app } else { "" }, Some(body))
     return
   }
   if op == "connect" || op == "default-app" {
@@ -176,7 +259,8 @@ fn Core::asc_command(self : Core, ws : String, locale : String, op : String, arg
       if arg == "vendor_number" { fields.push(("reason", comma_protocol::jstr(arg))) }
       comma_protocol::jobj(fields)
     } else { comma_protocol::jobj([("app_id", comma_protocol::jstr(arg))]) }
-    a.value = comma_protocol::AscSnapshot::{ ..v, acting: op, failed_action: "", action_done: "" }
+    a.pending_country = ""
+    a.value = comma_protocol::AscSnapshot::{ ..v, acting: op, failed_action: "", action_done: "", aso_pending_country: "" }
     self.asc_send(op, "", Some(body))
     return
   }
@@ -189,9 +273,10 @@ fn Core::asc_command(self : Core, ws : String, locale : String, op : String, arg
   }
   if !same {
     a.payload = None
+    a.pending_country = ""
     if arg != "xcode-cloud" { self.cancel_xc() }
-  }
-  a.value = comma_protocol::AscSnapshot::{ ..v, view: arg, reading: true, failed_action: if is_asc_mutation(v.failed_action) { v.failed_action } else { "" },
+  } else if op == "refresh" { a.pending_country = "" }
+  a.value = comma_protocol::AscSnapshot::{ ..v, view: arg, reading: true, aso_pending_country: a.pending_country, failed_action: if is_asc_mutation(v.failed_action) { v.failed_action } else { "" },
     summary: if locale == a.locale { v.summary } else { None },
     xc_details: if !same && arg != "xcode-cloud" { [] } else { v.xc_details },
     read_at: if same { v.read_at } else { None }, stale: same && v.stale }
@@ -299,6 +384,33 @@ fn asc_optimistic(detail : Option[comma_protocol::AscDetail], op : String, body 
       }
       Some(comma_protocol::AscDetail::AppReview(comma_protocol::AscAppReview::{ ..rev, submissions: subs }))
     }
+    ("aso-metadata", Some(comma_protocol::AscDetail::Aso(aso))) => {
+      guard aso.metadata is Some(md) else { return detail }
+      let vid = body.get_str("version_id").unwrap_or(""); let loc = body.get_str("locale").unwrap_or("")
+      let name_o = body.get_str("name"); let sub_o = body.get_str("subtitle"); let kw_o = body.get_str("keywords")
+      let patch = fn(list : Array[comma_protocol::AscLoc], info : Bool) -> Array[comma_protocol::AscLoc] {
+        let out : Array[comma_protocol::AscLoc] = []; let mut found = false
+        for l in list {
+          if l.locale != loc { out.push(l); continue }
+          found = true
+          out.push(comma_protocol::AscLoc::{ ..l, name: if info { name_o.unwrap_or(l.name) } else { l.name }, subtitle: if info { sub_o.unwrap_or(l.subtitle) } else { l.subtitle }, keywords: if info { l.keywords } else { kw_o.unwrap_or(l.keywords) } })
+        }
+        if !found { out.push(comma_protocol::AscLoc::{ locale: loc, name: if info { name_o.unwrap_or("") } else { "" }, subtitle: if info { sub_o.unwrap_or("") } else { "" }, description: "", keywords: if info { "" } else { kw_o.unwrap_or("") }, promotional_text: "", whats_new: "" }) }
+        out
+      }
+      let app_infos = md.app_infos.copy(); let versions = md.versions.copy()
+      if (name_o.is_some() || sub_o.is_some()) && !app_infos.is_empty() { app_infos[0] = comma_protocol::AscAppInfoLocs::{ ..app_infos[0], localizations: patch(app_infos[0].localizations, true) } }
+      if kw_o.is_some() { for i, ver in versions { if ver.id == vid { versions[i] = comma_protocol::AscMetaVersion::{ ..ver, localizations: patch(ver.localizations, false) } } } }
+      Some(comma_protocol::AscDetail::Aso(comma_protocol::AscAso::{ ..aso, metadata: Some(comma_protocol::AscMetadata::{ ..md, app_infos, versions }) }))
+    }
+    ("aso-reply", Some(comma_protocol::AscDetail::Aso(aso))) => {
+      guard aso.reviews is Some(revs) else { return detail }
+      let rid = body.get_str("review_id").unwrap_or(""); let rb = body.get_str("response_body").unwrap_or(""); let next = revs.copy()
+      for i, r in next { if r.id == rid { next[i] = comma_protocol::AscCustomerReview::{ ..r, response: Some(comma_protocol::AscReviewReply::{ id: "pending", response_body: rb, state: "PENDING_PUBLISH", last_modified_date: "" }) } } }
+      Some(comma_protocol::AscDetail::Aso(comma_protocol::AscAso::{ ..aso, reviews: Some(next) }))
+    }
+    ("aso-analytics", Some(comma_protocol::AscDetail::Aso(aso))) =>
+      Some(comma_protocol::AscDetail::Aso(comma_protocol::AscAso::{ ..aso, analytics: Some(comma_protocol::AscAnalytics::{ ongoing_enabled: true, status: "generating" }) }))
     _ => detail
   }
 }
@@ -310,8 +422,13 @@ fn Core::asc_send(self : Core, op : String, app : String, body : Option[json::Js
   // late host reply to its id can no longer reach the current tab.
   if a.request is Some(id) { self.cancel_request(id) }
   a.flight = op
-  let path_op = match op { "xc-builds" => "xcode-cloud/builds"; "clip-edit" => "app-clips"; "review-act" => "app-review"; _ => op }
-  let path = comma_protocol::asc_path(ws, path_op, app, a.locale, a.fresh)
+  let path_op = match op {
+    "xc-builds" => "xcode-cloud/builds"; "clip-edit" => "app-clips"; "review-act" => "app-review"
+    "aso-country" => "aso"; "aso-metadata" => "aso/metadata"; "aso-reply" => "aso/reviews/reply"
+    "aso-analytics" => "aso/analytics/enable"; "aso-keywords" => "aso/keyword-ranks"; _ => op
+  }
+  let cc = if op == "aso-country" { a.pending_country } else { a.country }
+  let path = comma_protocol::asc_path_country(ws, path_op, app, a.locale, a.fresh, cc)
   a.request = self.api_request(if body.is_some() { "POST" } else { "GET" }, path, body, Pending::Live(self.lease_gen(), LiveReq::Asc(ws, op)))
   if a.request is None {
     self.asc_failure(comma_protocol::AscProblem::LoadFailed)
@@ -320,34 +437,40 @@ fn Core::asc_send(self : Core, op : String, app : String, body : Option[json::Js
 
 fn Core::asc_failure(self : Core, problem : comma_protocol::AscProblem) -> Unit {
   let a = self.live.asc
+  let was_country = a.pending_country != "" && a.value.acting == ""
   a.flight = ""
+  a.pending_country = ""
   let v = a.value
   let mutation = is_asc_mutation(v.acting)
   a.review_action = ""
   if a.rollback is Some(prev) { a.payload = Some(prev); a.rollback = None }
-  let resume = v.reading && v.acting != ""
   let keep = problem == comma_protocol::AscProblem::LoadFailed
+  let resume = (v.reading && v.acting != "") || (v.acting == "aso-metadata" && keep)
+  if was_country && keep {
+    a.action_seq += 1
+    a.value = comma_protocol::AscSnapshot::{ ..v, reading: false, aso_pending_country: "", failed_action: "aso-country", action_done: "", action_seq: a.action_seq, stale: false }
+    return
+  }
   let stale = keep && !mutation && (if v.view == "" { v.summary.is_some() } else { a.payload.is_some() })
   if !keep { a.payload = None }
   let (failed_action, action_done, action_seq) = if mutation {
     a.action_seq += 1
     (v.acting, "", a.action_seq)
   } else if v.acting != "" {
-    (v.acting, v.action_done, v.action_seq)
+    (v.acting, "", v.action_seq)
   } else if keep {
-    (v.failed_action, v.action_done, v.action_seq)
+    (v.failed_action, "", v.action_seq)
   } else {
     ("", "", a.action_seq)
   }
-  a.value = comma_protocol::AscSnapshot::{ ..v, reading: resume && keep, acting: "",
+  a.value = comma_protocol::AscSnapshot::{ ..v, reading: resume && keep, acting: "", aso_pending_country: "",
     failed_action, action_done, action_seq,
     status: if keep { v.status } else { None }, summary: if keep { v.summary } else { None },
     read_at: if keep { v.read_at } else { None }, stale,
     xc_details: if keep { v.xc_details } else { [] },
     problem: if keep && v.acting != "" { v.problem } else { Some(problem) } }
-  // Resume the interrupted read with its original cache policy. A new user
-  // command would clear the action error before the person could see it.
-  if resume && keep { self.asc_send("status", "", None) }
+  // Resume the interrupted read with its original cache policy (fresh after aso-metadata partial failure).
+  if resume && keep { if v.acting == "aso-metadata" { a.fresh = true }; self.asc_send("status", "", None) }
 }
 
 fn Core::asc_answer(self : Core, gen : Int, ws : String, op : String, r : HttpResult, timed_out : Bool) -> Unit {
@@ -397,24 +520,43 @@ fn Core::asc_answer(self : Core, gen : Int, ws : String, op : String, r : HttpRe
     }
   }
   match op {
-    "xc-builds" | "clip-edit" | "review-act" => {
+    "xc-builds" | "clip-edit" | "review-act" | "aso-metadata" | "aso-reply" | "aso-analytics" => {
       a.rollback = None
       a.action_seq += 1
       let done = match op {
-        "xc-builds" => "xc-started"
-        "clip-edit" => "clip-saved"
+        "xc-builds" => "xc-started"; "clip-edit" => "clip-saved"
+        "aso-metadata" => "aso-saved"; "aso-reply" => "aso-replied"; "aso-analytics" => "aso-analytics-enabled"
         _ => match a.review_action {
-          "submit" => "review-submitted"
-          "cancel" => "review-withdrawn"
-          "remove_item" => "review-removed"
-          "update_review_detail" => "review-saved"
-          _ => ""
+          "submit" => "review-submitted"; "cancel" => "review-withdrawn"
+          "remove_item" => "review-removed"; "update_review_detail" => "review-saved"; _ => ""
         }
       }
       a.review_action = ""
       a.value = comma_protocol::AscSnapshot::{ ..v, acting: "", failed_action: "", action_done: done, action_seq: a.action_seq, reading: true }
       a.fresh = true
       self.asc_send("status", "", None)
+    }
+    "aso-keywords" => {
+      if v.view != "aso" || !(a.payload is Some(comma_protocol::AscDetail::Aso(_))) {
+        a.rollback = None
+        a.value = comma_protocol::AscSnapshot::{ ..v, acting: "", reading: true }
+        self.asc_send("status", "", None)
+        return
+      }
+      let app = match v.status { Some(s) => s.app(); None => None }
+      guard app is Some(x) && comma_protocol::decode_asc_keyword_ranks(body, x.id, a.country) is Ok(kr) else { bad(); return }
+      guard a.payload is Some(comma_protocol::AscDetail::Aso(aso)) else { bad(); return }
+      a.rollback = None; a.action_seq += 1
+      a.payload = Some(comma_protocol::AscDetail::Aso(comma_protocol::AscAso::{ ..aso, keyword_ranks: Some(kr) }))
+      a.value = comma_protocol::AscSnapshot::{ ..v, acting: "", failed_action: "", action_done: "aso-keywords", action_seq: a.action_seq, reading: false, stale: false, problem: None }
+    }
+    "aso-country" => {
+      let target = a.pending_country
+      let app = match v.status { Some(s) => s.app(); None => None }
+      guard app is Some(x) && target != "" && comma_protocol::decode_asc_detail(body, "aso", x.id) is Ok(comma_protocol::AscDetail::Aso(aso)) && aso.country == target else { bad(); return }
+      a.country = target; a.pending_country = ""
+      a.payload = Some(comma_protocol::AscDetail::Aso(aso))
+      a.value = comma_protocol::AscSnapshot::{ ..v, aso_country: target, aso_pending_country: "", reading: false, stale: false, read_at: Some(self.now_ms()), problem: None }
     }
     "connect" | "default-app" => {
       if op == "connect" {
@@ -429,6 +571,7 @@ fn Core::asc_answer(self : Core, gen : Int, ws : String, op : String, r : HttpRe
       }
       self.cancel_xc()
       a.payload = None
+      a.country = "us"; a.pending_country = ""
       a.value = comma_protocol::AscSnapshot::{ ..comma_protocol::asc_empty(ws), reading: true, view: v.view, action_seq: a.action_seq }
       a.fresh = true
       self.asc_send("status", "", None)
@@ -457,6 +600,7 @@ fn Core::asc_answer(self : Core, gen : Int, ws : String, op : String, r : HttpRe
       let app = match v.status { Some(s) => s.app(); None => None }
       guard app is Some(x) else { bad(); return }
       match comma_protocol::decode_asc_detail(body, op, x.id) {
+        Ok(comma_protocol::AscDetail::Aso(aso)) if aso.country != a.country => { bad(); return }
         Ok(detail) => a.payload = Some(detail)
         Err(_) => { bad(); return }
       }

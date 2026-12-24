@@ -794,6 +794,64 @@ describe("a screen's view over the mesh", () => {
     expect(carried()).toBe(0);
   });
 
+  it("opens a view whose connection was replaced again on the new connection, and lets the station go once none opens", async () => {
+    const sandbox = "cd".repeat(32);
+    const { client, stations, host, until, settled } = setup({ station: sandbox });
+    host.api
+      .on("GET", listPath, { stations: [] })
+      .on("GET", `/v1/comma/workspaces/${WS}/devices`, { devices: [] });
+    const looks = { ...params, control: false };
+    screens(stations.station(sandbox, WS));
+    await settled();
+    const first = open(client, looks);
+    await until(() => first.events.length > 0, "the view opens");
+
+    // The station goes without a word and is back as a new process: a new connection takes the old one's place.
+    stations.mesh.crash(sandbox);
+    screens(stations.station(sandbox, WS));
+    const failed: unknown[] = [];
+    first.answer.catch((error: unknown) => failed.push(error));
+    for (let s = 0; s < 20 && failed.length === 0; s++) await host.time!.pass(500);
+    expect(failed).toMatchObject([{ code: "unreachable" }]);
+    await host.time!.pass(8_000, 500);
+    const dialed = stations.mesh.dialed;
+    expect(stations.mesh.openTo(sandbox)).toBe(1);
+
+    const again = open(client, looks);
+    await until(() => again.events.length > 0, "the view opens again");
+    expect(stations.mesh.dialed).toBe(dialed);
+
+    // The first view's wait ends under the second, which keeps the station; closed by the page, it goes at once.
+    let ended: unknown;
+    again.answer.catch((error: unknown) => (ended = error));
+    await host.time!.pass(3_000, 500);
+    expect(ended).toBeUndefined();
+    expect(stations.mesh.openTo(sandbox)).toBe(1);
+    again.stop.abort();
+    await settled();
+    expect(stations.mesh.openTo(sandbox)).toBe(0);
+  });
+
+  it("lets the station of a lost view go after a while where the page opens no other", async () => {
+    const sandbox = "cd".repeat(32);
+    const { client, stations, host, until, settled } = setup({ station: sandbox });
+    host.api
+      .on("GET", listPath, { stations: [] })
+      .on("GET", `/v1/comma/workspaces/${WS}/devices`, { devices: [] });
+    screens(stations.station(sandbox, WS));
+    await settled();
+    const { events, answer } = open(client, { ...params, control: false });
+    const failed: unknown[] = [];
+    answer.catch((error: unknown) => failed.push(error));
+    await until(() => events.length > 0, "the view opens");
+    stations.mesh.crash(sandbox);
+    screens(stations.station(sandbox, WS));
+    for (let s = 0; s < 20 && failed.length === 0; s++) await host.time!.pass(500);
+    expect(failed).toMatchObject([{ code: "unreachable" }]);
+    await host.time!.pass(12_000, 500);
+    expect(stations.mesh.openTo(sandbox)).toBe(0);
+  });
+
   it("asks a Task's sandbox for its screen as a view of it opens and each minute while it is open, and no more once it closed", async () => {
     const sandbox = "cd".repeat(32);
     const { client, stations, host, until, settled } = setup({ station: sandbox });

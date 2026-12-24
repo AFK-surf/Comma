@@ -25,8 +25,6 @@ defmodule CommaWeb.CmftContextBundle do
   never blocks a dispatch.
   """
 
-  alias SalixAgent.ToolPolicy
-
   @cloud_loop_controls ~w(wait_for end_turn call help)
   @default_runtime "claude"
   @runtimes ~w(claude codex)
@@ -190,7 +188,15 @@ defmodule CommaWeb.CmftContextBundle do
   defp skill_section(config, role) do
     case config[:miniskill_projection] do
       %{skills: skills} when is_list(skills) ->
-        SalixAgent.SkillProjection.render_prompt_section(skills, role: role)
+        workspace_grants =
+          (Map.get(config, :tool_disclosure) || %{})
+          |> SalixAgent.WorkspacePolicy.tool_grants()
+
+        SalixAgent.SkillProjection.render_prompt_section(
+          skills,
+          role: role,
+          workspace_grants: workspace_grants
+        )
 
       _ ->
         nil
@@ -246,8 +252,6 @@ defmodule CommaWeb.CmftContextBundle do
 
   @doc false
   def cmft_contract(role, ctx, target_kind) do
-    disabled = MapSet.new(ToolPolicy.role_disabled_tools(role))
-
     base = """
     ## Comma Machine for Teams (CMFT) runtime
 
@@ -270,22 +274,40 @@ defmodule CommaWeb.CmftContextBundle do
 
     workspace_part =
       if target_kind == :workspace do
-        "\n\nThis machine is the team's own Monoid workspace. Its native `chat_create` and `station_task` start work inside the workspace only: nothing they produce reaches CFT or a channel unless you send it with `im_api.*`. CFT Workers (" <>
-          if(ctx[:cmft_workspace_mode] == "workers_only",
-            do: "they run here; the Router stays in the Comma cloud",
-            else: "they run here too, each in its own session"
-          ) <>
-          ") are started only with `im_api.internal.task.create`. Use the configured placement for this workspace; do not pass its device_id in runs_on. Never create a CFT Task from a workspace chat that a CFT Task started, and never forward a message back to the channel it came from as a new inbound message: that loops."
+        workspace_contract(role, ctx)
       else
         ""
       end
 
-    disabled_part =
-      if MapSet.size(disabled) == 0,
-        do: "",
-        else: "\n\nNot available to your role: " <> Enum.join(Enum.sort(disabled), ", ") <> "."
+    String.trim_trailing(base) <> role_part <> workspace_part
+  end
 
-    String.trim_trailing(base) <> role_part <> workspace_part <> disabled_part
+  defp workspace_contract("worker", ctx) do
+    worker_scope =
+      if ctx[:cmft_workspace_mode] == "workers_only",
+        do: "they run here; the Router stays in the Comma cloud",
+        else: "they run here too, each in its own session"
+
+    "\n\nThis machine is the team's own Monoid workspace, with access to the workspace's stations and configured runtimes. " <>
+      "For multi-step coding, heavy builds or tests, parallel subtasks, or independent code review, actively use the workspace's native `chat_create(for: \"me\")` to spin up sub-chats and `station_task` to run remote builds/tests; verify sub-chat outputs, archive helper sub-chats when done, and deliver the verified result back through your Task tools or `im_api.*` (native workspace sub-chats and station tasks stay inside the workspace and do not post to CFT or external channels on their own). " <>
+      "CFT Workers (" <>
+      worker_scope <>
+      ") are started only with `im_api.internal.task.create` using the workspace's configured placement—do not pass its `device_id` in `runs_on`. " <>
+      "Never create a CFT Task from a workspace chat that a CFT Task started, and never forward an inbound message back to the channel it came from as a new inbound message: that loops."
+  end
+
+  defp workspace_contract(_role, ctx) do
+    worker_scope =
+      if ctx[:cmft_workspace_mode] == "workers_only",
+        do: "they run here; the Router stays in the Comma cloud",
+        else: "they run here too, each in its own session"
+
+    "\n\nThis machine is the team's own Monoid workspace. " <>
+      "Native workspace tools stay inside the workspace and do not post to CFT or external channels on their own. " <>
+      "CFT Workers (" <>
+      worker_scope <>
+      ") are started only with `im_api.internal.task.create` using the workspace's configured placement—do not pass its `device_id` in `runs_on`. " <>
+      "Never create a CFT Task from a workspace chat that a CFT Task started, and never forward an inbound message back to the channel it came from as a new inbound message: that loops."
   end
 
   # A managed station runs the Swarm's configured runtime, `claude` by

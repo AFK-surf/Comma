@@ -528,6 +528,8 @@ struct CommaComputerUseAction {
 struct CommaComputerUsePermissionInfo: Codable {
     var accessibility: Bool
     var screenRecording: Bool
+    /// Only `--permissions-status` says it, and only when true: the user allowed some apps, not full access.
+    var chosenAppsOnly: Bool?
 }
 
 struct CommaComputerUseResponse: Codable {

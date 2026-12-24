@@ -273,7 +273,8 @@ defmodule SalixIM.ConversationSource do
          %{
            source_message_id: opts[:source_message_id],
            payload: payload,
-           conversation_source: source
+           conversation_source: source,
+           conversation_message_id: message["message_id"]
          }}
       else
         {:error, reason, true} = error ->

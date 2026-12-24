@@ -3,6 +3,8 @@
 // is kept. Nothing is taken or recorded where this core cannot tell what it holds or what it was given, and a batch not
 // kept on the device is done again at the next start, the same.
 
+import "comma_protocol"
+
 fn ls_staged(valid : Bool, prefs : String, locale : String) -> String {
   "{\"valid\":" + (if valid { "true" } else { "false" }) + ",\"prefs\":" + prefs + ",\"locale\":" + locale + "}"
 }
@@ -195,4 +197,60 @@ test "legacy settings at start: accept all desktop switches and quick control va
   h.store.set(LEGACY_SETTINGS_ENTRY, ls_staged(true, rows, "null"))
   h.start()
   debug_assert(ls_pref(h, "usageAnalyticsEnabled") == Some("false") && ls_pref(h, "quickControlComputerEngine") == Some("skydive") && ls_pref(h, "routerThreadsEnabled") == Some("true") && ls_pref(h, "showThreadRepliesInMain") == Some("true"), "complete import")
+}
+
+let ls_engine : String = "quickControlComputerEngine"
+let ls_revision : String = "quickControlComputerEngineDefaultsRevision"
+
+fn ls_restart(h : FakeHost) -> FakeHost {
+  let next = FakeHost::new(h.core.info)
+  for k in h.store.keys() {
+    next.store.set(k, h.store.get(k).unwrap_or(""))
+  }
+  next.start()
+  next
+}
+
+test "Quick Control migrates an already imported desktop once and keeps a later choice" {
+  for platform in ["macos", "windows"] {
+    let info = test_host_info()
+    let client = comma_protocol::ClientIdentity::{ ..info.client, platform }
+    let h = FakeHost::new(HostInfo::{ ..info, client })
+    h.store.set(LEGACY_SETTINGS_DONE_KEY, "1")
+    h.store.set(PREFS_KEY, "[[\"quickControlComputerEngine\",\"live_control\"]]")
+    h.start()
+    debug_assert(ls_pref(h, ls_engine) == Some("skydive"), platform + " uses Skydive at start")
+    let saved = h.store.get(PREFS_KEY).unwrap_or("")
+    debug_assert(saved.contains("[\"quickControlComputerEngine\",\"skydive\"]") &&
+      saved.contains("[\"quickControlComputerEngineDefaultsRevision\",\"3\"]"), "both kept together")
+    h.cmd(CoreCmd::Extra(ExtraCmd::SetPref(ls_engine, "live_control")))
+    debug_assert(ls_pref(ls_restart(h), ls_engine) == Some("live_control"), "explicit choice survives restart")
+  }
+}
+
+test "Quick Control marks the default before filling from the revision-filtered Electron import" {
+  // comma_app_state omits the pre-v3 default and passes through the v3 choice.
+  for rows in ["[]", "[[\"quickControlComputerEngine\",\"live_control\"]]"] {
+    let h = FakeHost::new(test_host_info())
+    h.store.set(LEGACY_SETTINGS_ENTRY, ls_staged(true, rows, "null"))
+    h.start()
+    let expected = if rows == "[]" { "skydive" } else { "live_control" }
+    debug_assert(ls_pref(h, ls_revision) == Some("3"), "revision recorded with import")
+    debug_assert(ls_pref(ls_restart(h), ls_engine).unwrap_or("skydive") == expected, "import survives restart")
+  }
+}
+
+test "Quick Control upgrades older revisions and marks explicit choices even without a prior revision" {
+  let h = FakeHost::new(test_host_info())
+  h.store.set(PREFS_KEY, "[[\"quickControlComputerEngineDefaultsRevision\",\"2\"],[\"quickControlComputerEngine\",\"live_control\"]]")
+  h.start()
+  debug_assert(ls_pref(h, ls_engine) == Some("skydive"), "old revision upgraded without an import")
+  // A rejected import leaves this device without a revision until the user chooses.
+  let explicit = FakeHost::new(test_host_info())
+  explicit.store.set(LEGACY_SETTINGS_ENTRY, "{oops")
+  explicit.start()
+  debug_assert(ls_pref(explicit, ls_revision) is None, "no revision yet")
+  explicit.cmd(CoreCmd::Extra(ExtraCmd::SetPref(ls_engine, "live_control")))
+  debug_assert(ls_pref(explicit, ls_revision) == Some("3"), "explicit choice marks revision")
+  debug_assert(ls_pref(ls_restart(explicit), ls_engine) == Some("live_control"), "choice kept")
 }

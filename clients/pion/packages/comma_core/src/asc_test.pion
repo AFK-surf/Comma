@@ -149,7 +149,7 @@ test "ASC refused app switch resumes the first view or summary read and keeps th
     debug_assert(h.respond("POST", asc_base + "default-app", 500, "{}"), "refusal")
     debug_assert(h.core.asc().reading && h.core.asc().failed_action == "default-app", "resume with error")
     debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "resume status")
-    debug_assert(h.respond("GET", path, 200, if name == "" { asc_lines } else { "{}" }), "retry the original app")
+    debug_assert(h.respond("GET", path, 200, if name == "" { asc_lines } else { "{\"app_id\":\"a\",\"country\":\"us\"}" }), "retry the original app")
     let v = h.core.asc()
     debug_assert(!v.reading && v.failed_action == "default-app" && v.problem is None, "read finished with notice")
     debug_assert(if name == "" { v.summary.is_some() } else { v.read_at.is_some() }, "loaded")
@@ -336,7 +336,7 @@ test "ASC show and refresh preserve unconsumed action result and monotonic actio
   h.cmd(CoreCmd::Asc("w", "en", "refresh", "aso"))
   debug_assert(h.core.asc().action_done == "xc-started" && h.core.asc().action_seq == s1, "refresh keeps success")
   debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "status after switch")
-  debug_assert(h.respond("GET", asc_base + "aso?app_id=a", 200, "{}"), "aso")
+  debug_assert(h.respond("GET", asc_base + "aso?app_id=a", 200, "{\"app_id\":\"a\",\"country\":\"us\"}"), "aso")
   // Second consecutive same-named success bumps action_seq to 2.
   h.cmd(CoreCmd::Asc("w", "en", "show", "xcode-cloud"))
   debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "status xc")
@@ -359,7 +359,7 @@ test "ASC show and refresh clear default-app and connect failed_action while kee
   let h = asc_host()
   h.cmd(CoreCmd::Asc("w", "en", "show", "aso"))
   debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "status")
-  debug_assert(h.respond("GET", asc_base + "aso?app_id=a", 200, "{}"), "aso")
+  debug_assert(h.respond("GET", asc_base + "aso?app_id=a", 200, "{\"app_id\":\"a\",\"country\":\"us\"}"), "aso")
   // default-app failure is visible first, then cleared by explicit show.
   h.cmd(CoreCmd::Asc("w", "en", "default-app", "b"))
   debug_assert(h.respond("POST", asc_base + "default-app", 500, "{}"), "default-app failed")
@@ -390,6 +390,187 @@ test "ASC show and refresh clear default-app and connect failed_action while kee
 }
 
 let asc_review_json : String = "{\"app_id\":\"a\",\"submissions\":[{\"id\":\"s1\",\"platform\":\"IOS\",\"state\":\"READY_FOR_REVIEW\",\"submitted_date\":null,\"unresolved_issues\":false,\"app_store_version\":{\"id\":\"v1\",\"version_string\":\"2.4.0\",\"app_store_state\":\"PREPARE_FOR_SUBMISSION\"},\"items\":[{\"id\":\"i1\",\"state\":\"READY_FOR_REVIEW\",\"item_type\":\"appStoreVersion\",\"target_id\":\"v1\"},{\"id\":\"i2\",\"state\":\"READY_FOR_REVIEW\",\"item_type\":\"inAppPurchase\",\"target_id\":\"p1\"}]}],\"review_detail\":{\"id\":\"d1\",\"version_id\":\"v1\",\"contact_first_name\":\"Lin\",\"contact_last_name\":\"Chen\",\"contact_phone\":\"+1 415 555 0100\",\"contact_email\":\"lin@example.com\",\"demo_account_required\":false,\"demo_account_name\":null,\"has_demo_password\":false,\"notes\":\"\"}}"
+
+let asc_aso_json : String = "{\"app_id\":\"a\",\"country\":\"us\",\"metadata\":{\"app_id\":\"a\",\"editable_version\":{\"id\":\"v2\",\"version_string\":\"2.4.0\",\"app_store_state\":\"PREPARE_FOR_SUBMISSION\"},\"live_version\":{\"id\":\"v1\",\"version_string\":\"2.3.0\",\"app_store_state\":\"READY_FOR_SALE\"},\"app_infos\":[{\"id\":\"ai1\",\"localizations\":[{\"locale\":\"en-US\",\"name\":\"Orchard\",\"subtitle\":\"Plan better\"}]}],\"versions\":[{\"id\":\"v2\",\"version_string\":\"2.4.0\",\"app_store_state\":\"PREPARE_FOR_SUBMISSION\",\"editable\":true,\"localizations\":[{\"locale\":\"en-US\",\"keywords\":\"plan,notes,tasks\"}]}]},\"reviews\":{\"reviews\":[{\"id\":\"rv1\",\"rating\":5,\"title\":\"Fast\",\"body\":\"Works well\",\"reviewer_nickname\":\"Lin\",\"territory\":\"USA\",\"created_date\":\"2026-12-20T09:00:00Z\",\"response\":null}]},\"analytics\":{\"ongoing_enabled\":false,\"status\":null},\"store_listing\":{\"name\":\"Orchard\",\"version\":\"2.3.0\",\"average_user_rating\":4.8,\"user_rating_count\":320,\"primary_genre\":\"Productivity\"},\"category_rankings\":{\"country\":\"us\",\"chart\":\"topfreeapplications\",\"limit\":200,\"primary_genre\":\"Productivity\",\"checked_at\":\"2026-12-23T10:00:00Z\",\"iphone\":{\"device\":\"iphone\",\"rank\":18,\"in_top_limit\":true,\"chart_size\":200},\"ipad\":{\"device\":\"ipad\",\"rank\":null,\"in_top_limit\":false,\"chart_size\":200}},\"keyword_ranks\":{\"country\":\"us\",\"limit\":200,\"checked_at\":\"2026-12-23T10:00:00Z\",\"rankings\":[{\"keyword\":\"plan\",\"rank\":7,\"in_top_limit\":true,\"total_results\":100}]}}"
+
+test "ASC aso country switch rejects stale or mismatched market and keeps current data on failure" {
+  let h = asc_host()
+  h.cmd(CoreCmd::Asc("w", "en", "show", "aso"))
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "status")
+  debug_assert(h.respond("GET", asc_base + "aso?app_id=a&country=us", 200, asc_aso_json), "aso us")
+  debug_assert(h.core.asc().aso_country == "us", "default us")
+  // Invalid country is ignored.
+  h.cmd(CoreCmd::Asc("w", "en", "aso-country", "zz"))
+  debug_assert(!h.core.asc().reading, "bad market ignored")
+  // Switch to jp, then supersede with de before jp replies.
+  h.cmd(CoreCmd::Asc("w", "en", "aso-country", "jp"))
+  let old_jp = asc_pending_id(h, "aso?app_id=a&country=jp")
+  h.cmd(CoreCmd::Asc("w", "en", "aso-country", "de"))
+  let de_id = asc_pending_id(h, "aso?app_id=a&country=de")
+  h.answer_id(old_jp, 200, [], asc_aso_json.replace("\"country\":\"us\"", "\"country\":\"jp\"").to_bytes())
+  debug_assert(h.core.asc().aso_country == "us", "stale jp dropped")
+  // Mismatched country payload fails without replacing us data.
+  h.answer_id(de_id, 200, [], asc_aso_json.to_bytes())
+  debug_assert(h.core.asc().aso_country == "us" && h.core.asc().failed_action == "aso-country" && h.core.asc().action_seq == 1, "mismatched country rejected")
+  debug_assert(h.core.asc().detail is Some(comma_protocol::AscDetail::Aso(_)), "us payload retained")
+  // Valid jp switch updates country and preserves it across refresh.
+  h.cmd(CoreCmd::Asc("w", "en", "aso-country", "jp"))
+  debug_assert(h.respond("GET", asc_base + "aso?app_id=a&country=jp", 200, asc_aso_json.replace("\"country\":\"us\"", "\"country\":\"jp\"")), "jp ok")
+  debug_assert(h.core.asc().aso_country == "jp" && !h.core.asc().reading, "switched to jp")
+  h.cmd(CoreCmd::Asc("w", "en", "refresh", "aso"))
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "refresh status")
+  debug_assert(h.has_request("GET", asc_base + "aso?app_id=a&country=jp"), "refresh preserves jp")
+  debug_assert(h.respond("GET", asc_base + "aso?app_id=a&country=jp", 200, asc_aso_json.replace("\"country\":\"us\"", "\"country\":\"jp\"")), "refresh jp ok")
+  // App switch resets country to us.
+  h.cmd(CoreCmd::Asc("w", "en", "default-app", "b"))
+  debug_assert(h.respond("POST", asc_base + "default-app", 200, "{}"), "switch app")
+  debug_assert(h.core.asc().aso_country == "us", "country reset on app switch")
+}
+
+test "ASC aso mutations validate bounds, apply optimistic updates, roll back, refresh and merge keyword-ranks" {
+  let h = asc_host()
+  h.cmd(CoreCmd::Asc("w", "en", "show", "aso"))
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok), "status")
+  debug_assert(h.respond("GET", asc_base + "aso?app_id=a&country=us", 200, asc_aso_json), "aso us")
+  // 31-char name, 101-char keywords, bad ids, blank reply, empty/11 keywords must send zero POSTs.
+  let mut s31 = ""
+  for _i in 0..<31 { s31 = s31 + "x" }
+  let mut s101 = ""
+  for _i in 0..<101 { s101 = s101 + "k" }
+  for pair in [
+    ("aso-metadata", "{\"version_id\":\"v2\",\"locale\":\"en-US\",\"name\":\"" + s31 + "\"}"),
+    ("aso-metadata", "{\"version_id\":\"v2\",\"locale\":\"en-US\",\"keywords\":\"" + s101 + "\"}"),
+    ("aso-metadata", "{\"version_id\":\"-bad\",\"locale\":\"en-US\",\"name\":\"Ok\"}"),
+    ("aso-metadata", "{\"version_id\":\"v99\",\"locale\":\"en-US\",\"name\":\"Ok\"}"),
+    ("aso-metadata", "{\"version_id\":\"v2\",\"locale\":\"en-US\"}"),
+    ("aso-reply", "{\"review_id\":\"rv1\",\"response_body\":\"  \\u3000  \"}"),
+    ("aso-reply", "{\"review_id\":\"missing\",\"response_body\":\"Hi\"}"),
+    ("aso-keywords", "{\"country\":\"us\",\"keywords\":[]}"),
+    ("aso-keywords", "{\"country\":\"us\",\"keywords\":[\"a\",\"b\",\"c\",\"d\",\"e\",\"f\",\"g\",\"h\",\"i\",\"j\",\"k\"]}"),
+    ("aso-keywords", "{\"country\":\"jp\",\"keywords\":[\"plan\"]}"),
+  ] {
+    h.cmd(CoreCmd::Asc("w", "en", pair.0, pair.1))
+    debug_assert(h.core.asc().acting == "", "rejected " + pair.0 + " " + pair.1)
+  }
+  // CJK 15 chars = 45 UTF-8 bytes, 15 UTF-16 units -> MUST pass <= 30.
+  let cjk15 = "苹果应用商店优化测试工具助手好"
+  let meta_body = "{\"version_id\":\"v2\",\"locale\":\"en-US\",\"name\":\"" + cjk15 + "\",\"keywords\":\"plan,focus\"}"
+  h.cmd(CoreCmd::Asc("w", "en", "aso-metadata", meta_body))
+  h.cmd(CoreCmd::Asc("w", "en", "aso-metadata", meta_body))
+  let mut sent_meta = 0
+  let mut sent_has_app = false
+  for r in h.waiting() {
+    if r.req.method == "POST" && r.req.path.starts_with(asc_base + "aso/metadata") {
+      sent_meta += 1
+      if r.req.body.unwrap_or("").contains("\"app_id\":\"a\"") { sent_has_app = true }
+    }
+  }
+  debug_assert(sent_meta == 1 && sent_has_app, "single metadata POST with app_id")
+  guard h.core.asc().detail is Some(comma_protocol::AscDetail::Aso(m_opt)) && m_opt.metadata is Some(md_opt) else { panic("m_opt") }
+  debug_assert(md_opt.app_infos[0].localizations[0].name == cjk15 && md_opt.versions[0].localizations[0].keywords == "plan,focus", "optimistic metadata")
+  debug_assert(h.respond("POST", asc_base + "aso/metadata?app_id=a", 500, "{}"), "meta fail")
+  guard h.core.asc().detail is Some(comma_protocol::AscDetail::Aso(m_rb)) && m_rb.metadata is Some(md_rb) else { panic("m_rb") }
+  debug_assert(md_rb.app_infos[0].localizations[0].name == "Orchard" && h.core.asc().failed_action == "aso-metadata" && h.core.asc().action_seq == 1, "metadata rollback")
+  h.cmd(CoreCmd::Asc("w", "en", "aso-metadata", meta_body))
+  debug_assert(h.respond("POST", asc_base + "aso/metadata?app_id=a", 200, "{}"), "meta ok")
+  debug_assert(h.core.asc().action_done == "aso-saved" && h.core.asc().action_seq == 2 && h.core.asc().reading, "meta saved + refresh")
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok) && h.respond("GET", asc_base + "aso?app_id=a&country=us", 200, asc_aso_json), "refresh after meta")
+  // reviews/reply optimistic + rollback + success.
+  h.cmd(CoreCmd::Asc("w", "en", "aso-reply", "{\"review_id\":\"rv1\",\"response_body\":\"  Thanks!  \"}"))
+  guard h.core.asc().detail is Some(comma_protocol::AscDetail::Aso(r_opt)) && r_opt.reviews is Some(revs_opt) && revs_opt[0].response is Some(rep_opt) else { panic("r_opt") }
+  debug_assert(rep_opt.id == "pending" && rep_opt.state == "PENDING_PUBLISH" && rep_opt.response_body == "Thanks!", "optimistic reply")
+  debug_assert(h.respond("POST", asc_base + "aso/reviews/reply?app_id=a", 500, "{}"), "reply fail")
+  guard h.core.asc().detail is Some(comma_protocol::AscDetail::Aso(r_rb)) && r_rb.reviews is Some(revs_rb) else { panic("r_rb") }
+  debug_assert(revs_rb[0].response is None && h.core.asc().failed_action == "aso-reply" && h.core.asc().action_seq == 3, "reply rollback")
+  h.cmd(CoreCmd::Asc("w", "en", "aso-reply", "{\"review_id\":\"rv1\",\"response_body\":\"Thanks!\"}"))
+  debug_assert(h.respond("POST", asc_base + "aso/reviews/reply?app_id=a", 200, "{}"), "reply ok")
+  debug_assert(h.core.asc().action_done == "aso-replied" && h.core.asc().action_seq == 4 && h.core.asc().reading, "reply done + refresh")
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok) && h.respond("GET", asc_base + "aso?app_id=a&country=us", 200, asc_aso_json), "refresh after reply")
+  // analytics/enable optimistic generating + rollback + success.
+  h.cmd(CoreCmd::Asc("w", "en", "aso-analytics", "{}"))
+  guard h.core.asc().detail is Some(comma_protocol::AscDetail::Aso(a_opt)) && a_opt.analytics is Some(an_opt) else { panic("a_opt") }
+  debug_assert(an_opt.ongoing_enabled && an_opt.status == "generating", "optimistic analytics")
+  debug_assert(h.respond("POST", asc_base + "aso/analytics/enable?app_id=a", 500, "{}"), "analytics fail")
+  guard h.core.asc().detail is Some(comma_protocol::AscDetail::Aso(a_rb)) && a_rb.analytics is Some(an_rb) else { panic("a_rb") }
+  debug_assert(!an_rb.ongoing_enabled && h.core.asc().failed_action == "aso-analytics" && h.core.asc().action_seq == 5, "analytics rollback")
+  h.cmd(CoreCmd::Asc("w", "en", "aso-analytics", "{}"))
+  debug_assert(h.respond("POST", asc_base + "aso/analytics/enable?app_id=a", 200, "{}"), "analytics ok")
+  debug_assert(h.core.asc().action_done == "aso-analytics-enabled" && h.core.asc().action_seq == 6 && h.core.asc().reading, "analytics done + refresh")
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok) && h.respond("GET", asc_base + "aso?app_id=a&country=us", 200, asc_aso_json), "refresh after analytics")
+  // keyword-ranks merges returned rankings without overwriting custom keywords via GET /aso.
+  h.cmd(CoreCmd::Asc("w", "en", "aso-keywords", "{\"country\":\"us\",\"keywords\":[\"focus\",\"notes\"]}"))
+  let kw_resp = "{\"action\":\"keyword_ranks\",\"app_id\":\"a\",\"country\":\"us\",\"limit\":200,\"checked_at\":\"2026-12-23T12:00:00Z\",\"rankings\":[{\"keyword\":\"focus\",\"rank\":3,\"in_top_limit\":true,\"total_results\":100},{\"keyword\":\"notes\",\"rank\":42,\"in_top_limit\":true,\"total_results\":200}]}"
+  debug_assert(h.respond("POST", asc_base + "aso/keyword-ranks?app_id=a", 200, kw_resp), "kw ok")
+  guard h.core.asc().detail is Some(comma_protocol::AscDetail::Aso(k_after)) && k_after.keyword_ranks is Some(kr) else { panic("k_after") }
+  debug_assert(kr.rankings.length() == 2 && kr.rankings[0].keyword == "focus" && kr.rankings[0].rank == Some(3) && !h.core.asc().reading && h.core.asc().action_done == "aso-keywords" && h.core.asc().action_seq == 7, "kw merged directly")
+  debug_assert(k_after.metadata.is_some() && k_after.store_listing.is_some(), "other ASO sections preserved")
+}
+
+test "ASC aso R2: cancel country switch, default-app 500 clears pending, clear action_done, metadata partial re-read, keywords tab-switch, UTF-8 byte cap" {
+  // (a) US -> JP in flight -> select US cancels JP, clears SSOT, lets metadata save send, drops late JP.
+  let h = asc_host()
+  h.cmd(CoreCmd::Asc("w", "en", "show", "aso"))
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok) && h.respond("GET", asc_base + "aso?app_id=a&country=us", 200, asc_aso_json), "load us")
+  h.cmd(CoreCmd::Asc("w", "en", "aso-country", "jp"))
+  let old_jp = asc_pending_id(h, "aso?app_id=a&country=jp")
+  debug_assert(h.core.asc().aso_pending_country == "jp" && h.core.asc().reading, "jp pending SSOT")
+  h.cmd(CoreCmd::Asc("w", "en", "aso-country", "us"))
+  debug_assert(h.core.asc().aso_pending_country == "" && !h.core.asc().reading && h.core.asc().aso_country == "us", "switch back cancels jp")
+  h.answer_id(old_jp, 200, [], asc_aso_json.replace("\"country\":\"us\"", "\"country\":\"jp\"").to_bytes())
+  debug_assert(h.core.asc().aso_country == "us", "late jp dropped")
+  // UTF-8 byte cap on keywords: 34 CJK chars = 102 bytes rejected, 33 CJK chars = 99 bytes accepted.
+  let mut cjk33 = ""
+  for _i in 0..<33 { cjk33 = cjk33 + "好" }
+  h.cmd(CoreCmd::Asc("w", "en", "aso-metadata", "{\"version_id\":\"v2\",\"locale\":\"en-US\",\"keywords\":\"" + cjk33 + "好\"}"))
+  debug_assert(h.core.asc().acting == "", "34 CJK chars (102 UTF-8 bytes) rejected")
+  h.cmd(CoreCmd::Asc("w", "en", "aso-metadata", "{\"version_id\":\"v2\",\"locale\":\"en-US\",\"keywords\":\"" + cjk33 + "\"}"))
+  debug_assert(h.core.asc().acting == "aso-metadata", "33 CJK chars (99 UTF-8 bytes) accepted")
+  // (P2-2) Metadata 500 rolls back, keeps failed_action, and re-reads true server state (partial update).
+  debug_assert(h.respond("POST", asc_base + "aso/metadata?app_id=a", 500, "{}"), "meta partial fail")
+  debug_assert(h.core.asc().failed_action == "aso-metadata" && h.core.asc().action_done == "" && h.core.asc().action_seq == 1 && h.core.asc().reading, "rollback + re-read started")
+  // (R3 P2-1) aso-keywords is blocked while metadata failure re-read is in flight.
+  h.cmd(CoreCmd::Asc("w", "en", "aso-keywords", "{\"country\":\"us\",\"keywords\":[\"plan\"]}"))
+  debug_assert(h.core.asc().acting == "" && h.core.asc().reading, "aso-keywords blocked during re-read")
+  let partial_json = asc_aso_json.replace("\"plan,notes,tasks\"", "\"server-partial\"")
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok) && h.respond("GET", asc_base + "aso?app_id=a&country=us", 200, partial_json), "re-read true state")
+  guard h.core.asc().detail is Some(comma_protocol::AscDetail::Aso(pm)) && pm.metadata is Some(pmd) else { panic("pm") }
+  debug_assert(pmd.versions[0].localizations[0].keywords == "server-partial" && h.core.asc().failed_action == "aso-metadata", "server partial state fetched")
+  // (P2-1) aso-saved seq=2 -> refresh -> aso-country fail seq=3 must clear action_done.
+  h.cmd(CoreCmd::Asc("w", "en", "aso-metadata", "{\"version_id\":\"v2\",\"locale\":\"en-US\",\"name\":\"NewName\"}"))
+  debug_assert(h.respond("POST", asc_base + "aso/metadata?app_id=a", 200, "{}"), "meta ok")
+  debug_assert(h.core.asc().action_done == "aso-saved" && h.core.asc().action_seq == 2, "seq 2 saved")
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok) && h.respond("GET", asc_base + "aso?app_id=a&country=us", 200, asc_aso_json), "reload")
+  h.cmd(CoreCmd::Asc("w", "en", "aso-country", "jp"))
+  debug_assert(h.respond("GET", asc_base + "aso?app_id=a&country=jp", 500, "{}"), "jp 500")
+  debug_assert(h.core.asc().failed_action == "aso-country" && h.core.asc().action_done == "" && h.core.asc().action_seq == 3 && h.core.asc().aso_pending_country == "", "country fail clears action_done and pending")
+  // (b) US -> JP in flight -> default-app B fails (500) -> clears pending and restores app A.
+  h.cmd(CoreCmd::Asc("w", "en", "aso-country", "jp"))
+  debug_assert(h.core.asc().aso_pending_country == "jp", "jp pending again")
+  h.cmd(CoreCmd::Asc("w", "en", "default-app", "b"))
+  debug_assert(h.core.asc().aso_pending_country == "", "default-app clears pending immediately")
+  debug_assert(h.respond("POST", asc_base + "default-app", 500, "{}"), "default-app 500")
+  debug_assert(h.core.asc().aso_pending_country == "" && h.core.asc().acting == "" && h.core.asc().reading, "restoring app A")
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok) && h.respond("GET", asc_base + "aso?app_id=a&country=us", 200, asc_aso_json), "app A restored")
+  debug_assert(h.core.asc().aso_pending_country == "" && !h.core.asc().reading && h.core.asc().aso_country == "us", "unlocked on US")
+  // (P2-3) aso-keywords in flight -> switch tab to app-info -> response ignored without fake failure and resumes status read.
+  h.cmd(CoreCmd::Asc("w", "en", "aso-keywords", "{\"country\":\"us\",\"keywords\":[\"plan\"]}"))
+  h.cmd(CoreCmd::Asc("w", "en", "show", "app-info"))
+  let kw_resp = "{\"action\":\"keyword_ranks\",\"app_id\":\"a\",\"country\":\"us\",\"limit\":200,\"checked_at\":\"2026-12-23T12:00:00Z\",\"rankings\":[]}"
+  debug_assert(h.respond("POST", asc_base + "aso/keyword-ranks?app_id=a", 200, kw_resp), "late kw reply")
+  debug_assert(h.core.asc().acting == "" && h.core.asc().failed_action == "" && h.core.asc().reading, "no fake failure, resumes app-info")
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok) && h.respond("GET", asc_base + "app-info?app_id=a", 200, "{\"app_id\":\"a\",\"app_infos\":[]}"), "app-info loads cleanly")
+  debug_assert(!h.core.asc().reading && h.core.asc().view == "app-info", "app-info settled")
+  // (R3 P2-2) aso-keywords in flight -> show app-info -> show aso -> late 200 resumes status read with no fake failure.
+  h.cmd(CoreCmd::Asc("w", "en", "show", "aso"))
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok) && h.respond("GET", asc_base + "aso?app_id=a&country=us", 200, asc_aso_json), "back on aso")
+  h.cmd(CoreCmd::Asc("w", "en", "aso-keywords", "{\"country\":\"us\",\"keywords\":[\"plan\"]}"))
+  h.cmd(CoreCmd::Asc("w", "en", "show", "app-info"))
+  h.cmd(CoreCmd::Asc("w", "en", "show", "aso"))
+  debug_assert(h.respond("POST", asc_base + "aso/keyword-ranks?app_id=a", 200, kw_resp), "late kw round-trip reply")
+  debug_assert(h.core.asc().acting == "" && h.core.asc().failed_action == "" && h.core.asc().reading && h.core.asc().view == "aso", "round-trip resumes aso cleanly")
+  debug_assert(h.respond("GET", asc_base + "status", 200, asc_ok) && h.respond("GET", asc_base + "aso?app_id=a&country=us", 200, asc_aso_json), "aso reloads cleanly")
+  debug_assert(!h.core.asc().reading && h.core.asc().failed_action == "" && h.core.asc().view == "aso", "aso settled with zero fake failure")
+}
 
 test "ASC app review submit, cancel, remove_item optimistic rollback, update_review_detail and invalid payload guard" {
   let h = asc_host()

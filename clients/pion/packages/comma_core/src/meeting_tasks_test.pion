@@ -1,0 +1,179 @@
+// Meeting submission exhaustion_scope copy and cloud vs local archive failure copy (errors.ts, tasks.ts, P-461).
+
+import "comma_i18n"
+import "comma_protocol"
+
+fn p461_host(ws : String) -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_mt", "sess_mt", "u1", "lin@example.com")
+  h.start()
+  let _ = h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"sess_mt\",\"user\":{\"id\":\"u1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_p\",\"group_id\":\"g_p\",\"name\":\"Personal\",\"kind\":\"standard\",\"status\":\"ready\"},{\"id\":\"ws_t\",\"group_id\":\"g_t\",\"name\":\"Team\",\"kind\":\"team\",\"status\":\"ready\"}]}")
+  h.cmd(CoreCmd::SelectWorkspace(ws))
+  h
+}
+
+fn p461_submit_402(ws : String, group : String, body : String) -> String {
+  let h = p461_host(ws)
+  let key = "zoom:p461"
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Enter(key, "Zoom", 0, false)))
+  debug_assert(h.respond("POST", comma_protocol::meeting_tasks_path(group), 402, body), "402 answered")
+  match h.core.meeting_state(key) {
+    Some(s) => s.error
+    None => {
+      debug_assert(false, "expected meeting state")
+      ""
+    }
+  }
+}
+
+fn p461_entry(account : String, id : String, ws : Option[(String, String)], space : String) -> comma_protocol::MeetingEntry {
+  comma_protocol::MeetingEntry::{
+    account,
+    key: "zoom:" + id,
+    app: "Zoom",
+    occurrence_id: id,
+    name: "Sync",
+    started_at: 1700000000000L,
+    archive_date: "2023-11-14",
+    workspace: ws,
+    receipt: None,
+    file: None,
+    upload: None,
+    uploaded: None,
+    outputs: [],
+    archive_failure_shown: true,
+    version: 2,
+    action: "finalize",
+    final_: Some(comma_protocol::MeetingFinal::{
+      recording: comma_protocol::MeetingRecording::{
+        channels: 1,
+        duration_ms: 1000L,
+        space,
+        path: "recording/2023-11-14/a.wav",
+        media_type: "audio/wav",
+        file_name: "a.wav",
+        size: 1024L,
+        sample_rate: 16000,
+      },
+      source_path: "/recordings/a.wav",
+      recording_id: "rec_" + id,
+      smart_summary: true,
+    }),
+    capture_path: "",
+  }
+}
+
+test "P-461: meeting submission 402 preserves exhaustion_scope specific copy" {
+  let member_cap = comma_i18n::text(comma_i18n::Locale::En, comma_i18n::require_key("billing_team_member_cap_detail"))
+  let pool_exhausted = comma_i18n::text(comma_i18n::Locale::En, comma_i18n::require_key("billing_team_pool_exhausted_detail"))
+  let team_generic = comma_i18n::text(comma_i18n::Locale::En, comma_i18n::require_key("billing_team_out_of_credits_detail"))
+  let personal_generic = comma_i18n::text(comma_i18n::Locale::En, comma_i18n::require_key("meeting_submission_insufficient_credits"))
+
+  debug_assert(p461_submit_402("ws_t", "g_t", "{\"error\":\"billing_unavailable\",\"reason\":\"insufficient_credits\",\"exhaustion_scope\":\"team_member_cap\"}") == member_cap, "team_member_cap")
+  debug_assert(p461_submit_402("ws_t", "g_t", "{\"error\":\"billing_unavailable\",\"reason\":\"insufficient_credits\",\"exhaustion_scope\":\"team_pool_exhausted\"}") == pool_exhausted, "team_pool_exhausted")
+  debug_assert(p461_submit_402("ws_t", "g_t", "{\"error\":\"billing_unavailable\",\"reason\":\"insufficient_credits\",\"exhaustion_scope\":\"org_spend_cap_exceeded\"}") == pool_exhausted, "org_spend_cap_exceeded")
+  debug_assert(p461_submit_402("ws_t", "g_t", "{\"error\":\"budget_exhausted\",\"exhaustion_scope\":\"team_member_cap\"}") == member_cap, "budget_exhausted preserves team_member_cap")
+  debug_assert(p461_submit_402("ws_t", "g_t", "{\"reason\":\"insufficient_credits\",\"exhaustion_scope\":\"team_member_cap\"}") == member_cap, "http_402 with reason preserves team_member_cap")
+  debug_assert(p461_submit_402("ws_t", "g_t", "{\"error\":\"billing_unavailable\",\"reason\":\"insufficient_credits\"}") == team_generic, "team generic out of credits")
+  debug_assert(p461_submit_402("ws_p", "g_p", "{\"error\":\"billing_unavailable\",\"reason\":\"insufficient_credits\"}") == personal_generic, "personal insufficient credits")
+  debug_assert(p461_submit_402("ws_t", "g_t", "{\"error\":\"payment_required\",\"reason\":\"insufficient_credits\",\"exhaustion_scope\":\"team_member_cap\"}") == member_cap, "402 payment_required preserves team_member_cap")
+
+  // 503 billing_unavailable + reason=model_not_in_plan maps to model-not-in-plan copy without polluting code.
+  let model_msg = comma_i18n::text(comma_i18n::Locale::En, comma_i18n::require_key("chat_billing_model_not_in_plan"))
+  let h503 = p461_host("ws_p")
+  let key503 = "zoom:p461-503"
+  h503.cmd(CoreCmd::Meeting(MeetingCmd::Enter(key503, "Zoom", 0, false)))
+  debug_assert(h503.respond("POST", comma_protocol::meeting_tasks_path("g_p"), 503, "{\"error\":\"billing_unavailable\",\"reason\":\"model_not_in_plan\"}"), "503 answered")
+  match h503.core.meeting_state(key503) {
+    Some(s) => debug_assert(s.error == model_msg, "503 model_not_in_plan copy: " + s.error)
+    None => debug_assert(false, "expected 503 meeting state")
+  }
+}
+
+fn p461_finalize_entry(account : String, id : String, ws : String, group : String) -> comma_protocol::MeetingEntry {
+  let ref_ = "ref_" + id
+  comma_protocol::MeetingEntry::{
+    ..p461_entry(account, id, Some((ws, group)), "drive:" + ws),
+    receipt: Some(comma_protocol::MeetingReceipt::{
+      group_id: group,
+      task_id: "t_" + id,
+      status: "active",
+      occurrence_id: id,
+      name: "Sync",
+      archive_date: "2023-11-14",
+      started_at: 1700000000000L,
+      phase: "recording",
+      version: 1,
+    }),
+    file: Some(comma_protocol::MeetingFile::{ local_file_ref: ref_, media_type: "audio/wav", name: "a.wav", size: 1024L }),
+    uploaded: Some(comma_protocol::MeetingUploaded::{ group_id: group, local_file_ref: ref_, path: "meeting/a.wav", name: "a.wav", size: 1024L }),
+  }
+}
+
+test "P-461: finalize keeps code separate from reason and handles upload recovery vs billing refusal" {
+  let billing_msg = comma_i18n::text(comma_i18n::Locale::En, comma_i18n::require_key("meeting_submission_billing_unavailable"))
+  let member_cap = comma_i18n::text(comma_i18n::Locale::En, comma_i18n::require_key("billing_team_member_cap_detail"))
+
+  // Billing refusal whose `reason` happens to be `task_upload_unavailable` must NOT trigger upload re-upload.
+  let h = p461_host("ws_p")
+  h.core.meeting.entries = [p461_finalize_entry(h.core.meeting_account(), "occ_fin_bill", "ws_p", "g_p")]
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Retry(true, "occ_fin_bill", false)))
+  let fin_path = comma_protocol::meeting_tasks_path("g_p") + "/occ_fin_bill"
+  debug_assert(h.respond("POST", fin_path, 402, "{\"error\":\"billing_unavailable\",\"reason\":\"task_upload_unavailable\"}"), "finalize 402 answered")
+  debug_assert(h.core.meeting.entries[0].uploaded.is_some(), "reason does not pollute code or clear uploaded")
+  debug_assert(!h.has_request("POST", "/v1/comma/groups/g_p/uploads"), "no bogus re-upload on billing refusal")
+  debug_assert(h.core.meeting.pending_errors.get("occ_fin_bill") == Some(billing_msg), "billing refusal keeps billing copy")
+
+  // Real `error=task_upload_unavailable` on finalize DOES clear uploaded and restart upload once.
+  let h2 = p461_host("ws_p")
+  h2.files.set("ref_occ_fin_up", 1024L)
+  h2.core.meeting.entries = [p461_finalize_entry(h2.core.meeting_account(), "occ_fin_up", "ws_p", "g_p")]
+  h2.cmd(CoreCmd::Meeting(MeetingCmd::Retry(true, "occ_fin_up", false)))
+  debug_assert(h2.respond("POST", comma_protocol::meeting_tasks_path("g_p") + "/occ_fin_up", 409, "{\"error\":\"task_upload_unavailable\"}"), "finalize 409 answered")
+  debug_assert(h2.core.meeting.entries[0].uploaded.is_none(), "real task_upload_unavailable clears uploaded")
+  debug_assert(h2.has_request("POST", "/v1/comma/groups/g_p/uploads"), "re-upload initiated")
+
+  // Finalize 402 payment_required with team_member_cap uses member cap copy.
+  let h3 = p461_host("ws_t")
+  h3.core.meeting.entries = [p461_finalize_entry(h3.core.meeting_account(), "occ_fin_cap", "ws_t", "g_t")]
+  h3.cmd(CoreCmd::Meeting(MeetingCmd::Retry(true, "occ_fin_cap", false)))
+  debug_assert(h3.respond("POST", comma_protocol::meeting_tasks_path("g_t") + "/occ_fin_cap", 402, "{\"error\":\"payment_required\",\"reason\":\"insufficient_credits\",\"exhaustion_scope\":\"team_member_cap\"}"), "finalize cap 402 answered")
+  debug_assert(h3.core.meeting.pending_errors.get("occ_fin_cap") == Some(member_cap), "finalize cap copy")
+}
+
+test "P-461: cloud archive failure uses non-local copy while local archive targets keep local copy" {
+  let h = p461_host("ws_p")
+  let acct = h.core.meeting_account()
+  let cloud_msg = comma_i18n::text(comma_i18n::Locale::En, comma_i18n::require_key("meeting_archive_failed"))
+  let local_msg = comma_i18n::text(comma_i18n::Locale::En, comma_i18n::require_key("meeting_archive_failed_local"))
+
+  h.core.meeting.entries = [
+    p461_entry(acct, "occ_cloud", Some(("ws_p", "g_p")), "drive:ws_p"),
+    p461_entry(acct, "occ_local", Some(("ws_p", "g_p")), "local:ws_p"),
+    p461_entry(acct, "occ_team", Some(("ws_t", "g_t")), "drive:ws_t"),
+    p461_entry(acct, "occ_unknown", Some(("ws_missing", "g_m")), "drive:ws_missing"),
+    p461_entry(acct, "occ_unbound", None, "drive:ws_p"),
+    p461_entry("other_account", "occ_other", Some(("ws_p", "g_p")), "drive:ws_p"),
+  ]
+  for id in ["occ_cloud", "occ_local", "occ_team", "occ_unknown", "occ_unbound", "occ_other"] {
+    h.core.meeting.archive_failures.set(id, "error")
+  }
+  let items = h.core.meeting_pending()
+  let err_of = fn(id : String) -> String {
+    for it in items {
+      if it.occurrence_id == id {
+        return it.error
+      }
+    }
+    ""
+  }
+  debug_assert(err_of("occ_cloud") == cloud_msg, "personal cloud Drive uses meeting_archive_failed")
+  debug_assert(err_of("occ_local") == local_msg, "local: space uses meeting_archive_failed_local")
+  debug_assert(err_of("occ_team") == local_msg, "team workspace without local_drive uses meeting_archive_failed_local")
+  debug_assert(err_of("occ_unknown") == cloud_msg, "unknown workspace with cloud space uses meeting_archive_failed")
+  debug_assert(err_of("occ_unbound") == cloud_msg, "unbound workspace with cloud space uses meeting_archive_failed")
+  debug_assert(err_of("occ_other") == "", "other account archive entries stay isolated")
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(h.core.meeting_pending().length() == 0, "sign out clears visible pending archive entries")
+}

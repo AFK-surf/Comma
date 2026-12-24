@@ -157,3 +157,64 @@ test "dictation: a failed transcription says try again and leaves nothing; a can
   debug_assert(!r.b.transcribe_dictation(dictation_wav(500)), "a cancelled dictation's recording is let go")
   debug_assert(r.app.host.sent.length() == before && files_on_message(r) == 0, "nothing sent, nothing attached")
 }
+
+fn transcript_event(words : String) -> String {
+  "event: transcription\ndata: {\"status\":\"ready\",\"result\":{\"transcript\":\"" + words + "\",\"duration_seconds\":1,\"chunks\":[]}}\n\n"
+}
+
+fn dictation_asked(r : Run) -> Int {
+  match r.app.host.find("POST", dictation_route) {
+    Some(q) => q.id
+    None => abort("no transcription asked")
+  }
+}
+
+fn dictation_answered(r : Run, id : Int, words : String) -> Unit {
+  r.app.host.answer_id(id, 200, [], transcript_event(words).to_bytes())
+  let _ = r.app.signals.apply(r.app.host.core)
+  r.b.sync()
+}
+
+// Old behavior: the request of a dictation given up was still the one waited on, so its words went into the next
+// dictation's composer and ended it, and that one's own recording was let go.
+test "dictation: words of one given up never land in the next; the next one's own do" {
+  let r = dictation_run()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let dictated = fn() { signals::untracked(fn() { r.b.model.more.dictated.get() }) }
+  dictate(r, comma_app_state::DictationEvent::Start)
+  dictate(r, comma_app_state::DictationEvent::Stop)
+  debug_assert(r.b.transcribe_dictation(dictation_wav(500)), "A sent")
+  let a = dictation_asked(r)
+  dictate(r, comma_app_state::DictationEvent::Cancel)
+  dictate(r, comma_app_state::DictationEvent::Start)
+  dictate(r, comma_app_state::DictationEvent::Stop)
+  let waiting = dictation_of(r)
+  let before = dictated()
+  dictation_answered(r, a, "words of A")
+  debug_assert(dictated() == before, "A's words land nowhere: " + dictated().1)
+  debug_assert(dictation_of(r) == waiting && waiting == comma_app_state::Dictation::Transcribing, "B still waited on")
+  debug_assert(r.b.transcribe_dictation(dictation_wav(500)), "B sent")
+  dictation_answered(r, dictation_asked(r), "words of B")
+  debug_assert(dictated().1 == "words of B" && dictated().0 == before.0 + 1, "B's words, once: " + dictated().1)
+  debug_assert(dictation_of(r) == comma_app_state::Dictation::DictationIdle, "done")
+}
+
+// Old behavior: three given up held every slot (`DICTATIONS_IN_FLIGHT`) until they timed out: the fourth failed `busy`.
+test "dictation: confirmed then given up again and again, the next one still goes" {
+  let r = dictation_run()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  for i in 0..<4 {
+    dictate(r, comma_app_state::DictationEvent::Start)
+    dictate(r, comma_app_state::DictationEvent::Stop)
+    debug_assert(r.b.transcribe_dictation(dictation_wav(200)), "sent \{i}")
+    r.b.sync()
+    debug_assert(dictation_of(r) == comma_app_state::Dictation::Transcribing, "on its way, not busy \{i}")
+    dictate(r, comma_app_state::DictationEvent::Cancel)
+    debug_assert(!r.app.host.has_request("POST", dictation_route), "its request stopped \{i}")
+  }
+  dictate(r, comma_app_state::DictationEvent::Start)
+  dictate(r, comma_app_state::DictationEvent::Stop)
+  debug_assert(r.b.transcribe_dictation(dictation_wav(200)), "the fifth sent")
+  dictation_answered(r, dictation_asked(r), "fifth")
+  debug_assert(signals::untracked(fn() { r.b.model.more.dictated.get() }).1 == "fifth", "its words")
+}

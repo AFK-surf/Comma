@@ -26,7 +26,7 @@ test "bridge palette: the words searched after 180 ms, the hit's excerpt and Mes
     }
     None => debug_assert(false, "found")
   }
-  r.b.act(comma_app_state::AppAction::PaletteChoose(comma_app_state::PaletteEntry::PaletteHit("t-smoke")))
+  r.b.act(comma_app_state::AppAction::PaletteChoose(comma_app_state::PaletteEntry::PaletteHit("t-smoke", "g_demo", "m2")))
   r.b.sync()
   debug_assert(signals::untracked(fn() { m.more.search_for.get() }) == "t-smoke", "its find bar")
   debug_assert(asked(r, "GET", "/v1/comma/groups/g_demo/conversations/t-smoke/search?q=deploy") == 1, "its Messages searched")

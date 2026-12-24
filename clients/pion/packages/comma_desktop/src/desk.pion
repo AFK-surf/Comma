@@ -19,6 +19,7 @@ import "comma_app"
 import "comma_app_state"
 import "comma_bridge"
 import "comma_host"
+import "comma_net"
 import "comma_protocol"
 import "hostapi"
 import "json"
@@ -190,16 +191,25 @@ pub fn desk_step(w : World, cmd : DeskCmd, emit : (DeskEv) -> Unit) -> Unit {
 }
 
 ///|
+/// The desk worker's loop, till its commands are closed and the last is done: then every crash report's `.pending` this
+/// run still holds is let go, for the next launch to send (`CrashClaims`). `step` carries out one command.
+pub fn desk_run(w : World, ctx : ui::WorkerCtx[DeskCmd, DeskEv], step~ : (DeskCmd, (DeskEv) -> Unit, CrashClaims) -> Unit = fn(cmd, emit, claims) { desk_step_with(w, cmd, emit, claims~) }) -> Unit {
+  let claims = CrashClaims::new()
+  ctx.run_loop(fn(cmd : DeskCmd, emit : (DeskEv) -> Unit) { step(cmd, emit, claims) })
+  claims.release()
+}
+
+///|
 /// Same as `desk_step` with injectable sleep guard and system idle readings.
-pub fn desk_step_with(w : World, cmd : DeskCmd, emit : (DeskEv) -> Unit, sleep_guard~ : SleepGuardPorts = os_sleep_guard_ports(), read_idle~ : () -> Double = hostapi::system_idle_seconds, now_sec~ : () -> Int64 = fn() { clock_now_ms(w) / 1000L }) -> Unit {
+pub fn desk_step_with(w : World, cmd : DeskCmd, emit : (DeskEv) -> Unit, sleep_guard~ : SleepGuardPorts = os_sleep_guard_ports(), read_idle~ : () -> Double = hostapi::system_idle_seconds, now_sec~ : () -> Int64 = fn() { clock_now_ms(w) / 1000L }, claims~ : CrashClaims = CrashClaims::new()) -> Unit {
   match cmd {
-    DeskCmd::FinishCrash(path, queued) => finish_crash(path, queued)
+    DeskCmd::FinishCrash(path, received) => finish_crash(path, received, claims~)
     // Publish only the threshold, without a reply event that wakes the window.
     DeskCmd::PollIdle(result) => result.store(if read_idle() >= 30.0 { 1 } else { 0 })
     DeskCmd::ScanCrashes(dir, generation, discard) => {
       scan_crashes(dir, now_sec(), ls_fs_read_text, fn(path, text) {
         emit(DeskEv::CrashText(path, text, generation))
-      }, discard~)
+      }, discard~, claims~)
     }
     DeskCmd::Load(dir) => {
       let read = fn(name : String) -> String {
@@ -704,6 +714,11 @@ pub struct DeskHost {
   mut local_ws_seen : String
   // (apps picked whose Info.plist is being read: the path and who hears its bundle id and name)
   app_bundle_waits : Array[(String, (String, String) -> Unit)]
+  // (crash reports handed to the net worker by their tag, each one's `.pending` held till its end is heard; the last tag
+  // given; how one is handed on: its text and tag, false when it was not)
+  pending_crashes : Map[Int, String]
+  mut crash_tag : Int
+  mut send_crash : (String, Int) -> Bool
 }
 
 ///|
@@ -755,6 +770,9 @@ pub fn DeskHost::new(bridge : comma_bridge::Bridge, worker : ui::Worker[DeskCmd,
     loaded: false,
     probed: [],
     app_bundle_waits: [],
+    pending_crashes: Map::new(),
+    crash_tag: 0,
+    send_crash: fn(_text : String, _tag : Int) { false },
     reset_done: [],
     connector_dirs: connector_dirs.copy(),
     drive_held,
@@ -832,12 +850,63 @@ fn DeskHost::save(self : DeskHost, name : String, text : String) -> Unit {
   }
 }
 
+///|
+/// How a crash report is handed to the net worker: its text and its tag, false when it was not (`AnalyticsHost::send_crash`).
+pub fn DeskHost::crashes_to(self : DeskHost, send : (String, Int) -> Bool) -> Unit {
+  self.send_crash = send
+}
+
+// (a crash report read: known by its tag before it is handed on, let go at once when it was not)
+fn DeskHost::crash_found(self : DeskHost, path : String, text : String, generation : Int) -> Unit {
+  self.crash_tag = self.crash_tag + 1
+  let tag = self.crash_tag
+  self.pending_crashes.set(tag, path)
+  if generation != self.bridge.model.analytics_gate.generation() || !(self.send_crash)(text, tag) {
+    self.crash_upload_done(tag, false)
+  }
+}
+
+///|
+/// The end of the crash report handed on as `tag`: `received`, the server answered 2xx. One not waited for (0, said
+/// twice, or after `release_crashes`) is nothing.
+pub fn DeskHost::crash_upload_done(self : DeskHost, tag : Int, received : Bool) -> Unit {
+  match self.pending_crashes.get(tag) {
+    Some(path) => {
+      self.pending_crashes.remove(tag)
+      let _ = self.worker.send(DeskCmd::FinishCrash(path, received))
+    }
+    None => ()
+  }
+}
+
+///|
+/// A usage analytics event's end, from the net worker: true when `ev` is one.
+pub fn DeskHost::analytics_done(self : DeskHost, ev : comma_net::NetEvent) -> Bool {
+  match ev {
+    comma_net::NetEvent::AnalyticsDone(_, tag, status) => {
+      if tag > 0 {
+        self.crash_upload_done(tag, status >= 200 && status < 300)
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+/// The app quits, before the worker is closed: nothing more is handed on, and every report handed on without its end is
+/// let go, for the next launch to send. One the worker read that this has not heard of is let go by the worker itself as
+/// it ends (`desk_run`).
+pub fn DeskHost::release_crashes(self : DeskHost) -> Unit {
+  self.send_crash = fn(_text : String, _tag : Int) { false }
+  for tag in self.pending_crashes.keys() {
+    self.crash_upload_done(tag, false)
+  }
+}
+
 fn DeskHost::heard(self : DeskHost, ev : DeskEv) -> Unit {
   match ev {
-    DeskEv::CrashText(path, text, generation) => {
-      let queued = generation == self.bridge.model.analytics_gate.generation() && report_crash(self.bridge, text)
-      let _ = self.worker.send(DeskCmd::FinishCrash(path, queued))
-    }
+    DeskEv::CrashText(path, text, generation) => self.crash_found(path, text, generation)
     DeskEv::Loaded(prefs, sites) => {
       self.loaded = true
       if prefs != "" {

@@ -181,7 +181,7 @@ pub fn is_internal_app_event(event_type : String) -> Bool {
   event_type == "provider.status" ||
   event_type == "provider.message" ||
   event_type == "message.redelivery" ||
-  event_type == "device_setup.offer_updated"
+  event_type == "device_setup_offer.updated"
 }
 
 ///|
@@ -693,68 +693,159 @@ fn is_mention_id_char(c : Int) -> Bool {
   c == 0x2E || c == 0x5F || c == 0x2D || c == 0x3A || c == 0x2F || c == 0x40 || c == 0x2B || c == 0x3F || c == 0x3D
 }
 
+let SLACK_MENTION_HOST : String = "https://app.slack.com/"
+
 ///|
-/// Rewrites inline user mentions (`[Name](comma:share/...)`, `[Name](comma:model/...)`,
-/// `[Name](comma:request/...)`, `[Name](comma:slack/...)`) into readable `@Name` / `#channel` text
-/// (matching React `shareMentionsAsWords` / `modelMentionsAsWords` / `requestMentionsAsWords` / `slackMentionsAsWords`).
-pub fn format_user_mentions(text : String) -> String {
-  if !text.contains("](comma:") {
-    return text
+/// A Slack HTTPS mention (`mentionSerialization.ts:177-237`): channel, channel+person, or DM/person.
+#derive(Eq)
+pub struct SlackMentionSpan {
+  pub channel_name : String
+  pub channel_id : String
+  pub team_id : String
+  pub person_name : String
+  pub person_id : String
+  pub end : Int
+}
+
+///|
+/// Plain-word form (`slackMentionsAsWords`): `#channel`, `@person`, or `#channel @person`.
+pub fn SlackMentionSpan::words(self : SlackMentionSpan) -> String {
+  if self.channel_name == "" { "@" + self.person_name } else if self.person_name == "" { "#" + self.channel_name } else { "#" + self.channel_name + " @" + self.person_name }
+}
+
+///|
+/// Token/chip label (`slackMentionLabel`): `#channel`, `person`, or `#channel · person`.
+pub fn SlackMentionSpan::label(self : SlackMentionSpan) -> String {
+  if self.channel_name == "" { self.person_name } else if self.person_name == "" { "#" + self.channel_name } else { "#" + self.channel_name + " · " + self.person_name }
+}
+
+fn starts_with_at(s : String, start : Int, prefix : String) -> Bool {
+  let m = prefix.length()
+  if start < 0 || start + m > s.length() { return false }
+  for i in 0..<m {
+    if s.code_unit_at(start + i) != prefix.code_unit_at(i) { return false }
   }
+  true
+}
+
+fn read_slack_id(s : String, start : Int, stop_byte : Int) -> Option[(String, Int)] {
+  let n = s.length()
+  let mut i = start
+  while i < n && i - start < 64 {
+    let c = s.code_unit_at(i)
+    if !((c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39)) { break }
+    i += 1
+  }
+  if i == start || i >= n || s.code_unit_at(i) != stop_byte { return None }
+  Some((s.slice(start, i).to_string(), i + 1))
+}
+
+fn read_slack_link(s : String, start : Int, open : String, href_prefix : String) -> Option[(String, Int)] {
+  if !starts_with_at(s, start, open) { return None }
+  let label_start = start + open.length()
+  let n = s.length()
+  let mut i = label_start
+  let mut cp = 0
+  while i < n {
+    let b = s.code_unit_at(i)
+    if b == 0x5D || b == 0x0A { break }
+    if b < 0x80 || b >= 0xC0 {
+      cp += 1
+      if cp > 200 { return None }
+    }
+    i += 1
+  }
+  if cp == 0 || i >= n || !starts_with_at(s, i, href_prefix) { return None }
+  Some((s.slice(label_start, i).to_string(), i + href_prefix.length()))
+}
+
+fn read_slack_person_at(text : String, start : Int, allow_dm : Bool) -> Option[(String, String, Int)] {
+  let open = if allow_dm && starts_with_at(text, start, "[Slack DM @") { "[Slack DM @" } else { "[Slack @" }
+  let (name, uid_at) = match read_slack_link(text, start, open, "](" + SLACK_MENTION_HOST + "team/") { Some(r) => r; None => return None }
+  match read_slack_id(text, uid_at, 0x29) { Some((id, end)) => Some((name, id, end)); None => None }
+}
+
+///|
+/// Parses a Slack HTTPS mention starting at UTF-8 byte offset `start` (`mentionSerialization.ts` `SLACK_MENTION_PATTERN`).
+pub fn parse_slack_mention_at(text : String, start : Int) -> Option[SlackMentionSpan] {
+  if start < 0 || start >= text.length() || text.code_unit_at(start) != 0x5B { return None }
+  match read_slack_link(text, start, "[Slack #", "](" + SLACK_MENTION_HOST + "client/") {
+    Some((channel_name, team_at)) => {
+      let (team_id, ch_at) = match read_slack_id(text, team_at, 0x2F) { Some(r) => r; None => return None }
+      let (channel_id, ch_end) = match read_slack_id(text, ch_at, 0x29) { Some(r) => r; None => return None }
+      if ch_end < text.length() && text.code_unit_at(ch_end) == 0x20 {
+        match read_slack_person_at(text, ch_end + 1, false) {
+          Some((person_name, person_id, end)) => return Some(SlackMentionSpan::{ channel_name, channel_id, team_id, person_name, person_id, end })
+          None => ()
+        }
+      }
+      return Some(SlackMentionSpan::{ channel_name, channel_id, team_id, person_name: "", person_id: "", end: ch_end })
+    }
+    None => ()
+  }
+  match read_slack_person_at(text, start, true) {
+    Some((person_name, person_id, end)) => Some(SlackMentionSpan::{ channel_name: "", channel_id: "", team_id: "", person_name, person_id, end })
+    None => None
+  }
+}
+
+///|
+/// Rewrites inline user mentions (`comma:share/`, `comma:model/`, `comma:request/`, `comma:slack/`, and Slack HTTPS
+/// links) into readable `@Name` / `#channel` / `#channel @Name` text (matching React `*MentionsAsWords`).
+pub fn format_user_mentions(text : String) -> String {
+  if !text.contains("](comma:") && !text.contains(SLACK_MENTION_HOST) { return text }
   let sb = StringBuilder::new()
   let n = text.length()
+  let mut plain_start = 0
   let mut i = 0
   while i < n {
     if text.code_unit_at(i) == 0x5B { // '['
-      let mut close_br = -1
-      let mut j = i + 1
-      while j < n && j - i <= 205 {
-        let ch = text.code_unit_at(j)
-        if ch == 0x0A || ch == 0x5B {
-          break
+      let mut hit : Option[(String, Int)] = match parse_slack_mention_at(text, i) { Some(sm) => Some((sm.words(), sm.end)); None => None }
+      if hit is None {
+        let mut close_br = -1
+        let mut j = i + 1
+        while j < n && j - i <= 205 {
+          let ch = text.code_unit_at(j)
+          if ch == 0x0A || ch == 0x5B { break }
+          if ch == 0x5D { close_br = j; break }
+          j += 1
         }
-        if ch == 0x5D { // ']'
-          close_br = j
-          break
-        }
-        j += 1
-      }
-      if close_br > i + 1 && close_br + 8 < n && text.slice(close_br + 1, close_br + 8).to_string() == "(comma:" {
-        let mut close_par = -1
-        let mut k = close_br + 8
-        while k < n && k - (close_br + 8) <= 300 {
-          let ch = text.code_unit_at(k)
-          if ch == 0x29 { // ')'
-            close_par = k
-            break
+        if close_br > i + 1 && close_br + 8 < n && text.slice(close_br + 1, close_br + 8).to_string() == "(comma:" {
+          let mut close_par = -1
+          let mut k = close_br + 8
+          while k < n && k - (close_br + 8) <= 300 {
+            let ch = text.code_unit_at(k)
+            if ch == 0x29 { close_par = k; break }
+            if !is_mention_id_char(ch) { break }
+            k += 1
           }
-          if !is_mention_id_char(ch) {
-            break
-          }
-          k += 1
-        }
-        if close_par > close_br + 8 {
-          let label = text.slice(i + 1, close_br).to_string()
-          let target = text.slice(close_br + 8, close_par).to_string()
-          if target.starts_with("share/") || target.starts_with("model/") || target.starts_with("request/") {
-            sb.write_string("@" + label)
-            i = close_par + 1
-            continue
-          } else if target.starts_with("slack/") {
-            if target.starts_with("slack/channel/") {
-              sb.write_string(if label.starts_with("#") { label } else { "#" + label })
-            } else {
-              sb.write_string(if label.starts_with("@") { label } else { "@" + label })
+          if close_par > close_br + 8 {
+            let label = text.slice(i + 1, close_br).to_string()
+            let target = text.slice(close_br + 8, close_par).to_string()
+            if target.starts_with("share/") || target.starts_with("model/") || target.starts_with("request/") {
+              hit = Some(("@" + label, close_par + 1))
+            } else if target.starts_with("slack/") {
+              let pfx = if target.starts_with("slack/channel/") { "#" } else { "@" }
+              hit = Some((if label.starts_with(pfx) { label } else { pfx + label }, close_par + 1))
             }
-            i = close_par + 1
-            continue
           }
         }
+      }
+      match hit {
+        Some((repl, next)) => {
+          sb.write_string(text.slice(plain_start, i).to_string())
+          sb.write_string(repl)
+          i = next
+          plain_start = i
+          continue
+        }
+        None => ()
       }
     }
-    sb.write_string(text.slice(i, i + 1).to_string())
     i += 1
   }
+  if plain_start == 0 { return text }
+  sb.write_string(text.slice(plain_start, n).to_string())
   sb.to_string()
 }
 

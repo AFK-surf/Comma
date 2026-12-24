@@ -7,9 +7,7 @@ defmodule SalixAgent.ExternalTurnSources do
   (`_active_source_message_ids` of the Session's activity). An external turn
   runs no round of the owner, so the owner records each input the machine
   acknowledged (`SalixAgent.AgentActor.SessionDelivery`) and the turn's
-  `"idle"` report clears them (`SalixAgent.AgentActor.SessionCommand`). The
-  machine steers an input that arrives during a turn into that turn, so every
-  input taken before `"idle"` belongs to the turn that ends.
+  `"idle"` report clears them (`SalixAgent.AgentActor.SessionCommand`).
 
   While the external turn's activity is live,
   `SalixAgent.AgentActor.participant_realtime_snapshot/3` reads `snapshot/2`
@@ -33,17 +31,42 @@ defmodule SalixAgent.ExternalTurnSources do
   (`SalixAgent.ActivitySurface`, which drops an activity not reported for a
   while), so a machine that stops reporting stops showing work there.
 
-  Presentation only, like `SalixAgent.ActivitySurface`: nothing is durable, a
-  lost owner loses the record, and a record neither renewed nor cleared for
-  30 minutes (a machine lost without its `"idle"` report) is dropped. At most
-  32 inputs per Session; the oldest goes first (setting `truncated?`).
+  The owner drops a display record after 30 minutes without renewal. It
+  keeps at most 32 inputs per Session and evicts the oldest first.
+
+  A separate record tracks human inputs for redelivery. If the provider
+  reports no mention of the bot, only one-to-one chats qualify.
+  A text reply without a mention in a group thread does not qualify,
+  even if only one person and the bot participate.
+  If the provider omits the mention flag, the input stays eligible.
+
+  The station confirms delivery to
+  this turn in a tool call's `_meta` or the idle draft's `source_message_ids`.
+  If the station omits the optional idle field, only tool calls confirm inputs.
+  Unconfirmed inputs wait until the next idle report. Entries expire after
+  six hours. Each Session keeps at most 64 entries and evicts the oldest first.
+  A late or duplicate idle report can trigger early redelivery during work.
+
+  Any send in a thread settles all pending inputs in that thread, regardless
+  of the addressee, per the kernel's `egress_answers?` rule. Only successful
+  `task.create` calls without `own_work: true` count as handoffs. Sending a
+  message to an existing Task does not settle an input.
+
+  Redelivery is best effort, at most once. The owner removes due inputs before
+  dispatch. Owner loss, exhausted compare-and-swap retries or dispatch failure
+  can lose a redelivery. The dispatcher skips inputs beyond eight per idle.
+  A replay of an `agent_input` carries the original content without a reminder.
   """
 
   use SystemsRuntime.Server
 
+  require Logger
+
   @table __MODULE__
   @max_sources 32
   @max_idle_ms 30 * 60_000
+  @max_owed 64
+  @max_owed_age_ms 6 * 60 * 60_000
 
   def start_link(opts \\ []),
     do: SystemsRuntime.Server.start_link(__MODULE__, opts, name: __MODULE__)
@@ -139,6 +162,185 @@ defmodule SalixAgent.ExternalTurnSources do
     do: live_entry(agent_id, session_id, now_ms())
 
   def snapshot(_agent_id, _session_id), do: {[], %{}, false}
+
+  @doc """
+  Records a qualifying human input as owed an outcome in the Session's
+  external turn ledger (separate from the presentation record cleared by
+  `clear/2`).
+  """
+  @spec owe(String.t(), String.t(), String.t(), map(), map()) :: :ok
+  def owe(agent_id, session_id, source_id, entry, redelivery_ref)
+      when is_binary(agent_id) and is_binary(session_id) and is_binary(source_id) and
+             source_id != "" and is_map(entry) and is_map(redelivery_ref) do
+    dropped =
+      update_owed(agent_id, session_id, 0, fn gen, order, entries ->
+        item = %{
+          entry: entry,
+          redelivery: redelivery_ref,
+          gen: gen,
+          seen?: false,
+          owed_at: now_ms(),
+          order: order
+        }
+
+        {kept, dropped} = entries |> Map.put_new(source_id, item) |> cap_owed()
+        {gen, order + 1, kept, dropped}
+      end)
+
+    if dropped > 0 do
+      Salix.Telemetry.emit_operation("salix_agent", "cmft_owed_evicted", "bft", "evicted", 0)
+    end
+
+    :ok
+  end
+
+  def owe(_agent_id, _session_id, _source_id, _entry, _redelivery_ref), do: :ok
+
+  @doc "Marks `source_ids` as confirmed delivered into the current external turn."
+  @spec seen(String.t(), String.t(), [String.t()]) :: :ok
+  def seen(agent_id, session_id, source_ids)
+      when is_binary(agent_id) and is_binary(session_id) and is_list(source_ids) do
+    update_owed(agent_id, session_id, :ok, fn gen, order, entries ->
+      marked =
+        Map.new(entries, fn {id, item} ->
+          {id, if(id in source_ids, do: %{item | seen?: true}, else: item)}
+        end)
+
+      {gen, order, marked, :ok}
+    end)
+  end
+
+  def seen(_agent_id, _session_id, _source_ids), do: :ok
+
+  @doc """
+  Removes owed entries answered by an external tool outcome fact (provider
+  egress or Task handoff).
+  """
+  @spec settle(String.t(), String.t(), map(), [String.t()]) :: :ok
+  def settle(agent_id, session_id, outcome_event, requester_source_ids \\ [])
+
+  def settle(agent_id, session_id, %{} = event, requester_source_ids)
+      when is_binary(agent_id) and is_binary(session_id) and is_list(requester_source_ids) do
+    update_owed(agent_id, session_id, :ok, fn gen, order, entries ->
+      {gen, order, apply_settlement(entries, event, requester_source_ids), :ok}
+    end)
+  end
+
+  def settle(_agent_id, _session_id, _outcome_event, _requester_source_ids), do: :ok
+
+  @doc """
+  Ends an external turn: returns and removes owed entries that were either
+  confirmed seen in this turn or recorded in an earlier turn, and advances the
+  turn generation so remaining unseen entries become due on the next turn end.
+  """
+  @spec turn_ended(String.t(), String.t()) :: [map()]
+  def turn_ended(agent_id, session_id) when is_binary(agent_id) and is_binary(session_id) do
+    update_owed(agent_id, session_id, [], fn gen, order, entries ->
+      {due, kept} = Enum.split_with(entries, fn {_, item} -> item.seen? or item.gen < gen end)
+      {gen + 1, order, Map.new(kept), due}
+    end)
+    |> Enum.sort_by(fn {_source_id, item} -> item.order end)
+    |> Enum.map(fn {source_id, item} ->
+      %{
+        "source_message_id" => source_id,
+        "group_id" => item.redelivery.group_id,
+        "conversation_id" => item.redelivery.conversation_id,
+        "message_id" => item.redelivery.message_id,
+        "participant_id" => item.redelivery.participant_id
+      }
+    end)
+  end
+
+  def turn_ended(_agent_id, _session_id), do: []
+
+  defp apply_settlement(
+         entries,
+         %{"type" => "provider_reply_obligation_resolved", "egress" => %{} = egress},
+         _requester_source_ids
+       ) do
+    entries
+    |> Enum.reject(fn {_source_id, item} ->
+      SalixAgent.InternalSession.egress_answers?(item.entry, egress)
+    end)
+    |> Map.new()
+  end
+
+  defp apply_settlement(
+         entries,
+         %{"type" => "provider_reply_obligation_resolved", "handed_off" => true} = event,
+         requester_source_ids
+       ) do
+    case Map.get(event, "source_message_id") do
+      source_id when is_binary(source_id) and source_id != "" ->
+        Map.delete(entries, source_id)
+
+      _ ->
+        Map.drop(entries, requester_source_ids)
+    end
+  end
+
+  defp apply_settlement(entries, _event, _requester_source_ids), do: entries
+
+  # Delivery, tool results and idle reports can run in different processes
+  # on the owner. Only the caller that replaced the exact row may return due inputs.
+  defp update_owed(agent_id, session_id, fallback, change) do
+    change_owed({:owed, agent_id, session_id}, change, 8, fallback)
+  rescue
+    ArgumentError ->
+      Logger.warning("CMFT external turn record unavailable")
+      fallback
+  end
+
+  defp change_owed(_key, _change, 0, fallback) do
+    Logger.warning("CMFT external turn record contention")
+    fallback
+  end
+
+  defp change_owed(key, change, attempts, fallback) do
+    old = SystemsRuntime.ETS.lookup(@table, key)
+
+    {gen, order, entries} =
+      case old do
+        [] -> {0, 0, %{}}
+        [{^key, g, n, items}] -> {g, n, items}
+      end
+
+    now = now_ms()
+    live = Map.reject(entries, fn {_, item} -> now - item.owed_at > @max_owed_age_ms end)
+    {next_gen, next_order, kept, result} = change.(gen, order, live)
+    row = {key, next_gen, next_order, kept}
+
+    committed =
+      case old do
+        [] when map_size(kept) == 0 ->
+          true
+
+        [] ->
+          SystemsRuntime.ETS.insert_new(@table, row)
+
+        [previous] ->
+          guard = [{:"=:=", :"$_", {:const, previous}}]
+
+          if map_size(kept) == 0 do
+            SystemsRuntime.ETS.select_delete(@table, [{{key, :_, :_, :_}, guard, [true]}]) == 1
+          else
+            SystemsRuntime.ETS.select_replace(@table, [
+              {{key, :_, :_, :_}, guard, [{:const, row}]}
+            ]) == 1
+          end
+      end
+
+    if committed, do: result, else: change_owed(key, change, attempts - 1, fallback)
+  end
+
+  defp cap_owed(entries) when map_size(entries) <= @max_owed, do: {entries, 0}
+
+  defp cap_owed(entries) do
+    sorted = Enum.sort_by(entries, fn {_id, item} -> item.order end)
+    drop_count = map_size(entries) - @max_owed
+    kept = sorted |> Enum.drop(drop_count) |> Map.new()
+    {kept, drop_count}
+  end
 
   # A record not renewed for `@max_idle_ms` belongs to a lost machine.
   defp live_entry(agent_id, session_id, now) do

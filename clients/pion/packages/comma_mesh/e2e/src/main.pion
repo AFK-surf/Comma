@@ -1,5 +1,4 @@
-// The desktop's mesh end to end (pion.toml says how it runs): the clients' iroh loaded at run time, an endpoint bound
-// through its C ABI, a station dialled at its loopback address, `hello` taken (`welcome`), refused (`unauthorized`)
+// The desktop's mesh end to end (pion.toml says how it runs): an endpoint bound, a station dialled at its loopback address, `hello` taken (`welcome`), refused (`unauthorized`)
 // and answered with a broken frame (`protocol`), an expired credential renewed and its request sent again, a refused renewal closing the connection, requests
 // with and without a body, three at once, an answer before the body was read, `max_bytes`, a 204 ping, the station's
 // `error` frame, how the connection runs, and the mesh closed. Prints each step and exits 0 only if every check held.
@@ -40,7 +39,7 @@ fn text(v : json::Json) -> String {
   }
 }
 
-// Whether the relay's log says `line` within `ms`: the relay notes a close once it sees it, after the library did.
+// Whether the relay's log says `line` within `ms`: the relay notes a close once it sees it, after the mesh did.
 fn relay_logged(world : World, log : String, line : String, ms : Int) -> Bool {
   let t0 = clock_monotonic_us()
   while !(fs_read(world, log).unwrap_or("").contains(line)) && (clock_monotonic_us() - t0) / 1000L < ms.to_int64() {
@@ -235,12 +234,12 @@ fn salix_part(world : World, c : comma_mesh::MeshCaller, key : Bytes, failures :
   }
   check(world, unanswered.length() == 0, "with no address given each of " + tries.to_string() + " fresh dials is answered on a working path" + (if unanswered.length() > 0 { " (" + unanswered.join("; ") + ")" } else { "" }), failures)
   check(world, taken != "", "with no address given at least one fresh dial is seen on a direct path that stays 3 s and answers (dial " + tries.to_string() + ", direct at " + taken + ", " + ((clock_monotonic_us() - t_no) / 1000L).to_string() + " ms in all)", failures)
-  // (each of the three endings only closes the socket: its wait for its close, started when the library made it, lets
-  // the library's handle go and says `Uncarried`. Closed from here:)
+  // (each of the three endings only closes the socket: its wait for its close, started when the mesh made it, lets
+  // the mesh's handle go and says `Uncarried`. Closed from here:)
   let log = env(world, "COMMA_SALIX_LOG")
   hub.uncarry(100)
   check(world, carry_said(hub, 100, 5000) == "uncarried", "a socket closed from here is said closed once it closed", failures)
-  // (given up after the library registered it, before the hub took that: the hub still closes the socket, and its wait
+  // (given up after the mesh registered it, before the hub took that: the hub still closes the socket, and its wait
   // says so)
   hub.carry(104, url, "c4.secret-four")
   let t2 = clock_monotonic_us()
@@ -257,7 +256,7 @@ fn salix_part(world : World, c : comma_mesh::MeshCaller, key : Bytes, failures :
   hub.reset()
   let after = carry_said(hub, 105, 5000)
   check(world, after == "uncarried" && relay_logged(world, log, "closed c5", 3000), "a socket the account's change closed is said closed (" + after + ")", failures)
-  // (what that wait is, on the library itself: started when the socket is made, it answers once the socket closed, and
+  // (what that wait is, on the mesh itself: started when the socket is made, it answers once the socket closed, and
   // the handle is gone then: the first ask for it after says so)
   match c.call("mesh.carry", json::Json::obj([("id", json::Json::Int(ep.handle)), ("url", json::Json::Str(url)), ("ticket", json::Json::Str("c6.secret-six"))])) {
     Ok(made) => {
@@ -272,7 +271,7 @@ fn salix_part(world : World, c : comma_mesh::MeshCaller, key : Bytes, failures :
       }
       check(world, again.contains("no handle"), "the first ask for its handle after that finds none: " + again, failures)
     }
-    Err(e) => check(world, false, "carry on the library: " + e.message, failures)
+    Err(e) => check(world, false, "carry on the mesh: " + e.message, failures)
   }
   hub.reset()
   ep.close(c)
@@ -644,40 +643,25 @@ fn via_probe(world : World, c : comma_mesh::MeshCaller, key : Bytes, policy : St
   }
 }
 
-// Which mesh this process's own environment has `mesh_load` start (`run.sh` runs one for each it may say): `want` is
-// `pion`, which needs no library, or `native`, which without one is none, whatever name is asked for in its place.
-fn backend_part(world : World, lib : String, want : String, failures : Array[String]) -> Unit {
-  for path in ["", "builtin", "pion", "/nonexistent/" + comma_mesh::mesh_library_name("linux")] {
-    let runs = comma_mesh::mesh_load(path)
-    if runs { comma_mesh::mesh_close() }
-    check(world, runs == (want == "pion"), "the mesh is the " + want + " one: asked for '" + path + "', it " + (if runs { "starts" } else { "does not start" }), failures)
-  }
-  let runs = comma_mesh::mesh_load(lib)
-  if runs { comma_mesh::mesh_close() }
-  check(world, runs, "and with the library there it starts", failures)
+pub fn main(world : World) -> Int {
+  let mut code = 1
+  scope(world, fn(s : Scope) -> Unit {
+    code = run(world, s)
+    // (what fails early leaves it open, and `s` waits for its threads)
+    comma_mesh::mesh_close()
+  })
+  code
 }
 
-pub fn main(world : World) -> Int {
+fn run(world : World, s : Scope) -> Int {
   let failures : Array[String] = []
-  let lib = env(world, "COMMA_MESH_LIB")
-  let want = env(world, "COMMA_BACKEND_WANT")
-  if want != "" {
-    backend_part(world, lib, want, failures)
-    return if failures.length() == 0 { 0 } else { 1 }
-  }
   let station_id = env(world, "COMMA_MESH_STATION_ID")
   let station_addr = env(world, "COMMA_MESH_STATION_ADDR")
-  io_println("library " + lib + ", station " + station_id + " at " + station_addr)
-  let in_pion = env(world, "COMMA_MESH_BACKEND") == "pion"
-  io_println("backend " + (if in_pion { "pion" } else { "native" }))
-  if !in_pion {
-    check(world, !comma_mesh::mesh_load("/nonexistent/" + comma_mesh::mesh_library_name("linux")), "a missing library loads no mesh", failures)
-  }
-  if !comma_mesh::mesh_load(lib) {
-    io_println("  FAIL the library at COMMA_MESH_LIB loads")
+  io_println("station " + station_id + " at " + station_addr)
+  if !comma_mesh::mesh_open(world, s) {
+    io_println("  FAIL the mesh starts")
     return 1
   }
-  check(world, true, "the library loads and the mesh starts", failures)
   let c = comma_mesh::MeshCaller::new()
   let key = Bytes::new(32)
   for i in 0..<32 {
@@ -1109,7 +1093,7 @@ pub fn main(world : World) -> Int {
   comma_mesh::mesh_close()
   check(world, true, "the mesh closes", failures)
   // Opened again: a new instance, which answers its own operations (the closed one's late answers are dropped).
-  check(world, comma_mesh::mesh_load(lib), "the mesh opens again after it closed", failures)
+  check(world, comma_mesh::mesh_open(world, s), "the mesh opens again after it closed", failures)
   let c2 = comma_mesh::MeshCaller::new()
   match comma_mesh::mesh_bind(c2, key) {
     Ok(e) => {

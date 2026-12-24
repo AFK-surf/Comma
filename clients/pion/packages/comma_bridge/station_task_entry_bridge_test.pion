@@ -1,0 +1,152 @@
+// A Task its station hosts waiting for its review: accepted from its own conversation by one ask of its station over the
+// mesh, never Salix's accept route (`ConversationView.tsx` review action); listed on the Tasks page and not among
+// Home's decisions (`RouteScreens.tsx:923`, `TasksRoute.tsx:164`).
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "signals"
+import "ui"
+import "view"
+
+let STE_TASK : String = "station:st_a:1"
+let STE_DONE : String = "{\"status\":\"done\"}"
+
+fn ste_row(thread : String, title : String, status : String, rev : Int) -> String {
+  "{\"station_id\":\"st_a\",\"device_id\":\"dev_demo\",\"thread\":\"" + thread + "\",\"title\":\"" + title + "\",\"status\":\"" + status + "\",\"created_at\":100,\"last_activity_at\":500,\"runtime\":\"claude\",\"model\":\"sonnet\",\"labels\":[],\"rev\":" + rev.to_string() + "}"
+}
+
+// Signed in, a Task on st_a waiting for review, its asks held for the test to answer.
+fn ste_run(team~ : Bool) -> Run {
+  let hold = NtHold::{ on: false }
+  let r = nt_run(hold, [])
+  // (only a Team Workspace shows its Tasks among Home's decisions)
+  if team { r.b.team(comma_core::TeamCmd::CreateTeam("Smoke Team", "")) }
+  hold.on = true
+  let group = if team { "g_team" } else { "g_demo" }
+  let h = r.app.host
+  debug_assert(h.respond("GET", "/v1/comma/groups/" + group + "/station-tasks", 200, "{\"tasks\":[" + ste_row("1", "Ship the notes", "needs_review", 5) + "]}"), "station Tasks read")
+  ste_sync(r)
+  r
+}
+
+fn ste_sync(r : Run) -> Unit {
+  let _ = r.app.signals.apply(r.app.host.core)
+  r.b.sync()
+}
+
+fn ste_link(r : Run) -> Unit {
+  let h = r.app.host
+  let ws = "/v1/comma/workspaces/" + h.core.current_workspace().unwrap_or("")
+  let _ = h.respond("GET", "/v1/comma/stations/me", 200, "{\"user\":{\"id\":\"u_demo\"},\"workspaces\":[],\"relay_urls\":[]}")
+  if h.mesh_opens.length() > 0 {
+    h.mesh_opened(h.mesh_opens[0].0, Ok(("ep_1", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")))
+  }
+  let _ = h.respond("POST", ws + "/station-credential", 200, "{\"credential\":\"cred_1\",\"expires_at\":9999999999}")
+}
+
+// The one accept of `thread` waiting.
+fn ste_accept(r : Run, thread : String) -> Int {
+  let ids = ste_accepts(r, thread)
+  debug_assert(ids.length() == 1, "asked once of its station, not " + ids.length().to_string() + " times")
+  ids[0]
+}
+
+// The accepts of `thread` its station waits to answer.
+fn ste_accepts(r : Run, thread : String) -> Array[Int] {
+  let ids : Array[Int] = []
+  for a in r.app.host.mesh_asks {
+    if a.1.station == "st_a" && a.1.method == "PUT" && a.1.path == "/threads/" + thread + "/status" && a.1.body == Some(STE_DONE) { ids.push(a.0) }
+  }
+  ids
+}
+
+fn ste_answer(r : Run, id : Int, status : Int) -> Unit {
+  r.app.host.mesh_done(id, comma_core::MeshResult::MeshAnswered(status, [], (if status == 200 { STE_DONE } else { "{}" }).to_bytes()))
+  ste_sync(r)
+}
+
+fn ste_salix(r : Run) -> Int {
+  let mut n = 0
+  for s in r.app.host.sent {
+    if s.req.method != "GET" && s.req.path.contains("/conversations/station") { n = n + 1 }
+  }
+  n
+}
+
+fn ste_shows(t : ui::Tester, words : String) -> Bool {
+  for d in t.drawn() {
+    if d.alpha > 0.5 && d.words.contains(words) { return true }
+  }
+  false
+}
+
+fn ste_press(t : ui::Tester, label : String) -> Unit {
+  t.click(view::Role::Button, label~)
+  t.run_shown(300.0)
+}
+
+test "station Task entry: Home's decisions ask of the Salix Task alone; the Tasks page lists both" {
+  let r = ste_run(team=true)
+  let m = r.b.model
+  let path = "/v1/comma/groups/g_team/conversations?archive=include"
+  let _ = r.app.host.respond("GET", path, 200, "{\"data\":[{\"group_id\":\"g_team\",\"id\":\"t-salix\",\"kind\":\"agent_task\",\"status\":\"ready_for_review\",\"title\":\"Merge the branch\",\"updated_at\":1719999970}]}")
+  ste_sync(r)
+  let listed : Array[String] = []
+  for t in m.tasks.get() { listed.push(t.id) }
+  debug_assert(listed.contains("t-salix") && listed.contains(STE_TASK) && m.workspace_team.get(), "one workspace has both: " + listed.join(","))
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  let (t, _) = nt_window(r)
+  t.click(view::Role::Button, label=comma_app::greeting_subtitle(m))
+  t.run_shown(700.0)
+  let _ = t.get(view::Role::Button, label=comma_app::msg("home_review_action_approve_task"))
+  debug_assert(ste_shows(t, "Merge the branch") && !ste_shows(t, "Ship the notes"), "the Salix Task alone on the reel")
+  let ids : Array[String] = []
+  for x in m.review_tasks() { ids.push(x.id) }
+  debug_assert(ids == ["t-salix"], "asked of: " + ids.join(","))
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(m.tasks_view.get(), None, None)))
+  t.run_shown(700.0)
+  debug_assert(ste_shows(t, "Merge the branch") && ste_shows(t, "Ship the notes"), "both on the Tasks page")
+  t.dispose()
+}
+
+test "station Task entry: its conversation offers Accept once its chat asks nothing, accepts on its station, says a refusal and is gone once done" {
+  let r = ste_run(team=false)
+  let m = r.b.model
+  let h = r.app.host
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(m.tasks_view.get(), None, Some(STE_TASK))))
+  let (t, _) = nt_window(r)
+  let accept = comma_app::msg("tasks_accept_result")
+  debug_assert(t.query(view::Role::Button, label=accept) is None, "not before its chat is known")
+  let _ = h.respond("GET", ws_demo_path + "/stations", 200, "{\"stations\":[{\"id\":\"st_a\",\"name\":\"lab-a\",\"version\":\"1\",\"online\":true}]}")
+  ste_link(r)
+  debug_assert(h.mesh_streams.length() == 1, "its station followed")
+  let events = h.mesh_streams[0].0
+  h.mesh_head(events, 200, [])
+  let row = "{\"id\":\"s1\",\"session\":\"s1\",\"thread\":1,\"title\":\"Ship the notes\",\"agents\":[],\"last\":{\"seq\":1,\"text\":\"Done\",\"createdAt\":0},\"unread\":false,\"lastActiveAt\":0"
+  let mut chats = -1
+  for a in h.mesh_asks { if a.1.path == "/chats" { chats = a.0 } }
+  // (its card waits: the Task asks something, so there is no result to accept)
+  h.mesh_done(chats, comma_core::MeshResult::MeshAnswered(200, [], ("[" + row + ",\"need\":{\"seq\":1,\"message\":{\"seq\":1,\"authorKind\":\"agent\",\"author\":\"s1\",\"text\":\"Which?\",\"createdAt\":0}}}]").to_bytes()))
+  ste_sync(r)
+  t.run_shown(300.0)
+  debug_assert(h.core.station_rows("st_a").unwrap_or([]).length() == 1, "its chat known")
+  debug_assert(h.core.task_review(STE_TASK) is None && t.query(view::Role::Button, label=accept) is None, "none while it asks")
+  h.mesh_chunk(events, "event: chat\ndata: " + row + "}\n\n")
+  ste_sync(r)
+  t.run_shown(300.0)
+  debug_assert(h.core.task_review(STE_TASK) == Some((STE_TASK, "g_demo", 500L)), "ready")
+  ste_press(t, accept)
+  let ids = ste_accepts(r, "1")
+  debug_assert(ids.length() == 1, "its station asked once")
+  debug_assert(t.get(view::Role::Button, label=comma_app::msg("tasks_accepting_result")).disabled, "busy")
+  ste_answer(r, ids[0], 409)
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Alert, label=comma_app::msg("tasks_accept_result_failed")) is Some(_), "the refusal said")
+  ste_press(t, accept)
+  ste_answer(r, ste_accept(r, "1"), 200)
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Button, label=accept) is None && h.core.task_review(STE_TASK) is None, "done: no action left")
+  debug_assert(ste_salix(r) == 0, "Salix asked nothing of it")
+  t.dispose()
+}

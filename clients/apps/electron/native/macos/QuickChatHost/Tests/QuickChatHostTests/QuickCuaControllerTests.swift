@@ -262,6 +262,23 @@ private final class Overlay {
 
 @MainActor
 struct QuickCuaControllerTests {
+    @Test func recoveryButtonsHitTheirOwnFramesAndDisappearOnReuse() throws {
+        let data = Data(#"[{"id":"open_debug_settings","label":"Open Settings","primary":true},{"id":"switch_live_control","label":"Switch to Live Control"}]"#.utf8)
+        let actions = try JSONDecoder().decode([QuickCuaAction].self, from: data)
+        let palette = QuickCuaPalette.current(try #require(NSAppearance(named: .aqua)))
+        let step = QuickCuaStep(text: "Connect ChatGPT", state: .failed)
+        let bubble = QuickCuaBubble(step, actions: actions, palette: palette, scale: 2)
+        let buttons = try #require(bubble.layer.sublayers?.suffix(2))
+        for (button, action) in zip(buttons, actions) {
+            let center = CGPoint(x: button.frame.midX, y: button.frame.midY)
+            #expect(bubble.layer.bounds.contains(button.frame))
+            #expect(bubble.action(at: center) == action.id)
+        }
+        bubble.show(step, palette: palette, scale: 2)
+        #expect(bubble.action(at: CGPoint(x: 330, y: 23)) == nil)
+    }
+
+
     @Test func copyFeedbackReplacesOnlyTheFailedTextUntilItsDeadline() throws {
         let clock = Clock()
         let step = QuickCuaStep(text: "Could not open file", state: .failed)

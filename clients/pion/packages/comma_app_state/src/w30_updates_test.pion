@@ -1,0 +1,41 @@
+// Pre-R1 state tests for W30 (P-467): manual CheckUpdates from ReadyOnRestart(v1) checks for v2,
+// dedupes concurrent checks, keeps v1 when the host re-confirms v1, and clears v1 when the host reports failure.
+
+test "w30 state P-467: CheckUpdates from ReadyOnRestart checks for newer, dedupes, keeps host-confirmed v1, clears on failure, upgrades to v2" {
+  let m = AppModel::new(update=UpdateView::ReadyOnRestart("0.2.0"))
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Abilities([app_menu]))))
+  debug_assert(m.palette_menus().contains(MenuCommand::CheckUpdates), "CheckUpdates enabled at rest in ReadyOnRestart")
+
+  let fx1 = m.dispatch(AppAction::CheckUpdates)
+  debug_assert(fx1 == [Effect::CheckUpdates], "emits Effect::CheckUpdates from ReadyOnRestart")
+  debug_assert(m.update.get() == UpdateView::ReadyOnRestart("0.2.0"), "keeps ReadyOnRestart(v1) while checking")
+  debug_assert(m.update_checking.get(), "update_checking true while checking")
+  debug_assert(!m.palette_menus().contains(MenuCommand::CheckUpdates), "palette disables CheckUpdates while checking")
+
+  // Concurrent CheckUpdates dedupes
+  let fx2 = m.dispatch(AppAction::CheckUpdates)
+  debug_assert(fx2.length() == 0, "concurrent check deduped")
+  debug_assert(m.update_checking.get(), "still checking")
+
+  // Host confirming v1 stays intact clears update_checking and preserves ReadyOnRestart(v1)
+  let _ = m.dispatch(AppAction::UpdateState(UpdateView::ReadyOnRestart("0.2.0")))
+  debug_assert(m.update.get() == UpdateView::ReadyOnRestart("0.2.0"), "host-confirmed v1 preserved")
+  debug_assert(!m.update_checking.get(), "update_checking cleared after host confirms v1")
+
+  // Host reporting UpdateFailed (e.g. VeloError when still_ready failed) MUST NOT be swallowed
+  debug_assert(m.dispatch(AppAction::CheckUpdates) == [Effect::CheckUpdates], "recheck emits Effect::CheckUpdates")
+  let _ = m.dispatch(AppAction::UpdateState(UpdateView::UpdateFailed("candidate_missing")))
+  debug_assert(m.update.get() == UpdateView::UpdateFailed("candidate_missing"), "UpdateFailed clears invalidated v1")
+  debug_assert(!m.update_checking.get(), "update_checking cleared after UpdateFailed")
+  debug_assert(m.dispatch(AppAction::RestartToUpdate).length() == 0, "RestartToUpdate disabled after v1 invalidated")
+
+  // Restore ReadyOnRestart(v1), discover v2 -> Downloading blocks re-entry -> ReadyOnRestart(v2)
+  let _ = m.dispatch(AppAction::UpdateState(UpdateView::ReadyOnRestart("0.2.0")))
+  debug_assert(m.dispatch(AppAction::CheckUpdates) == [Effect::CheckUpdates], "retry emits Effect::CheckUpdates")
+  let _ = m.dispatch(AppAction::UpdateState(UpdateView::Downloading("0.3.0", 25)))
+  debug_assert(!m.update_checking.get(), "update_checking cleared once downloading")
+  debug_assert(m.dispatch(AppAction::CheckUpdates).length() == 0, "downloading blocks re-entry")
+  let _ = m.dispatch(AppAction::UpdateState(UpdateView::ReadyOnRestart("0.3.0")))
+  debug_assert(m.update.get() == UpdateView::ReadyOnRestart("0.3.0"), "upgrades to v2")
+  debug_assert(m.dispatch(AppAction::RestartToUpdate) == [Effect::ApplyUpdate], "RestartToUpdate still applies v2")
+}

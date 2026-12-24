@@ -247,6 +247,64 @@ pub fn SalixMessage::thread_summary(self : SalixMessage) -> Option[ThreadSummary
   }
 }
 
+///|
+/// Bounded server excerpt attached onto a transcript message whose reply target is outside the returned window
+/// (`salixReplyPreviewSchema` in `api-schemas.ts:195`, `SalixIM.ReplyPreview` in `reply_preview.ex`).
+#derive(Eq)
+pub struct ReplyPreview {
+  pub message_id : String
+  pub role : String
+  pub actor_type : String
+  pub text : String
+  pub actor_role : Option[String]
+  pub user_id : Option[String]
+  pub author_name : Option[String]
+  pub attachment_name : Option[String]
+}
+
+///|
+/// Fail-open decoder for `reply_preview`: malformed objects or missing required fields yield `None`, and malformed
+/// optional fields degrade individually to `None` so message decoding never fails on a preview.
+pub fn decode_reply_preview_opt(v : json::Json) -> Option[ReplyPreview] {
+  match v {
+    json::Json::Object(_) => ()
+    _ => return None
+  }
+  let message_id = fail_open_trimmed_str(v, "message_id", 1000000)?
+  let role = match v.get_str("role") {
+    Some("user") => "user"
+    Some("assistant") => "assistant"
+    _ => return None
+  }
+  let actor_type = fail_open_trimmed_str(v, "actor_type", 1000000)?
+  let text = match v.get_str("text") {
+    Some(s) => s
+    None => return None
+  }
+  let actor_role = match v.get_str("actor_role") {
+    Some("router") => Some("router")
+    Some("worker") => Some("worker")
+    _ => None
+  }
+  Some(ReplyPreview::{
+    message_id,
+    role,
+    actor_type,
+    text,
+    actor_role,
+    user_id: fail_open_trimmed_str(v, "user_id", 1000000),
+    author_name: fail_open_trimmed_str(v, "author_name", 1000000),
+    attachment_name: fail_open_trimmed_str(v, "attachment_name", 1000000),
+  })
+}
+
+pub fn SalixMessage::reply_preview(self : SalixMessage) -> Option[ReplyPreview] {
+  match self.raw.get("reply_preview") {
+    Some(s) => decode_reply_preview_opt(s)
+    None => None
+  }
+}
+
 // `question_answers` (api-schemas.ts: conversation, conversation event, message page, thread messages page): the user
 // messages, folded out of what was read, that decide its question cards; none when absent or null.
 pub fn decode_question_answers(v : json::Json, path : String) -> Result[Array[SalixMessage], DecodeError] {
@@ -779,7 +837,6 @@ pub fn station_task_status(status : String, asking : Option[Bool]) -> String {
         _ => "escalated"
       }
     "ready_for_review" => "ready_for_review"
-    "asking" => "escalated"
     "done" => "completed"
     "cancelled" => "cancelled"
     "archived" => "archived"
@@ -900,6 +957,8 @@ pub struct ParticipantStatus {
 // with a public class; a frame that breaks that contract is dropped.
 #derive(Eq)
 pub struct ChatActivity {
+  pub producer_epoch : String
+  pub sequence : Int64
   pub response_key : String
   pub phase : String
   pub status : String
@@ -1018,61 +1077,125 @@ pub fn decode_conversation_event(v : json::Json, path : String) -> Result[Conver
   })
 }
 
-// (public prose: a non-empty string of at most 200 code points (`PUBLIC_ACTIVITY_PROSE_MAX_CODEPOINTS`); absent ""; one
-// that breaks the bound fails the frame)
+fn is_js_ws(cp : Int) -> Bool {
+  (cp >= 0x0009 && cp <= 0x000D) ||
+    cp == 0x0020 ||
+    cp == 0x00A0 ||
+    cp == 0x1680 ||
+    (cp >= 0x2000 && cp <= 0x200A) ||
+    cp == 0x2028 ||
+    cp == 0x2029 ||
+    cp == 0x202F ||
+    cp == 0x205F ||
+    cp == 0x3000 ||
+    cp == 0xFEFF
+}
+
+fn utf16_len(cps : Array[Int]) -> Int {
+  let mut n = 0
+  for cp in cps {
+    n = n + (if cp > 0xFFFF { 2 } else { 1 })
+  }
+  n
+}
+
+fn activity_field_absent(d : json::Json, key : String) -> Bool {
+  match d.get(key) {
+    None => true
+    _ => false
+  }
+}
+
+// (public prose: a non-empty string of at most 512 code points (`PUBLIC_ACTIVITY_PROSE_MAX_CODEPOINTS`), trimmed per
+// ECMAScript WhiteSpace + LineTerminator; absent gives ""; explicit null or a value breaking the bound fails the frame)
 fn activity_prose(d : json::Json, key : String) -> Option[String] {
   match d.get(key) {
-    None | Some(json::Json::Null) => Some("")
+    None => Some("")
     Some(json::Json::Str(s)) => {
-      let mut points = 0
-      for i in 0..<s.length() {
-        let c = s.code_unit_at(i)
-        if c < 0xDC00 || c > 0xDFFF {
-          points += 1
+      let cps = utf8_codepoints(s)
+      if cps.length() > 512 {
+        return None
+      }
+      let mut has_non_ws = false
+      for cp in cps {
+        if !is_js_ws(cp) {
+          has_non_ws = true
         }
       }
-      if s.trim(" \t\r\n").to_string() == "" || points > 200 { None } else { Some(s) }
+      if has_non_ws { Some(s) } else { None }
     }
     _ => None
   }
 }
 
 fn decode_activity(d : json::Json) -> Option[ChatActivity] {
+  let producer_epoch = d.get_str("producer_epoch")?
+  let sequence = match d.get("sequence") {
+    Some(json::Json::Int(n)) if n > 0L && n <= 9007199254740991L => n
+    Some(json::Json::Float(f)) if f == f && f >= 1.0 && f <= 9007199254740991.0 && f.floor() == f => f.to_int64()
+    _ => return None
+  }
   let response_key = d.get_str("response_key")?
   let class = d.get_str("summary_class")?
   let phase = d.get_str("phase").unwrap_or("")
   let status = d.get_str("status").unwrap_or("")
+  let no_prose = activity_field_absent(d, "action") &&
+    activity_field_absent(d, "summary") &&
+    activity_field_absent(d, "goal") &&
+    activity_field_absent(d, "target") &&
+    activity_field_absent(d, "tool_name")
   let ok = match class {
-    "generic" => (phase == "thinking" && status == "failed") || (status == "running" && (phase == "thinking" || phase == "messaging"))
+    "generic" =>
+      if phase == "thinking" && status == "failed" {
+        no_prose
+      } else if status == "running" && (phase == "thinking" || phase == "messaging") {
+        let copy = if phase == "thinking" { "Thinking" } else { "Typing" }
+        d.get_str("action") == Some(copy) &&
+          d.get_str("summary") == Some(copy) &&
+          activity_field_absent(d, "goal") &&
+          activity_field_absent(d, "target") &&
+          activity_field_absent(d, "tool_name")
+      } else {
+        false
+      }
     "public" => (phase == "thinking" && status == "running") || (phase == "execution" && (status == "running" || status == "failed"))
-    "none" => phase == "idle" && status == "idle"
+    "none" => phase == "idle" && status == "idle" && no_prose
     _ => false
   }
-  if response_key == "" || !ok {
+  if producer_epoch == "" ||
+    utf16_len(utf8_codepoints(producer_epoch)) > 128 ||
+    response_key == "" ||
+    utf16_len(utf8_codepoints(response_key)) > 128 ||
+    !ok {
     return None
   }
   let public = class == "public"
   let summary = if public { activity_prose(d, "summary")? } else { "" }
-  if public && summary == "" {
-    return None
+  if public {
+    if summary == "" {
+      return None
+    }
+    let _ = activity_prose(d, "action")?
   }
   let source_message_ids : Array[String] = []
-  match d.get("source_message_ids") {
-    Some(json::Json::Null) | None => ()
-    Some(_) =>
-      match d.get_array("source_message_ids") {
-        Some(xs) => {
-          for x in xs {
-            match x {
-              json::Json::Str(s) if s != "" => source_message_ids.push(s)
-              _ => return None
-            }
+  let seen_ids : Map[String, Bool] = Map::new()
+  match d.get_array("source_message_ids") {
+    Some(xs) if xs.length() > 0 => {
+      for x in xs {
+        match x {
+          json::Json::Str(s) if s != "" && !seen_ids.contains(s) => {
+            seen_ids.set(s, true)
+            source_message_ids.push(s)
           }
+          _ => return None
         }
-        None => return None
       }
+    }
+    _ => return None
   }
   Some(ChatActivity::{
+    producer_epoch,
+    sequence,
     response_key,
     phase,
     status,

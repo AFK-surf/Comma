@@ -169,6 +169,72 @@ test "profile e2e: the email change goes back where its refusal says; reopened, 
   debug_assert(h.core.extra().email_step == 0 && h.core.extra().failed is None, "reopened: intro")
 }
 
+test "profile e2e: email change Cancel invalidates in-flight SendNewEmailCode and ConfirmEmail, and trims Unicode spaces" {
+  // Case 1: step 2 SendNewEmailCode in flight -> ResetFlow("email") clears busy and ignores late 200
+  let h1 = pb_host()
+  h1.cmd(CoreCmd::Extra(ExtraCmd::RequestEmailCode))
+  debug_assert(h1.respond("POST", "/v1/comma/me/email-change/code", 200, "{\"challenge_id\":\"em_1\"}"), "code 1")
+  h1.cmd(CoreCmd::Extra(ExtraCmd::EmailHeldCode("123456")))
+  h1.cmd(CoreCmd::Extra(ExtraCmd::SendNewEmailCode("\u{3000}\u{3000}")))
+  debug_assert(h1.core.extra().failed == Some(("email:new", "invalid_email")) && !h1.has_request("POST", "/v1/comma/me/email-change/new-email-code"), "full-width spaces rejected locally")
+  h1.cmd(CoreCmd::Extra(ExtraCmd::SendNewEmailCode("\u{3000}kai@example.com\u{00A0}")))
+  debug_assert(pb_body(h1, "POST", "/v1/comma/me/email-change/new-email-code").contains("\"email\":\"kai@example.com\""), "unicode spaces trimmed before send")
+  debug_assert(h1.core.extra().busy.contains("email:new"), "email:new in flight")
+  h1.cmd(CoreCmd::Extra(ExtraCmd::ResetFlow("email")))
+  debug_assert(!h1.core.extra().busy.contains("email:new") && h1.core.extra().email_step == 0, "cancel clears email busy and resets step")
+  debug_assert(h1.respond("POST", "/v1/comma/me/email-change/new-email-code", 200, "{\"challenge_id\":\"em_stale\"}"), "late 200 delivered")
+  debug_assert(h1.core.extra().email_step == 0 && h1.core.extra().failed is None && h1.core.extra().busy.length() == 0, "late SendNewEmailCode 200 ignored")
+
+  // Case 1b: late 409 email_pending_deletion must not populate email_pending_at or failed
+  let h1b = pb_host()
+  h1b.cmd(CoreCmd::Extra(ExtraCmd::RequestEmailCode))
+  let _ = h1b.respond("POST", "/v1/comma/me/email-change/code", 200, "{\"challenge_id\":\"em_2\"}")
+  h1b.cmd(CoreCmd::Extra(ExtraCmd::EmailHeldCode("123456")))
+  h1b.cmd(CoreCmd::Extra(ExtraCmd::SendNewEmailCode("kai@example.com")))
+  h1b.cmd(CoreCmd::Extra(ExtraCmd::ResetFlow("email")))
+  h1b.cmd(CoreCmd::Extra(ExtraCmd::RequestEmailCode))
+  debug_assert(h1b.core.extra().busy.contains("email:code"), "reopened flow busy")
+  debug_assert(h1b.respond("POST", "/v1/comma/me/email-change/new-email-code", 409, "{\"error\":\"email_pending_deletion\",\"deletion_scheduled_at\":\"2026-12-31T00:00:00Z\"}"), "late 409 delivered")
+  debug_assert(h1b.core.extra().email_step == 0 && h1b.core.extra().email_pending_at == "" && h1b.core.extra().failed is None && h1b.core.extra().busy.contains("email:code"), "late 409 ignored without disturbing reopened flow")
+
+  // Case 2: step 3 ConfirmEmail in flight -> ResetFlow("email") -> reopened RequestEmailCode:
+  // late 200 STILL refreshes profile email (server already changed it) without touching the new flow;
+  // late 500 is completely ignored and triggers no profile GET.
+  let h2 = pb_host()
+  h2.cmd(CoreCmd::Extra(ExtraCmd::RequestEmailCode))
+  let _ = h2.respond("POST", "/v1/comma/me/email-change/code", 200, "{\"challenge_id\":\"em_3\"}")
+  h2.cmd(CoreCmd::Extra(ExtraCmd::EmailHeldCode("123456")))
+  h2.cmd(CoreCmd::Extra(ExtraCmd::SendNewEmailCode("kai@example.com")))
+  let _ = h2.respond("POST", "/v1/comma/me/email-change/new-email-code", 200, "{\"challenge_id\":\"em_4\"}")
+  h2.cmd(CoreCmd::Extra(ExtraCmd::ConfirmEmail("654321")))
+  debug_assert(h2.core.extra().busy.contains("email:confirm"), "email:confirm in flight")
+  h2.cmd(CoreCmd::Extra(ExtraCmd::ResetFlow("email")))
+  debug_assert(!h2.core.extra().busy.contains("email:confirm") && h2.core.extra().email_step == 0, "cancel clears confirm busy")
+  h2.cmd(CoreCmd::Extra(ExtraCmd::RequestEmailCode))
+  debug_assert(h2.core.extra().busy.contains("email:code"), "reopened flow busy")
+  debug_assert(h2.respond("POST", "/v1/comma/me/email-change", 200, "{\"user\":{\"id\":\"u_1\",\"email\":\"kai@example.com\"}}"), "late confirm 200 delivered")
+  debug_assert(h2.core.extra().email_step == 0 && h2.core.extra().failed is None && h2.core.extra().busy.contains("email:code"), "late ConfirmEmail 200 leaves reopened flow untouched")
+  debug_assert(h2.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"kai@example.com\",\"name\":\"Lin\",\"avatar_id\":\"av_1\",\"locale\":\"en\"}"), "late ConfirmEmail 200 refreshes profile")
+  let refreshed_email = match h2.core.profile() {
+    Some(p) => p.email
+    None => ""
+  }
+  debug_assert(refreshed_email == "kai@example.com", "account profile email updated after late ConfirmEmail 200")
+
+  let h2b = pb_host()
+  h2b.cmd(CoreCmd::Extra(ExtraCmd::RequestEmailCode))
+  let _ = h2b.respond("POST", "/v1/comma/me/email-change/code", 200, "{\"challenge_id\":\"em_5\"}")
+  h2b.cmd(CoreCmd::Extra(ExtraCmd::EmailHeldCode("123456")))
+  h2b.cmd(CoreCmd::Extra(ExtraCmd::SendNewEmailCode("kai@example.com")))
+  let _ = h2b.respond("POST", "/v1/comma/me/email-change/new-email-code", 200, "{\"challenge_id\":\"em_6\"}")
+  h2b.cmd(CoreCmd::Extra(ExtraCmd::ConfirmEmail("654321")))
+  h2b.cmd(CoreCmd::Extra(ExtraCmd::ResetFlow("email")))
+  h2b.cmd(CoreCmd::Extra(ExtraCmd::RequestEmailCode))
+  debug_assert(h2b.core.extra().busy.contains("email:code"), "reopened flow busy before late 500")
+  debug_assert(h2b.respond("POST", "/v1/comma/me/email-change", 500, "{\"error\":\"profile_unavailable\"}"), "late confirm 500 delivered")
+  debug_assert(h2b.core.extra().email_step == 0 && h2b.core.extra().failed is None && h2b.core.extra().busy.contains("email:code") && !h2b.respond("GET", "/v1/comma/me/profile", 200, "{}"), "late ConfirmEmail 500 ignored without profile GET")
+}
+
 test "profile e2e: a name shows at once and comes back when refused; an avatar is sent as one multipart part" {
   let h = pb_host()
   h.cmd(CoreCmd::Extra(ExtraCmd::SaveName("  Lin Chen  ")))

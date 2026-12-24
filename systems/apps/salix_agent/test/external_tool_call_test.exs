@@ -1822,4 +1822,168 @@ defmodule SalixAgent.ExternalToolCallTest do
       assert own_args["tool_context"]["acting"] == %{"kind" => "none"}
     end
   end
+
+  defmodule SettlementImProvider do
+    @behaviour SalixAgent.Tools.ImRouter
+
+    @impl true
+    def list_connects(_agent_id) do
+      {:ok,
+       [
+         %{"provider" => "internal", "connect_id" => "internal"},
+         %{"provider" => "slack", "connect_id" => "sl_1"}
+       ]}
+    end
+
+    @impl true
+    def provider_manual("internal"), do: MixedTurnTaskProvider.provider_manual("internal")
+
+    def provider_manual("slack") do
+      {:ok,
+       %{
+         "provider" => "slack",
+         "apis" => [
+           %{
+             "name" => "slack.reply_message",
+             "roles" => ["router", "worker"],
+             "safety" => "write",
+             "description" => "Reply in a Slack thread.",
+             "required_params" => ["channel", "thread_ts", "text"],
+             "parameters" => %{
+               "connect_id" => "Slack connect id",
+               "channel" => "Channel id",
+               "thread_ts" => "Thread ts",
+               "text" => "Reply text"
+             }
+           }
+         ]
+       }}
+    end
+
+    def provider_manual(_), do: {:error, :unsupported}
+
+    @impl true
+    def call_api(_agent_id, _connect_id, "internal.task.create", _params),
+      do: {:ok, %{"created" => true, "conversation_id" => "cnv_settled_task"}}
+
+    def call_api(_agent_id, _connect_id, "slack.reply_message", params) do
+      {:ok,
+       %{
+         "ok" => true,
+         "channel" => params["channel"],
+         "thread_ts" => params["thread_ts"],
+         "ts" => "1700000009.000100"
+       }}
+    end
+  end
+
+  describe "external turn owed settlement via ExternalToolCall" do
+    test "same-thread reply and named task handoff settle owed input; other-thread reply does not",
+         %{agent_id: agent_id} do
+      prev_im = SystemsRuntime.fetch_env(:salix_agent, :im_provider_mod)
+      SystemsRuntime.put_env(:salix_agent, :im_provider_mod, SettlementImProvider)
+
+      on_exit(fn ->
+        case prev_im do
+          {:ok, v} -> SystemsRuntime.put_env(:salix_agent, :im_provider_mod, v)
+          :error -> SystemsRuntime.delete_env(:salix_agent, :im_provider_mod)
+        end
+      end)
+
+      {:ok, agent} = SalixAgent.AgentControl.get_record(agent_id)
+      group_id = agent["group_id"]
+
+      stage_owed = fn source, thread, seq ->
+        src_origin =
+          origin(source, thread)
+          |> Map.put("agent_group_id", group_id)
+          |> Map.put("principal_ref", %{
+            "version" => 1,
+            "kind" => "connected",
+            "provider" => "slack",
+            "subject_id" => "U_#{seq}",
+            "group_id" => group_id,
+            "connect_id" => "sl_1"
+          })
+
+        entry = %{
+          source_message_id: source,
+          conversation_message_id: "msg1_settle_#{seq}",
+          conversation_source: %{
+            "group_id" => group_id,
+            "conversation_id" => "cnv1_settle",
+            "participant_id" => "ptp1_settle",
+            "generation" => @session,
+            "start_seq" => 0,
+            "seq" => seq
+          },
+          payload: %{
+            session_id: @session,
+            kind: "user",
+            role: "user",
+            content: "input " <> source,
+            trusted_origin: src_origin
+          }
+        }
+
+        assert {:ok, :committed, []} = SessionDelivery.stage(agent_id, entry, cmft_check: true)
+        src_origin
+      end
+
+      # 1. Reply in X's thread settles X; reply in another thread leaves X unsettled.
+      origin_x = stage_owed.("src_reply_x", "T1", 1)
+      origin_z = stage_owed.("src_reply_z", "T3", 2)
+
+      assert :ok =
+               SalixAgent.ExternalTurnSources.seen(agent_id, @session, [
+                 "src_reply_x",
+                 "src_reply_z"
+               ])
+
+      assert {:ok, %{error: false}} =
+               ExternalToolCall.execute(
+                 agent_id,
+                 @session,
+                 "im_api.slack.reply_message",
+                 %{
+                   "connect_id" => "sl_1",
+                   "channel" => "C1",
+                   "thread_ts" => "T1",
+                   "text" => "Got it"
+                 },
+                 role: "router",
+                 source_message_ids: ["src_reply_x", "src_reply_z"],
+                 requester_source_message_ids: ["src_reply_x"],
+                 origins: %{"src_reply_x" => origin_x, "src_reply_z" => origin_z}
+               )
+
+      assert {:ok, %{"status" => "idle", "unsettled" => [remaining]}} =
+               AgentActor.external_activity(agent_id, @session, "idle", nil)
+
+      assert remaining["source_message_id"] == "src_reply_z"
+
+      # 2. Named im_api.internal.task.create (non own_work) settles the named source.
+      origin_task = stage_owed.("src_task_x", "T4", 3)
+      assert :ok = SalixAgent.ExternalTurnSources.seen(agent_id, @session, ["src_task_x"])
+
+      assert {:ok, %{error: false}} =
+               ExternalToolCall.execute(
+                 agent_id,
+                 @session,
+                 "im_api.internal.task.create",
+                 %{
+                   "connect_id" => "internal",
+                   "content" => "Investigate alert",
+                   "source_message_id" => "src_task_x"
+                 },
+                 role: "router",
+                 source_message_ids: ["src_task_x"],
+                 requester_source_message_ids: ["src_task_x"],
+                 origins: %{"src_task_x" => origin_task}
+               )
+
+      assert {:ok, %{"status" => "idle", "unsettled" => []}} =
+               AgentActor.external_activity(agent_id, @session, "idle", nil)
+    end
+  end
 end

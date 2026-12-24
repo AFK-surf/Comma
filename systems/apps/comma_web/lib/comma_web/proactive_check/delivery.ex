@@ -18,6 +18,7 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
     ProactiveAttentionSource,
     ProactiveDirectHome,
     ProactiveOtpFastPath,
+    ProactiveOwnerContext,
     ProactiveRoutine,
     ProactiveTrust
   }
@@ -173,107 +174,96 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
 
         # Refresh Home conversation after settling batch items so same-batch
         # `resolved` -> `handled`/`close_advice` transitions are visible to Gate 3.
-        conversation =
-          case ctx do
-            %{group_id: group_id} when is_binary(group_id) ->
-              case Conversations.get_group_conversation_record(group_id, home) do
-                {:ok, %{} = refreshed} -> refreshed
-                _ -> conversation
-              end
-
-            _ ->
-              conversation
-          end
-
+        conversation = refresh_home(ctx, home, conversation)
         now_dt = DateTime.from_unix!(now, :millisecond)
 
-        {deduped_handoffs, duplicate_handoffs} =
-          handoffs
-          |> Enum.sort_by(fn {item, _message} ->
+        ordered =
+          Enum.sort_by(handoffs, fn {item, _message} ->
             pool = QuietHours.pool_for(item, now_dt)
 
             {handoff_pool_rank(pool), signal_link_rank(pool, item), handoff_deadline_ms(item),
              Screening.arrived(item)}
           end)
-          |> dedupe_cross_mailbox_handoffs()
-
-        Enum.each(duplicate_handoffs, fn {dup_item, kept_key} ->
-          Closure.settle_if_pending(
-            [dup_item],
-            "duplicate",
-            dup_item["urgency"],
-            dup_item["assessment"],
-            of: kept_key
-          )
-        end)
 
         meeting_busy =
-          if deduped_handoffs == [],
+          if ordered == [],
             do: :free,
             else:
               SalixStore.ProactiveKernel.active_meeting_end_ms(calendar_events(profile.id), now)
 
-        {outcomes_rev, _latest_conv, _routed_count} =
-          Enum.reduce_while(deduped_handoffs, {[], conversation, 0}, fn {item, message},
-                                                                        {acc, conv, routed_count} ->
-            result =
-              if optional_ms(opts) > 0 do
-                dispose(
-                  workspace,
-                  ctx,
-                  home,
-                  profile,
-                  conv,
-                  item,
-                  message,
-                  now,
-                  meeting_busy,
-                  opts
-                )
-              else
-                disposed(out_of_time(), item, :out_of_time)
-              end
+        deliver = fn conv, item, message ->
+          if optional_ms(opts) > 0 do
+            dispose(workspace, ctx, home, profile, conv, item, message, now, meeting_busy, opts)
+          else
+            disposed(out_of_time(), item, :out_of_time)
+          end
+        end
 
-            {next_conv, next_routed} =
-              case result do
-                {:ok, outcome} when outcome in [:routed, :withdrawn] ->
-                  refreshed_conv =
-                    case ctx do
-                      %{group_id: group_id} when is_binary(group_id) ->
-                        case Conversations.get_group_conversation_record(group_id, home) do
-                          {:ok, %{} = refreshed} -> refreshed
-                          _ -> conv
-                        end
+        initial = {[], conversation, handoff_limit, []}
 
-                      _ ->
-                        conv
-                    end
-
-                  next_count = if(outcome == :routed, do: routed_count + 1, else: routed_count)
-                  {refreshed_conv, next_count}
-
-                _ ->
-                  {conv, routed_count}
-              end
-
-            next_acc = [result | acc]
+        {outcomes, _, _, delivered} =
+          Enum.reduce_while(ordered, initial, fn {item, message}, state ->
+            {acc, conv, left, delivered} = state
+            signature = copy_signature(item)
 
             cond do
-              fatal_dispose_error?(result) ->
-                {:halt, {next_acc, next_conv, next_routed}}
+              key = duplicate_of(signature, delivered) ->
+                settle_copy(item, key)
+                {:cont, state}
 
-              next_routed >= handoff_limit ->
-                {:halt, {next_acc, next_conv, next_routed}}
+              left <= 0 ->
+                {:cont, state}
 
               true ->
-                {:cont, {next_acc, next_conv, next_routed}}
+                result = deliver.(conv, item, message)
+                acc = [{item, result} | acc]
+
+                case result do
+                  {:ok, :routed} ->
+                    delivered = [{signature, Closure.item_key(item)} | delivered]
+                    {:cont, {acc, refresh_home(ctx, home, conv), left - 1, delivered}}
+
+                  {:ok, :quiet} ->
+                    delivered =
+                      if signature && committed_copy?(conv, item, profile.user_id),
+                        do: [{signature, Closure.item_key(item)} | delivered],
+                        else: delivered
+
+                    {:cont, {acc, conv, left, delivered}}
+
+                  {:ok, :withdrawn} ->
+                    {:cont, {acc, refresh_home(ctx, home, conv), left, delivered}}
+
+                  _ ->
+                    action = if fatal_dispose_error?(result), do: :halt, else: :cont
+                    {action, {acc, conv, left, delivered}}
+                end
             end
           end)
 
-        outcomes = Enum.reverse(outcomes_rev)
-        finalize_dispose_outcomes(outcomes, screened)
+        outcomes
+        |> Enum.reverse()
+        |> Enum.map(fn
+          {item, {:error, :mail_operation_pending} = pending} ->
+            if key = duplicate_of(copy_signature(item), delivered),
+              do: settle_copy(item, key),
+              else: pending
+
+          {_, result} ->
+            result
+        end)
+        |> finalize_dispose_outcomes(screened)
     end
   end
+
+  defp refresh_home(%{group_id: group_id}, home, previous) when is_binary(group_id) do
+    case Conversations.get_group_conversation_record(group_id, home) do
+      {:ok, %{} = refreshed} -> refreshed
+      _ -> previous
+    end
+  end
+
+  defp refresh_home(_, _, previous), do: previous
 
   # What reads and the briefing may still take. `:infinity` sorts after every
   # integer.
@@ -325,254 +315,118 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
   defp handoff_deadline_ms(item),
     do: QuietHours.due_ms(item) || item["prep_start_ms"] || :infinity
 
-  @github_url_scan_re ~r/https:\/\/[^\s<>()\[\]"'）】，。；、]+/iu
-  @github_resource_path_re ~r/^\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(pull|issues|actions\/runs)\/(\d+)(?:\/|$)/i
-
   @doc false
   def dedupe_cross_mailbox_handoffs(handoffs) when is_list(handoffs) do
-    {kept_rev, dup_rev, _seen_mails, _seen_gh} =
-      Enum.reduce(handoffs, {[], [], [], %{}}, fn {item, _message} = entry,
-                                                  {kept, dups, seen_mails, seen_gh} ->
-        gh_key = single_github_resource_key(item)
-        item_src = {item["toolkit"], item["sourceId"]}
+    {kept, copies, _} =
+      Enum.reduce(handoffs, {[], [], []}, fn {item, _} = entry, {kept, copies, seen} ->
+        signature = copy_signature(item)
 
-        gh_dup_key =
-          if is_binary(gh_key) do
-            case Map.get(seen_gh, gh_key) do
-              {kept_src, kept_key} when kept_src != item_src -> kept_key
-              _ -> nil
-            end
-          end
-
-        cond do
-          is_binary(gh_dup_key) ->
-            {kept, [{item, gh_dup_key} | dups], seen_mails, seen_gh}
-
-          true ->
-            case cross_mailbox_signature(item) do
-              nil ->
-                next_gh = register_github_key(seen_gh, gh_key, {item_src, Closure.item_key(item)})
-                {[entry | kept], dups, seen_mails, next_gh}
-
-              {source_id, untrusted?, subject, ts_ms, sender, body_sig} ->
-                match =
-                  Enum.find(seen_mails, fn {kept_source, kept_untrusted?, kept_subject, kept_ts,
-                                            kept_sender, kept_body, _kept_key} ->
-                    same_partition? = kept_untrusted? == untrusted?
-
-                    same_window? =
-                      same_partition? and kept_subject == subject and
-                        abs(kept_ts - ts_ms) <= @cross_mailbox_dedup_ms
-
-                    cross_mailbox? = kept_source != source_id and same_window?
-
-                    same_mailbox_burst? =
-                      kept_source == source_id and same_window? and
-                        is_binary(sender) and sender != "" and kept_sender == sender and
-                        is_binary(body_sig) and body_sig != "" and kept_body == body_sig
-
-                    cross_mailbox? or same_mailbox_burst?
-                  end)
-
-                case match do
-                  {_kept_source, _ku, _kept_subject, _kept_ts, _ks, _kb, kept_key} ->
-                    {kept, [{item, kept_key} | dups], seen_mails, seen_gh}
-
-                  nil ->
-                    k = Closure.item_key(item)
-                    next_gh = register_github_key(seen_gh, gh_key, {item_src, k})
-
-                    {[entry | kept], dups,
-                     [{source_id, untrusted?, subject, ts_ms, sender, body_sig, k} | seen_mails],
-                     next_gh}
-                end
-            end
+        if key = duplicate_of(signature, seen) do
+          {kept, [{item, key} | copies], seen}
+        else
+          {[entry | kept], copies, [{signature, Closure.item_key(item)} | seen]}
         end
       end)
 
-    {Enum.reverse(kept_rev), Enum.reverse(dup_rev)}
+    {Enum.reverse(kept), Enum.reverse(copies)}
   end
 
-  defp register_github_key(seen_gh, key, entry) when is_binary(key),
-    do: Map.put_new(seen_gh, key, entry)
+  defp settle_copy(item, key) do
+    Closure.settle_if_pending([item], "duplicate", item["urgency"], item["assessment"], of: key)
+    {:ok, :quiet}
+  end
 
-  defp register_github_key(seen_gh, _key, _entry), do: seen_gh
+  defp committed_copy?(conv, item, owner) do
+    {_, observation, entry} = resolve_existing_entry(MailInteraction.entries(conv), item, owner)
 
-  # Only trusted, non-synthetic, non-code items with one unambiguous canonical
-  # GitHub PR/issue/actions-run resource participate in cross-source dedup.
-  defp single_github_resource_key(item) when is_map(item) do
-    if QuietHours.synthetic?(item) or QuietHours.code?(item) or ProactiveTrust.untrusted?(item) do
-      nil
-    else
-      case canonical_github_url_key(item["url"]) do
-        key when is_binary(key) ->
-          key
+    exact_entry_match?(entry, item, observation, owner) and is_nil(entry["pending"])
+  end
 
-        nil ->
-          keys =
-            [item["title"], item["excerpt"]]
-            |> Enum.filter(&is_binary/1)
-            |> Enum.flat_map(&scan_canonical_github_keys/1)
-            |> Enum.uniq()
+  defp duplicate_of(nil, _), do: nil
 
-          case keys do
-            [only_key] -> only_key
-            _ -> nil
-          end
+  defp duplicate_of({scope, event}, seen) do
+    Enum.find_value(seen, fn
+      {{^scope, previous}, key} -> if same_event?(event, previous), do: key
+      _ -> nil
+    end)
+  end
+
+  defp same_event?({:github, event, source}, {:github, event, other}), do: source != other
+
+  defp same_event?({:mail, body, at}, {:mail, body, previous}),
+    do: abs(at - previous) <= @cross_mailbox_dedup_ms
+
+  defp same_event?(_, _), do: false
+
+  defp copy_signature(item) do
+    # Settlement covers the whole matter. One member cannot identify the rest.
+    unless QuietHours.synthetic?(item) or QuietHours.code?(item) or item["synthetic"] == true or
+             get_in(item, ["assessment", "code_expiry_guard"]) == true or
+             item["pool"] == "code" or item["trigger"] == "due_wakeup" or
+             is_map(item["priorAttention"]) or is_map(item["due_thread"]) or
+             match?([_, _ | _], item["members"]) do
+      with source when is_binary(source) and source != "" <- item["sourceId"],
+           event when not is_nil(event) <- event_signature(item) do
+        profile = get_in(item, ["record", Access.key(:profile_id)])
+        {{profile, ProactiveTrust.level(item)}, event}
+      else
+        _ -> nil
       end
     end
   end
 
-  defp single_github_resource_key(_item), do: nil
-
-  defp scan_canonical_github_keys(text) do
-    Regex.scan(@github_url_scan_re, text)
-    |> Enum.map(&hd/1)
-    |> Enum.map(&Comma.ProactiveText.strip_trailing_url_punct/1)
-    |> Enum.map(&canonical_github_url_key/1)
-    |> Enum.reject(&is_nil/1)
-  end
-
-  defp canonical_github_url_key(url) when is_binary(url) do
-    case URI.parse(String.trim(url)) do
-      %URI{scheme: "https", host: host, path: path}
-      when is_binary(host) and is_binary(path) ->
-        if String.downcase(host) == "github.com" do
-          case Regex.run(@github_resource_path_re, path) do
-            [_, repo, kind, id] ->
-              "gh:#{String.downcase(repo)}/#{String.downcase(kind)}/#{id}"
-
-            _ ->
-              nil
-          end
-        end
-
-      _ ->
-        nil
-    end
-  end
-
-  defp canonical_github_url_key(_), do: nil
-
-  defp cross_mailbox_signature(%{"toolkit" => toolkit} = item)
-       when toolkit in ~w(gmail outlook) do
-    if QuietHours.synthetic?(item) or QuietHours.code?(item) do
-      nil
+  defp event_signature(%{"toolkit" => "github", "url" => url} = item) do
+    with false <- ProactiveTrust.untrusted?(item),
+         resource when is_binary(resource) <- ProactiveOwnerContext.canonical_github_anchor(url),
+         "issuecomment-" <> id <- URI.parse(url).fragment,
+         {number, ""} when number > 0 <- Integer.parse(id) do
+      {:github, {resource, number, get_in(item, ["facts", "updated_at"])}, item["sourceId"]}
     else
-      subject = normalize_mail_subject(item["title"])
-      source_id = item["sourceId"]
-      ts_ms = mail_dedup_ms(item)
-
-      if is_binary(source_id) and source_id != "" and String.length(subject) >= 8 and
-           is_integer(ts_ms) do
-        untrusted? = ProactiveTrust.untrusted?(item)
-
-        sender =
-          (get_in(item, ["facts", "sender"]) || get_in(item, ["facts", "from"]) || "")
-          |> to_string()
-          |> String.downcase()
-          |> String.trim()
-
-        body_sig = independent_mail_body_signature(item, subject)
-
-        {source_id, untrusted?, subject, ts_ms, sender, body_sig}
-      end
+      _ -> nil
     end
   end
-
-  defp cross_mailbox_signature(_item), do: nil
 
   @mail_meta_header_re ~r/^(?:sender|to|subject):\s*/i
   @mail_complete_body_label_re ~r/^(?:messageText|body):\s*/
-  @mail_preview_body_label_re ~r/^(?:bodyPreview|snippet):\s*/
 
-  # Same-mailbox bursts require complete, independent substantive body text
-  # beyond leading projected headers (`sender`/`to`/`subject`) and the subject
-  # itself: truncated bodies, unread attachments, preview-only contexts, and
-  # header-only contexts never collapse, and body lines like `Date:` stay intact.
-  defp independent_mail_body_signature(item, subject) do
-    ctx = if is_map(item["context"]), do: item["context"], else: %{}
-    ctx_text = ctx["text"]
-    norm_title = normalize_mail_text(item["title"] || "")
+  defp event_signature(%{"toolkit" => toolkit} = item) when toolkit in ~w(gmail outlook) do
+    facts = item["facts"] || %{}
+    ctx = item["context"] || %{}
 
-    cond do
-      ctx["truncated"] == true or ctx["attachments"] == "unread" or ctx["scope"] == "snippet" ->
-        nil
-
-      is_binary(ctx_text) and String.trim(ctx_text) != "" ->
-        remaining =
-          ctx_text
-          |> String.split(~r/\r?\n/)
-          |> Enum.drop_while(&Regex.match?(@mail_meta_header_re, String.trim_leading(&1)))
-
-        case remaining do
-          [] ->
-            nil
-
-          [first | rest] ->
-            first_trimmed = String.trim_leading(first)
-
-            if ctx["scope"] == "record_excerpt" and
-                 Regex.match?(@mail_preview_body_label_re, first_trimmed) do
-              nil
-            else
-              first_clean = Regex.replace(@mail_complete_body_label_re, first_trimmed, "")
-
-              body =
-                [first_clean | rest]
-                |> Enum.join(" ")
-                |> normalize_mail_text()
-
-              if body != "" and body != subject and body != norm_title, do: body
-            end
-        end
-
-      is_binary(item["excerpt"]) ->
-        norm_excerpt = normalize_mail_text(item["excerpt"])
-
-        if norm_excerpt != "" and norm_excerpt != subject and norm_excerpt != norm_title do
-          norm_excerpt
-        end
-
-      true ->
-        nil
+    with false <- item["incompleteMail"] == true,
+         %DateTime{} = at <- ProactiveAttentionSource.age_from(item) || item["arrivedAt"],
+         sender when is_binary(sender) <- facts["sender"] || facts["from"],
+         sender when sender != "" <- String.trim(sender),
+         title when is_binary(title) <- item["title"],
+         subject when subject != "" <- normalize_mail_subject(title),
+         false <-
+           ctx["truncated"] == true or ctx["attachments"] == "unread" or ctx["scope"] == "snippet",
+         text when is_binary(text) <- ctx["text"],
+         [first | rest] <-
+           text
+           |> String.split(~r/\r?\n/)
+           |> Enum.drop_while(&Regex.match?(@mail_meta_header_re, &1)),
+         true <- Regex.match?(@mail_complete_body_label_re, first),
+         body = Regex.replace(@mail_complete_body_label_re, first, ""),
+         body when body != "" <- String.trim(Enum.join([body | rest], "\n")),
+         false <- normalize_mail_text(body) in [subject, normalize_mail_text(title)] do
+      {:mail, {String.downcase(sender), subject, body}, DateTime.to_unix(at, :millisecond)}
+    else
+      _ -> nil
     end
   end
 
-  defp normalize_mail_text(text) when is_binary(text) do
-    text
-    |> String.downcase()
-    |> String.replace(~r/\s+/u, " ")
-    |> String.trim()
+  defp event_signature(_), do: nil
+
+  defp normalize_mail_text(text) do
+    text |> String.downcase() |> String.replace(~r/\s+/u, " ") |> String.trim()
   end
 
-  defp normalize_mail_subject(title) when is_binary(title) do
+  defp normalize_mail_subject(title) do
     title
     |> String.trim()
-    |> strip_mail_subject_prefixes()
-    |> String.downcase()
-    |> String.replace(~r/\s+/u, " ")
-    |> String.trim()
-  end
-
-  defp normalize_mail_subject(_other), do: ""
-
-  defp strip_mail_subject_prefixes(text) do
-    stripped = Regex.replace(~r/^(?:(?:re|fwd?|回复|转发)\s*[:：]\s*)+/iu, text, "")
-    if stripped == text, do: text, else: strip_mail_subject_prefixes(String.trim(stripped))
-  end
-
-  defp mail_dedup_ms(item) do
-    case ProactiveAttentionSource.age_from(item) do
-      %DateTime{} = dt ->
-        DateTime.to_unix(dt, :millisecond)
-
-      _ ->
-        case item["arrivedAt"] do
-          %DateTime{} = dt -> DateTime.to_unix(dt, :millisecond)
-          _ -> nil
-        end
-    end
+    |> String.replace(~r/^(?:(?:re|fwd?|回复|转发)\s*[:：]\s*)+/iu, "")
+    |> normalize_mail_text()
   end
 
   @doc false
@@ -665,6 +519,9 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
     desktop_tr_action = desktop_tr_disposition(conversation, owner, item, message, pool, now_ms)
 
     cond do
+      is_map(item["due_thread"]) and not due_allowed?(conversation, profile, now_ms) ->
+        disposed({:ok, :withdrawn}, item, :withdrawn)
+
       not QuietHours.routable?(item) ->
         # Someone else has the next move, or it only informs the owner. A
         # matter with a due time is looked at again as it comes near; a waiting
@@ -1169,7 +1026,7 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
 
     evidence =
       cond do
-        direct_code? ->
+        direct_code? or is_map(item["due_thread"]) ->
           %{}
 
         Map.has_key?(item, "linked") ->
@@ -1251,7 +1108,7 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
       })
 
     enrich_result =
-      if delivery_mode == :direct do
+      if delivery_mode == :direct and is_nil(item["due_thread"]) do
         briefing_opts =
           opts
           |> Keyword.put(:direct_code?, direct_code?)
@@ -1293,7 +1150,7 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
 
         if withdrawn_evidence["closes_prior"] == true and is_map(prior_target) do
           locked_close =
-            with_item_lock(item, fn ->
+            with_item_lock(workspace, profile, item, fn ->
               if not commit_time_left?(opts) do
                 {:error, :out_of_time}
               else
@@ -1354,13 +1211,14 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
 
         _ = CommaWeb.ProactiveUnreadFallback.ensure_read_baseline(workspace)
 
-        # Runs with the item locked: the wait for the lock counts too.
+        # Count the wait for any source item lock against the delivery deadline.
         commit_route = fn ->
           commit_now_ms = max(now_ms, SystemsClock.system_time(:millisecond))
 
           fresh_conv =
             case Conversations.get_group_conversation_record(ctx.group_id, home) do
               {:ok, %{} = conv} -> conv
+              _ when is_map_key(item, "due_thread") -> nil
               _ -> conversation
             end
 
@@ -1379,6 +1237,12 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
             )
 
           cond do
+            is_nil(fresh_conv) ->
+              {:error, :home_unavailable}
+
+            is_map(item["due_thread"]) and not due_allowed?(fresh_conv, profile, commit_now_ms) ->
+              {:error, :withdrawn}
+
             is_integer(quiet_until_ms) ->
               {:error, {:quiet_deferred, quiet_until_ms, commit_pool, commit_now_ms}}
 
@@ -1391,7 +1255,7 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
         end
 
         routed =
-          with_item_lock(item, fn ->
+          with_item_lock(workspace, profile, item, fn ->
             if item["meeting_prep"] != true and
                  (QuietHours.code?(item) or
                     get_in(item, ["assessment", "code_expiry_guard"]) == true) and
@@ -1503,12 +1367,35 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
     end
   end
 
-  defp with_item_lock(%{"meeting_prep" => true, "record" => %MemberSourceItem{} = record}, fun),
-    do: MemberSourceItems.while_current(record, fun)
+  defp due_allowed?(conv, profile, at) do
+    MailInteraction.enabled?(conv, profile.user_id) and
+      is_nil(
+        QuietHours.quiet_hours_until_ms(profile.timezone, %{}, "ordinary", at,
+          conversation: conv,
+          owner_id: profile.user_id
+        )
+      )
+  end
 
-  defp with_item_lock(%{"meeting_prep" => true}, fun), do: fun.()
+  defp with_item_lock(workspace, profile, %{"due_thread" => review} = item, fun) do
+    CommaWeb.ProactiveMorningBrief.while_due(workspace, profile, review, fn ->
+      if is_nil(review.source) or CommaWeb.ProactiveCheck.current_source?(item),
+        do: fun.(),
+        else: {:error, :withdrawn}
+    end)
+  end
 
-  defp with_item_lock(item, fun),
+  defp with_item_lock(
+         _,
+         _,
+         %{"meeting_prep" => true, "record" => %MemberSourceItem{} = record},
+         fun
+       ),
+       do: MemberSourceItems.while_current(record, fun)
+
+  defp with_item_lock(_, _, %{"meeting_prep" => true}, fun), do: fun.()
+
+  defp with_item_lock(_, _, item, fun),
     do: MemberSourceItems.while_pending(item["record"], fun)
 
   # The Home matter this one only repeats, when the judgment says so (`repeats`:
@@ -1600,8 +1487,10 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
       when is_binary(id) and is_map(context) do
     with %{"body" => body} = message when is_binary(body) <-
            Enum.find(mail["messages"] || [], &(&1["message_id"] == id)),
+         body = String.trim(body),
+         attachments = List.wrap(mail["attachments"]),
          parts =
-           [String.trim(body) | attachment_texts(mail["attachments"])]
+           [body | attachment_texts(attachments)]
            |> Enum.reject(&(&1 == "")),
          true <- parts != [] do
       body_text =
@@ -1615,7 +1504,7 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
 
       truncated? =
         message["truncated"] == true or
-          Enum.any?(List.wrap(mail["attachments"]), &(&1["truncated"] == true))
+          Enum.any?(attachments, &(&1["truncated"] == true))
 
       read =
         context
@@ -1623,18 +1512,18 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
         |> Map.put("text", text)
         |> Map.put("truncated", truncated?)
 
-      # An attachment list that could not be read stays unread for the judgment.
       read =
-        if context["attachments"],
-          do:
-            Map.put(
-              read,
-              "attachments",
-              if(mail["attachments_read"], do: "read", else: "unread")
-            ),
-          else: read
+        if context["attachments"] do
+          Map.put(read, "attachments", if(mail["attachments_read"], do: "read", else: "unread"))
+        else
+          read
+        end
 
-      {:ok, Map.put(item, "context", read)}
+      # A successful attachment listing can still contain files with no readable text.
+      incomplete =
+        body == "" or Enum.any?(attachments, &(&1["text"] in [nil, ""]))
+
+      {:ok, Map.merge(item, %{"context" => read, "incompleteMail" => incomplete})}
     else
       _ -> :error
     end
@@ -1666,7 +1555,7 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
 
   # Each attachment by name; a file that was not read says so.
   defp attachment_texts(attachments) do
-    for %{"name" => name} = file <- List.wrap(attachments) do
+    for %{"name" => name} = file <- attachments do
       case file["text"] do
         text when is_binary(text) ->
           "attachment #{name}" <>
@@ -1855,14 +1744,13 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
     ref = Closure.reference(item)
     obs = ref["observation_id"]
     key = MailInteraction.key(item["sourceId"], ref["source_ref"])
-    obs_candidates = Enum.uniq([obs | prior_fingerprints(item)])
     entry = routed[key]
 
     cond do
-      exact_entry_match?(entry, item, obs_candidates, obs, owner) ->
+      exact_entry_match?(entry, item, obs, owner) ->
         {key, entry["message_id"], entry}
 
-      legacy_match = find_legacy_slack_entry(routed, ref, item, obs_candidates, owner) ->
+      legacy_match = find_legacy_slack_entry(routed, ref, item, owner) ->
         legacy_match
 
       is_map(entry) ->
@@ -1876,7 +1764,6 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
   defp exact_entry_match?(
          %{"message_id" => mid} = entry,
          item,
-         obs_candidates,
          current_obs,
          owner
        )
@@ -1884,15 +1771,20 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
     owner_ok? = is_nil(owner) or entry["owner_id"] == owner
     account_ok? = is_nil(entry["account_id"]) or entry["account_id"] == item["sourceId"]
 
-    url_ok? =
-      mid == current_obs or is_nil(entry["source_url"]) or entry["source_url"] == item["url"]
+    url_ok? = is_nil(entry["source_url"]) or entry["source_url"] == item["url"]
 
-    owner_ok? and account_ok? and url_ok? and mid in obs_candidates
+    owner_ok? and account_ok? and same_observation?(item, current_obs, mid, url_ok?)
   end
 
-  defp exact_entry_match?(_entry, _item, _obs_candidates, _current_obs, _owner), do: false
+  defp exact_entry_match?(_entry, _item, _current_obs, _owner), do: false
 
-  defp find_legacy_slack_entry(routed, ref, item, obs_candidates, owner) do
+  @doc false
+  def same_observation?(item, current, previous, url_matches?) do
+    is_binary(previous) and
+      (previous == current or (url_matches? and previous in prior_fingerprints(item)))
+  end
+
+  defp find_legacy_slack_entry(routed, ref, item, owner) do
     source_id = item["sourceId"]
     item_url = item["url"]
 
@@ -1909,7 +1801,7 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
         when is_binary(mid) ->
           owner_ok? = is_nil(owner) or legacy["owner_id"] == owner
 
-          if owner_ok? and mid in obs_candidates do
+          if owner_ok? and same_observation?(item, ref["observation_id"], mid, true) do
             {legacy_key, mid, legacy}
           end
 
@@ -2038,8 +1930,12 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
     item_continues = continues(item, key)
 
     request_id =
-      "check:" <>
-        Base.encode16(:crypto.hash(:sha256, key <> ref["observation_id"]), case: :lower)
+      if item["due_thread"] do
+        item["sourceVersion"]
+      else
+        "check:" <>
+          Base.encode16(:crypto.hash(:sha256, key <> ref["observation_id"]), case: :lower)
+      end
 
     channel =
       case Comma.ProviderDisplay.channel_label(
@@ -2057,9 +1953,16 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
 
     text =
       if delivery_mode == :direct_code do
-        CommaWeb.Proactive.inline_source_link(message, item["url"], Keyword.get(opts, :locale))
+        payload = ProactiveOtpFastPath.verification_code_payload(item, message)
+
+        CommaWeb.Proactive.inline_source_link(
+          message,
+          item["url"],
+          Keyword.get(opts, :locale),
+          payload["code"]
+        )
       else
-        CommaWeb.Proactive.message(message, item["title"], item["url"])
+        ProactiveDirectHome.source_message(item, message, Keyword.get(opts, :locale))
       end
 
     scope =
@@ -2112,6 +2015,21 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
         "delivery" => evidence["delivery"]
       }
       |> then(fn map ->
+        if item["due_thread"] do
+          deadline =
+            QuietHours.quiet_hours_from_ms(
+              opts[:profile].timezone,
+              SystemsClock.system_time(:millisecond),
+              conversation: conversation,
+              owner_id: owner
+            )
+
+          Map.put(map, "present_before_ms", deadline)
+        else
+          map
+        end
+      end)
+      |> then(fn map ->
         if map_size(provider_ids) > 0, do: Map.put(map, "provider_ids", provider_ids), else: map
       end)
       |> then(fn map ->
@@ -2136,7 +2054,7 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
             |> Enum.reject(fn {_k, v} -> v in [nil, ""] end)
             |> Map.new()
 
-          verification_code = ProactiveOtpFastPath.verification_code_payload(item, message)
+          verification_code = ProactiveOtpFastPath.verification_code_payload(item, text)
 
           text_block =
             %{"type" => "text", "text" => text}
@@ -2184,6 +2102,7 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
             base_command,
             "direct_home",
             ProactiveDirectHome.build(%{
+              visible_text: text,
               home: home,
               item: item,
               message: message,

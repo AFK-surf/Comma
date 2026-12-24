@@ -214,11 +214,7 @@ pub fn web_key_down(
 
 pub fn install_web_keys(root : view::View, bridge : comma_bridge::Bridge, clip : WebClipboardHost) -> Unit {
   let primary = if platform_now() == comma_app_state::Platform::MacOS { 8 } else { 2 }
-  comma_bridge::install_keys(root, bridge)
-  ui::set_window_key_handler(fn(code : Int, mods : Int) -> Bool {
-    if web_key_down(bridge, code, mods, primary, root~, clip~) {
-      return true
-    }
-    comma_bridge::handle_window_key(root, bridge, code, mods)
+  comma_bridge::install_keys(root, bridge, before=fn(code : Int, mods : Int) -> Bool {
+    web_key_down(bridge, code, mods, primary, root~, clip~)
   })
 }

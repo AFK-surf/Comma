@@ -1,5 +1,4 @@
-// Where the mesh in Pion leaves its answers, and where the one thread that takes them waits (`MeshCaller`): as
-// `native/mesh_native.c` keeps the library's. Nothing else ends that wait: a packet, an acknowledgement, a keep-alive
+// Where the mesh leaves its answers, and where the one thread that takes them waits (`MeshCaller`). Nothing else ends that wait: a packet, an acknowledgement, a keep-alive
 // or a timer is the driver's thread's alone.
 
 /// An operation's answer on its way between the threads.

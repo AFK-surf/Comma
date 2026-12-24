@@ -149,13 +149,24 @@ defmodule SalixAgent.ToolDisclosureGatingTest do
              SalixAgent.Tools.help(%{"tool" => "calendar"}, denied) |> Jason.decode!()
   end
 
-  test "a Router installs a Comma plugin without a help round; plugin management stays on demand" do
+  test "a Router discovers Comma plugin install and task requests at summary visibility; plugin management stays on demand" do
     ctx = SalixAgent.TestSupport.with_plugin_projection(%{runtime_kind: :internal})
     disclosure = ToolDisclosure.materialize_static("router", :internal, ctx)
     visibility = Map.new(disclosure["tools"], &{&1["name"], &1["prompt_visibility"]})
 
-    assert visibility["plugin.request_install"] == "manual"
-    assert visibility["task.request_create"] == "manual"
+    assert visibility["plugin.request_install"] == "summary"
+    assert visibility["task.request_create"] == "summary"
+
+    for name <- ~w(plugin.request_install task.request_create) do
+      assert %{"input_schema" => schema} =
+               SalixAgent.Tools.help(
+                 %{"tool" => name},
+                 Map.put(ctx, :tool_disclosure, disclosure)
+               )
+               |> Jason.decode!()
+
+      assert is_map(schema)
+    end
 
     management =
       ~w(plugin.definitions_list plugin.definition_create plugin.definition_update plugin.definition_get plugin.refs_put plugin.enable plugin.disable plugin.projection_get)
@@ -365,7 +376,7 @@ defmodule SalixAgent.ToolDisclosureGatingTest do
     end
   end
 
-  test "Routers disclose declarative-only ui.create inline and via help, while Workers keep full summary disclosure" do
+  test "Routers disclose declarative-only ui.create at summary visibility and via help, while Workers keep full summary disclosure" do
     ctx = SalixAgent.TestSupport.with_plugin_projection(%{runtime_kind: :internal})
     router_disclosure = ToolDisclosure.materialize_static("router", :internal, ctx)
     disabled_ctx = Map.put(ctx, :disabled_tools, ["ui.create"])
@@ -373,7 +384,7 @@ defmodule SalixAgent.ToolDisclosureGatingTest do
     worker_disclosure = ToolDisclosure.materialize_static("worker", :internal, ctx)
 
     router_ui = Enum.find(router_disclosure["tools"], &(&1["name"] == "ui.create"))
-    assert router_ui["prompt_visibility"] == "manual"
+    assert router_ui["prompt_visibility"] == "summary"
     assert router_ui["callable"] == true
     router_schema = ToolDisclosure.entry_schema(router_ui)
 
@@ -481,10 +492,61 @@ defmodule SalixAgent.ToolDisclosureGatingTest do
     assert "im_api.internal.read_conversation" in guest_callable
 
     guest_ui = Enum.find(guest_disclosure["tools"], &(&1["name"] == "ui.create"))
-    assert guest_ui["prompt_visibility"] == "manual"
+    assert guest_ui["prompt_visibility"] == "summary"
     assert guest_ui["callable"] == true
 
     assert Map.keys(ToolDisclosure.entry_schema(guest_ui)["properties"]) |> Enum.sort() ==
              ~w(previous_ui_ref state summary view)
+  end
+
+  test "router-only tools use a compact inline tag, omit duplicate manual notes on first screen, and handle empty disclosures safely" do
+    ctx = SalixAgent.TestSupport.with_plugin_projection(%{runtime_kind: :internal})
+    router_disclosure = ToolDisclosure.materialize_static("router", :internal, ctx)
+    worker_disclosure = ToolDisclosure.materialize_static("worker", :internal, ctx)
+
+    router_only_listed =
+      router_disclosure
+      |> ToolDisclosure.listed_tools()
+      |> Enum.filter(&(&1["router_only"] == true))
+
+    assert router_only_listed != []
+
+    router_section = ToolDisclosure.prompt_section(router_disclosure, :internal)
+    worker_section = ToolDisclosure.prompt_section(worker_disclosure, :internal)
+
+    tagged_lines =
+      router_section
+      |> String.split("\n")
+      |> Enum.filter(&(String.starts_with?(&1, "- ") and String.contains?(&1, " [router-only]:")))
+
+    assert length(tagged_lines) == length(router_only_listed)
+    refute String.contains?(worker_section, "[router-only]")
+
+    # A manual + router_only entry strips the redundant note on first screen while
+    # preserving it in default render_entries/help paths.
+    manual_router_only = %{
+      "name" => "knowledge.record",
+      "prompt_visibility" => "manual",
+      "callable" => true,
+      "helpable" => true,
+      "router_only" => true,
+      "summary" => "Record a workspace knowledge entry.",
+      "manual" => "Record a workspace knowledge entry.\n" <> ToolDisclosure.router_only_note(),
+      "input_schema" => %{"type" => "object"}
+    }
+
+    manual_section = ToolDisclosure.prompt_section(%{"tools" => [manual_router_only]}, :internal)
+    raw_rendered = ToolDisclosure.render_entries([manual_router_only], :internal)
+
+    stripped_rendered =
+      ToolDisclosure.render_entries([manual_router_only], :internal, strip_router_only_note: true)
+
+    assert byte_size(stripped_rendered) < byte_size(raw_rendered)
+    assert String.contains?(manual_section, "- knowledge.record [router-only]:")
+    assert String.contains?(manual_section, stripped_rendered)
+    refute String.contains?(manual_section, raw_rendered)
+
+    assert is_nil(ToolDisclosure.prompt_section(nil))
+    assert is_nil(ToolDisclosure.prompt_section(%{}))
   end
 end

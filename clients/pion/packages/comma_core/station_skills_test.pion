@@ -1,0 +1,254 @@
+import "comma_protocol"
+
+let tagged_conv : String = "station:mac-1:7"
+
+fn tagged_list(h : FakeHost, ws : String, ids : Array[String]) -> Unit {
+  let rows : Array[String] = []
+  for id in ids {
+    rows.push("{\"skill_id\":\"" + id + "\",\"name\":\"" + id + "\",\"location\":\"/" + ws + "/" + id + "\"}")
+  }
+  debug_assert(respond_exact(h, "GET", comma_protocol::skills_path(ws), 200, "{\"data\":[" + rows.join(",") + "],\"has_more\":false,\"next_cursor\":null}"), "catalog " + ws)
+}
+
+fn tagged_open(h : FakeHost, ws : String, ids : Array[String]) -> Unit {
+  skc_open(h, ws)
+  tagged_list(h, ws, ids)
+}
+
+fn tagged_send(h : FakeHost, text : String) -> Unit {
+  h.cmd(CoreCmd::SetComposer(tagged_conv, text))
+  h.cmd(CoreCmd::Send(tagged_conv))
+}
+
+test "tagged station: selecting a workspace binds its own fresh catalog before opening skills" {
+  let h = team_host()
+  tagged_open(h, "ws_1", ["foo"])
+  h.cmd(CoreCmd::SelectWorkspace("ws_t"))
+  debug_assert(skc_seen(h) == "ws_t:none" && h.core.mentioned_skills("/foo") == [], "no A in B")
+  tagged_open(h, "ws_t", ["foo"])
+  for ws in ["ws_1", "ws_t"] {
+    h.cmd(CoreCmd::SelectWorkspace(ws))
+    debug_assert(h.core.mentioned_skills("/foo") == ["/" + ws + "/foo"], "own foo")
+  }
+  h.advance(300000L)
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  debug_assert(skc_seen(h) == "ws_1:none", "expired")
+}
+
+fn tagged_detail(h : FakeHost, id : String, content : String, files : String) -> Unit {
+  debug_assert(respond_exact(h, "GET", comma_protocol::skill_detail_path("ws_1", id), 200, "{\"skill_id\":\"" + id + "\",\"name\":\"" + id + "\",\"location\":\"/ws_1/" + id + "\",\"content\":\"" + content + "\",\"files\":[" + files + "]}"), "detail " + id)
+}
+
+test "tagged station: literal markers round trip without any skill reads" {
+  let h = review_chat_host()
+  let text = "one [[comma-protocol]] two [[comma-protocol]] three"
+  let wire = text.replace("[[comma-protocol]]", "[[comma-protocol-user]]")
+  let before = h.waiting().length()
+  tagged_send(h, text)
+  let shown = comma_protocol::strip_comma_protocol_markers(station_outgoing(h)[0].text)
+  debug_assert(shown == wire && comma_protocol::strip_comma_protocol_markers(shown) == shown, "pending text survives repeated stripping")
+  debug_assert(last_ask(h).1.body == Some("{\"text\":\"" + wire + "\"}") && h.waiting().length() == before, "escaped, no extra reads")
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"n\":2}".to_bytes()))
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], ("{\"last\":2,\"entries\":[" + station_entry(2, "person", wire) + "]}").to_bytes()))
+  debug_assert(comma_protocol::strip_comma_protocol_markers(station_chat_messages_shown(h)[1].text()) == wire && station_outgoing(h).length() == 0, "whole message")
+}
+
+test "tagged station: text and uploads keep the same hidden skill through failure and retry" {
+  for upload in [false, true] {
+    let h = review_chat_host()
+    tagged_open(h, "ws_1", ["foo"])
+    let text = "/foo /foo"
+    if upload {
+      finish_pdf(h, draft_pdf(h, "f"))
+      h.cmd(CoreCmd::SendAfterUploads(tagged_conv, text, [("report.pdf", "f")].to_imm()))
+    } else {
+      tagged_send(h, text)
+    }
+    tagged_list(h, "ws_1", ["foo"])
+    tagged_detail(h, "foo", "secret", "\"SKILL.md\",\"note\"")
+    debug_assert(h.respond("GET", comma_protocol::skill_file_path("ws_1", "foo", "note"), 200, "{\"content\":\"extra\"}"), "file")
+    let sent = last_ask(h)
+    let body = sent.1.body.unwrap_or("")
+    debug_assert(body.contains("/foo /foo\\n\\n[[comma-protocol]]\\n") && body.contains("SKILL.md:\\nsecret\\n\\nnote:\\nextra\\n</skill>") && body.contains("attachments") == upload, "wire " + body)
+    let pending = station_outgoing(h)[0]
+    debug_assert(pending.text == text, "only user text")
+    h.mesh_done(sent.0, MeshResult::MeshAnswered(503, [], "{\"error\":\"later\"}".to_bytes()))
+    h.cmd(CoreCmd::SelectWorkspace("ws_t"))
+    h.cmd(CoreCmd::RetrySend(tagged_conv, pending.client_request_id))
+    debug_assert(last_ask(h).0 != sent.0 && last_ask(h).1.body == sent.1.body && station_outgoing(h).length() == 1, "same snapshot")
+  }
+}
+
+test "tagged station: first ten distinct locations in mention order share 60000 UTF16 units" {
+  let h = review_chat_host()
+  let ids = ["a","b","c","d","e","f","g","h","i","j","k"]
+  tagged_open(h, "ws_1", ids)
+  tagged_send(h, "/k /k /j /i /h /g /f /e /d /c /b /a")
+  tagged_list(h, "ws_1", ids)
+  tagged_detail(h, "k", nt_repeat("😀", 29999), "")
+  tagged_detail(h, "j", "XYoverflow", "\"rest\"")
+  for id in ["i","h","g","f","e","d","c","b"] { tagged_detail(h, id, "overflow", "") }
+  let body = last_ask(h).1.body.unwrap_or("")
+  debug_assert(body.contains("XY\\n\\nrest: not included") && !body.contains("overflow") && !body.contains("/ws_1/a"), "shared budget")
+}
+
+test "tagged station: on restart the saved block is sent once or settled by the full wire text" {
+  let h = review_chat_host()
+  tagged_open(h, "ws_1", ["foo"])
+  tagged_send(h, "/foo")
+  tagged_list(h, "ws_1", ["foo"])
+  tagged_detail(h, "foo", "original", "")
+  let body = last_ask(h).1.body.unwrap_or("")
+  let id = station_outgoing(h)[0].client_request_id
+  debug_assert(body.contains("original"), "prepared")
+  for taken in [false, true] {
+    let entry = if taken { station_entry(2, "person", body.slice(9, body.length() - 2)) } else { station_entry(1, "agent", "hi") }
+    let next = tagged_restart(h, entry)
+    if taken {
+      let msg = station_chat_messages_shown(next)[0]
+      debug_assert(station_posts(next) == 0 && station_outgoing(next).length() == 0 && msg.client_request_id == Some(id), "already taken")
+      debug_assert(comma_protocol::strip_comma_protocol_markers(msg.text()) == "/foo", "private block hidden")
+    } else {
+      debug_assert(station_posts(next) == 1 && last_ask(next).1.body == Some(body) && station_outgoing(next)[0].client_request_id == id, "resumed once")
+    }
+  }
+}
+
+test "tagged station: a session swap clears the active skill and its cache" {
+  let h = team_host()
+  tagged_open(h, "ws_1", ["foo"])
+  c409_change(h, "u_1", "s_2")
+  debug_assert(skc_seen(h) == ":none" && h.core.mentioned_skills("/foo") == [], "session ended")
+  skc_open(h, "ws_1")
+  debug_assert(h.core.mentioned_skills("/foo") == [], "disk view cannot tag a message")
+  tagged_list(h, "ws_1", ["foo"])
+  c409_change(h, "u_2", "s_3")
+  debug_assert(skc_seen(h) == ":none" && h.core.mentioned_skills("/foo") == [], "account changed")
+  let other = team_host()
+  tagged_open(other, "ws_1", ["foo"])
+  other.cmd(CoreCmd::SignOut)
+  debug_assert(skc_seen(other) == ":none" && other.core.mentioned_skills("/foo") == [], "signed out")
+}
+
+test "tagged station: the same slash command in another workspace uses only that workspace's files" {
+  let h = team_host()
+  tagged_open(h, "ws_1", ["foo"])
+  h.cmd(CoreCmd::SelectWorkspace("ws_t"))
+  h.cmd(CoreCmd::OpenChat("g_t", tagged_conv))
+  debug_assert(h.respond("GET", "/v1/comma/stations/me", 200, ME), "roster")
+  h.mesh_opened(h.mesh_opens[0].0, Ok(("ep_1", KEY64)))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_t/station-credential", 200, "{\"credential\":\"team\",\"expires_at\":9999999999}"), "team credential")
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"id\":7,\"last\":1}".to_bytes()))
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"entries\":[]}".to_bytes()))
+  tagged_send(h, "/foo")
+  debug_assert(last_ask(h).1.body == Some("{\"text\":\"/foo\"}"), "no skill before B loads")
+  tagged_open(h, "ws_t", ["foo"])
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  h.cmd(CoreCmd::SelectWorkspace("ws_t"))
+  tagged_send(h, "/foo")
+  tagged_list(h, "ws_t", ["foo"])
+  debug_assert(h.respond("GET", SKC_B + "/foo", 200, "{\"skill_id\":\"foo\",\"name\":\"foo\",\"location\":\"/ws_t/foo\",\"content\":\"team only\",\"files\":[]}"), "team detail")
+  let body = last_ask(h).1.body.unwrap_or("")
+  debug_assert(body.contains("team only") && !body.contains("ws_1"), "only team")
+}
+
+test "tagged station: a failed detail sends only the words, a failed file keeps the entry" {
+  for detail_ok in [false, true] {
+    let h = review_chat_host()
+    tagged_open(h, "ws_1", ["foo"])
+    tagged_send(h, "/foo")
+    tagged_list(h, "ws_1", ["foo"])
+    if detail_ok {
+      tagged_detail(h, "foo", "original", "\"picture\"")
+      debug_assert(h.respond("GET", comma_protocol::skill_file_path("ws_1", "foo", "picture"), 400, "{}"), "file refused")
+      debug_assert(last_ask(h).1.body.unwrap_or("").contains("original\\n\\npicture: not included (not a text file)"), "kept the skill")
+    } else {
+      debug_assert(h.respond("GET", SKC_A + "/foo", 500, "{}"), "detail failed")
+      debug_assert(last_ask(h).1.body == Some("{\"text\":\"/foo\"}"), "plain fallback")
+    }
+  }
+}
+
+fn tagged_restart(h : FakeHost, entry : String) -> FakeHost {
+  let next = r4_restart(h)
+  next.cmd(CoreCmd::OpenChat("g_1", tagged_conv))
+  debug_assert(next.respond("GET", "/v1/comma/stations/me", 200, ME), "roster")
+  next.mesh_opened(next.mesh_opens[0].0, Ok(("ep_1", KEY64)))
+  debug_assert(next.respond("POST", "/v1/comma/workspaces/ws_1/station-credential", 200, "{\"credential\":\"new\",\"expires_at\":9999999999}"), "credential")
+  next.mesh_done(last_ask(next).0, MeshResult::MeshAnswered(200, [], "{\"id\":7,\"last\":2}".to_bytes()))
+  next.mesh_done(last_ask(next).0, MeshResult::MeshAnswered(200, [], ("{\"last\":2,\"entries\":[" + entry + "]}").to_bytes()))
+  next
+}
+
+test "tagged station: five minutes expire the catalog read, not a mention in the active workspace" {
+  let h = review_chat_host()
+  tagged_open(h, "ws_1", ["foo"])
+  h.advance(300000L)
+  debug_assert(h.core.mentioned_skills("/foo") == ["/ws_1/foo"], "still tagged")
+  tagged_send(h, "/foo")
+  tagged_list(h, "ws_1", ["foo"])
+  tagged_detail(h, "foo", "after waiting", "")
+  debug_assert(last_ask(h).1.body.unwrap_or("").contains("after waiting"), "sent")
+}
+
+test "tagged station: upload freezes mentions before the catalog changes" {
+  let h = review_chat_host()
+  tagged_open(h, "ws_1", ["foo"])
+  let upload = draft_pdf(h, "slow")
+  h.cmd(CoreCmd::SendAfterUploads(tagged_conv, "/foo", [("report.pdf", "slow")].to_imm()))
+  h.cmd(mx(ChatMoreCmd::RefreshSkills))
+  tagged_list(h, "ws_1", ["bar"])
+  finish_pdf(h, upload)
+  tagged_list(h, "ws_1", ["foo"])
+  tagged_detail(h, "foo", "frozen", "")
+  let body = last_ask(h).1.body.unwrap_or("")
+  debug_assert(body.contains("frozen") && body.contains("attachments"), "original tag with file")
+}
+
+test "tagged station: a 409 during preparation resumes only the new session's read" {
+  let h = review_chat_host()
+  tagged_open(h, "ws_1", ["foo"])
+  tagged_send(h, "/foo")
+  let id = station_outgoing(h)[0].client_request_id
+  let mut old = -1
+  for r in h.waiting() { if r.req.path == SKC_A { old = r.id } }
+  debug_assert(old >= 0, "catalog pending")
+  c409_change(h, "u_1", "s_2")
+  h.answer_id(old, 200, [], "{\"data\":[]}".to_bytes())
+  h.cmd(CoreCmd::RetrySend(tagged_conv, id))
+  debug_assert(station_posts(h) == 0, "old response ignored")
+  tagged_list(h, "ws_1", ["foo"])
+  tagged_detail(h, "foo", "new session", "")
+  debug_assert(last_ask(h).1.body.unwrap_or("").contains("new session") && station_posts(h) == 1 && station_outgoing(h)[0].client_request_id == id, "one resumed post")
+}
+
+test "tagged station: the open detail reports interruption on a 409" {
+  let h = team_host()
+  tagged_open(h, "ws_1", ["foo"])
+  h.cmd(mx(ChatMoreCmd::OpenSkill("foo")))
+  c409_change(h, "u_1", "s_2")
+  match h.core.skill_page() {
+    Some(page) => debug_assert(page.failed && !page.reading && page.skill == "foo", "failed")
+    None => debug_assert(false, "page lost")
+  }
+}
+
+test "tagged station: restart during preparation reads the saved locations" {
+  let h = review_chat_host()
+  tagged_open(h, "ws_1", ["foo"])
+  tagged_send(h, "/foo")
+  let next = tagged_restart(h, station_entry(1, "agent", "hi"))
+  debug_assert(station_posts(next) == 0, "wait for the saved tags")
+  tagged_list(next, "ws_1", ["foo"])
+  tagged_detail(next, "foo", "resumed", "")
+  debug_assert(station_posts(next) == 1 && last_ask(next).1.body.unwrap_or("").contains("resumed"), "recovered")
+}
+
+test "tagged station: a removed skill costs one catalog read and sends plain text" {
+  let h = review_chat_host()
+  tagged_open(h, "ws_1", ["foo"])
+  let before = count_exact(h, "GET", SKC_A)
+  tagged_send(h, "/foo")
+  tagged_list(h, "ws_1", ["bar"])
+  debug_assert(count_exact(h, "GET", SKC_A) == before + 1 && last_ask(h).1.body == Some("{\"text\":\"/foo\"}"), "no match")
+}

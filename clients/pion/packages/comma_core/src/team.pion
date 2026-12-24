@@ -131,8 +131,8 @@ enum TeamReq {
   Overview(String)
   // (workspace) the MCP servers' read for Team › MCP
   TeamMcp(String)
-  // (workspace, the page asked: limit, offset, query)
-  Members(String, Int, Int, String)
+  // (workspace, the page asked: limit, offset, query, write_gen, read_seq)
+  Members(String, Int, Int, String, Int, Int)
   // (workspace, change key)
   AdminWrite(String, String)
   // (workspace, change key, the operation key sent): a seat change
@@ -187,6 +187,10 @@ struct TeamState {
   accepted_ws : Map[String, String]
   overviews : Map[String, comma_protocol::TeamOverview]
   members : Map[String, comma_protocol::TeamMemberPage]
+  members_write_gen : Map[String, Int]
+  members_read_seq : Map[String, Int]
+  members_applied_seq : Map[String, Int]
+  members_page_of : Map[String, (Int, Int, String)]
   pages : Map[String, (Int, Int, String)]
   keepalives : Map[String, comma_protocol::TaskKeepalive]
   // System Files: the load under way or last (its number, the answers it waits for, why it failed), each root's
@@ -234,6 +238,10 @@ fn new_team_state() -> TeamState {
     accepted_ws: Map::new(),
     overviews: Map::new(),
     members: Map::new(),
+    members_write_gen: Map::new(),
+    members_read_seq: Map::new(),
+    members_applied_seq: Map::new(),
+    members_page_of: Map::new(),
     pages: Map::new(),
     keepalives: Map::new(),
     sys_load: 0,
@@ -565,11 +573,68 @@ fn Core::seat_change(self : Core, ws : String, n : Int64, op : String) -> Unit {
   }
 }
 
+fn is_team_member_write(ws : String, key : String) -> Bool {
+  let prefix = "admin:" + ws + ":"
+  if !key.starts_with(prefix) {
+    return false
+  }
+  let what = key.slice(prefix.length(), key.length())
+  what.starts_with("invite:") || what.starts_with("role:") || what.starts_with("cap:") ||
+    what.starts_with("unbind:") || what.starts_with("remove:")
+}
+
+fn Core::team_invalidate_members(self : Core, ws : String) -> Unit {
+  if ws == "" {
+    return
+  }
+  let t = self.team
+  t.members_write_gen.set(ws, t.members_write_gen.get(ws).unwrap_or(0) + 1)
+  t.members.remove(ws)
+  t.members_page_of.remove(ws)
+  self.save_snapshot(snapshot_key(ws, "team_members", ""), None)
+}
+
+fn Core::team_colleagues_changed(self : Core, ws : String) -> Unit {
+  if ws == "" {
+    return
+  }
+  self.team_invalidate_members(ws)
+  if self.team.pages.contains(ws) {
+    self.read_team_members(ws)
+  } else {
+    self.bump_team()
+  }
+}
+
 // The page of members a workspace's Settings show, read: an answer for a page no longer shown is dropped
 // (`TeamReq::Members`).
 fn Core::read_team_members(self : Core, ws : String) -> Unit {
-  let (limit, offset, query) = self.team.pages.get(ws).unwrap_or((50, 0, ""))
-  let _ = self.team_request("GET", comma_protocol::team_members_path(ws, limit, offset, query), None, TeamReq::Members(ws, limit, offset, query))
+  let t = self.team
+  let (limit, offset, query) = t.pages.get(ws).unwrap_or((50, 0, ""))
+  if t.members_page_of.get(ws) != Some((limit, offset, query)) {
+    t.members.remove(ws)
+    t.members_page_of.remove(ws)
+    self.bump_team()
+  }
+  if self.lease().is_some() && ws != "" && limit == 50 && offset == 0 && query == "" && t.members.get(ws) is None {
+    let key = snapshot_key(ws, "team_members", "")
+    match self.snapshot(key) {
+      Some(v) =>
+        match comma_protocol::decode_team_members(v, "$") {
+          Ok(p) => {
+            t.members.set(ws, p)
+            t.members_page_of.set(ws, (50, 0, ""))
+            self.bump_team()
+          }
+          Err(_) => self.save_snapshot(key, None)
+        }
+      None => ()
+    }
+  }
+  let wgen = t.members_write_gen.get(ws).unwrap_or(0)
+  let seq = t.members_read_seq.get(ws).unwrap_or(0) + 1
+  t.members_read_seq.set(ws, seq)
+  let _ = self.team_request("GET", comma_protocol::team_members_path(ws, limit, offset, query), None, TeamReq::Members(ws, limit, offset, query, wgen, seq))
 }
 
 fn parse_json_or(s : String) -> Option[json::Json] {
@@ -1059,6 +1124,7 @@ fn Core::on_team_answer(self : Core, req : TeamReq, r : Result[json::Json, (Stri
             }
             if ws_id != "" {
               t.accepted_ws.set(binding, ws_id)
+              self.team_invalidate_members(ws_id)
             }
             self.request_workspaces()
           }
@@ -1108,23 +1174,40 @@ fn Core::on_team_answer(self : Core, req : TeamReq, r : Result[json::Json, (Stri
           }
         Err((c, _)) => t.mcp_reads.set(ws, c)
       }
-    TeamReq::Members(ws, limit, offset, query) =>
-      // (a search typed on, or another page asked meanwhile: the page now asked for is the one shown, whichever
-      // answer comes last)
-      if t.pages.get(ws).unwrap_or((50, 0, "")) == (limit, offset, query) {
+    TeamReq::Members(ws, limit, offset, query, wgen, seq) =>
+      // (per-workspace write generation and read sequence fence stale reads; access loss clears even if page changed)
+      if wgen == t.members_write_gen.get(ws).unwrap_or(0) && seq >= t.members_applied_seq.get(ws).unwrap_or(0) {
         match r {
           Ok(v) =>
-            match comma_protocol::decode_team_members(v, "$") {
-              Ok(p) => t.members.set(ws, p)
-              Err(_) => ()
+            if t.pages.get(ws).unwrap_or((50, 0, "")) == (limit, offset, query) {
+              match comma_protocol::decode_team_members(v, "$") {
+                Ok(p) => {
+                  t.members.set(ws, p)
+                  t.members_page_of.set(ws, (limit, offset, query))
+                  t.members_applied_seq.set(ws, seq)
+                  if limit == 50 && offset == 0 && query == "" {
+                    self.save_snapshot(snapshot_key(ws, "team_members", ""), Some(v))
+                  }
+                }
+                Err(_) => ()
+              }
             }
-          Err(_) => ()
+          Err((_, status)) =>
+            if status == 401 || status == 403 || status == 404 {
+              self.save_snapshot(snapshot_key(ws, "team_members", ""), None)
+              t.members.remove(ws)
+              t.members_page_of.remove(ws)
+              t.members_applied_seq.set(ws, seq + 1)
+            }
         }
       }
     TeamReq::AdminWrite(ws, key) => {
       self.team_done(key, r)
       match r {
         Ok(v) => {
+          if is_team_member_write(ws, key) {
+            self.team_invalidate_members(ws)
+          }
           let notes : Array[String] = []
           if v.get_str("outcome") == Some("unchanged") {
             notes.push("unchanged")
@@ -1190,7 +1273,7 @@ fn Core::on_team_answer(self : Core, req : TeamReq, r : Result[json::Json, (Stri
       match r {
         Ok(_) => {
           t.overviews.remove(ws)
-          t.members.remove(ws)
+          self.team_invalidate_members(ws)
           self.request_workspaces()
         }
         Err(_) => ()

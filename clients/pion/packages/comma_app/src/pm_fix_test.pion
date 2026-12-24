@@ -26,6 +26,10 @@ test "D-17: Windows Debug QCC defaults to Skydive, disables Live Control, and al
   debug_assert(shows(t, msg("settings_debug_skydive_status_failed")), "failed status badge")
   debug_assert(t.query(view::Role::Button, label=msg("settings_debug_skydive_connect")) is Some(_), "Connect button shown")
   debug_assert(t.query(view::Role::Button, label=msg("settings_debug_skydive_import")) is Some(_), "Import button shown")
+  act_do(m, comma_app_state::SettingsCmd::SetPref(comma_app_state::quick_cua_pref, "true"))
+  t.run_for(200.0)
+  debug_assert(shows(t, msg("settings_debug_skydive_account_signed_out_qcc")), "Windows guides sign-in")
+  debug_assert(shows(t, msg("settings_debug_skydive_account_error", args=[("error", "token expired")])), "guidance keeps the error")
   // Signed-in state: Connected badge + Disconnect button
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SkydiveAuth(comma_app_state::SkydiveAuthState::{
     status: "signed_in",
@@ -59,6 +63,23 @@ test "D-17: Windows Debug QCC defaults to Skydive, disables Live Control, and al
   }))))
   t.run_for(200.0)
   debug_assert(t.query(view::Role::Button, label=msg("settings_debug_skydive_connect")) is None, "unavailable hides Connect")
+  t.dispose()
+}
+
+test "Mac Debug offers Live Control with Skydive signed out only while Quick Control is on" {
+  set_locale(comma_i18n::Locale::En)
+  let m = comma_app_state::AppModel::new(w=1280.0, h=840.0, platform=comma_app_state::Platform::MacOS)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["quick_chat"]))))
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SkydiveAuth(comma_app_state::SkydiveAuthState::{ status: "signed_out", email: "", error: "" }))))
+  act_do(m, comma_app_state::SettingsCmd::SetPref(comma_app_state::quick_cua_engine_pref, "skydive"))
+  act_do(m, comma_app_state::SettingsCmd::SetPref(comma_app_state::quick_cua_pref, "true"))
+  let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Debug))
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1280.0, h=840.0, theme=comma_ui::ui_theme, words_over_held=false)
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("settings_debug_skydive_account_signed_out_qcc_macos")), "Mac offers both choices")
+  act_do(m, comma_app_state::SettingsCmd::SetPref(comma_app_state::quick_cua_pref, "false"))
+  t.run_for(200.0)
+  debug_assert(shows(t, msg("settings_debug_skydive_account_signed_out")), "off restores the account description")
   t.dispose()
 }
 

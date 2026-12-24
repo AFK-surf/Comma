@@ -4,7 +4,7 @@ defmodule Comma.ProactiveText do
   portrait matching, research, and evidence collection.
   """
 
-  @https_url_re ~r/https:\/\/(?:[^\s<>\]\)\("'）】，。；、|]+|\([^\s<>\]\)\("'）】，。；、|]*\))+/u
+  @https_url_re ~r/https:\/\/(?:[^\s<>\]\)\("）】，。；、！？：》|]+|\([^\s<>\]\)\("）】，。；、！？：》|]*\))+/u
   @trailing_url_punct ~r/[.,;:!?\]\}'"]+$/
   @latin_term_re ~r/^[A-Za-z0-9._ -]+$/
 

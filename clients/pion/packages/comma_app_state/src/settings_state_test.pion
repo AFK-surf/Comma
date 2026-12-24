@@ -27,6 +27,12 @@ test "settings search: labels and keywords filter the categories; an empty searc
   debug_assert(zh.length() == 1 && zh[0].1 == [SettingsTab::Labels], "a Chinese keyword")
   debug_assert(settings_groups_for("zzz-nothing", label).length() == 0, "nothing matches")
   debug_assert(settings_matches(SettingsTab::Voice, "Voice", " voi "), "spaces trimmed")
+  debug_assert(settings_matches(SettingsTab::Voice, "Voice", "\u{3000}\t\n"), "pure ES whitespace matches all")
+  debug_assert(settings_matches(SettingsTab::General, "Café Settings", "\u{3000}café\u{3000}"), "Unicode É/é match")
+  debug_assert(settings_matches(SettingsTab::General, "Café Settings", "cafe"), "NFKD lets plain cafe match Café")
+  debug_assert(settings_matches(SettingsTab::General, "Über Options", "ü"), "Unicode Ü/ü match")
+  debug_assert(settings_matches(SettingsTab::General, "Ω Metrics", "ω"), "Unicode Ω/ω match")
+  debug_assert(settings_matches(SettingsTab::Voice, "Voice", "ＶＯＩ"), "fullwidth normalized")
 }
 
 test "settings: a preference shows at once and goes to the host; a dialog closes once it sent what it asked" {

@@ -355,6 +355,93 @@ defmodule CommaWeb.AdminHostedModelsTest do
              )
   end
 
+  test "Claude 5.6 preview and allowlist save succeed with all six paid platform keys configured",
+       %{admin: admin, platform: platform} do
+    # Advance past the 2026-12-21 Claude 5.6 pricing effective_at window.
+    SystemsClock.advance(8 * 86_400_000)
+    clear_platform_keys(platform)
+
+    for attrs <- [
+          %{
+            "credential_kind" => "provider_api_key",
+            "source" => "anthropic",
+            "api_key" => "sk-ant-platform-0123456789"
+          },
+          %{
+            "credential_kind" => "provider_api_key",
+            "source" => "openrouter",
+            "api_key" => "sk-or-platform-0123456789"
+          },
+          %{
+            "credential_kind" => "provider_api_key",
+            "source" => "vercel-ai-gateway",
+            "api_key" => "sk-vercel-platform-0123456789"
+          },
+          %{
+            "credential_kind" => "provider_api_key",
+            "source" => "cloudflare-ai-gateway",
+            "api_key" => "sk-cf-platform-0123456789",
+            "base_url" => "https://gateway.ai.cloudflare.com/v1/acct/gw/anthropic",
+            "protocol" => "anthropic"
+          },
+          %{
+            "credential_kind" => "provider_api_key",
+            "source" => "opencode",
+            "api_key" => "sk-opencode-platform-0123456789"
+          },
+          %{
+            "credential_kind" => "provider_api_key",
+            "source" => "azure-openai",
+            "api_key" => "sk-azure-platform-0123456789",
+            "base_url" => "https://example.openai.azure.com/openai/v1",
+            "protocol" => "chat_completions"
+          }
+        ] do
+      assert {:ok, _} = AccountPool.create(platform, attrs)
+    end
+
+    policy = %{
+      "mode" => "allowlist",
+      "models" => ["claude-opus-5-6", "claude-sonnet-5-6"],
+      "families" => [],
+      "default_model" => "claude-opus-5-6"
+    }
+
+    preview = post!(admin, @path <> "/preview", %{"policy" => policy}, 200)
+    assert preview["errors"] == []
+    assert Enum.sort(preview["served"]) == ["claude-opus-5-6", "claude-sonnet-5-6"]
+
+    for model_id <- ["claude-opus-5-6", "claude-sonnet-5-6"] do
+      model_entry = Enum.find(preview["models"], &(&1["id"] == model_id))
+      routes = model_entry["routes"]
+
+      assert Enum.sort(Enum.map(routes, & &1["provider"])) ==
+               ~w(anthropic azure-openai cloudflare-ai-gateway opencode openrouter vercel-ai-gateway)
+
+      assert Enum.all?(routes, &(&1["missing_components"] == []))
+    end
+
+    overview = get!(admin, @path)
+    personal = Enum.find(overview["policies"], &(&1["key"] == @key))
+
+    saved =
+      put!(
+        admin,
+        @path,
+        %{
+          "key" => @key,
+          "policy" => policy,
+          "expected_revision" => personal["revision"],
+          "reason" => "Enable Claude 5.6",
+          "idempotency_key" => "hm-claude-56-save-1",
+          "confirmation" => "update-hosted-models:#{@key}"
+        },
+        200
+      )
+
+    assert saved["policy"] == policy
+  end
+
   defp price!(provider, sku, component, expires_at \\ nil) do
     Ecto.Adapters.SQL.query!(
       BillingCore.Repo,

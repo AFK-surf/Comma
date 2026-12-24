@@ -682,6 +682,21 @@ defmodule SalixVerifiedKernel.Session.Query.Reply do
 
   def provider_egress_event(_state, _args), do: nil
 
+  def source_entry_of(_state, {origin, source}) when is_map(origin) and is_binary(source) do
+    Replies.source_entry(%{}, %{
+      "role" => "user",
+      "trusted_origin" => origin,
+      "source_message_id" => source
+    })
+  end
+
+  def source_entry_of(_state, _args), do: nil
+
+  def egress_answers_of(_state, {entry, egress}) when is_map(entry) and is_map(egress),
+    do: Replies.egress_answers?(entry, egress)
+
+  def egress_answers_of(_state, _args), do: false
+
   # --- SalixAgent.Round and SalixAgent.ContextProviders ---
 
   def prompt_snapshot(state, args) do
@@ -724,6 +739,8 @@ defmodule SalixVerifiedKernel.Session.Query.Reply do
       {"obligation_admission_full?", &admission_full?/2},
       {"send_resolves", &send_resolves/2},
       {"provider_egress_event", &provider_egress_event/2},
+      {"source_entry", &source_entry_of/2},
+      {"egress_answers?", &egress_answers_of/2},
       {"external_ack_events", &external_ack_events/2},
       {"normalize_obligation", fn _, args -> Replies.normalize_obligation(args) end},
       {"obligation_key", fn _, args -> obligation_key_of(args) end},

@@ -47,3 +47,11 @@ test "deck: a sign-out drops the pending dismiss and its note; nothing is sent a
   debug_assert(!df_sends_dismiss(m.dispatch(AppAction::Surface(SurfaceAct::DeckExpired(serial)))), "nothing sent after it")
   debug_assert(!df_sends_dismiss(m.dispatch(AppAction::Surface(SurfaceAct::FlushDeck))), "nor when Home is left")
 }
+
+test "deck: Home asks no decision on a Task its station hosts; the Tasks list keeps it" {
+  let task = fn(id : String) { TaskItem::{ id, title: id, state: TaskState::NeedsReview, assignee: "", priority: 1, updated_ms: fixture_now_ms - 1000L, report: "" } }
+  let m = AppModel::new(tasks=[task("t-1"), task("station:st_a:1")])
+  let asked = m.review_tasks()
+  debug_assert(asked.length() == 1 && asked[0].id == "t-1", "the Salix Task alone")
+  debug_assert(filter_tasks(m.tasks.get(), Some(TaskState::NeedsReview)).length() == 2, "both listed")
+}

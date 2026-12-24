@@ -35,7 +35,7 @@ test "palette preview: a Task the host has not read shows the skeleton, never it
   let m = comma_app_state::AppModel::new(tasks=[prv_task("t-r", "Quarterly numbers", "Revenue grew **12%** this quarter.")], threads=[])
   let fx = effects_of(m)
   let t = prv_open(m)
-  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadTaskPreview("t-r"))), "its conversation asked as it shows")
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::FocusTaskPreview(Some(("", "t-r", "", ""))))), "its conversation asked as it shows")
   // (asked, the host not yet saying it reads: TaskConversationPreview's `loading`)
   debug_assert(t.all(view::Role::Status, label=msg("common_loading")).length() == 1, "the skeleton while nothing is said")
   debug_assert(ux_word_rect(t, "Revenue grew") is None, "not the Task's report in its place")
@@ -66,8 +66,8 @@ test "palette preview: a search hit's Message is brought into sight, Back to bot
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskPreviews([("t-pv", comma_app_state::TaskPreviewState::PreviewReady("Step 39"))]))))
   let t = prv_open(m)
   m.act(comma_app_state::AppAction::PaletteType("step 10"))
-  let hit = comma_app_state::TaskHit::{ id: "t-pv", title: "Download the video", title_marks: [], excerpt: "Step 10: the download goes on.", excerpt_marks: [(0, 7)], message: "a-10", updated_ms: comma_app_state::fixture_now_ms }
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(Some(comma_app_state::PaletteFound::{ query: "step 10", status: "ready", hits: [hit], files: [] })))))
+  let hit = comma_app_state::TaskHit::{ id: "t-pv", group: "", title: "Download the video", title_marks: [], excerpt: "Step 10: the download goes on.", excerpt_marks: [(0, 7)], message: "a-10", updated_ms: comma_app_state::fixture_now_ms }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(Some(comma_app_state::PaletteFound::{ query: "step 10", group: "", status: "ready", hits: [hit], files: [] })))))
   t.run_for(800.0)
   debug_assert(t.all(view::Role::Region, label="Download the video").length() == 1, "the Task previewed")
   match ux_word_rect(t, "Step 10: the download goes on.") {
@@ -120,11 +120,11 @@ test "palette: a hit chosen opens its Task at the hit's Message from its first f
   m.act(comma_app_state::AppAction::OpenPalette)
   t.run_for(800.0)
   m.act(comma_app_state::AppAction::PaletteType("step 10"))
-  let hit = comma_app_state::TaskHit::{ id: "t-pv", title: "Download the video", title_marks: [], excerpt: "step 10", excerpt_marks: [(0, 7)], message: "a-10", updated_ms: comma_app_state::fixture_now_ms }
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(Some(comma_app_state::PaletteFound::{ query: "step 10", status: "ready", hits: [hit], files: [] })))))
+  let hit = comma_app_state::TaskHit::{ id: "t-pv", group: "", title: "Download the video", title_marks: [], excerpt: "step 10", excerpt_marks: [(0, 7)], message: "a-10", updated_ms: comma_app_state::fixture_now_ms }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(Some(comma_app_state::PaletteFound::{ query: "step 10", group: "", status: "ready", hits: [hit], files: [] })))))
   t.run_for(400.0)
   let fx = effects_of(m)
-  m.act(comma_app_state::AppAction::PaletteChoose(comma_app_state::PaletteEntry::PaletteHit("t-pv")))
+  m.act(comma_app_state::AppAction::PaletteChoose(comma_app_state::PaletteEntry::PaletteHit("t-pv", "", "a-10")))
   let target = "Step 10: the download goes on."
   let foot = "Step 39: the download goes on."
   // (each frame from the one the hit is chosen in, the find's own search not answered yet: never the foot; the hit's

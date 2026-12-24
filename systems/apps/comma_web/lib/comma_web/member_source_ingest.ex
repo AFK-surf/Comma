@@ -403,22 +403,35 @@ defmodule CommaWeb.MemberSourceIngest do
             if has_enabled_slack?(profile),
               do: CommaWeb.OpenThreads.enqueue(profile, bypass_billing_cooldown: bypass_billing?)
 
-            if enabled != [] and
-                 (MemberSourceItems.pending?(profile.id) or
-                    CommaWeb.ProactiveMeetingPrep.due?(profile.id)) do
-              with {:ok, _job} <-
-                     ProactiveCheck.enqueue(profile.id, bypass_billing_cooldown: bypass_billing?),
-                   do: {:ok, counts}
-            else
-              if enabled != [] do
-                ProactiveCheck.schedule_wakeup(
-                  profile.id,
-                  SystemsClock.system_time(:millisecond),
-                  bypass_billing_cooldown: bypass_billing?
-                )
+            {pending?, due?} =
+              cond do
+                enabled == [] -> {false, false}
+                opts[:source_ids] -> {MemberSourceItems.pending?(profile.id), false}
+                true -> MemberSourceItems.proactive_work(profile, SystemsClock.utc_now())
               end
 
-              {:ok, counts}
+            ordinary_result =
+              if pending? or (enabled != [] and CommaWeb.ProactiveMeetingPrep.due?(profile.id)) do
+                with {:ok, _job} <-
+                       ProactiveCheck.enqueue(profile.id,
+                         bypass_billing_cooldown: bypass_billing?
+                       ),
+                     do: {:ok, counts}
+              else
+                if enabled != [] do
+                  ProactiveCheck.schedule_wakeup(
+                    profile.id,
+                    SystemsClock.system_time(:millisecond),
+                    bypass_billing_cooldown: bypass_billing?
+                  )
+                end
+
+                {:ok, counts}
+              end
+
+            case due? && enqueue_due(profile, bypass_billing?, opts) do
+              {:error, _} -> {:error, :due_enqueue_failed}
+              _ -> ordinary_result
             end
           else
             {:ok, counts}
@@ -428,6 +441,15 @@ defmodule CommaWeb.MemberSourceIngest do
     else
       {:error, :not_found} -> {:ok, :idle}
     end
+  end
+
+  defp enqueue_due(profile, bypass_billing?, opts) do
+    enqueue = opts[:enqueue_due] || (&ProactiveCheck.enqueue_due_threads/2)
+    enqueue.(profile, bypass_billing?)
+  rescue
+    _ -> {:error, :due_enqueue_failed}
+  catch
+    :exit, _ -> {:error, :due_enqueue_failed}
   end
 
   defp zero_source_owner_recently_active?(workspace, owner, now) do

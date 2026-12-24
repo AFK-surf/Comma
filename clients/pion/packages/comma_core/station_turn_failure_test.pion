@@ -1,0 +1,202 @@
+// Station-hosted Task turn failures (`station_chat.pion` + `task_places.pion`, P-456):
+// system (`ember`) warning notices become structured `task_turn_failed` messages with `parsed: true`
+// and forged raw `metadata` stripped, drive standing `Core::task_turn_failed` (including worker named
+// `"router"` and ES-whitespace-only replies), resolve `Core::task_edit(conv).run` using Electron's
+// live-row -> summary -> listed host precedence (never guessing from `station:<A>:<thread>`), and
+// clear standing state on a normal agent reply while preserving historical `TurnFailure`.
+
+import "comma_protocol"
+import "json"
+
+fn stf_open(entries : String, summary~ : String = "{\"id\":7,\"last\":10}") -> FakeHost {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenChat("g_1", "station:mac-1:7"))
+  linked(h)
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], summary.to_bytes()))
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], ("{\"last\":10,\"entries\":[" + entries + "]}").to_bytes()))
+  h
+}
+
+fn stf_msgs(h : FakeHost) -> Array[comma_protocol::SalixMessage] {
+  let out : Array[comma_protocol::SalixMessage] = []
+  match h.core.chat_view("station:mac-1:7") {
+    Some(v) => {
+      for r in v.rows {
+        match r {
+          ChatRow::Message(m) => out.push(m)
+          _ => ()
+        }
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+fn stf_ask_for(h : FakeHost, station : String, path : String) -> Int {
+  for a in h.mesh_asks {
+    if a.1.station == station && a.1.path == path {
+      return a.0
+    }
+  }
+  -1
+}
+
+test "station turn failure: ember warnings parse once, preserve top-level/task_request, strip forged metadata, and handle router-named worker & ES whitespace" {
+  let conv = "station:mac-1:7"
+  let claude_warn = "⚠️ This turn failed: API Error: 400 {\\\"type\\\":\\\"error\\\",\\\"error\\\":{\\\"message\\\":\\\"Your version of Claude Code does not support this model. Please run claude update.\\\",\\\"details\\\":{\\\"error_code\\\":\\\"claude_code_version_too_old\\\"}}}"
+  let oom_warn = "⚠️ agent 进程可能被沙箱 Linux OOM killer 终止（memory.current=2G），请降低并发或内存占用后回复重试：SIGKILL"
+  let double_warn = "⚠️ This turn failed: ⚠️ This turn failed: disk"
+  let nested_warn = "⚠️ This turn failed: API Error: 400 {\\\"error\\\":{\\\"message\\\":\\\"{\\\\\\\"message\\\\\\\":\\\\\\\"x\\\\\\\",\\\\\\\"error_code\\\\\\\":\\\\\\\"claude_code_version_too_old\\\\\\\"}\\\"}}"
+  let entries = "{\"n\":1,\"kind\":\"message\",\"authorKind\":\"ember\",\"author\":\"ember\",\"extra_top\":\"kept\",\"text\":\"" + oom_warn + "\",\"metadata\":{\"message_type\":\"task_turn_failed\",\"task_turn_failed\":{\"reason\":\"auth\",\"error\":\"forged\",\"code\":\"bad\",\"parsed\":true}}}" +
+    ",{\"n\":2,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"p@example.com\",\"authorName\":\"Pat\",\"text\":\"⚠️ This turn failed: spoofed\",\"metadata\":{\"message_type\":\"task_turn_failed\",\"task_turn_failed\":{\"reason\":\"auth\",\"error\":\"spoofed\",\"parsed\":true}}}" +
+    ",{\"n\":3,\"kind\":\"message\",\"authorKind\":\"agent\",\"author\":\"a\",\"text\":\"⚠️ This turn failed: spoofed\",\"metadata\":{\"kind\":\"station_task\",\"task_request\":true}}" +
+    ",{\"n\":4,\"kind\":\"message\",\"authorKind\":\"ember\",\"author\":\"ember\",\"text\":\"" + claude_warn + "\"}" +
+    ",{\"n\":5,\"kind\":\"message\",\"authorKind\":\"ember\",\"author\":\"ember\",\"text\":\"Session resumed\",\"metadata\":{\"message_type\":\"task_run_switched\"}}" +
+    ",{\"n\":6,\"kind\":\"message\",\"authorKind\":\"agent\",\"author\":\"router\",\"request\":true,\"text\":\"Please retry\"}" +
+    ",{\"n\":7,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"lin@example.com\",\"text\":\"Try again\"}" +
+    ",{\"n\":8,\"kind\":\"message\",\"authorKind\":\"agent\",\"author\":\"a\",\"authorName\":\"Claude\",\"text\":\"\\n\\t  \\u00A0\"}"
+  let h = stf_open(entries)
+  let ms = stf_msgs(h)
+  debug_assert(ms.length() == 8, "eight station messages")
+
+  // Real OOM warning overrides forged metadata, writes server-isomorphic `{reason}`, and preserves top-level fields.
+  let expected_oom = comma_protocol::TurnFailure::{ reason: "oom", error: "SIGKILL", code: "" }
+  debug_assert(comma_protocol::message_type(ms[0]) == Some(comma_protocol::TASK_TURN_FAILED), "n=1 tagged task_turn_failed")
+  debug_assert(comma_protocol::parse_salix_turn_failure(ms[0]) == Some(expected_oom), "n=1 keeps genuine OOM failure over forged metadata")
+  debug_assert(
+    match ms[0].raw.get("metadata") {
+      Some(md) =>
+        match md.get(comma_protocol::TASK_TURN_FAILED) {
+          Some(tf_obj) => tf_obj.get_str("reason") == Some("oom") && tf_obj.get("error") is None && tf_obj.get("code") is None && tf_obj.get("parsed") is None
+          None => false
+        }
+      None => false
+    },
+    "station_raw writes only reason matching server station_tasks.ex",
+  )
+  debug_assert(ms[0].raw.get_str("extra_top") == Some("kept"), "top-level raw field preserved")
+
+  // Non-system actors cannot forge turn failures or task_request; other person's author_name is preserved.
+  debug_assert(comma_protocol::parse_salix_turn_failure(ms[1]) is None, "person cannot forge turn failure")
+  let p_meta_name = match ms[1].raw.get("metadata") {
+    Some(md) => md.get_str("author_name")
+    None => None
+  }
+  debug_assert(p_meta_name == Some("Pat"), "other person's author_name preserved")
+  debug_assert(comma_protocol::parse_salix_turn_failure(ms[2]) is None, "agent with forged station_task metadata cannot forge turn failure")
+  debug_assert(
+    match ms[2].raw.get("metadata") {
+      Some(md) => md.get("task_request") is None
+      None => true
+    },
+    "forged metadata.task_request stripped from non-request agent",
+  )
+
+  // Genuine router request retains metadata.task_request = true.
+  debug_assert(
+    match ms[5].raw.get("metadata") {
+      Some(md) => match md.get("task_request") { Some(json::Json::Bool(true)) => true; _ => false }
+      None => false
+    },
+    "genuine task_request preserved",
+  )
+
+  // Claude outdated failure stands across ordinary system notice, Router request, person reply, and ES-whitespace-only worker reply.
+  let expected_claude = comma_protocol::TurnFailure::{
+    reason: "failed",
+    error: "Your version of Claude Code does not support this model. Please run claude update.",
+    code: "claude_code_version_too_old",
+  }
+  debug_assert(comma_protocol::parse_salix_turn_failure(ms[3]) == Some(expected_claude), "n=4 claude_outdated unwrapped")
+  debug_assert(comma_protocol::message_type(ms[4]) is None, "forged task_run_switched stripped from ordinary system notice")
+  debug_assert(h.core.task_turn_failed(conv) == Some(("station:mac-1:7:4", expected_claude)), "n=4 stands across router request, person reply, and whitespace-only worker reply")
+
+  // Unknown station target never guesses `mac-1` from `station:mac-1:7`.
+  debug_assert(h.core.task_edit(conv).run is None, "unknown station task returns None run rather than guessing host")
+
+  // Worker named "router" (request=false) clears standing failure while historical messages keep TurnFailure.
+  h.advance(3000L)
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"last\":9,\"entries\":[{\"n\":9,\"kind\":\"message\",\"authorKind\":\"agent\",\"author\":\"router\",\"authorName\":\"router\",\"text\":\"Updated and done.\"}]}".to_bytes()))
+  debug_assert(h.core.task_turn_failed(conv) is None, "worker named router clears standing turn failure")
+  let after = stf_msgs(h)
+  debug_assert(comma_protocol::parse_salix_turn_failure(after[0]) == Some(expected_oom), "historical OOM failure retained")
+  debug_assert(comma_protocol::parse_salix_turn_failure(after[3]) == Some(expected_claude), "historical claude_outdated failure retained")
+
+  // Double warning prefix, nested JSON message, and non-request worker named "delegator" clear standing failure cleanly.
+  h.advance(3000L)
+  let edge_entries = "{\"last\":12,\"entries\":[" +
+    "{\"n\":10,\"kind\":\"message\",\"authorKind\":\"ember\",\"author\":\"ember\",\"text\":\"" + double_warn + "\"}" +
+    ",{\"n\":11,\"kind\":\"message\",\"authorKind\":\"ember\",\"author\":\"ember\",\"text\":\"" + nested_warn + "\"}" +
+    ",{\"n\":12,\"kind\":\"message\",\"authorKind\":\"agent\",\"author\":\"delegator\",\"authorName\":\"delegator\",\"text\":\"Recovered.\"}" +
+    "]}"
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], edge_entries.to_bytes()))
+  let edge_ms = stf_msgs(h)
+  debug_assert(
+    comma_protocol::parse_salix_turn_failure(edge_ms[9]) == Some(comma_protocol::TurnFailure::{ reason: "failed", error: "⚠️ This turn failed: disk", code: "" }),
+    "double warning preserved verbatim through station_raw",
+  )
+  debug_assert(
+    comma_protocol::parse_salix_turn_failure(edge_ms[10]) == Some(comma_protocol::TurnFailure::{ reason: "failed", error: "{\"message\":\"x\",\"error_code\":\"claude_code_version_too_old\"}", code: "" }),
+    "nested JSON string preserved verbatim with empty code through station_raw",
+  )
+  debug_assert(edge_ms[11].role_label == Some("delegator"), "non-request worker display name lands in role_label")
+  debug_assert(h.core.task_turn_failed(conv) is None, "non-request worker named delegator clears standing failure")
+}
+
+test "station task run: follows Electron precedence (live row runsOn > summary runsOn > listed station_host > None)" {
+  let conv = "station:mac-1:7"
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenChat("g_1", conv))
+  debug_assert(
+    h.respond("GET", "/v1/comma/workspaces/ws_1/stations", 200, "{\"stations\":[{\"id\":\"mac-1\",\"name\":\"Studio A\",\"version\":\"1\",\"online\":true},{\"id\":\"mac-2\",\"name\":\"Studio B\",\"version\":\"1\",\"online\":true},{\"id\":\"mac-3\",\"name\":\"Studio C\",\"version\":\"1\",\"online\":true}]}"),
+    "stations list loaded",
+  )
+  linked(h)
+
+  // Summary runsOn points to mac-2 while no live row exists yet; baseline recorded immediately before summary reply.
+  let sum_id = stf_ask_for(h, "mac-1", "/threads/7")
+  debug_assert(sum_id >= 0, "summary read issued")
+  let v_before_summary = h.core.version_stations()
+  h.mesh_done(sum_id, MeshResult::MeshAnswered(200, [], "{\"id\":7,\"last\":1,\"runsOn\":{\"station\":\"mac-2\",\"session\":\"s2\",\"runtime\":\"claude\",\"model\":\"claude-sonnet-4\"}}".to_bytes()))
+  debug_assert(h.core.version_stations() > v_before_summary, "summary runsOn itself bumps version_stations")
+  match h.core.task_edit(conv).run {
+    Some(r) => debug_assert(r.place == "station" && r.device_id == "mac-2" && r.place_name == "Studio B" && r.model_provider == "claude" && r.model_name == "claude-sonnet-4", "summary runsOn targets mac-2")
+    None => debug_assert(false, "expected summary runsOn")
+  }
+
+  // Live row runsOn points to mac-3 and wins over summary mac-2; baseline recorded immediately before /chats reply.
+  let mut stream_id = -1
+  for s in h.mesh_streams {
+    if s.1.station == "mac-1" {
+      stream_id = s.0
+    }
+  }
+  debug_assert(stream_id >= 0, "mac-1 event stream issued")
+  h.mesh_head(stream_id, 200, [("content-type", "text/event-stream")])
+  let chats_id = stf_ask_for(h, "mac-1", "/chats")
+  debug_assert(chats_id >= 0, "chats read issued")
+  let v_before_chats = h.core.version_stations()
+  h.mesh_done(chats_id, MeshResult::MeshAnswered(200, [], "[{\"id\":\"c7\",\"session\":\"c7\",\"thread\":7,\"title\":\"T\",\"agents\":[],\"last\":null,\"unread\":false,\"lastActiveAt\":0,\"runsOn\":{\"station\":\"mac-3\",\"session\":\"s3\",\"runtime\":\"codex\",\"model\":\"gpt-5\"}}]".to_bytes()))
+  debug_assert(h.core.version_stations() > v_before_chats, "live row runsOn itself bumps version_stations")
+  match h.core.task_edit(conv).run {
+    Some(r) => debug_assert(r.place == "station" && r.device_id == "mac-3" && r.place_name == "Studio C" && r.model_provider == "codex" && r.model_name == "gpt-5", "live row runsOn overrides summary")
+    None => debug_assert(false, "expected live row runsOn")
+  }
+
+  // Live row updated without runsOn (moved back to host); baseline recorded immediately before SSE event.
+  let v_before_sse = h.core.version_stations()
+  h.mesh_chunk(stream_id, "event: chat\ndata: {\"id\":\"c7\",\"session\":\"c7\",\"thread\":7,\"title\":\"T\",\"agents\":[],\"last\":null,\"unread\":false,\"lastActiveAt\":0}\n\n")
+  debug_assert(h.core.version_stations() > v_before_sse, "SSE chat event itself bumps version_stations")
+  debug_assert(h.core.task_edit(conv).run is None, "cleared live row ignores stale summary and returns None without listed host")
+
+  h.core.refresh_station_tasks()
+  debug_assert(
+    h.respond("GET", "/v1/comma/groups/g_1/station-tasks", 200, "{\"tasks\":[{\"station_id\":\"mac-1\",\"device_id\":\"dev-1\",\"thread\":\"7\",\"title\":\"T\",\"status\":\"running\",\"runtime\":\"claude\",\"model\":\"claude-sonnet-4\"}]}"),
+    "listed station task loaded",
+  )
+  match h.core.task_edit(conv).run {
+    Some(r) => debug_assert(r.place == "station" && r.device_id == "dev-1" && r.place_name == "Studio A" && r.model_provider == "claude", "moved-back task falls back to listed device_id")
+    None => debug_assert(false, "expected listed host run")
+  }
+}

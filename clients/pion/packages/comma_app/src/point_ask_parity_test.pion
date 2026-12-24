@@ -537,7 +537,7 @@ test "point_ask morph: the compact pill morphs into the card, the window fitted 
 
 test "point_ask morph: a streaming answer, a direct expanded mount and reduced motion skip it (#7532)" {
   ui::set_reduced_motion(Some(false))
-  // 1. A draft arriving mid-morph puts the card at its end at once.
+  // 1. A draft arriving mid-morph grows the card from where it is drawn: no jump, no way back.
   let state = pa_morph_state()
   let fits : Array[Double] = []
   let t = pa_morph_panel(state, fits)
@@ -545,11 +545,20 @@ test "point_ask morph: a streaming answer, a direct expanded mount and reduced m
   t.type_text("Who approves?")
   t.key(ui::key_enter)
   t.frame(ms=16.0)
-  debug_assert(pa_face(t).3 < fits[fits.length() - 1] - 1.0, "morph running")
+  let running = pa_face(t).3
+  debug_assert(running < fits[fits.length() - 1] - 1.0, "morph running")
   state.set(PointAskUiState::{ ..state.untracked(), draft_text: "Finance approves all Q4 budget changes." })
   t.frame(ms=16.0)
+  let mut was = pa_face(t).3
+  debug_assert(was >= running - 0.01 && was < running + (fits[fits.length() - 1] - running) * 0.6, "streaming draft goes on from where the card was: \{running} -> \{was}")
+  for _ in 0..<24 {
+    t.frame(ms=16.0)
+    let h = pa_face(t).3
+    debug_assert(h >= was - 0.01, "the card never shrinks as it grows: \{was} -> \{h}")
+    was = h
+  }
   let f = pa_face(t)
-  debug_assert((f.3 - fits[fits.length() - 1]).abs() < 0.5 && f.4 == comma_tokens::radius_2xl, "streaming draft lets the morph go at once")
+  debug_assert((f.3 - fits[fits.length() - 1]).abs() < 0.5 && f.4 == comma_tokens::radius_2xl, "and ends whole")
   // (back to the pill mid-morph: the pill as it was, nothing of the morph left)
   let pill_h = fits[0]
   state.set(PointAskUiState::{ ..pa_morph_state().untracked() })
@@ -585,6 +594,247 @@ test "point_ask morph: a streaming answer, a direct expanded mount and reduced m
   debug_assert((r.3 - fits3[fits3.length() - 1]).abs() < 0.5 && r.4 == comma_tokens::radius_2xl, "reduced motion skips the morph")
   debug_assert(pa_alpha_of(t3, comma_ui::colors().bg_brand_solid) == 0xFFL, "reduced motion: question bubble there at once")
   t3.dispose()
+  ui::set_reduced_motion(None)
+}
+
+// (pa_face, however see-through it is as it goes)
+fn pa_going(t : ui::Tester) -> (Double, Double, Double, Double, Double) {
+  let bg = comma_ui::colors().main_panel_bg & 0xFFFFFF00L
+  let mut best = (0.0, 0.0, 0.0, 0.0, 0.0)
+  for r in t.drawn_rect_corners() {
+    if (r.4 & 0xFFFFFF00L) == bg && (r.4 & 0xFFL) > 0L && r.2 * r.3 > best.2 * best.3 {
+      best = (r.0, r.1, r.2, r.3, r.5.0)
+    }
+  }
+  best
+}
+
+fn pa_near(a : (Double, Double, Double, Double, Double), b : (Double, Double, Double, Double, Double), by : Double) -> Bool {
+  (a.0 - b.0).abs() <= by && (a.1 - b.1).abs() <= by && (a.2 - b.2).abs() <= by && (a.3 - b.3).abs() <= by
+}
+
+// (words drawn, and not see-through)
+fn pa_seen(t : ui::Tester, s : String) -> Bool {
+  for w in t.words() {
+    if w.0 == s && w.5 > 0.0 {
+      return true
+    }
+  }
+  false
+}
+
+fn pa_at(r : (Double, Double, Double, Double, Double)) -> String {
+  "\{r.0},\{r.1} \{r.2}x\{r.3}"
+}
+
+test "point_ask surface: the picked label becomes the composer, and the card goes back to it with what it said" {
+  let room = (960.0, 700.0)
+  let picked = PointAskUiState::{ ..pa_morph_state().untracked(), summary: "Launch budget", bx: 200.0, by: 160.0, bw: 520.0, bh: 60.0, input_top: Some(228.0) }
+  let noop = fn() { () }
+  // (the label as the overlay draws it)
+  let hovered = signals::signal(PointAskUiState::{ ..picked, input_top: None })
+  let taken = signals::signal(false)
+  let over = ui::Tester::tree(fn(root) { point_ask_overlay_node(root, hovered, noop, noop, noop, taken~) }, w=room.0, h=room.1)
+  over.run_for(80.0)
+  let label = pa_face(over)
+  debug_assert(label.2 > 100.0 && label.2 < 320.0, "the label drawn: \{pa_at(label)}")
+  taken.set(true)
+  over.frame(ms=16.0)
+  debug_assert(!pa_seen(over, "Launch budget"), "the label is the panel's once taken")
+  over.dispose()
+
+  for still in [false, true] {
+    ui::set_reduced_motion(Some(still))
+    let state = signals::signal(point_ask_closed_ui)
+    let place : signals::Signal[Option[PointPlace]] = signals::signal(None)
+    let opened = signals::signal(0); let ended = signals::signal(0)
+    let leaving = signals::signal(false)
+    let opens = signals::ref_new(0); let lefts = signals::ref_new(0)
+    let put = fn() { place.set(Some(PointPlace::{ card: (250.0, 228.0, 420.0), overlay: (0.0, 0.0), room })) }
+    put()
+    let t = ui::Tester::tree(fn(root) {
+      point_ask_panel_node(root, state, fn(q) {
+        state.set(PointAskUiState::{ ..state.untracked(), question: q, awaiting: true })
+      }, noop, noop, ended~, place~, opened~, on_opened=fn() { opens.v += 1 }, leaving~, on_left=fn() { lefts.v += 1 })
+    }, w=room.0, h=room.1)
+    t.run_for(80.0)
+    debug_assert(pa_face(t).2 == 0.0, "nothing seen before a pick")
+    // 1. Picked: from the label's place and size to the composer's, never back.
+    for turn in [1, 2] {
+      state.set(picked); put(); opened.set(turn)
+      t.frame(ms=1.0)
+      let first = pa_face(t)
+      let whole = (250.0, 228.0, 420.0, point_input_height(), 0.0)
+      if still {
+        t.frame(ms=16.0)
+        debug_assert(pa_near(pa_face(t), whole, 0.5), "reduced motion: the composer at once: \{pa_at(pa_face(t))}")
+      } else {
+        debug_assert(pa_near(first, label, (whole.2 - label.2) * 0.1), "starts as the label: \{pa_at(first)} is \{pa_at(label)}")
+        let mut wide = first.2
+        for _ in 0..<20 {
+          t.frame(ms=16.0)
+          let f = pa_face(t)
+          debug_assert(f.2 >= wide - 0.01, "only grows: \{wide} -> \{f.2}")
+          wide = f.2
+        }
+        debug_assert(pa_near(pa_face(t), whole, 0.5), "ends as the composer: \{pa_at(pa_face(t))}")
+      }
+      debug_assert(opens.v == turn, "told once that the label is the panel's: \{opens.v}")
+      debug_assert(t.focused().is_some() && t.field_words() == "", "an empty field, ready to type")
+      t.type_text("Who approves?")
+      t.key(ui::key_enter)
+      t.run_for(400.0)
+      let card = pa_face(t)
+      debug_assert(card.3 > 100.0 && pa_has_word(t, "Who approves?"), "the card: \{pa_at(card)}")
+      // 2. The selection is let go as the panel leaves: it still says it, on its way back to the label.
+      leaving.set(true); state.set(point_ask_closed_ui); ended.set(turn)
+      if still {
+        t.frame(ms=16.0); t.frame(ms=16.0)
+      } else {
+        t.frame(ms=16.0)
+        debug_assert(pa_has_word(t, "Who approves?") && lefts.v == turn - 1, "what it said goes with it")
+        let mut from = pa_going(t)
+        for _ in 0..<12 {
+          t.frame(ms=16.0)
+          let f = pa_going(t)
+          debug_assert(f.2 <= from.2 + 0.01 && f.3 <= from.3 + 0.01, "only shrinks: \{pa_at(from)} -> \{pa_at(f)}")
+          from = f
+        }
+        debug_assert(pa_near(from, label, 4.0), "back at the label: \{pa_at(from)} is \{pa_at(label)}")
+        t.run_for(48.0)
+      }
+      debug_assert(lefts.v == turn, "told once that it is gone: \{lefts.v}")
+      leaving.set(false)
+      t.frame(ms=16.0)
+      debug_assert(pa_face(t).2 == 0.0 && !pa_seen(t, "Who approves?"), "nothing left of it")
+    }
+    t.dispose()
+  }
+  ui::set_reduced_motion(None)
+}
+
+test "point_ask overlay: the box fades where it was once its target needs no marking, though the selection is let go" {
+  ui::set_reduced_motion(Some(false))
+  let picked = PointAskUiState::{ ..pa_morph_state().untracked(), summary: "Launch budget", bx: 200.0, by: 160.0, bw: 520.0, bh: 60.0, input_top: Some(228.0) }
+  // (the box's fill: where it is, and how much of it is seen)
+  let box = fn(t : ui::Tester) -> (Double, Double, Double, Double, Int64) {
+    for r in t.drawn_rects() {
+      if (r.4 & 0xFFFFFF00L) == (comma_ui::colors().bg_brand_solid & 0xFFFFFF00L) && (r.4 & 0xFFL) > 0L && r.2 > 500.0 { return (r.0, r.1, r.2, r.3, r.4 & 0xFFL) }
+    }
+    (0.0, 0.0, 0.0, 0.0, 0L)
+  }
+  let state = signals::signal(picked)
+  let unmark : signals::Signal[Option[PointMark]] = signals::signal(None)
+  let gone = signals::ref_new(0)
+  let t = ui::Tester::tree(fn(root) {
+    point_ask_overlay_node(root, state, fn() { () }, fn() { () }, fn() { () }, unmark~, on_unmarked=fn() { gone.v += 1 })
+  }, w=960.0, h=700.0)
+  t.run_for(80.0)
+  let whole = box(t)
+  debug_assert(whole.0 == 200.0 && whole.2 == 520.0 && whole.4 > 0L, "marked")
+  let fades = fn(frames : Int) {
+    let mut last = whole.4; let mut between = false
+    for _ in 0..<frames {
+      t.frame(ms=16.0)
+      let now = box(t)
+      if now.4 > 0L { debug_assert((now.0, now.1, now.2, now.3) == (whole.0, whole.1, whole.2, whole.3), "where it was") }
+      debug_assert(now.4 <= last, "only fades: \{last} -> \{now.4}")
+      if now.4 > 0L && now.4 < whole.4 { between = true }
+      last = now.4
+    }
+    debug_assert(between && last == 0L, "faded, not cut: \{last}")
+  }
+  // 1. A question sent: at once, the selection still there.
+  state.set(PointAskUiState::{ ..picked, question: "Who approves?", awaiting: true })
+  unmark.set(Some(PointMark::asked(picked)))
+  fades(10)
+  debug_assert(gone.v == 1, "told once: \{gone.v}")
+  // 2. The next selection is marked whole.
+  unmark.set(None); state.set(picked); t.frame(ms=16.0)
+  debug_assert(box(t) == whole, "marked anew")
+  // 3. Closed with nothing sent: the box waits for the panel to be on its way, then goes; the label is the panel's.
+  unmark.set(Some(PointMark::closed(picked))); state.set(point_ask_closed_ui)
+  t.run_for(64.0)
+  debug_assert(box(t) == whole && !pa_seen(t, "Launch budget"), "still marked, no second label")
+  fades(12)
+  debug_assert(gone.v == 2, "told once more: \{gone.v}")
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "point_ask surface: the thinking bubble becomes the reply's, never wider than the wider of the two" {
+  ui::set_reduced_motion(Some(false))
+  let widest = fn(t : ui::Tester) {
+    let mut w = 0.0
+    for r in t.drawn_rects() { if r.4 == comma_ui::colors().markdown_bg_message && r.3 > 20.0 && r.2 > w { w = r.2 } }
+    w
+  }
+  let state = signals::signal(PointAskUiState::{ ..pa_morph_state().untracked(), question: "Who approves?", awaiting: true })
+  let t = pa_morph_panel(state, [])
+  t.run_for(400.0)
+  let thinking = widest(t)
+  state.set(PointAskUiState::{ ..state.untracked(), draft_text: "Finance does, on Thursday." })
+  t.frame(ms=16.0)
+  let seen : Array[Double] = [widest(t)]
+  for _ in 0..<20 { t.frame(ms=16.0); seen.push(widest(t)) }
+  let reply = seen[seen.length() - 1]
+  let most = if thinking > reply { thinking } else { reply }
+  debug_assert(thinking > 40.0 && reply > 40.0 && reply < 300.0, "both drawn: \{thinking}, \{reply}")
+  for w in seen { debug_assert(w <= most + 1.0, "no wider on its way: \{w} of \{most}") }
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "point_ask surface: a card over its target grows up from it and gets shorter, its foot still" {
+  ui::set_reduced_motion(Some(false))
+  let foot = 600.0
+  let state = signals::signal(PointAskUiState::{ ..pa_morph_state().untracked(), bx: 200.0, by: foot + 8.0, bw: 520.0, bh: 60.0, input_top: Some(foot - point_input_height()) })
+  let at = fn(h : Double) { Some(PointPlace::{ card: (250.0, foot - h, 420.0), overlay: (0.0, 0.0), room: (960.0, 700.0) }) }
+  let place = signals::signal(at(point_input_height()))
+  let opened = signals::signal(1)
+  let t = ui::Tester::tree(fn(root) {
+    point_ask_panel_node(root, state, fn(q) {
+      state.set(PointAskUiState::{ ..state.untracked(), question: q, awaiting: true, answer: "", draft_text: "" })
+    }, fn() { () }, fn() { () }, place~, opened~, fitted=fn(h) { place.set(at(h)) })
+  }, w=960.0, h=700.0)
+  t.run_for(400.0)
+  let mut top = pa_face(t).1
+  debug_assert((top + point_input_height() - foot).abs() < 0.5, "the composer stands over the target")
+  let now_top = fn() { match place.untracked() { Some(p) => p.card.1; None => 0.0 } }
+  let steps = fn(what : String) {
+    let start = top
+    let mut between = false
+    for _ in 0..<26 {
+      t.frame(ms=16.0)
+      let f = pa_face(t)
+      debug_assert((f.1 + f.3 - foot).abs() < 1.0, "\{what}: its foot stays: \{pa_at(f)}")
+      debug_assert(f.1 <= top + 0.01, "\{what}: it only goes up")
+      if f.1 < start - 2.0 && f.1 > now_top() + 2.0 { between = true }
+      top = f.1
+    }
+    debug_assert(between && (top - now_top()).abs() < 0.5, "\{what}: seen on its way, then there")
+  }
+  t.type_text("Who approves?"); t.key(ui::key_enter)
+  steps("sent")
+  state.set(PointAskUiState::{ ..state.untracked(), awaiting: false, answer: "Finance approves.\n\nThen legal reads it.\n\nThen it goes out." })
+  steps("answered")
+  // (shorter: the next question clears the answer, then it is not sent)
+  let shorter = fn(what : String) {
+    let mut low = top
+    for _ in 0..<26 {
+      t.frame(ms=16.0)
+      let f = pa_face(t)
+      debug_assert((f.1 + f.3 - foot).abs() < 1.0, "\{what}: its foot stays: \{pa_at(f)}")
+      if f.1 > low { low = f.1 }
+    }
+    debug_assert(low > top + 20.0, "\{what}: shorter: \{top} -> \{low}")
+    top = pa_face(t).1
+  }
+  t.type_text("And after?"); t.key(ui::key_enter)
+  shorter("asked again")
+  state.set(PointAskUiState::{ ..state.untracked(), awaiting: false, failed: true })
+  shorter("failed")
+  t.dispose()
   ui::set_reduced_motion(None)
 }
 

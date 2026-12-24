@@ -290,7 +290,7 @@ fn Bridge::analytics_conversations(self : Bridge) -> Unit {
   }
   a.convs_seen = seen
   let home_view = match route {
-    comma_app_state::Route::Home => core.home_chat().chat
+    comma_app_state::Route::Home => self.home_view().chat
     _ => None
   }
   let route_conv = match route {
@@ -636,7 +636,7 @@ fn Bridge::analytics_send_asked(self : Bridge, thread : String) -> Option[Analyt
       let attempt = r.send_requested(surface, (self.analytics.since_start)())
       self.analytics_flush()
       let made_before = self.ports.core.sends_made()
-      let workspace = if thread == "home" { self.ports.core.home_chat().workspace_id } else { None }
+      let workspace = if thread == "home" { self.home_view().workspace_id } else { None }
       Some(AnalyticsSendWait::{ attempt, thread, made_before, local_seq: self.extra.local_models.next_local_send_id, workspace })
     }
     None => None
@@ -668,7 +668,7 @@ fn Bridge::analytics_send_dispatched(self : Bridge, asked : Option[AnalyticsSend
   match asked {
     Some(w) => {
       let taken = self.ports.core.sends_made() > w.made_before
-      let home = if w.thread == "home" { self.ports.core.home_chat().status } else { "" }
+      let home = if w.thread == "home" { self.home_view().status } else { "" }
       if taken && home != "" && home != "ready" {
         // (held by the core till Home's chat is resolved: the desktop app sends only once it is)
         self.analytics.waits.push(w)
@@ -689,10 +689,9 @@ fn Bridge::analytics_send_dispatched(self : Bridge, asked : Option[AnalyticsSend
 // workspace's Home is shown)
 fn Bridge::analytics_sends(self : Bridge, r : comma_app_state::AnalyticsReporter) -> Unit {
   let a = self.analytics
-  let core = self.ports.core
   let left : Array[AnalyticsSendWait] = []
   for w in a.waits {
-    let home = core.home_chat()
+    let home = self.home_view()
     let status = home.status
     if home.workspace_id != w.workspace {
       // (another workspace's Home shown since: this one's attempt is let go unanswered, as RouteScreens.tsx's attempt

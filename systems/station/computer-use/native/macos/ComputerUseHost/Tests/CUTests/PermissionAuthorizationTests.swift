@@ -111,9 +111,9 @@ final class PermissionAuthorizationTests: XCTestCase {
     func testAdvancesOnlyAfterTheRequestedPermissionIsGranted() {
         var accessibility = false
         var screenshots = false
-        let model = PermissionAuthViewModel { pane in
-            pane == .accessibility ? accessibility : screenshots
-        }
+        let model = PermissionAuthViewModel(
+            permissionProbe: { $0 == .accessibility ? accessibility : screenshots }, freshProbe: nil
+        )
         var snapshots: [[Bool]] = []
         model.onRowsChanged = { snapshots.append($0.map(\.granted)) }
         var opened: [PermissionPane] = []
@@ -138,7 +138,7 @@ final class PermissionAuthorizationTests: XCTestCase {
     @MainActor
     func testClosingStopsAutomaticProgression() {
         var granted = false
-        let model = PermissionAuthViewModel { $0 == .accessibility && granted }
+        let model = PermissionAuthViewModel(permissionProbe: { $0 == .accessibility && granted }, freshProbe: nil)
         var opened: [PermissionPane] = []
         model.onAuthorize = { opened.append($0) }
         model.beginAuthorization(.accessibility)

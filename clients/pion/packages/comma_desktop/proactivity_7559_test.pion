@@ -277,10 +277,10 @@ test "Wave 4.3A host: the sample card, the page's report, an app unmuted and the
   debug_assert(r.reported && r.sensor_status == "running" && r.accessibility_granted && r.daily_show_limit == DAILY_SHOW_LIMIT, "reported")
   // (the ready drafts: asked for the workspace, kept while it is still the one asked)
   h.list_drafts("ws-1")
-  debug_assert(api_ctx.recv() == Some(ProactivityApiCmd::ListDrafts("ws-1")), "listDrafts asked")
-  let (method, path, _) = encode_proactivity_api_request(ProactivityApiCmd::ListDrafts("ws 1"))
+  debug_assert(api_ctx.recv() == Some(ProactivityApiCmd::ListDrafts("ws-1", h.service.governance.auth_epoch)), "listDrafts asked")
+  let (method, path, _) = encode_proactivity_api_request(ProactivityApiCmd::ListDrafts("ws 1", 0))
   debug_assert(method == "GET" && path == "/v1/comma/proactive/drafts?workspace_id=ws%201", "its request")
-  match interpret_proactivity_api_response(ProactivityApiCmd::ListDrafts("ws-1"), 200, "{\"drafts\":[{\"draft_id\":\"d1\",\"draft_rev\":2,\"root_key\":\"r\",\"mail_key\":\"m\",\"title\":\"Q4 review\",\"expires_at_ms\":99}]}") {
+  match interpret_proactivity_api_response(ProactivityApiCmd::ListDrafts("ws-1", h.service.governance.auth_epoch), 200, "{\"drafts\":[{\"draft_id\":\"d1\",\"draft_rev\":2,\"root_key\":\"r\",\"mail_key\":\"m\",\"title\":\"Q4 review\",\"expires_at_ms\":99}]}") {
     Some(ev) => api_ctx.emit(ev)
     None => ()
   }

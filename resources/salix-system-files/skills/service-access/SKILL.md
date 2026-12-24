@@ -25,11 +25,10 @@ Comma plugins are built-in integrations on the Comma Plugins page, such as
 Notion, GitHub, Gmail, or Stripe. Use one before MCP when it covers the service.
 Only a Router installs plugins. A Worker asks its Router.
 
-1. Call `plugin.request_install` with `plugin_id` (for example `notion`) and
-   `reason`: one sentence, in the user's language, that says what the plugin is
-   for here. You do not need to check first: an installed plugin returns
-   `installed` immediately, and an unknown `plugin_id` returns the plugin
-   catalog.
+1. Read `plugin.request_install` with `help` (`cft_tool_help` on CMFT) before
+   its first call, then call it with `plugin_id` (e.g. `notion`) and `reason`
+   (one sentence in the user's language). No prior check needed: installed
+   returns `installed`; unknown returns the catalog.
 2. Otherwise the Comma chat shows the user an install card. Do not send a link
    or steps. The call returns `installed`, `declined`, or `expired`. On
    `installed`, the plugin is already enabled in this Workspace: if the user

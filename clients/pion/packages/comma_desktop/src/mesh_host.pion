@@ -1,58 +1,10 @@
-// This desktop's endpoint on the mesh (comma_mesh): the clients' iroh found where the package carries it
-// (`resources/native/<os>/<arch>/`, as package.sh and package-win.ps1 lay it, then COMMA_MESH_LIB), or said
-// unavailable: a build without it reaches no station, and never pretends to.
-//
-// `--mesh-probe [<station id>@<ip:port>]`: loads it, binds an endpoint with a fresh key and, given a station, dials it
-// and says `hello` with no credential: the station's refusal (`unauthorized`) proves the QUIC path and the protocol.
-// JSON on stdout; exit 0 when the library loaded and the endpoint bound and, given a station, it answered `welcome` or
-// `unauthorized`; anything else (no answer, a broken frame) is `ok: false` and exit 1.
+// `--mesh-probe [<station id>@<ip:port>]`: starts this desktop's mesh (comma_mesh), binds an endpoint with a fresh key
+// and, given a station, dials it and says `hello` with no credential: the station's refusal (`unauthorized`) proves the
+// QUIC path and the protocol. JSON on stdout; exit 0 when the endpoint bound and, given a station, it answered `welcome`
+// or `unauthorized`; anything else (no answer, a broken frame) is `ok: false` and exit 1.
 
 import "comma_mesh"
 import "comma_net"
-
-///|
-/// Where to look for the library, in order: COMMA_MESH_LIB, then the package's native directory for this machine.
-pub fn mesh_library_candidates(os : DesktopOs, env : String, resources : String, arch : String) -> Array[String] {
-  let out : Array[String] = []
-  if env != "" {
-    out.push(env)
-  }
-  if resources == "" {
-    return out
-  }
-  let (sep, os_dir, name) = match os {
-    DesktopOs::MacOS => ("/", "darwin", comma_mesh::mesh_library_name("macos"))
-    DesktopOs::Windows => ("\\", "win32", comma_mesh::mesh_library_name("windows"))
-    DesktopOs::Linux => ("/", "linux", comma_mesh::mesh_library_name("linux"))
-  }
-  let arches = if arch != "" { [arch] } else { ["arm64", "x64"] }
-  for a in arches {
-    out.push(resources + sep + "native" + sep + os_dir + sep + a + sep + name)
-  }
-  out
-}
-
-///|
-/// Where the clients' iroh is for this app (COMMA_MESH_LIB, then the package's): "" when it is not there.
-pub fn mesh_library_path(w : World, resources : String) -> String {
-  for p in mesh_library_candidates(desktop_os(), env_get(w, "COMMA_MESH_LIB").unwrap_or(""), resources, "") {
-    if fs_exists(w, p) {
-      return p
-    }
-  }
-  ""
-}
-
-///|
-/// Loads the first candidate that is the mesh's library: its path, or "" when none is (the mesh is unavailable).
-pub fn load_mesh(w : World, candidates : Array[String]) -> String {
-  for p in candidates {
-    if fs_exists(w, p) && comma_mesh::mesh_load(p) {
-      return p
-    }
-  }
-  ""
-}
 
 fn mesh_json_str(s : String) -> String {
   let sb = StringBuilder::new()
@@ -72,22 +24,28 @@ fn mesh_json_str(s : String) -> String {
   sb.to_string()
 }
 
-pub fn mesh_probe(w : World, station : String, resources : String) -> Int {
-  let lib = load_mesh(w, mesh_library_candidates(desktop_os(), env_get(w, "COMMA_MESH_LIB").unwrap_or(""), resources, ""))
-  if lib == "" {
-    io_println("{\"ok\":false,\"error\":\"unavailable\",\"message\":\"The mesh's library is not in this package.\"}")
+pub fn mesh_probe(world : World, station : String) -> Int {
+  let mut code = 1
+  scope(world, fn(s : Scope) -> Unit { code = probe_mesh(world, s, station) })
+  code
+}
+
+/// Closes the mesh whatever it finds: `s` ends only once its threads have.
+fn probe_mesh(world : World, s : Scope, station : String) -> Int {
+  if !comma_mesh::mesh_open(world, s) {
+    io_println("{\"ok\":false,\"error\":\"unavailable\",\"message\":\"The mesh does not start.\"}")
     return 1
   }
   let c = comma_mesh::MeshCaller::new()
   let endpoint = match comma_mesh::mesh_bind(c, comma_net::os_random(32)) {
     Ok(e) => e
     Err(e) => {
-      io_println("{\"ok\":false,\"library\":" + mesh_json_str(lib) + ",\"error\":" + mesh_json_str(e.code) + ",\"message\":" + mesh_json_str(e.message) + "}")
+      io_println("{\"ok\":false,\"error\":" + mesh_json_str(e.code) + ",\"message\":" + mesh_json_str(e.message) + "}")
       comma_mesh::mesh_close()
       return 1
     }
   }
-  let head = "{\"library\":" + mesh_json_str(lib) + ",\"endpoint\":" + mesh_json_str(endpoint.id)
+  let head = "{\"endpoint\":" + mesh_json_str(endpoint.id)
   if station == "" {
     io_println("{\"ok\":true," + head.slice(1, head.length()) + "}")
     comma_mesh::mesh_close()

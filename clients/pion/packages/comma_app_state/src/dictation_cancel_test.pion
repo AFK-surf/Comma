@@ -1,0 +1,70 @@
+// A dictation confirmed and one given up ask the host for different things: Confirm stops the microphone for its words
+// (`StopDictation`), giving up keeps nothing (`CancelDictation`), wherever the dictation is; a dictation whose words
+// came ends idle with neither. Another account, workspace or no session gives the one under way up.
+// Old behavior: giving up asked for `StopDictation` while it listened and for nothing after; a sign-out or a switch
+// forgot the dictation and left the microphone on.
+
+fn dc_do(m : AppModel, e : DictationEvent) -> Array[Effect] {
+  m.dispatch(AppAction::More(MoreAct::Dictate(e)))
+}
+
+// (a dictation brought to `at`: 1 asked, 2 listening, 3 finishing with words heard, 4 transcribing)
+fn dc_model(at : Int) -> AppModel {
+  let m = AppModel::new(tasks=[])
+  if at >= 1 { let _ = dc_do(m, DictationEvent::Start) }
+  if at >= 2 { let _ = dc_do(m, DictationEvent::Ticket) }
+  if at == 3 { let _ = dc_do(m, DictationEvent::Heard("words", true)) }
+  if at >= 3 { let _ = dc_do(m, DictationEvent::Stop) }
+  if at == 4 { let _ = dc_do(m, DictationEvent::Ended("")) }
+  m
+}
+
+fn dc_said(fx : Array[Effect]) -> Array[MoreCmd] {
+  let out : Array[MoreCmd] = []
+  for e in fx {
+    match e {
+      Effect::More(MoreCmd::StartDictation) => out.push(MoreCmd::StartDictation)
+      Effect::More(MoreCmd::StopDictation) => out.push(MoreCmd::StopDictation)
+      Effect::More(MoreCmd::CancelDictation) => out.push(MoreCmd::CancelDictation)
+      _ => ()
+    }
+  }
+  out
+}
+
+test "dictation: Confirm stops for its words; giving up cancels from every state; words that came ask for nothing" {
+  let stopping = dc_model(2)
+  debug_assert(dc_said(dc_do(stopping, DictationEvent::Stop)) == [MoreCmd::StopDictation], "confirmed")
+  for at in 1..<5 {
+    let m = dc_model(at)
+    debug_assert(dc_said(dc_do(m, DictationEvent::Cancel)) == [MoreCmd::CancelDictation], "given up at \{at}")
+    debug_assert(m.more.dictation.get() == Dictation::DictationIdle, "idle from \{at}")
+  }
+  debug_assert(dc_said(dc_do(dc_model(1), DictationEvent::Stop)) == [MoreCmd::CancelDictation], "stopped before it listened: nothing to transcribe")
+  debug_assert(dc_said(dc_do(dc_model(3), DictationEvent::Ended("more"))).length() == 0, "its words heard live: over")
+  debug_assert(dc_said(dc_do(dc_model(4), DictationEvent::Transcribed("hello"))).length() == 0, "transcribed: over")
+  debug_assert(dc_said(dc_do(dc_model(0), DictationEvent::Cancel)).length() == 0, "none to give up")
+}
+
+test "dictation: a sign-out, another account and another workspace give up the one under way, and only that" {
+  for at in 1..<5 {
+    for how in 0..<3 {
+      let m = dc_model(at)
+      m.user_id.set("u_1")
+      m.more.dictation_for.set(7)
+      m.ui.voice.set(if at == 2 { VoiceState::VoiceListening } else { VoiceState::VoiceIdle })
+      let fx = m.dispatch(match how { 0 => AppAction::SignedOut; 1 => AppAction::AccountSwitched("u_2"); _ => AppAction::WorkspaceSwitched })
+      debug_assert(dc_said(fx) == [MoreCmd::CancelDictation], "given up once (\{how} at \{at})")
+      debug_assert(m.more.dictation.get() == Dictation::DictationIdle && m.more.dictation_for.get() == 0 && m.ui.voice.get() == VoiceState::VoiceIdle, "forgotten (\{how} at \{at})")
+    }
+  }
+  // (the voice on with no composer's dictation: the microphone is given up too)
+  let voice = dc_model(0)
+  voice.ui.voice.set(VoiceState::VoiceListening)
+  debug_assert(dc_said(voice.dispatch(AppAction::WorkspaceSwitched)) == [MoreCmd::CancelDictation], "the voice alone")
+  // (none under way, or the same account said again: nothing asked)
+  debug_assert(dc_said(dc_model(0).dispatch(AppAction::SignedOut)).length() == 0 && dc_said(dc_model(0).dispatch(AppAction::WorkspaceSwitched)).length() == 0, "nothing under way")
+  let same = dc_model(2)
+  same.user_id.set("u_1")
+  debug_assert(dc_said(same.dispatch(AppAction::AccountSwitched("u_1"))).length() == 0 && same.more.dictation.get() is Dictation::Listening(_, _), "the same account's goes on")
+}

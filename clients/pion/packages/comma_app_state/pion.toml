@@ -16,3 +16,4 @@ json = { workspace = true }
 url = { workspace = true }
 utf16 = { workspace = true }
 ecma_string = { workspace = true }
+text = { workspace = true }

@@ -1489,7 +1489,29 @@ fn credential_valid(v : String) -> Bool {
 /// `PluginNotices`, PluginCredentialsDialog.tsx, PluginScanDialog.tsx): the credential it asks for (a secret typed, a
 /// connect line to copy, a code pasted back after a Google sign-in) or its scan's code. Made once, in `host`.
 pub fn plugin_install_dialogs(host : view::View, m : comma_app_state::AppModel, layer : comma_ui::Layer) -> Unit {
-  let feed = fn() { m.more.plugin_install.get() }
+  let muted_acct : signals::Signal[Option[(String, String, Int)]] = signals::signal(None)
+  let raw_feed = fn() { m.more.plugin_install.get() }
+  let unmuted = signals::computed_by(fn(_last : Option[Option[comma_app_state::PluginInstallFeed]]) {
+    let cur_ws = m.ui.workspace_id.get()
+    match raw_feed() {
+      Some(f) => if f.workspace == cur_ws && muted_acct.get() != Some((f.workspace, f.plugin_id, f.request)) { Some(f) } else { None }
+      None => None
+    }
+  }, same=fn(a, b) { a == b }, loc="plugins.pion:install_feed")
+  let feed = fn() { unmuted.get() }
+  host.reacts(raw_feed, fn(cur : Option[comma_app_state::PluginInstallFeed]) -> Unit {
+    match (cur, signals::untracked(fn() { muted_acct.get() })) {
+      (None, Some(_)) => muted_acct.set(None)
+      (Some(f), Some(k)) => if (f.workspace, f.plugin_id, f.request) != k { muted_acct.set(None) }
+      _ => ()
+    }
+  }, at_start=false)
+  host.reacts(fn() { m.account.get().email }, fn(_e : String) -> Unit {
+    match signals::untracked(raw_feed) {
+      Some(f) => muted_acct.set(Some((f.workspace, f.plugin_id, f.request)))
+      None => ()
+    }
+  }, at_start=false)
   credentials_dialog(host, m, feed, layer)
   connect_line_dialog(host, m, feed, layer)
   oauth_code_dialog(host, m, feed, layer)
@@ -1537,6 +1559,19 @@ fn shown_install(feed : () -> Option[comma_app_state::PluginInstallFeed]) -> com
   }
 }
 
+fn install_dialog_latched(mine : () -> Option[comma_app_state::PluginInstallFeed]) -> (() -> comma_app_state::PluginInstallFeed, () -> Unit) {
+  comma_ui::latched_clearable(fn() { mine().is_some() }, fn() { shown_install(mine) })
+}
+
+fn watch_install_scope_reset(host : view::View, m : comma_app_state::AppModel, mine : () -> Option[comma_app_state::PluginInstallFeed], open : signals::Signal[Bool], clear : () -> Unit) -> Unit {
+  host.reacts(fn() { (m.account.get().email, m.ui.workspace_id.get()) }, fn(_k : (String, String)) -> Unit {
+    if signals::untracked(mine).is_none() {
+      open.set(false)
+      clear()
+    }
+  }, at_start=false)
+}
+
 // (what the credential's refusal says: why it was refused, else the server's own words, "" none)
 fn install_refusal(f : comma_app_state::PluginInstallFeed) -> String {
   if f.refused != "" { plugin_failure_words(f.refused) } else { f.said }
@@ -1558,27 +1593,39 @@ fn credentials_dialog(host : view::View, m : comma_app_state::AppModel, feed : (
   let field = ui::Field::new()
   let typed = signals::signal("")
   let (open, mine) = install_dialog_open(host, feed, "credentials", fn(f) { more_do(m, comma_app_state::MoreCmd::ClosePluginCredentials(f.workspace, f.plugin_id, f.request)) })
-  let shown = fn() { shown_install(mine) }
-  // (empty as it opens, and again for another request's form shown in its place: PluginCredentialsDialog is keyed by
-  // the form, pluginInstall.tsx:356, so nothing typed for one goes with another)
-  host.reacts(fn() { let f = shown(); (open.get(), f.workspace, f.request, f.attempt) }, fn(_k : (Bool, String, Int, String)) -> Unit {
+  let (shown, clear_shown) = install_dialog_latched(mine)
+  let (kept_mine, clear_mine) = comma_ui::latched_clearable(fn() { mine().is_some() }, mine)
+  let clear_sensitive = fn() {
     if field.text() != "" {
       field.set("")
     }
     if signals::untracked(fn() { typed.get() }) != "" {
       typed.set("")
     }
+    clear_shown()
+    clear_mine()
+  }
+  watch_install_scope_reset(host, m, mine, open, clear_sensitive)
+  // (empty as it opens, and again for another request's form shown in its place: PluginCredentialsDialog is keyed by
+  // the form, pluginInstall.tsx:356, so nothing typed for one goes with another)
+  host.reacts(fn() { let f = shown_install(mine); (open.get(), f.workspace, f.request, f.attempt) }, fn(k : (Bool, String, Int, String)) -> Unit {
+    if k.0 {
+      if field.text() != "" {
+        field.set("")
+      }
+      if signals::untracked(fn() { typed.get() }) != "" {
+        typed.set("")
+      }
+    }
   })
   // (its words are its form's while it shows: read as it opens and again for another request's form in its place (the
-  // dialog keyed by its form, pluginInstall.tsx:356), not again with each answer, whose many words would each be told)
+  // dialog keyed by its form, pluginInstall.tsx:356); latched while closing so exit fade never tears down the form)
   let form = signals::computed_by(fn(_last : Option[(String, Int)]) { let f = shown(); (f.workspace, f.request) }, same=fn(a, b) { a == b }, loc="plugins.pion:credentials_form")
   comma_ui::dialog_node(layer, open, fn() {
-    let _ = form.get()
-    let f = signals::untracked(shown)
+    let f = shown()
     if f.installed { msg("plugins_credentials_update_title", args=[("name", f.name)]) } else { msg("plugins_credentials_title", args=[("name", f.name)]) }
   }, description=fn() {
-    let _ = form.get()
-    let f = signals::untracked(shown)
+    let f = shown()
     msg("plugins_credentials_description", args=[("name", f.name), ("credential", f.label)])
   }, body=fn(b : view::View) {
     b.switch_by(fn() { form.get() }, fn(c : view::View, _form : (String, Int)) -> Unit {
@@ -1586,17 +1633,17 @@ fn credentials_dialog(host : view::View, m : comma_app_state::AppModel, feed : (
       // (InputField's label over it: form/label.tsx `text-sm font-medium text-secondary`, `gap-1.5`)
       let _ = c.box(fn(f : view::View) -> Unit {
         let _ = f.gap(view::Live::Is(comma_ui::tw(1.5)))
-        let _ = words_node(f, fn() { signals::untracked(shown).label }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+        let _ = words_node(f, fn() { shown().label }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
         secret_input_node(f, field, label=signals::untracked(fn() { shown().label }), edited=fn(t : String) { typed.set(t) })
       })
-      let _ = words_node(c, fn() { let f = signals::untracked(shown); msg("plugins_credentials_scope", args=[("name", f.name), ("credential", f.label)]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+      let _ = words_node(c, fn() { let f = shown(); msg("plugins_credentials_scope", args=[("name", f.name), ("credential", f.label)]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
       let _ = c.box(fn(l : view::View) -> Unit {
         let _ = l.row(view::Live::Is(true))
-        let _ = comma_ui::button_node(l, fn() { msg("plugins_credentials_help", args=[("credential", signals::untracked(shown).label)]) }, fn() {
+        let _ = comma_ui::button_node(l, fn() { msg("plugins_credentials_help", args=[("credential", shown().label)]) }, fn() {
           m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(signals::untracked(fn() { shown().help_url }))))
         }, hierarchy=comma_ui::Hierarchy::LinkColor, size=comma_ui::Size::Medium)
       })
-      install_refusal_node(c, mine)
+      install_refusal_node(c, kept_mine)
     })
   }, actions=fn(a : view::View) {
     let _ = comma_ui::dialog_action_node(a, fn() { msg("plugins_personal_source_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) }, disabled=install_pending(mine))
@@ -1615,7 +1662,11 @@ fn credentials_dialog(host : view::View, m : comma_app_state::AppModel, feed : (
       if credential_valid(v) && !f.pending {
         more_do(m, comma_app_state::MoreCmd::SubmitPluginCredentials(f.workspace, f.plugin_id, f.request, v))
       }
-    }, hierarchy=comma_ui::Hierarchy::Primary, disabled=install_waits(mine, fn() { !credential_valid(typed.get().trim(" \t\n\r").to_string()) }))
+    }, hierarchy=comma_ui::Hierarchy::Primary, disabled=install_waits(mine, fn() { !credential_valid(typed.get().trim(" \t\n\r").to_string()) }), pending=install_pending(mine))
+  }, on_closed=fn() {
+    if !signals::untracked(fn() { open.get() }) && signals::untracked(mine) is None {
+      clear_sensitive()
+    }
   })
 }
 
@@ -1625,9 +1676,16 @@ fn credentials_dialog(host : view::View, m : comma_app_state::AppModel, feed : (
 fn connect_line_dialog(host : view::View, m : comma_app_state::AppModel, feed : () -> Option[comma_app_state::PluginInstallFeed], layer : comma_ui::Layer) -> Unit {
   let copied = signals::signal(false)
   let (open, mine) = install_dialog_open(host, feed, "show", fn(f) { more_do(m, comma_app_state::MoreCmd::ClosePluginCredentials(f.workspace, f.plugin_id, f.request)) })
-  let shown = fn() { shown_install(mine) }
-  host.reacts(fn() { open.get() }, fn(on : Bool) -> Unit { if on { copied.set(false) } })
-  comma_ui::dialog_node(layer, open, fn() { msg("plugins_show_title", args=[("name", signals::untracked(shown).name)]) }, description=fn() { msg("plugins_show_description", args=[("name", signals::untracked(shown).name)]) }, body=fn(b : view::View) {
+  let (shown, clear_shown) = install_dialog_latched(mine)
+  let clear_sensitive = fn() {
+    if signals::untracked(fn() { copied.get() }) {
+      copied.set(false)
+    }
+    clear_shown()
+  }
+  watch_install_scope_reset(host, m, mine, open, clear_sensitive)
+  host.reacts(fn() { let f = shown_install(mine); (open.get(), f.workspace, f.request, f.value) }, fn(k : (Bool, String, Int, String)) -> Unit { if k.0 { copied.set(false) } })
+  comma_ui::dialog_node(layer, open, fn() { msg("plugins_show_title", args=[("name", shown().name)]) }, description=fn() { msg("plugins_show_description", args=[("name", shown().name)]) }, body=fn(b : view::View) {
     let _ = b.box(fn(c : view::View) -> Unit {
       let _ = c.gap(view::Live::Is(comma_tokens::space_md))
       // (`flex w-full items-end gap-sm`)
@@ -1637,22 +1695,31 @@ fn connect_line_dialog(host : view::View, m : comma_app_state::AppModel, feed : 
         // look (`min-h-10 px-3.5 rounded-md bg-primary shadow-xs ring-1 ring-primary`), one line)
         let _ = r.box(fn(f : view::View) -> Unit {
           let _ = f.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_ui::tw(1.5)))
-          let _ = words_node(f, fn() { signals::untracked(shown).label }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+          let _ = words_node(f, fn() { shown().label }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
           let _ = f.box(fn(w : view::View) -> Unit {
-            let _ = w.min_height(view::Live::Is(Some(comma_ui::tw(10.0)))).padding(view::Live::Is((comma_ui::tw(3.5), 0.0, comma_ui::tw(3.5), 0.0))).lies_along(view::Live::Is(view::Lies::Middle)).says(view::Live::By(fn() { Some(view::said(view::Role::TextField, label=signals::untracked(shown).label)) }))
+            let _ = w.min_height(view::Live::Is(Some(comma_ui::tw(10.0)))).padding(view::Live::Is((comma_ui::tw(3.5), 0.0, comma_ui::tw(3.5), 0.0))).lies_along(view::Live::Is(view::Lies::Middle)).says(view::Live::By(fn() { Some(view::said(view::Role::TextField, label=shown().label)) }))
             comma_ui::face(w, fn() { comma_tokens::radius_md }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
-            let _ = words_node(w, fn() { signals::untracked(shown).value }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+            let _ = words_node(w, fn() { shown().value }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
           })
         })
-        let _ = comma_ui::button_node(r, fn() { if copied.get() { msg("common_copied") } else { msg("common_copy") } }, fn() {
-          ui::clipboard_set(signals::untracked(fn() { shown().value }))
-          copied.set(true)
-        }, hierarchy=comma_ui::Hierarchy::SecondaryGray)
+        r.show(fn() { shown().value != "" }, fn(cb : view::View) -> Unit {
+          let _ = comma_ui::button_node(cb, fn() { if copied.get() { msg("common_copied") } else { msg("common_copy") } }, fn() {
+            let v = signals::untracked(fn() { shown().value })
+            if v != "" {
+              ui::clipboard_set(v)
+              copied.set(true)
+            }
+          }, hierarchy=comma_ui::Hierarchy::SecondaryGray)
+        })
       })
-      let _ = words_node(c, fn() { msg("plugins_show_once", args=[("name", signals::untracked(shown).name)]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+      let _ = words_node(c, fn() { msg("plugins_show_once", args=[("name", shown().name)]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
     })
   }, actions=fn(a : view::View) {
     let _ = comma_ui::dialog_action_node(a, fn() { msg("plugins_show_done") }, fn() { comma_ui::cause(fn() { open.set(false) }) }, hierarchy=comma_ui::Hierarchy::Primary)
+  }, on_closed=fn() {
+    if !signals::untracked(fn() { open.get() }) && signals::untracked(mine) is None {
+      clear_sensitive()
+    }
   })
 }
 
@@ -1666,20 +1733,34 @@ fn oauth_code_dialog(host : view::View, m : comma_app_state::AppModel, feed : ()
   let typed = signals::signal("")
   let valid = fn(v : String) { v.length() > 0 && v.length() <= 4096 }
   let (open, mine) = install_dialog_open(host, feed, "oauth_code", fn(f) { more_do(m, comma_app_state::MoreCmd::ClosePluginCredentials(f.workspace, f.plugin_id, f.request)) })
-  let shown = fn() { shown_install(mine) }
-  host.reacts(fn() { let f = shown(); (open.get(), f.workspace, f.request, f.attempt, f.help_url) }, fn(_k : (Bool, String, Int, String, String)) -> Unit {
+  let (shown, clear_shown) = install_dialog_latched(mine)
+  let (kept_mine, clear_mine) = comma_ui::latched_clearable(fn() { mine().is_some() }, mine)
+  let clear_sensitive = fn() {
     if field.text() != "" {
       field.set("")
     }
     if signals::untracked(fn() { typed.get() }) != "" {
       typed.set("")
     }
+    clear_shown()
+    clear_mine()
+  }
+  watch_install_scope_reset(host, m, mine, open, clear_sensitive)
+  host.reacts(fn() { let f = shown_install(mine); (open.get(), f.workspace, f.request, f.attempt, f.help_url) }, fn(k : (Bool, String, Int, String, String)) -> Unit {
+    if k.0 {
+      if field.text() != "" {
+        field.set("")
+      }
+      if signals::untracked(fn() { typed.get() }) != "" {
+        typed.set("")
+      }
+    }
   })
   comma_ui::dialog_node(layer, open, fn() {
-    let f = signals::untracked(shown)
+    let f = shown()
     msg(if f.reconnect { "plugins_oauth_code_reconnect_title" } else { "plugins_oauth_code_title" }, args=[("name", f.name)])
   }, description=fn() {
-    let f = signals::untracked(shown)
+    let f = shown()
     msg(if f.reconnect { "plugins_oauth_code_reconnect_description" } else { "plugins_oauth_code_description" }, args=[("name", f.name)])
   }, body=fn(b : view::View) {
     let _ = b.box(fn(c : view::View) -> Unit {
@@ -1697,11 +1778,11 @@ fn oauth_code_dialog(host : view::View, m : comma_app_state::AppModel, feed : ()
         let _ = words_node(two, fn() { msg("plugins_oauth_code_step_2") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
         let _ = two.box(fn(f : view::View) -> Unit {
           let _ = f.gap(view::Live::Is(comma_ui::tw(1.5)))
-          let _ = words_node(f, fn() { signals::untracked(shown).label }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+          let _ = words_node(f, fn() { shown().label }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
           let _ = comma_ui::input_node(f, field, placeholder=msg("plugins_oauth_code_placeholder"), label=signals::untracked(fn() { shown().label }), edited=fn(t : String) { typed.set(t) }, disabled=install_pending(mine))
         })
       })
-      install_refusal_node(c, mine)
+      install_refusal_node(c, kept_mine)
     })
   }, actions=fn(a : view::View) {
     let _ = comma_ui::dialog_action_node(a, fn() { msg("plugins_personal_source_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) }, disabled=install_pending(mine))
@@ -1720,7 +1801,11 @@ fn oauth_code_dialog(host : view::View, m : comma_app_state::AppModel, feed : ()
       if valid(v) && !f.pending {
         more_do(m, comma_app_state::MoreCmd::SubmitPluginCredentials(f.workspace, f.plugin_id, f.request, v))
       }
-    }, hierarchy=comma_ui::Hierarchy::Primary, disabled=install_waits(mine, fn() { !valid(typed.get().trim(" \t\n\r").to_string()) }))
+    }, hierarchy=comma_ui::Hierarchy::Primary, disabled=install_waits(mine, fn() { !valid(typed.get().trim(" \t\n\r").to_string()) }), pending=install_pending(mine))
+  }, on_closed=fn() {
+    if !signals::untracked(fn() { open.get() }) && signals::untracked(mine) is None {
+      clear_sensitive()
+    }
   })
 }
 
@@ -1731,9 +1816,10 @@ fn oauth_code_dialog(host : view::View, m : comma_app_state::AppModel, feed : ()
 // text-secondary`. Closed, the scan ends.)
 fn scan_dialog(host : view::View, m : comma_app_state::AppModel, feed : () -> Option[comma_app_state::PluginInstallFeed], layer : comma_ui::Layer, step : String) -> Unit {
   let (open, mine) = install_dialog_open(host, feed, "scan", fn(f) { more_do(m, comma_app_state::MoreCmd::CancelPluginInstall(f.workspace, f.plugin_id, f.request)) }, step~)
-  let shown = fn() { shown_install(mine) }
+  let (shown, clear_shown) = install_dialog_latched(mine)
+  watch_install_scope_reset(host, m, mine, open, clear_shown)
   let member = fn() { step == "member" }
-  let name = fn() { signals::untracked(shown).name }
+  let name = fn() { shown().name }
   comma_ui::dialog_node(layer, open, fn() {
     if member() { msg("plugins_scan_member_title", args=[("name", name())]) } else { msg("plugins_scan_title", args=[("name", name())]) }
   }, description=fn() {
@@ -1741,20 +1827,29 @@ fn scan_dialog(host : view::View, m : comma_app_state::AppModel, feed : () -> Op
   }, body=fn(b : view::View) {
     let _ = b.box(fn(c : view::View) -> Unit {
       let _ = c.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg))
-      let _ = c.box(fn(fig : view::View) -> Unit {
-        let _ = fig.shrink(view::Live::Is(0.0)).clips(view::Live::Is(true))
-        comma_ui::face(fig, fn() { comma_tokens::radius_md }, fn() { 0xFFFFFFFFL })
-        qr_code_node(fig, fn() { shown().url }, scan_code_side, fn() { msg("plugins_scan_code", args=[("name", name())]) }, margin=2)
-      })
-      let _ = c.box(fn(r : view::View) -> Unit {
-        let _ = r.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_md))).gap(view::Live::Is(comma_tokens::space_md)).lies_along(view::Live::Is(view::Lies::Middle))
-        let _ = comma_ui::button_node(r, fn() { msg("plugins_scan_open", args=[("name", name())]) }, fn() {
-          m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(signals::untracked(fn() { shown().url }))))
-        }, hierarchy=comma_ui::Hierarchy::SecondaryColor, size=comma_ui::Size::Medium)
-        let _ = comma_ui::button_node(r, fn() { msg("chat_copy_link") }, fn() {
-          ui::clipboard_set(signals::untracked(fn() { shown().url }))
-          m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg("plugins_scan_link_copied"), "", comma_app_state::NoticeTone::NoticeDone)))
-        }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
+      c.show(fn() { shown().url != "" }, fn(q : view::View) -> Unit {
+        let _ = q.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg))
+        let _ = q.box(fn(fig : view::View) -> Unit {
+          let _ = fig.shrink(view::Live::Is(0.0)).clips(view::Live::Is(true))
+          comma_ui::face(fig, fn() { comma_tokens::radius_md }, fn() { 0xFFFFFFFFL })
+          qr_code_node(fig, fn() { shown().url }, scan_code_side, fn() { msg("plugins_scan_code", args=[("name", name())]) }, margin=2)
+        })
+        let _ = q.box(fn(r : view::View) -> Unit {
+          let _ = r.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_md))).gap(view::Live::Is(comma_tokens::space_md)).lies_along(view::Live::Is(view::Lies::Middle))
+          let _ = comma_ui::button_node(r, fn() { msg("plugins_scan_open", args=[("name", name())]) }, fn() {
+            let u = signals::untracked(fn() { shown().url })
+            if u != "" {
+              m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(u)))
+            }
+          }, hierarchy=comma_ui::Hierarchy::SecondaryColor, size=comma_ui::Size::Medium)
+          let _ = comma_ui::button_node(r, fn() { msg("chat_copy_link") }, fn() {
+            let u = signals::untracked(fn() { shown().url })
+            if u != "" {
+              ui::clipboard_set(u)
+              m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg("plugins_scan_link_copied"), "", comma_app_state::NoticeTone::NoticeDone)))
+            }
+          }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
+        })
       })
       let _ = c.box(fn(o : view::View) -> Unit {
         let words = fn() { msg("plugins_scan_waiting", args=[("name", name())]) }
@@ -1764,6 +1859,10 @@ fn scan_dialog(host : view::View, m : comma_app_state::AppModel, feed : () -> Op
     })
   }, actions=fn(a : view::View) {
     let _ = comma_ui::dialog_action_node(a, fn() { if member() { msg("plugins_scan_member_later") } else { msg("plugins_personal_source_cancel") } }, fn() { comma_ui::cause(fn() { open.set(false) }) })
+  }, on_closed=fn() {
+    if !signals::untracked(fn() { open.get() }) && signals::untracked(mine) is None {
+      clear_shown()
+    }
   })
 }
 

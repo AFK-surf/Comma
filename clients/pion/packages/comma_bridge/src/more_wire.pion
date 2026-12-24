@@ -59,8 +59,18 @@ struct MoreWire {
   // What the palette was last told the server found.
   mut palette_seen : Option[comma_app_state::PaletteFound]
   mut preview_threads_seen : Array[(String, Array[comma_app_state::Message])]
+  mut preview_slots_seen : Array[comma_app_state::TaskPreviewSlot]
+  mut preview_ws_ver : Int
+  mut preview_tasks_ver : Int
+  mut preview_tasks_acct_ver : Int
+  mut preview_chats_ver : Int
+  mut current_group_seen : String
+  mut task_groups_seen : Array[(String, String)]
+  mut thread_groups_seen : Array[(String, String)]
   mut files : Array[comma_app_state::ChatFile]
   mut replies : Array[comma_app_state::ReplyLink]
+  mut reply_previews : Array[(String, comma_protocol::ReplyPreview)]
+  mut question_answers : Array[String]
   mut replies_for : String
   mut senders : Array[comma_app_state::ChatSender]
   mut reply_joins : Array[comma_app_state::ReplyLink]
@@ -91,6 +101,12 @@ struct MoreWire {
   // The `@` menu's Drive: how many pages of it are listed, and whether more match (`mention_drive_rows`).
   mut drive_pages : Int
   mut drive_more : Bool
+  mut drive_query : Option[String]
+  mut mention_key : (String, String, Int, Int, Int, Bool, String)
+  mut local_drive_index_valid : Bool
+  mut local_drive_index_sig : (Int, String)
+  mut local_drive_index_rows : Array[(Int64, String, String, String, comma_app_state::MentionRow)]
+  local_drive_index_ids : Map[String, Bool]
   // Whether the read of where a message can go was last told failed.
   mut targets_failed : Bool
   mut roster : Array[comma_app_state::CollabMember]
@@ -155,13 +171,17 @@ struct MoreWire {
   // The Task Feed as last fed, and the core's feed version it was read at (task_feed.pion).
   mut task_feed_ver : Int
   mut task_feed_seen : comma_app_state::TaskFeedData
-  // The open Task's details as last fed, and what they were read at: (Task, the detail, chat and membership versions).
-  mut task_detail_at : (String, Int, Int, Int)
+  // The open Task's details as last fed, and what they were read at: (Task, detail, chat, membership, task list, station versions).
+  mut task_detail_at : (String, Int, Int, Int, Int, Int)
   mut pending_close_collabs : Array[(String, Bool, Int)]
   mut task_detail_seen : Option[comma_app_state::TaskDetail]
   // Drive files named in a composer's `@` menu, read before they are attached: (thread, file id, name).
   mut drive_attach : Array[(String, String, String)]
   mut drive_attach_serial : Int
+  // Local node Drive reads in flight: (req_id, epoch, thread, file id, name). `epoch` bumps on every `forget()`.
+  mut local_drive_attach_epoch : Int
+  mut local_drive_attach_seq : Int
+  mut local_drive_attach : Array[(Int, Int, String, String, String)]
   mut together : Array[String]
   // `(version_tasks, version_task_work, version_account)` the Tasks together were last read under (-1: read again).
   mut together_key : (Int, Int, Int)
@@ -202,8 +222,18 @@ fn MoreWire::new() -> MoreWire {
     search: None,
     palette_seen: None,
     preview_threads_seen: [],
+    preview_slots_seen: [],
+    preview_ws_ver: -1,
+    preview_tasks_ver: -1,
+    preview_tasks_acct_ver: -1,
+    preview_chats_ver: -1,
+    current_group_seen: "",
+    task_groups_seen: [],
+    thread_groups_seen: [],
     files: [],
     replies: [],
+    reply_previews: [],
+    question_answers: [],
     replies_for: "",
     senders: [],
     reply_joins: [],
@@ -222,6 +252,12 @@ fn MoreWire::new() -> MoreWire {
     mention_drive: (false, ""),
     drive_pages: 1,
     drive_more: false,
+    drive_query: None,
+    mention_key: ("", "", 0, -1, -1, false, ""),
+    local_drive_index_valid: false,
+    local_drive_index_sig: (-1, ""),
+    local_drive_index_rows: [],
+    local_drive_index_ids: Map::new(),
     targets_failed: false,
     roster: [],
     shares: [],
@@ -267,11 +303,14 @@ fn MoreWire::new() -> MoreWire {
     task_orders_seen: [],
     task_feed_ver: -1,
     task_feed_seen: comma_app_state::task_feed_none,
-    task_detail_at: ("", -1, -1, -1),
+    task_detail_at: ("", -1, -1, -1, -1, -1),
     pending_close_collabs: [],
     task_detail_seen: None,
     drive_attach: [],
     drive_attach_serial: 0,
+    local_drive_attach_epoch: 0,
+    local_drive_attach_seq: 0,
+    local_drive_attach: [],
     together: [],
     together_key: (-1, -1, -1),
     work: WorkLink::new(),
@@ -289,6 +328,8 @@ fn MoreWire::forget(self : MoreWire) -> Unit {
   self.files = []
   self.replies_for = ""
   self.replies = []
+  self.reply_previews = []
+  self.question_answers = []
   self.senders = []
   self.reply_joins = []
   self.sources = []
@@ -316,6 +357,8 @@ fn MoreWire::forget(self : MoreWire) -> Unit {
   self.skill_page = None
   self.mentions = []
   self.drive_attach = []
+  self.local_drive_attach_epoch = self.local_drive_attach_epoch + 1
+  self.local_drive_attach = []
   self.together = []
   self.together_key = (-1, -1, -1)
   self.work.forget()
@@ -334,6 +377,12 @@ fn MoreWire::forget(self : MoreWire) -> Unit {
   self.mention_drive = (false, "")
   self.drive_pages = 1
   self.drive_more = false
+  self.drive_query = None
+  self.mention_key = ("", "", 0, -1, -1, false, "")
+  self.local_drive_index_valid = false
+  self.local_drive_index_sig = (-1, "")
+  self.local_drive_index_rows = []
+  self.local_drive_index_ids.clear()
   self.roster = []
   self.shares.clear()
   self.media.clear()
@@ -367,12 +416,20 @@ fn MoreWire::forget(self : MoreWire) -> Unit {
   self.task_previews_seen = []
   self.palette_seen = None
   self.preview_threads_seen = []
+  self.preview_slots_seen = []
+  self.preview_ws_ver = -1
+  self.preview_tasks_ver = -1
+  self.preview_tasks_acct_ver = -1
+  self.preview_chats_ver = -1
+  self.current_group_seen = ""
+  self.task_groups_seen = []
+  self.thread_groups_seen = []
   self.task_orders_ver = -1
   self.task_orders_group = ""
   self.task_orders_seen = []
   self.task_feed_ver = -1
   self.task_feed_seen = comma_app_state::task_feed_none
-  self.task_detail_at = ("", -1, -1, -1)
+  self.task_detail_at = ("", -1, -1, -1, -1, -1)
   self.pending_close_collabs = []
   self.task_detail_seen = None
 }
@@ -773,12 +830,8 @@ fn Bridge::more_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
     // (TaskTurnFailedCard.tsx: the Task's own station, by the computer its run is placed on (`taskRun.place.deviceId`),
     // asked in the app's language; the answer kept under the Task)
     comma_app_state::MoreCmd::UpdateRuntime(task, runtime) => {
-      let device = match signals::untracked(fn() { self.model.task_detail_of(task) }) {
-        Some(d) =>
-          match d.run {
-            Some(r) => if r.place == "station" { r.device_id } else { "" }
-            None => ""
-          }
+      let device = match self.ports.core.task_edit(task).run {
+        Some(r) => if r.place == "station" { r.device_id } else { "" }
         None => ""
       }
       let (ws, _) = self.task_location(task)
@@ -813,6 +866,12 @@ fn Bridge::more_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
     comma_app_state::MoreCmd::OpenSkill(id) => chat(comma_core::ChatMoreCmd::OpenSkill(id))
     comma_app_state::MoreCmd::OpenSkillFile(path) => chat(comma_core::ChatMoreCmd::OpenSkillFile(path))
     comma_app_state::MoreCmd::Mentions(t, q) => {
+      if t == "" {
+        x.mention_for = ("", "")
+        x.mention_key = ("", "", 0, -1, -1, false, "")
+        x.drive_pages = 1
+        return
+      }
       // (a page of Drive again for other words, or another menu)
       if (t, q) != x.mention_for {
         x.drive_pages = 1
@@ -979,13 +1038,36 @@ fn Bridge::more_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
     comma_app_state::MoreCmd::SetDraft(thread, words) => (self.ports.dispatch)(comma_core::CoreCmd::SetComposer(self.draft_key(thread), words))
     // (the model's own: never handed on)
     comma_app_state::MoreCmd::StagePassage(_, _, _) | comma_app_state::MoreCmd::StageSnippet(_, _, _, _, _) | comma_app_state::MoreCmd::RemoveSnippet(_) | comma_app_state::MoreCmd::StageScreenNote(_) | comma_app_state::MoreCmd::DropScreenNote(_) => ()
-    comma_app_state::MoreCmd::AttachDriveFile(thread, id, name) => {
-      x.drive_attach.push((thread, id, name))
-      (self.ports.dispatch)(comma_core::CoreCmd::ReadDriveFile(id))
-    }
+    comma_app_state::MoreCmd::AttachDriveFile(thread, id, name) =>
+      if self.is_local_drive_attach_id(id) {
+        match self.surf.local_drive_read {
+          Some(read_fn) => {
+            x.local_drive_attach_seq = x.local_drive_attach_seq + 1
+            let req_id = x.local_drive_attach_seq
+            let epoch = x.local_drive_attach_epoch
+            let (expected_origin, expected_root) = signals::untracked(fn() { self.model.local_node_said.get().get(id).unwrap_or(("", "")) })
+            x.local_drive_attach.push((req_id, epoch, thread, id, name))
+            if !read_fn(req_id, id, expected_origin, expected_root) {
+              self.deliver_local_drive_read(req_id, Err("unavailable"))
+            }
+          }
+          None => {
+            x.drive_attach.push((thread, id, name))
+            (self.ports.dispatch)(comma_core::CoreCmd::ReadDriveFile(id))
+          }
+        }
+      } else {
+        x.drive_attach.push((thread, id, name))
+        (self.ports.dispatch)(comma_core::CoreCmd::ReadDriveFile(id))
+      }
     comma_app_state::MoreCmd::LostAct => self.lost_workspace_act()
     // (dictation on the host's voice: the desktop's microphone, a notice where there is none)
-    comma_app_state::MoreCmd::StartDictation => self.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::ToggleVoice))
+    comma_app_state::MoreCmd::StartDictation => {
+      // (none of an earlier one's words may answer this one)
+      self.drop_transcription()
+      self.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::ToggleVoice))
+    }
+    comma_app_state::MoreCmd::CancelDictation => self.cancel_dictation()
     comma_app_state::MoreCmd::StopDictation =>
       if signals::untracked(fn() { self.model.ui.voice.get() }) == comma_app_state::VoiceState::VoiceListening {
         self.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::ToggleVoice))
@@ -1096,6 +1178,16 @@ fn Bridge::more_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
         (self.ports.dispatch)(comma_core::CoreCmd::LoadTaskPreview(g, task_id))
       }
     }
+    comma_app_state::MoreCmd::FocusTaskPreview(slot) => {
+      let resolved = match slot {
+        Some((group, task_id, reveal, ver)) => {
+          let g = if group != "" { group } else { self.group_of(task_id) }
+          if g != "" && task_id != "" { Some((g, task_id, reveal, ver)) } else { None }
+        }
+        None => None
+      }
+      (self.ports.dispatch)(comma_core::CoreCmd::FocusTaskPreview(resolved))
+    }
     comma_app_state::MoreCmd::LoadTaskOrder => {
       let g = self.ws_group().1
       if g != "" {
@@ -1179,7 +1271,7 @@ fn Bridge::active_chat_conv(self : Bridge) -> Option[(String, String, comma_core
       None => ()
     }
   }
-  match self.ports.core.home_chat().chat {
+  match self.home_view().chat {
     Some(v) => Some((v.group_id, v.conversation_id, v))
     None => None
   }
@@ -1190,7 +1282,7 @@ fn Bridge::active_chat_conv(self : Bridge) -> Option[(String, String, comma_core
 // are fed together, so the floating Router chat over an open Task keeps its own beside the Task's.
 fn Bridge::shown_chat_convs(self : Bridge) -> Array[(String, String, comma_core::ChatView, Bool)] {
   let out : Array[(String, String, comma_core::ChatView, Bool)] = []
-  match self.ports.core.home_chat().chat {
+  match self.home_view().chat {
     Some(v) if v.conversation_id != self.open_conv => out.push((v.group_id, v.conversation_id, v, false))
     _ => ()
   }
@@ -1619,6 +1711,7 @@ fn forward_words(msgs : Array[comma_app_state::Message], id : String) -> (String
       for p in m.parts {
         match p {
           comma_app_state::Part::Said(w) | comma_app_state::Part::Markdown(w) => words = if words == "" { w } else { words + "\n\n" + w }
+          comma_app_state::Part::CopyBody(_) => ()
           _ => plain = false
         }
       }
@@ -2759,6 +2852,53 @@ pub fn chat_reply_joins_of(rows : Array[comma_core::ChatRow], reply_of : (String
   out
 }
 
+fn chat_reply_previews_of_view(v : comma_core::ChatView) -> Array[(String, comma_protocol::ReplyPreview)] {
+  let out : Array[(String, comma_protocol::ReplyPreview)] = []
+  let hidden = hidden_watch_replies(v.rows)
+  for r in v.rows {
+    match r {
+      comma_core::ChatRow::Message(msg) if !msg.is_hidden_in_chat() =>
+        match msg.reply_preview() {
+          Some(p) => {
+            let answers = question_answer_target_of(msg)
+            let (reply_to, thread_root) = normalized_reply_fields(msg, hidden)
+            if p.message_id != "" && ((answers != "" && answers == p.message_id) || reply_to.unwrap_or("") == p.message_id || thread_root.unwrap_or("") == p.message_id) {
+              out.push((msg.message_id, p))
+            }
+          }
+          None => ()
+        }
+      _ => ()
+    }
+  }
+  out
+}
+
+fn question_answer_target_of(msg : comma_protocol::SalixMessage) -> String {
+  if !msg.is_effective_user() { return "" }
+  for p in msg.content {
+    match p {
+      comma_protocol::ContentPart::Other("question_answer", block) => {
+        let qid = block.get_str("question_message_id").unwrap_or("")
+        if qid != "" && qid != msg.message_id { return qid }
+      }
+      _ => ()
+    }
+  }
+  ""
+}
+
+fn chat_question_answers_of_view(v : comma_core::ChatView) -> Array[String] {
+  let out : Array[String] = []
+  for r in v.rows {
+    match r {
+      comma_core::ChatRow::Message(msg) if !msg.is_hidden_in_chat() && question_answer_target_of(msg) != "" => out.push(msg.message_id)
+      _ => ()
+    }
+  }
+  out
+}
+
 fn chat_replies_of_view(v : comma_core::ChatView) -> Array[comma_app_state::ReplyLink] {
   let out : Array[comma_app_state::ReplyLink] = []
   let hidden = hidden_watch_replies(v.rows)
@@ -2770,15 +2910,7 @@ fn chat_replies_of_view(v : comma_core::ChatView) -> Array[comma_app_state::Repl
         }
         // (a person's answer cites the question its `question_answer` block names (useThreadRelationships.ts
         // `questionAnswerTargetId`), before what it replies to)
-        let mut answers = ""
-        if msg.is_effective_user() {
-          for p in msg.content {
-            match p {
-              comma_protocol::ContentPart::Other("question_answer", block) if answers == "" => answers = block.get_str("question_message_id").unwrap_or("")
-              _ => ()
-            }
-          }
-        }
+        let answers = question_answer_target_of(msg)
         let (reply_to, thread_root) = normalized_reply_fields(msg, hidden)
         match reply_to {
           _ if answers != "" && answers != msg.message_id => {
@@ -2833,28 +2965,62 @@ fn status_feed(thread : String, ps : Option[comma_protocol::ParticipantStatus]) 
 // "suspect-empty" a toast that stays until its read recovers (`chat_suspect_empty`, its button `chat_retry_sync` reads
 // it again); "stale", the route's and the right sidebar's Task's each, the quiet status beside its title (`chat_stale`);
 // let go when it ends or the conversation is no longer shown.
+fn chat_error_of(v : comma_core::ChatView) -> String {
+  match v.error {
+    Some("unauthorized") | Some("http_401") => "unauthorized"
+    Some("not_found") | Some("forbidden") | Some("http_404") | Some("http_403") => "cannot-open"
+    _ => ""
+  }
+}
+
 fn Bridge::sync_warning_from_core(self : Bridge) -> Unit {
+  let home = self.home_view()
+  let home_conv = home.conversation_id.unwrap_or("")
   let (thread, conv) = match signals::untracked(fn() { self.model.route.get() }) {
-    comma_app_state::Route::Home => ("home", self.ports.core.home_chat().conversation_id.unwrap_or(""))
+    comma_app_state::Route::Home => ("home", home_conv)
     comma_app_state::Route::Chat(id) | comma_app_state::Route::Tasks(_, _, Some(id)) | comma_app_state::Route::InboxOpen(id) => (id, id)
     _ => ("", "")
   }
   let (kind, refused) = if conv == "" {
     ("", "")
   } else {
-    match self.ports.core.chat_view(conv) {
+    match (if conv == home_conv { home.chat } else { self.ports.core.chat_view(conv) }) {
       // (ChatBanner.tsx: a read the account may not make, or of a conversation that is gone or not its own)
-      Some(v) =>
-        (v.sync_warning, match v.error {
-          Some("unauthorized") | Some("http_401") => "unauthorized"
-          Some("not_found") | Some("forbidden") | Some("http_404") | Some("http_403") => "cannot-open"
-          _ => ""
-        })
+      Some(v) => (v.sync_warning, chat_error_of(v))
       None => ("", "")
     }
   }
-  self.model.chat_error_said(thread, refused)
+  let errors : Array[(String, String)] = []
+  let note_err = fn(t : String, k : String) {
+    if t != "" && k != "" {
+      errors.push((t, k))
+    }
+  }
+  note_err(thread, refused)
+  if home_conv != "" {
+    let home_refused = if thread == "home" {
+      refused
+    } else {
+      match home.chat {
+        Some(v) => chat_error_of(v)
+        None => ""
+      }
+    }
+    if thread != "home" {
+      note_err("home", home_refused)
+    }
+    if home_conv != thread && home_conv != "home" {
+      note_err(home_conv, home_refused)
+    }
+  }
   let side = signals::untracked(fn() { self.model.side_task() })
+  if side != "" && side != thread && side != home_conv {
+    match self.ports.core.chat_view(side) {
+      Some(v) => note_err(side, chat_error_of(v))
+      None => ()
+    }
+  }
+  self.model.chat_errors_said(thread, refused, errors)
   let side_kind = if side == "" || side == conv { "" } else { match self.ports.core.chat_view(side) { Some(v) => v.sync_warning; None => "" } }
   let paused : Array[String] = []
   if kind == "stale" {
@@ -2969,6 +3135,8 @@ fn Bridge::chat_more_from_core(self : Bridge) -> Unit {
     let sources : Array[(String, String, String)] = []
     let fs : Array[comma_app_state::ChatFile] = []
     let rs : Array[comma_app_state::ReplyLink] = []
+    let rps : Array[(String, comma_protocol::ReplyPreview)] = []
+    let qas : Array[String] = []
     let ss : Array[comma_app_state::ChatSender] = []
     let js : Array[comma_app_state::ReplyLink] = []
     let srcs : Array[comma_app_state::ChatSource] = []
@@ -2982,6 +3150,8 @@ fn Bridge::chat_more_from_core(self : Bridge) -> Unit {
       }
       fs.extend(files)
       rs.extend(chat_replies_of_view(v))
+      rps.extend(chat_reply_previews_of_view(v))
+      qas.extend(chat_question_answers_of_view(v))
       ss.extend(chat_senders_of(v.rows, me, task))
       js.extend(chat_reply_joins_of(v.rows, fn(crid : String) { core.send_reply_to(cid, crid) }))
       srcs.extend(chat_sources_of(v.rows))
@@ -3011,6 +3181,14 @@ fn Bridge::chat_more_from_core(self : Bridge) -> Unit {
       x.replies_for = conv_key
       self.fed(comma_app_state::MoreFeed::ChatReplies(rs))
     }
+    if rps != x.reply_previews {
+      x.reply_previews = rps
+      self.fed(comma_app_state::MoreFeed::ChatReplyPreviews(rps))
+    }
+    if qas != x.question_answers {
+      x.question_answers = qas
+      self.fed(comma_app_state::MoreFeed::ChatQuestionAnswers(qas))
+    }
     if ss != x.senders {
       x.senders = ss
       self.fed(comma_app_state::MoreFeed::ChatSenders(ss))
@@ -3031,7 +3209,7 @@ fn Bridge::chat_more_from_core(self : Bridge) -> Unit {
       }
     }
     if has_member {
-      if !x.work.memberships_asked && core.memberships() is None {
+      if !x.work.memberships_asked && !core.memberships_live() {
         x.work.memberships_asked = true
         (self.ports.dispatch)(comma_core::CoreCmd::TaskWork(comma_core::TaskWorkCmd::ReadMemberships))
       }
@@ -3063,11 +3241,11 @@ fn Bridge::chat_more_from_core(self : Bridge) -> Unit {
       self.fed(comma_app_state::MoreFeed::Change(key, result + attempt))
     }
   }
-  finish_context("home", core.home_chat().conversation_id.unwrap_or(""))
+  finish_context("home", self.home_view().conversation_id.unwrap_or(""))
   if self.open_conv != "" { finish_context(self.open_conv, self.open_conv) }
   if x.work.side != "" { finish_context(x.work.side, x.work.side) }
   let lives : Array[comma_app_state::ChatLive] = []
-  match core.home_chat().chat {
+  match self.home_view().chat {
     Some(v) => lives.push(live_of("home", v))
     None => ()
   }
@@ -3092,7 +3270,16 @@ fn Bridge::chat_more_from_core(self : Bridge) -> Unit {
     x.back_seen = back
     self.fed(comma_app_state::MoreFeed::ConnectionBack(back))
   }
-  if core.version_chat_more() == x.chat_ver {
+  let local_node = signals::untracked(fn() { self.model.workspace_local_drive.get() })
+  let local_default = match self.model.local_drive_said.v { Some((st, _, _)) => st.default_space; None => "" }
+  let mention_key = (x.mention_for.0, x.mention_for.1, x.drive_pages, core.version_drive(), self.model.local_drive_ver.v, local_node, local_default)
+  let chat_changed = core.version_chat_more() != x.chat_ver
+  let mention_drive_changed = x.mention_for.0 != "" && mention_key != x.mention_key
+  if !chat_changed && !mention_drive_changed {
+    return
+  }
+  if !chat_changed {
+    self.sync_mentions(mention_key)
     return
   }
   x.chat_ver = core.version_chat_more()
@@ -3369,44 +3556,10 @@ fn Bridge::chat_more_from_core(self : Bridge) -> Unit {
     x.skill_page = page
     self.fed(comma_app_state::MoreFeed::SkillPage(page))
   }
-  // The `@` list: the Tasks of the thread's Group and the hosted Drive's files, the words typed narrowing both.
-  let (mt, mq) = x.mention_for
+  // The `@` list: the Tasks of the thread's Group and Drive's files, the words typed narrowing both.
+  let (mt, _) = x.mention_for
   if mt != "" {
-    let (_, wsg) = self.ws_group()
-    let g = if mt == "home" { wsg } else { self.group_of(mt) }
-    let rows : Array[comma_app_state::MentionRow] = []
-    let q = comma_protocol::ascii_lower(mq)
-    match core.mention_tasks(g) {
-      Some(ts) => { for t in ts {
-        // (all that match: the menu shows five and View more the rest, Composer.tsx `TASK_MENU_LIMIT`)
-        if q == "" || comma_protocol::ascii_lower(t.title).contains(q) {
-          rows.push(comma_app_state::MentionRow::{ kind: comma_app_state::MentionKind::MentionTask, id: t.id, label: t.title, detail: t.status })
-        }
-      }
-    }
-      None => ()
-    }
-    // (five shown, View more the rest a page of 50 at a time: the hosted Drive's and Task Files', and this
-    // computer's node's where the workspace uses it, ranked together (`drive_mentions`))
-    let (files, more) = self.mention_drive_rows(mq, x.drive_pages * MENTION_DRIVE_PAGE)
-    for f in files {
-      rows.push(f)
-    }
-    if more != x.drive_more {
-      x.drive_more = more
-      self.fed(comma_app_state::MoreFeed::MentionDriveMore(more))
-    }
-    if rows != x.mentions {
-      x.mentions = rows
-      self.fed(comma_app_state::MoreFeed::Mentions(rows))
-    }
-    // (the Drive the menu reads: being read, or why it could not be)
-    let dv = core.drive()
-    let drive_state = (dv.loading, dv.error.unwrap_or(""))
-    if drive_state != x.mention_drive {
-      x.mention_drive = drive_state
-      self.fed(comma_app_state::MoreFeed::MentionDrive(drive_state.0, drive_state.1))
-    }
+    self.sync_mentions(mention_key)
     // (Slack's channels and people as read so far, and who is in the channel whose list is open)
     let (sws, _) = self.ws_group()
     match core.slack_directory(sws) {
@@ -3818,7 +3971,7 @@ fn Bridge::public_from_core(self : Bridge) -> Unit {
 // Resolves a logical UI thread name ("home" -> resolved Home conversation ID) to the real Core conversation ID.
 fn Bridge::resolve_thread_conv(self : Bridge, thread : String) -> String {
   if thread == "home" {
-    self.ports.core.home_chat().conversation_id.unwrap_or("")
+    self.home_view().conversation_id.unwrap_or("")
   } else {
     thread
   }
@@ -4276,48 +4429,73 @@ fn Bridge::mcp_ended(self : Bridge, code : String) -> Unit {
   }
 }
 
+fn Bridge::preview_groups_from_core(self : Bridge) -> Unit {
+  let x = self.wire
+  let core = self.ports.core
+  let acct_v = core.version_account()
+  if acct_v != x.preview_ws_ver {
+    x.preview_ws_ver = acct_v
+    let cur_g = self.ws_group().1
+    if cur_g != x.current_group_seen { x.current_group_seen = cur_g; self.fed(comma_app_state::MoreFeed::CurrentGroup(cur_g)) }
+  }
+  if !signals::untracked(fn() { self.model.palette.get().is_some() }) { return }
+  let tasks_v = core.version_tasks()
+  if tasks_v != x.preview_tasks_ver || acct_v != x.preview_tasks_acct_ver {
+    x.preview_tasks_ver = tasks_v
+    x.preview_tasks_acct_ver = acct_v
+    let tg : Array[(String, String)] = []
+    for t in self.tasks_seen { if t.id != "" && t.group_id != "" { tg.push((t.id, t.group_id)) } }
+    if tg != x.task_groups_seen { x.task_groups_seen = tg; self.fed(comma_app_state::MoreFeed::TaskGroups(tg)) }
+  }
+  let chats_v = core.version_chats()
+  if chats_v != x.preview_chats_ver {
+    x.preview_chats_ver = chats_v
+    let thg : Array[(String, String)] = []
+    for th in signals::untracked(fn() { self.model.threads.get() }) {
+      if th.0 != "" && th.0 != "home" && core.chat_open(th.0) {
+        match core.chat_view(th.0) { Some(v) if v.group_id != "" => thg.push((th.0, v.group_id)); _ => () }
+      }
+    }
+    if thg != x.thread_groups_seen { x.thread_groups_seen = thg; self.fed(comma_app_state::MoreFeed::ThreadGroups(thg)) }
+  }
+}
+
 fn Bridge::task_previews_from_core(self : Bridge) -> Unit {
   let x = self.wire
   let core = self.ports.core
   let v = core.version_task_previews()
-  if v == x.task_previews_ver {
-    return
-  }
+  if v == x.task_previews_ver { return }
   x.task_previews_ver = v
+  let cur_g = self.ws_group().1
+  let slots : Array[comma_app_state::TaskPreviewSlot] = []
   let rows : Array[(String, comma_app_state::TaskPreviewState)] = []
-  for entry in core.task_previews() {
-    let st = match entry.1 {
+  let threads : Array[(String, Array[comma_app_state::Message])] = []
+  for entry in core.task_preview_entries() {
+    let st = match entry.status {
       comma_core::TaskPreviewStatus::Loading => comma_app_state::TaskPreviewState::PreviewLoading
       comma_core::TaskPreviewStatus::Ready(txt) => comma_app_state::TaskPreviewState::PreviewReady(txt)
       comma_core::TaskPreviewStatus::Failed => comma_app_state::TaskPreviewState::PreviewFailed
     }
-    rows.push((entry.0, st))
-  }
-  if rows != x.task_previews_seen {
-    x.task_previews_seen = rows
-    self.fed(comma_app_state::MoreFeed::TaskPreviews(rows))
-  }
-  // (the Messages those previews read, as the palette's preview shows them)
-  let threads : Array[(String, Array[comma_app_state::Message])] = []
-  for entry in rows {
-    match entry.1 {
-      // (only those whose Messages are still kept: a Ready one past the latest 16 is read again as it is next previewed,
-      // never shown as empty)
-      comma_app_state::TaskPreviewState::PreviewReady(_) => if core.task_preview_kept(entry.0) {
-        let messages = core.task_preview_messages(entry.0)
+    let msgs : Option[Array[comma_app_state::Message]] = match st {
+      comma_app_state::TaskPreviewState::PreviewReady(_) if core.task_preview_kept_for(entry.group, entry.conv, entry.reveal) => {
+        let messages = core.task_preview_messages_for(entry.group, entry.conv, entry.reveal)
         let preview = preview_thread_of(messages)
         let refs : Array[comma_core::ChatRow] = []
         for message in messages { refs.push(comma_core::ChatRow::Message(message)) }
-        self.record_task_refs(self.group_of(entry.0), refs, preview)
-        threads.push((entry.0, preview))
+        self.record_task_refs(entry.group, refs, preview)
+        Some(preview)
       }
-      _ => ()
+      _ => None
+    }
+    slots.push(comma_app_state::TaskPreviewSlot::{ group: entry.group, conv: entry.conv, reveal: entry.reveal, state: st, messages: msgs, commit_seq: entry.commit_seq })
+    if entry.group == cur_g && entry.reveal == "" {
+      rows.push((entry.conv, st))
+      if msgs is Some(preview) { threads.push((entry.conv, preview)) }
     }
   }
-  if threads != x.preview_threads_seen {
-    x.preview_threads_seen = threads
-    self.fed(comma_app_state::MoreFeed::PreviewThreads(threads))
-  }
+  if slots != x.preview_slots_seen { x.preview_slots_seen = slots; self.fed(comma_app_state::MoreFeed::TaskPreviewContexts(slots)) }
+  if rows != x.task_previews_seen { x.task_previews_seen = rows; self.fed(comma_app_state::MoreFeed::TaskPreviews(rows)) }
+  if threads != x.preview_threads_seen { x.preview_threads_seen = threads; self.fed(comma_app_state::MoreFeed::PreviewThreads(threads)) }
 }
 
 // (`normalizeUnixTimestampMs`: the API's Unix seconds or milliseconds, as milliseconds)
@@ -4358,6 +4536,7 @@ fn Bridge::palette_found_of(self : Bridge, p : comma_core::PaletteSearch) -> com
     }
     hits.push(comma_app_state::TaskHit::{
       id: r.conversation_id,
+      group: p.group,
       title: r.title,
       title_marks: if r.matched_field == "title" { marks(r.title, r.highlights) } else { comma_app_state::find_text_highlights(r.title, p.query) },
       excerpt,
@@ -4372,6 +4551,7 @@ fn Bridge::palette_found_of(self : Bridge, p : comma_core::PaletteSearch) -> com
       for f in p.files {
         files.push(comma_app_state::TaskFileHit::{
           task: f.conversation_id,
+          group: p.group,
           task_title: f.task_title,
           message: f.message_id,
           index: f.index.to_int(),
@@ -4391,7 +4571,7 @@ fn Bridge::palette_found_of(self : Bridge, p : comma_core::PaletteSearch) -> com
     comma_core::SearchStatus::SearchInvalid => "invalid"
     comma_core::SearchStatus::SearchError => "error"
   }
-  comma_app_state::PaletteFound::{ query: p.query, status, hits, files }
+  comma_app_state::PaletteFound::{ query: p.query, group: p.group, status, hits, files }
 }
 
 fn Bridge::task_orders_from_core(self : Bridge) -> Unit {
@@ -4468,7 +4648,7 @@ fn Bridge::task_detail_from_core(self : Bridge) -> Unit {
     comma_app_state::Route::Tasks(_, _, Some(id)) | comma_app_state::Route::InboxOpen(id) => id
     _ => ""
   }
-  let at = (open, core.version_task_edits(), core.version_chats(), core.version_task_work())
+  let at = (open, core.version_task_edits(), core.version_chats(), core.version_task_work(), core.version_tasks(), core.version_stations())
   if at == x.task_detail_at {
     return
   }
@@ -4507,6 +4687,77 @@ fn Bridge::close_collab_from_core(self : Bridge) -> Unit {
     }
   }
   x.pending_close_collabs = keep
+}
+
+// True when `AttachDriveFile(id)` must read from this computer's local Drive node instead of `CoreCmd::ReadDriveFile`:
+// requires `workspace_local_drive` enabled and a desktop reader installed. Listed local files win even on ID collision
+// with hosted `synch:comma-drive:*`; non-hosted `synch:` ids always route locally; unlisted `synch:comma-drive:*` ids
+// stay hosted only when listed in Core's hosted Drive.
+fn Bridge::is_local_drive_attach_id(self : Bridge, id : String) -> Bool {
+  if !signals::untracked(fn() { self.model.workspace_local_drive.get() }) || self.surf.local_drive_read is None {
+    return false
+  }
+  match self.model.local_drive_said.v {
+    Some((_, _, files)) => {
+      for f in files {
+        if !f.folder && f.id == id {
+          return true
+        }
+      }
+    }
+    None => ()
+  }
+  if !id.starts_with("synch:") {
+    return false
+  }
+  if !id.starts_with("synch:" + comma_protocol::DRIVE_HOSTED_SPACE + ":") {
+    return true
+  }
+  for f in self.ports.core.drive().files {
+    if f.space_id == comma_protocol::DRIVE_HOSTED_SPACE && f.id == id {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Delivers the result of an async local Drive node read requested via `on_local_drive_read`.
+/// Drops stale callbacks after sign-out, account switch, workspace switch, or local Drive disablement.
+pub fn Bridge::deliver_local_drive_read(self : Bridge, req_id : Int, r : Result[Bytes, String]) -> Unit {
+  let x = self.wire
+  let mut found : Option[(Int, String, String)] = None
+  let keep : Array[(Int, Int, String, String, String)] = []
+  for entry in x.local_drive_attach {
+    if entry.0 == req_id {
+      found = Some((entry.1, entry.2, entry.4))
+    } else {
+      keep.push(entry)
+    }
+  }
+  x.local_drive_attach = keep
+  let (epoch, thread, name) = match found {
+    Some(t) => t
+    None => return
+  }
+  if epoch != x.local_drive_attach_epoch || !self.signed_in || !signals::untracked(fn() { self.model.workspace_local_drive.get() }) {
+    return
+  }
+  let conv = self.resolve_thread_conv(thread)
+  if conv != "" && self.ports.core.is_conv_unavailable(conv) {
+    return
+  }
+  match r {
+    Ok(bytes) => {
+      x.drive_attach_serial = x.drive_attach_serial + 1
+      self.attach_now(thread, [("drive-" + x.drive_attach_serial.to_string(), name, bytes)], false)
+      self.sync()
+    }
+    Err(why) => {
+      self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::msg("chat_menu_drive_attach_failed", args=[("name", name)]), why, comma_app_state::NoticeTone::NoticeFailed)))
+      self.sync()
+    }
+  }
 }
 
 // The Drive files named in a composer's `@` menu, once read: attached to their thread as a dropped file is (sent into
@@ -4577,6 +4828,7 @@ fn Bridge::wire_from_core(self : Bridge) -> Unit {
   self.plugin_detail_from_core()
   self.plugin_install_from_core()
   self.mcp_from_core()
+  self.preview_groups_from_core()
   self.task_previews_from_core()
   self.task_orders_from_core()
   self.task_feed_from_core()
@@ -4620,64 +4872,168 @@ let MENTION_DRIVE_PAGE : Int = 50
 
 let MENTION_DRIVE_PAGES_MOST : Int = 20
 
-// (how well a file matches `q` (lower case): its name begins with it 0, holds it 1, its folder holds it 2; -1 not at
-// all; all of them 0 for no words (the core's `drive_mentions`))
-fn drive_mention_rank(q : String, name : String, folder : String) -> Int {
-  if q == "" {
-    return 0
+fn Bridge::sync_mentions(self : Bridge, mention_key : (String, String, Int, Int, Int, Bool, String)) -> Unit {
+  let core = self.ports.core
+  let x = self.wire
+  let (mt, mq) = x.mention_for
+  if mt == "" {
+    return
   }
-  let n = comma_protocol::ascii_lower(name)
-  if n.starts_with(q) { 0 } else if n.contains(q) { 1 } else if comma_protocol::ascii_lower(folder).contains(q) { 2 } else { -1 }
+  x.mention_key = mention_key
+  let (_, wsg) = self.ws_group()
+  let g = if mt == "home" { wsg } else { self.group_of(mt) }
+  let rows : Array[comma_app_state::MentionRow] = []
+  let q = comma_protocol::ascii_lower(mq)
+  match core.mention_tasks(g) {
+    Some(ts) => {
+      for t in ts {
+        if q == "" || comma_protocol::ascii_lower(t.title).contains(q) {
+          rows.push(comma_app_state::MentionRow::{ kind: comma_app_state::MentionKind::MentionTask, id: t.id, label: t.title, detail: t.status })
+        }
+      }
+    }
+    None => ()
+  }
+  let (files, more) = self.mention_drive_rows(mq, x.drive_pages * MENTION_DRIVE_PAGE)
+  for f in files {
+    rows.push(f)
+  }
+  if more != x.drive_more {
+    x.drive_more = more
+    self.fed(comma_app_state::MoreFeed::MentionDriveMore(more))
+  }
+  if Some(mq) != x.drive_query {
+    x.drive_query = Some(mq)
+    self.fed(comma_app_state::MoreFeed::MentionDriveQuery(mq))
+  }
+  if rows != x.mentions {
+    x.mentions = rows
+    self.fed(comma_app_state::MoreFeed::Mentions(rows))
+  }
+  let (loading, err) = core.drive_status()
+  let drive_state = (loading, err.unwrap_or(""))
+  if drive_state != x.mention_drive {
+    x.mention_drive = drive_state
+    self.fed(comma_app_state::MoreFeed::MentionDrive(drive_state.0, drive_state.1))
+  }
+}
+
+fn mention_drive_mergesort(entries : Array[(Int64, String, String, String, comma_app_state::MentionRow)]) -> Array[(Int64, String, String, String, comma_app_state::MentionRow)] {
+  let n = entries.length()
+  if n <= 1 {
+    return entries.copy()
+  }
+  let mut src = entries.copy()
+  let mut dst = entries.copy()
+  let mut width = 1
+  while width < n {
+    let mut start = 0
+    while start < n {
+      let mid = if start + width < n { start + width } else { n }
+      let end = if start + 2 * width < n { start + 2 * width } else { n }
+      let mut l = start
+      let mut r = mid
+      let mut k = start
+      while l < mid || r < end {
+        if r >= end || (l < mid && comma_core::drive_mention_compare(src[l].0, src[l].1, src[l].2, src[r].0, src[r].1, src[r].2) <= 0) {
+          dst[k] = src[l]
+          l += 1
+        } else {
+          dst[k] = src[r]
+          r += 1
+        }
+        k += 1
+      }
+      start = end
+    }
+    let tmp = src
+    src = dst
+    dst = tmp
+    width *= 2
+  }
+  src
+}
+
+fn Bridge::ensure_local_drive_index(self : Bridge, st : comma_app_state::DriveLocalState, spaces : Array[comma_app_state::DriveSpace], files : Array[comma_app_state::DriveFile]) -> Unit {
+  let sig = (self.model.local_drive_ver.v, st.default_space)
+  if self.wire.local_drive_index_valid && self.wire.local_drive_index_sig == sig {
+    return
+  }
+  let entries : Array[(Int64, String, String, String, comma_app_state::MentionRow)] = []
+  self.wire.local_drive_index_ids.clear()
+  for f in files {
+    if f.folder {
+      continue
+    }
+    self.wire.local_drive_index_ids.set(f.id, true)
+    let folder = f.path.join("/")
+    let path = comma_core::drive_mention_path(folder, f.name)
+    let mut space = if st.default_space != "" && f.space == st.default_space { "Drive" } else { f.space }
+    for sp in spaces {
+      if sp.id == f.space && sp.name != "" {
+        space = sp.name
+        break
+      }
+    }
+    let index_text = comma_core::drive_mention_index_text(space, path)
+    let place = if f.path.length() > 0 { space + " / " + f.path.join(" / ") } else { space }
+    entries.push((f.modified_ms, f.space, path, index_text, comma_app_state::MentionRow::{ kind: comma_app_state::MentionKind::MentionFile, id: f.id, label: f.name, detail: place }))
+  }
+  self.wire.local_drive_index_rows = mention_drive_mergesort(entries)
+  self.wire.local_drive_index_sig = sig
+  self.wire.local_drive_index_valid = true
 }
 
 ///|
-/// The `@` menu's Drive files matching `query`, the best first, at most `limit`, and whether more match: the hosted
-/// Drive's and Task Files' (the core's `drive_mentions`) and, where the workspace uses this computer's Drive, its
-/// node's (driveSearch's catalog), each said where it is (`Space / folder / folder`, `mentionItem`'s `location`).
+/// The `@` menu's Drive files matching `query`, newest first (`drive-catalog.ts:50-53`: `mtime_ms` desc, `space_id`
+/// asc, `path` asc), at most `limit`, and whether more match: the hosted Drive's and Task Files' (the core's
+/// `drive_mentions`, excluding local ids before truncation) and, where the workspace uses this computer's Drive, its
+/// cached pre-sorted node catalog, each said where it is (`Space / folder / folder`, `mentionItem`'s `location`).
 pub fn Bridge::mention_drive_rows(self : Bridge, query : String, limit : Int) -> (Array[comma_app_state::MentionRow], Bool) {
-  let q = comma_protocol::ascii_lower(query.trim())
-  let (hosted, _) = self.ports.core.drive_mentions(query, MENTION_DRIVE_PAGE * MENTION_DRIVE_PAGES_MOST + 1)
-  let ranked : Array[(Int, comma_app_state::MentionRow)] = []
-  for f in hosted {
-    let folder = opt_s(f.folder_path)
-    ranked.push((drive_mention_rank(q, f.name, folder), comma_app_state::MentionRow::{ kind: comma_app_state::MentionKind::MentionFile, id: f.id, label: f.name, detail: folder }))
-  }
+  let q = comma_protocol::unicode_lower(comma_protocol::trim_es_whitespace(query))
+  let cap = if limit < 0 { 0 } else { limit }
   let node = signals::untracked(fn() { self.model.workspace_local_drive.get() })
+  let local_matched : Array[(Int64, String, String, comma_app_state::MentionRow)] = []
+  let mut has_local = false
   match self.model.local_drive_said.v {
-    Some((_, spaces, files)) if node => {
-      for f in files {
-        if f.folder {
-          continue
-        }
-        let folder = f.path.join("/")
-        let r = drive_mention_rank(q, f.name, folder)
-        if r < 0 {
-          continue
-        }
-        let mut space = f.space
-        for sp in spaces {
-          if sp.id == f.space {
-            space = sp.name
+    Some((st, spaces, files)) if node => {
+      self.ensure_local_drive_index(st, spaces, files)
+      has_local = !self.wire.local_drive_index_ids.is_empty()
+      for entry in self.wire.local_drive_index_rows {
+        if q == "" || entry.3.contains(q) {
+          local_matched.push((entry.0, entry.1, entry.2, entry.4))
+          if local_matched.length() > cap {
+            break
           }
         }
-        let place = if f.path.length() > 0 { space + " / " + f.path.join(" / ") } else { space }
-        ranked.push((r, comma_app_state::MentionRow::{ kind: comma_app_state::MentionKind::MentionFile, id: f.id, label: f.name, detail: place }))
       }
     }
     _ => ()
   }
+  let (hosted, hosted_more) = self.ports.core.drive_mentions(query, cap + 1, exclude=if has_local { Some(self.wire.local_drive_index_ids) } else { None })
   let out : Array[comma_app_state::MentionRow] = []
-  let mut more = false
-  for rank in 0..<3 {
-    for x in ranked {
-      if x.0 == rank {
-        if out.length() < limit {
-          out.push(x.1)
-        } else {
-          more = true
-        }
-      }
+  let mut li = 0
+  let mut hi = 0
+  while out.length() < cap && (li < local_matched.length() || hi < hosted.length()) {
+    let take_local = if hi >= hosted.length() {
+      true
+    } else if li >= local_matched.length() {
+      false
+    } else {
+      let l = local_matched[li]
+      let hf = hosted[hi]
+      let hpath = comma_core::drive_mention_path(opt_s(hf.folder_path), hf.name)
+      comma_core::drive_mention_compare(l.0, l.1, l.2, hf.modified_at, hf.space_id, hpath) <= 0
+    }
+    if take_local {
+      out.push(local_matched[li].3)
+      li += 1
+    } else {
+      let hf = hosted[hi]
+      out.push(comma_app_state::MentionRow::{ kind: comma_app_state::MentionKind::MentionFile, id: hf.id, label: hf.name, detail: opt_s(hf.folder_path) })
+      hi += 1
     }
   }
+  let more = hosted_more || li < local_matched.length() || hi < hosted.length()
   (out, more)
 }

@@ -28,6 +28,17 @@ import {
   normalizeProviderBrandName,
   resolveProviderBrandLogo,
 } from "./provider-brand-logos";
+import {
+  snapshotComposer,
+  startAnswerMorph,
+  startCloseMorph,
+  startExpandMorph,
+  startGrow,
+  startPickMorph,
+  type CancelMotion,
+  type ComposerSnapshot,
+} from "./pointToAskMotion";
+import { isReducedMotionEnabled } from "../tokens";
 import { cx } from "./utils";
 
 type Target = {
@@ -89,6 +100,7 @@ function AppLogo({ appName, bundleId, appIcon, large }: Target & { large?: boole
   const fallback = <WindowAppIcon className="size-full" />;
   return (
     <span
+      data-point-to-ask-logo
       aria-hidden
       className={cx(
         "inline-flex shrink-0 items-center justify-center text-primary",
@@ -112,84 +124,6 @@ function AppLogo({ appName, bundleId, appIcon, large }: Target & { large?: boole
 
 const FLOATING_SHADOW =
   "shadow-[0_12px_32px_-4px_rgba(16,24,40,0.16),0_4px_12px_-2px_rgba(16,24,40,0.10),0_1px_3px_0_rgba(16,24,40,0.08)] dark:shadow-[0_18px_40px_-4px_rgba(0,0,0,0.56),0_6px_16px_-2px_rgba(0,0,0,0.40),0_1px_3px_0_rgba(0,0,0,0.32)]";
-const MORPH_EASE_DRAWER = "cubic-bezier(0.32, 0.72, 0, 1)";
-const MORPH_EASE_OUT = "cubic-bezier(0.23, 1, 0.32, 1)";
-type MorphSpec = [HTMLElement | null, string, number, number, number?, string?];
-
-function startExpandMorph(
-  anchor: HTMLElement,
-  card: HTMLElement,
-  composer: HTMLElement | null,
-  fromH: number
-): (() => void) | null {
-  const toH = card.getBoundingClientRect().height;
-  if (typeof card.animate !== "function" || fromH <= 0 || toH <= fromH + 4) return null;
-  const inner = card.firstElementChild as HTMLElement | null;
-  const setLock = (on: boolean) => {
-    anchor.style.height = on ? `${toH}px` : "";
-    card.style.cssText = on ? "position:absolute;inset-inline:0;top:0" : "";
-    if (inner) inner.style.height = on ? `${toH}px` : "";
-  };
-  setLock(true);
-  const unlock = () => setLock(false);
-  const cardAnim = card.animate(
-    [
-      { height: `${fromH}px`, borderRadius: "19px" },
-      { height: `${toH}px`, borderRadius: "16px" },
-    ],
-    { duration: 280, easing: MORPH_EASE_DRAWER, fill: "both" }
-  );
-  cardAnim.addEventListener("finish", () => (cardAnim.cancel(), unlock()));
-  cardAnim.addEventListener("cancel", unlock);
-  const anims: Animation[] = [cardAnim];
-  const origins: HTMLElement[] = [];
-  const q = (s: string) => card.querySelector<HTMLElement>(s);
-  const specs: MorphSpec[] = [
-    [inner?.firstElementChild as HTMLElement | null, "translateY(-2px)", 150, 0, 0.72],
-    [
-      q('[data-bubble-tail="right"]'),
-      "translateY(10px) scale(0.97)",
-      220,
-      20,
-      0,
-      "right bottom",
-    ],
-    [
-      q(".comma-chat-activity-slot"),
-      "translateY(8px) scale(0.97)",
-      220,
-      65,
-      0,
-      "left bottom",
-    ],
-    [composer, "translateY(-6px)", 200, 75],
-  ];
-  for (const [el, from, duration, delay, opacity = 0, origin] of specs) {
-    if (!el || typeof el.animate !== "function") continue;
-    if (origin) origins.push(((el.style.transformOrigin = origin), el));
-    const to = from.includes("scale") ? "translateY(0) scale(1)" : "translateY(0)";
-    const a = el.animate(
-      [
-        { opacity, transform: from },
-        { opacity: 1, transform: to },
-      ],
-      { duration, delay, easing: MORPH_EASE_OUT, fill: "both" }
-    );
-    a.addEventListener(
-      "finish",
-      () => (a.cancel(), origin && (el.style.transformOrigin = ""))
-    );
-    anims.push(a);
-  }
-  let active = true;
-  return () => {
-    if (!active) return;
-    active = false;
-    for (const a of anims) a.cancel();
-    unlock();
-    for (const el of origins) el.style.transformOrigin = "";
-  };
-}
 
 type RegionNotice = "no_screen_recording" | "occluded" | "protected" | "capture_failed";
 
@@ -198,10 +132,15 @@ function Badge(p: Target & { warning?: boolean; icon?: "lock" | "alert" }) {
   const detail = summary.trim();
   const showSummary = warning || (detail.length > 0 && detail !== appName.trim());
   return (
-    <span className="flex min-w-0 items-center gap-2 text-sm">
+    <span data-point-to-ask-badge className="flex min-w-0 items-center gap-2 text-sm">
       {(!warning || appName) && <AppLogo {...p} />}
       {appName && (
-        <span className="max-w-32 shrink-0 truncate text-secondary">{appName}</span>
+        <span
+          data-point-to-ask-text
+          className="max-w-32 shrink-0 truncate text-secondary"
+        >
+          {appName}
+        </span>
       )}
       {warning &&
         (icon === "alert" ? (
@@ -211,6 +150,7 @@ function Badge(p: Target & { warning?: boolean; icon?: "lock" | "alert" }) {
         ))}
       {showSummary && (
         <span
+          data-point-to-ask-text
           className={cx(
             "truncate",
             warning ? "text-secondary" : "font-medium text-primary"
@@ -245,6 +185,11 @@ export function PointToAskOverlay(
     protectedTarget: boolean;
     regionNotice?: RegionNotice | undefined;
     anchor?: { x: number; y: number } | undefined;
+    /** The label: the panel opens from it and closes to it, and stands in for it meanwhile. */
+    labelRef?: React.RefObject<HTMLSpanElement | null> | undefined;
+    leaving?: boolean | undefined;
+    /** A question was sent: the target needs no more marking. */
+    asked?: boolean | undefined;
     onHover: (x: number, y: number) => void;
     onSelect: (x: number, y: number) => void;
     onSelectRegion?: (region: DragRect) => void | Promise<void>;
@@ -376,7 +321,13 @@ export function PointToAskOverlay(
     >
       {b && (
         <span
-          className={`pointer-events-none fixed border-[1.5px] ${boxClass}`}
+          className={cx(
+            "pointer-events-none fixed border-[1.5px]",
+            boxClass,
+            (p.leaving || p.asked) &&
+              "opacity-0 transition-opacity duration-(--motion-duration-feedback-in) motion-reduce:transition-none",
+            p.leaving && !p.asked && "delay-100"
+          )}
           style={{ left: x, top: y, width: b.w, height: b.h }}
         >
           {showDrag &&
@@ -389,7 +340,9 @@ export function PointToAskOverlay(
         </span>
       )}
       <span
+        ref={p.labelRef}
         className={cx(
+          p.anchor && p.labelRef && "invisible",
           "pointer-events-none fixed flex w-max items-center rounded-full border border-primary bg-primary px-3 py-1.5 text-xs text-primary shadow-md",
           showRegionNotice ? "max-w-[448px]" : "max-w-80"
         )}
@@ -681,6 +634,12 @@ export function PointToAskPanel(
     onVoiceCancel?: (() => void) | undefined;
     onVoiceConfirm?: (() => void) | undefined;
     onInteractive?: (value: boolean) => void;
+    /** The overlay's label, for the composer to open from and the panel to close to. */
+    labelRef?: React.RefObject<HTMLElement | null> | undefined;
+    /** Closed: the panel goes back to the label, then calls `onLeft`. */
+    leaving?: boolean | undefined;
+    closeMs?: number | undefined;
+    onLeft?: (() => void) | undefined;
     onFillBack?: ((messageId: string) => void) | undefined;
     onSubmit: (text: string) => void;
     onRetry: () => void;
@@ -716,47 +675,155 @@ export function PointToAskPanel(
 
   const onInteractiveRef = useRef(p.onInteractive);
   const pointerInsideRef = useRef(false);
-  const prevVoiceBusyRef = useRef(false);
+  const releaseRef = useRef<(() => void) | undefined>(undefined);
+  const prevHoldsRef = useRef(false);
   const prevCompactRef = useRef(compact);
-  const compactHeightRef = useRef(0);
-  const cancelMorphRef = useRef<(() => void) | null>(null);
-  useLayoutEffect(() => void (onInteractiveRef.current = p.onInteractive));
+  const composerFromRef = useRef<ComposerSnapshot | null>(null);
+  const cancelMorphRef = useRef<CancelMotion | null>(null);
+  const cancelGrowRef = useRef<CancelMotion | null>(null);
+  const cancelAnswerRef = useRef<CancelMotion | null>(null);
+  const thinkingWidthRef = useRef(0);
+  const shellOf = () =>
+    composerRef.current?.querySelector<HTMLElement>('[data-testid="ai-input-shell"]') ??
+    null;
+  const onLeftRef = useRef(p.onLeft);
   useLayoutEffect(() => {
-    if (!compact) return;
-    const el =
-      composerRef.current?.querySelector<HTMLElement>(
-        '[data-testid="ai-input-shell"]'
-      ) ?? composerRef.current;
-    const h = el?.getBoundingClientRect().height ?? 0;
-    if (h > 0) compactHeightRef.current = h;
+    onInteractiveRef.current = p.onInteractive;
+    onLeftRef.current = p.onLeft;
+  });
+  const { labelRef, leaving, closeMs = 0 } = p;
+  const openedRef = useRef(false);
+  useLayoutEffect(() => {
+    // Only the pick opens from the label.
+    if (openedRef.current) return;
+    openedRef.current = true;
+    const label = labelRef?.current,
+      shell = shellOf();
+    if (!compact || !label || !shell || isReducedMotionEnabled()) return;
+    cancelMorphRef.current = startPickMorph(label, shell, composerRef.current, () => {
+      if (shell.isConnected) composerFromRef.current = snapshotComposer(shell);
+    });
+  }, [compact, labelRef]);
+  useLayoutEffect(() => {
+    const shell = compact ? shellOf() : null;
+    if (shell) composerFromRef.current = snapshotComposer(shell);
   });
   useLayoutEffect(() => {
     const wasCompact = prevCompactRef.current;
     prevCompactRef.current = compact;
-    if (compact || p.draftText || p.messages.length > 1) {
-      cancelMorphRef.current?.();
-      cancelMorphRef.current = null;
-      return;
-    }
-    if (!wasCompact || window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches)
-      return;
-    if (!anchorRef.current || !cardRef.current) return;
+    if (compact && wasCompact) return;
     cancelMorphRef.current?.();
+    cancelMorphRef.current = null;
+    if (compact || p.draftText || p.messages.length > 1) return;
+    if (!wasCompact || isReducedMotionEnabled()) return;
+    if (!anchorRef.current || !cardRef.current || !composerFromRef.current) return;
     cancelMorphRef.current = startExpandMorph(
       anchorRef.current,
       cardRef.current,
       composerRef.current,
-      compactHeightRef.current
+      transcript.current,
+      composerFromRef.current
     );
   }, [compact, p.draftText, p.messages.length]);
-  useEffect(() => () => cancelMorphRef.current?.(), []);
+  useLayoutEffect(() => {
+    if (!leaving) return;
+    const label = labelRef?.current,
+      surface = compact ? shellOf() : cardRef.current,
+      place = compact ? composerRef.current : anchorRef.current;
+    // Closed in the middle of a turn, it goes back from where it is.
+    const shown = surface?.getBoundingClientRect();
+    cancelMorphRef.current?.();
+    cancelGrowRef.current?.();
+    const left = () => onLeftRef.current?.();
+    cancelMorphRef.current =
+      label && surface && shown && closeMs && !isReducedMotionEnabled()
+        ? startCloseMorph(label, surface, place, shown, closeMs, left)
+        : null;
+    if (!cancelMorphRef.current) left();
+  }, [leaving, compact, labelRef, closeMs]);
+  // Before the next session is drawn: nothing of this one may end in it.
+  useLayoutEffect(
+    () => () => {
+      cancelMorphRef.current?.();
+      cancelGrowRef.current?.();
+      cancelAnswerRef.current?.();
+      releaseRef.current?.();
+    },
+    []
+  );
+  // The answer grows the card: the observer runs before the frame that would show the jump is painted.
+  useLayoutEffect(() => {
+    const viewport = transcript.current,
+      content = viewport?.querySelector(".comma-chat-thread");
+    if (compact || !viewport || !content) return;
+    let height = viewport.getBoundingClientRect().height;
+    const observer = new ResizeObserver(() => {
+      const shown = cancelGrowRef.current
+        ? viewport.getBoundingClientRect().height
+        : height;
+      cancelGrowRef.current?.();
+      cancelGrowRef.current = null;
+      height = viewport.getBoundingClientRect().height;
+      const scrolls = viewport.scrollHeight > viewport.clientHeight + 1;
+      if (Math.abs(height - shown) < 1 || scrolls || isReducedMotionEnabled()) return;
+      const cancel = startGrow(viewport, shown, height, () => {
+        if (cancelGrowRef.current === cancel) cancelGrowRef.current = null;
+      });
+      cancelGrowRef.current = cancel;
+    });
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, [compact]);
+  useLayoutEffect(() => {
+    if (showThinking) {
+      thinkingWidthRef.current =
+        cardRef.current?.querySelector<HTMLElement>(".comma-chat-thinking-bubble")
+          ?.offsetWidth ?? 0;
+      return;
+    }
+    const width = thinkingWidthRef.current;
+    thinkingWidthRef.current = 0;
+    // A follow-up may end without an answer. The bubble on show is then an old one.
+    const answered = p.draftText || p.messages.at(-1)?.role === "assistant";
+    if (!width || !answered || isReducedMotionEnabled()) return;
+    const bubbles = cardRef.current?.querySelectorAll<HTMLElement>(
+      ".markdown-stream-bubble[data-last-slot]"
+    );
+    const bubble = bubbles?.[bubbles.length - 1];
+    cancelAnswerRef.current?.();
+    cancelAnswerRef.current = bubble ? startAnswerMorph(bubble, width) : null;
+  });
+  // The window covers the screen: it takes clicks only over the panel, and while the composer records.
+  const holds = compact && voiceBusy;
   useEffect(() => {
-    const wasBusy = prevVoiceBusyRef.current;
-    prevVoiceBusyRef.current = voiceBusy;
-    if (!compact) return;
-    if (voiceBusy) onInteractiveRef.current?.(true);
-    else if (wasBusy && !pointerInsideRef.current) onInteractiveRef.current?.(false);
-  }, [compact, voiceBusy]);
+    const held = prevHoldsRef.current;
+    prevHoldsRef.current = holds;
+    if (holds) onInteractiveRef.current?.(true);
+    else if (held && !pointerInsideRef.current) onInteractiveRef.current?.(false);
+  }, [holds]);
+  const pointer = {
+    onPointerEnter: () => {
+      releaseRef.current?.();
+      pointerInsideRef.current = true;
+      p.onInteractive?.(true);
+    },
+    onPointerLeave: (e: React.PointerEvent) => {
+      pointerInsideRef.current = false;
+      const leave = () => {
+        releaseRef.current?.();
+        if (!prevHoldsRef.current) onInteractiveRef.current?.(false);
+      };
+      if (!e.buttons) return leave();
+      // Text dragged past the edge stays the panel's until the button is up.
+      window.addEventListener("pointerup", leave);
+      window.addEventListener("pointercancel", leave);
+      releaseRef.current = () => {
+        window.removeEventListener("pointerup", leave);
+        window.removeEventListener("pointercancel", leave);
+        releaseRef.current = undefined;
+      };
+    },
+  };
   useLayoutEffect(() => {
     if (!disabled) composerRef.current?.querySelector<HTMLElement>("textarea")?.focus();
   }, [compact, disabled]);
@@ -783,17 +850,10 @@ export function PointToAskPanel(
       ref={composerRef}
       className={cx(
         compact
-          ? "pointer-events-auto flex w-full max-w-[420px] flex-col gap-1.5"
+          ? "pointer-events-auto flex w-full max-w-[420px] shrink-0 flex-col gap-1.5"
           : "shrink-0 px-4"
       )}
-      onPointerEnter={() => (
-        (pointerInsideRef.current = true),
-        compact && p.onInteractive?.(true)
-      )}
-      onPointerLeave={() => (
-        (pointerInsideRef.current = false),
-        compact && !voiceBusy && p.onInteractive?.(false)
-      )}
+      {...(compact && pointer)}
     >
       <AiInput
         size="small"
@@ -808,6 +868,9 @@ export function PointToAskPanel(
         onSubmit={(text) => {
           const trimmed = text.trim();
           if (!trimmed || disabled) return;
+          // A field still growing has moved since the last render.
+          const shell = compact ? shellOf() : null;
+          if (shell) composerFromRef.current = snapshotComposer(shell);
           p.onSubmit(trimmed);
           setInput("");
         }}
@@ -838,7 +901,11 @@ export function PointToAskPanel(
   );
   if (compact) return composer;
   return (
-    <div ref={anchorRef} className="relative w-full max-w-[420px]">
+    <div
+      ref={anchorRef}
+      className="relative w-full max-w-[420px] shrink-0"
+      {...pointer}
+    >
       <div
         ref={cardRef}
         data-testid="point-to-ask-card"
@@ -848,11 +915,14 @@ export function PointToAskPanel(
         )}
       >
         <div className="flex w-full flex-col">
-          <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-secondary px-4">
+          <div
+            data-point-to-ask-header
+            className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-secondary px-4"
+          >
             <Badge {...p} summary={p.summary || m.point_to_ask_window()} />
             <CloseButton aria-label={m.common_close()} onPress={p.onClose} size="lg" />
           </div>
-          <div className="flex flex-col gap-3 py-3">
+          <div data-point-to-ask-body className="flex flex-col gap-3 py-3">
             {(p.messages.length > 0 || p.draftText || showThinking) && (
               <ScrollArea
                 ref={transcript}

@@ -138,6 +138,66 @@ fn Core::drain_dictation_queue(self : Core) -> Unit {
   self.send_dictation_body(next.0, next.1, lease)
 }
 
+// The dictation `key` given up, wherever it is: its request stopped with its timeout, or its place in the queue, and
+// what was known of it forgotten, so a late answer writes nothing. The slot it held goes to the next one waiting.
+fn Core::cancel_dictation(self : Core, key : String) -> Unit {
+  let asked : Array[Int] = []
+  for id in self.pending.keys() {
+    match self.pending.get(id) {
+      Some(Pending::Live(_, LiveReq::Dictation(k))) if k == key => asked.push(id)
+      _ => ()
+    }
+  }
+  for id in asked {
+    self.cancel_request(id)
+  }
+  let was = match self.live.dictations.get(key) {
+    Some(d) => d
+    None => return
+  }
+  let rest : Array[(String, Bytes)] = []
+  let mut queued = false
+  for q in self.live.dictation_queue {
+    if q.0 == key {
+      queued = true
+    } else {
+      rest.push(q)
+    }
+  }
+  if queued {
+    self.live.dictation_queue.clear()
+    self.live.dictation_queue.extend(rest)
+  }
+  self.live.dictations.remove(key)
+  self.bump_drive()
+  self.bump_qc()
+  if was == DictationTranscript::Transcribing && !queued {
+    self.drain_dictation_queue()
+  }
+}
+
+// The lease closed: each transcription asked under it, sent or waiting, ends `signed_out`, its request and timeout stopped
+// (the old lease's answer and timeout are not taken in, so nothing else would end it or free its slot).
+fn Core::close_dictations(self : Core) -> Unit {
+  let asked : Array[Int] = []
+  for id in self.pending.keys() {
+    match self.pending.get(id) {
+      Some(Pending::Live(_, LiveReq::Dictation(_))) => asked.push(id)
+      _ => ()
+    }
+  }
+  for id in asked {
+    self.cancel_request(id)
+  }
+  let ds = self.live.dictations
+  for k in ds.keys() {
+    if ds.get(k) == Some(DictationTranscript::Transcribing) {
+      ds.set(k, DictationTranscript::TranscribeFailed("signed_out"))
+    }
+  }
+  self.live.dictation_queue.clear()
+}
+
 fn Core::on_dictation(self : Core, key : String, r : Result[Bytes, String]) -> Unit {
   let ds = self.live.dictations
   match ds.get(key) {

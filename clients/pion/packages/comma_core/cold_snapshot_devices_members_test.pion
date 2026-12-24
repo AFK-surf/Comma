@@ -1,0 +1,869 @@
+// Cold-start read-only snapshots for Settings › Devices, collaboration Memberships,
+// and Team Members homepage: SWR restore, workspace/account/guest isolation,
+// access-lost and mutation invalidation, hold_open safety for newly joined tasks,
+// and corrupt payload fallback.
+
+import "comma_protocol"
+import "json"
+
+fn cs_req_id(h : FakeHost, method : String, path : String) -> Int {
+  for r in h.waiting() {
+    if r.req.method == method && r.req.path == path {
+      return r.id
+    }
+  }
+  debug_assert(false, "missing pending request: " + method + " " + path)
+  -1
+}
+
+fn cs_req_id_last(h : FakeHost, method : String, path : String) -> Int {
+  let mut found = -1
+  for r in h.waiting() {
+    if r.req.method == method && r.req.path == path {
+      found = r.id
+    }
+  }
+  debug_assert(found >= 0, "missing pending request: " + method + " " + path)
+  found
+}
+
+fn cs_answer(h : FakeHost, id : Int, status : Int, body : String) -> Unit {
+  let mut present = false
+  for r in h.waiting() {
+    if r.id == id { present = true }
+  }
+  debug_assert(present, "answer target not waiting: " + id.to_string())
+  h.answer_id(id, status, [], body.to_bytes())
+}
+
+fn cs_host(user~ : String = "u_1", email~ : String = "lin@example.com", kept~ : Array[(String, String)] = [], kind~ : String = "team") -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  for e in kept {
+    h.store.set(e.0, e.1)
+  }
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode(email))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "login asked")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"bearer-1\",\"user\":{\"id\":\"" + user + "\",\"email\":\"" + email + "\",\"name\":\"Lin\"}}"), "verify asked")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"" + user + "\",\"email\":\"" + email + "\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile asked")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"One\",\"kind\":\"" + kind + "\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Two\",\"kind\":\"" + kind + "\",\"status\":\"ready\"}]}"), "workspaces asked")
+  debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"One\"}}"), "bootstrap asked")
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[]}")
+  h
+}
+
+fn cs_kept_of(h : FakeHost) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for k in h.store.keys() {
+    if h.store.get(k) is Some(v) {
+      out.push((k, v))
+    }
+  }
+  out
+}
+
+fn cs_restart(h : FakeHost, user~ : String = "u_1", email~ : String = "lin@example.com", kind~ : String = "team") -> FakeHost {
+  cs_host(user~, email~, kept=cs_kept_of(h), kind~)
+}
+
+fn cs_memberships(rows : Array[(String, String, String)]) -> String {
+  let ps : Array[String] = []
+  for r in rows {
+    ps.push("{\"id\":\"" + r.0 + "\",\"status\":\"active\",\"title\":\"Trip " + r.1 + "\",\"task\":{\"id\":\"" + r.1 + "\",\"group_id\":\"" + r.2 + "\",\"workspace_id\":\"ws_h\"},\"host\":{\"id\":\"u_9\",\"name\":\"Mo\"},\"members\":[{\"person\":{\"id\":\"u_1\",\"name\":\"Lin\"},\"status\":\"active\"}],\"member_count\":1,\"invited_at\":1}")
+  }
+  "{\"data\":[" + ps.join(",") + "]}"
+}
+
+fn cs_member_ids(h : FakeHost) -> String {
+  match h.core.memberships() {
+    Some(ms) => {
+      let out : Array[String] = []
+      for m in ms {
+        out.push(m.task)
+      }
+      out.join(",")
+    }
+    None => "<none>"
+  }
+}
+
+fn cs_seed_all(h : FakeHost) -> Unit {
+  let stale = ",\"device_runtimes\":[{\"provider\":\"codex\",\"device_runtime_id\":\"r1\",\"status\":\"stale\",\"version\":\"0.9\"}]"
+  let cloud = sd_dev("vm-1", "Cloud VM", true, "full")
+  h.cmd(sd(DevicesCmd::Open("mac-1")))
+  debug_assert(h.respond("GET", SD_WS + "?limit=20", 200, sd_page([sd_dev("mbp-2", "Studio", true, "full", extra=stale)], cloud~, next="\"c2\"")), "devices page 1")
+  debug_assert(h.respond("GET", SD_WS + "/mac-1", 200, sd_dev("mac-1", "Lin's Mac", true, "full")), "devices local")
+  // Later page must not overwrite the homepage snapshot.
+  h.cmd(sd(DevicesCmd::More))
+  debug_assert(h.respond("GET", SD_WS + "?limit=20&cursor=c2", 200, sd_page([sd_dev("pi-4", "Pi", true, "read")])), "devices page 2")
+  tw(h, TaskWorkCmd::ReadMemberships)
+  debug_assert(h.respond("GET", "/v1/comma/collaborations?workspace_id=ws_1", 200, cs_memberships([("col_1", "t1", "g_h")])), "memberships")
+  h.cmd(tx(TeamCmd::OpenTeamAdmin("ws_1", 50, 0, "")))
+  debug_assert(respond_exact(h, "GET", "/v1/comma/workspaces/ws_1/team-admin/members?limit=50", 200, tme_page("admin", ["u1", "u2"], 2, 50, 0, "")), "team members home")
+  let _ = h.respond("GET", "/v1/comma/workspaces/ws_1/team-admin/overview", 200, "{}")
+  // Search/non-default page must not overwrite the homepage snapshot.
+  h.cmd(tx(TeamCmd::ReadTeamMembers("ws_1", 20, 0, "kai")))
+  debug_assert(respond_exact(h, "GET", "/v1/comma/workspaces/ws_1/team-admin/members?limit=20&query=kai", 200, tme_page("admin", ["u99"], 1, 20, 0, "kai")), "team members search")
+}
+
+test "cold snapshot: restart hits Devices, Memberships, and Team Members without loading flash, then refreshes live" {
+  let h = cs_host()
+  cs_seed_all(h)
+
+  let b = cs_restart(h)
+  // 1) Memberships are visible immediately after workspace selection (before live GET).
+  debug_assert(cs_member_ids(b) == "t1" && !b.core.memberships_live(), "memberships restored as non-live cache")
+
+  // 2) Devices open shows cached homepage immediately (no loading flash, no More cursor, no premature probe).
+  b.cmd(sd(DevicesCmd::Open("mac-1")))
+  let dv = b.core.settings_devices()
+  debug_assert(!dv.loading && !dv.failed && !dv.has_more, "devices cached without cursor or loading flash")
+  debug_assert(dv.devices.length() == 2 && dv.devices[0].id == "mbp-2" && dv.devices[1].id == "mac-1", "devices page + local restored")
+  debug_assert(match dv.cloud { Some(c) => c.id == "vm-1"; None => false }, "cloud restored")
+  debug_assert(sd_count(b, "POST", SD_WS + "/mbp-2/probe") == 0, "no probe on cached device")
+  debug_assert(sd_count(b, "GET", SD_WS + "?limit=20") == 1 && sd_count(b, "GET", SD_WS + "/mac-1") == 1, "live devices GET still sent")
+
+  // Live Devices refresh supersedes snapshot, restores cursor, and triggers runtime probe once.
+  let stale = ",\"device_runtimes\":[{\"provider\":\"codex\",\"device_runtime_id\":\"r1\",\"status\":\"stale\",\"version\":\"0.9\"}]"
+  debug_assert(b.respond("GET", SD_WS + "?limit=20", 200, sd_page([sd_dev("mbp-2", "Studio Live", true, "full", extra=stale)], next="\"c9\"")), "live devices page")
+  debug_assert(b.respond("GET", SD_WS + "/mac-1", 404, "{\"error\":{\"code\":\"not_found\"}}"), "local 404 does not drop snapshot")
+  let dv2 = b.core.settings_devices()
+  debug_assert(dv2.devices.length() == 1 && dv2.devices[0].name == "Studio Live" && dv2.has_more && dv2.cloud.is_none(), "live devices applied")
+  debug_assert(sd_count(b, "POST", SD_WS + "/mbp-2/probe") == 1, "probe runs after live GET")
+
+  // 3) ReadMemberships refreshes live and overwrites snapshot.
+  tw(b, TaskWorkCmd::ReadMemberships)
+  debug_assert(b.has_request("GET", "/v1/comma/collaborations?workspace_id=ws_1"), "live memberships GET still sent")
+  debug_assert(b.respond("GET", "/v1/comma/collaborations?workspace_id=ws_1", 200, cs_memberships([("col_2", "t2", "g_h")])), "live memberships")
+  debug_assert(cs_member_ids(b) == "t2" && b.core.memberships_live(), "live memberships overwrite cache")
+
+  // 4) Team Members default homepage shows cached rows immediately, then refreshes live.
+  b.cmd(tx(TeamCmd::OpenTeamAdmin("ws_1", 50, 0, "")))
+  debug_assert(tme_ids(b.core.team_members("ws_1")) == "u1,u2", "team members homepage restored (search did not overwrite)")
+  debug_assert(b.has_request("GET", "/v1/comma/workspaces/ws_1/team-admin/members?limit=50"), "live team members GET still sent")
+  debug_assert(respond_exact(b, "GET", "/v1/comma/workspaces/ws_1/team-admin/members?limit=50", 200, tme_page("admin", ["u3"], 1, 50, 0, "")), "live team members")
+  debug_assert(tme_ids(b.core.team_members("ws_1")) == "u3", "live team members overwrite cache")
+}
+
+test "cold snapshot: workspace isolation, account switch, sign-out wipe, and guest exclusion" {
+  let h = cs_host()
+  cs_seed_all(h)
+
+  // Workspace isolation: switching to ws_2 sees none of ws_1's snapshots.
+  let b = cs_restart(h)
+  b.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(cs_member_ids(b) == "<none>", "memberships isolated from ws_2")
+  b.cmd(sd(DevicesCmd::Open("mac-1")))
+  debug_assert(b.core.settings_devices().loading && b.core.settings_devices().devices.length() == 0, "devices isolated from ws_2")
+  b.cmd(tx(TeamCmd::OpenTeamAdmin("ws_2", 50, 0, "")))
+  debug_assert(b.core.team_members("ws_2").is_none(), "team members isolated from ws_2")
+
+  // Account switch: u_2 sees none of u_1's snapshots.
+  let u2 = cs_restart(h, user="u_2", email="kai@example.com")
+  debug_assert(cs_member_ids(u2) == "<none>", "memberships isolated across accounts")
+  u2.cmd(sd(DevicesCmd::Open("mac-1")))
+  debug_assert(u2.core.settings_devices().loading && u2.core.settings_devices().devices.length() == 0, "devices isolated across accounts")
+  u2.cmd(tx(TeamCmd::OpenTeamAdmin("ws_1", 50, 0, "")))
+  debug_assert(u2.core.team_members("ws_1").is_none(), "team members isolated across accounts")
+
+  // Sign out wipes u_1 snapshots from persistent store.
+  h.cmd(CoreCmd::SignOut)
+  for k in h.store.keys() {
+    debug_assert(!k.starts_with("acct:u_1:snapshots:"), "u_1 snapshots wiped on sign-out")
+  }
+
+  // Guest mode never reads pre-existing snapshots and never writes new snapshots.
+  let g = FakeHost::new(web_cookie_host_info())
+  g.now = 1700000000000L
+  // Seed a crafted slot under guest account key.
+  let g_dev_key = snapshot_key("ws_1", "devices", "")
+  let g_mem_key = snapshot_key("ws_1", "memberships", "")
+  let g_tm_key = snapshot_key("ws_1", "team_members", "")
+  g.store.set("acct:g_h:snapshots:v1", comma_protocol::encode(json::Json::Array([
+    json::Json::Array([comma_protocol::jstr(g_dev_key), json::Json::Int(0L)]),
+    json::Json::Array([comma_protocol::jstr(g_mem_key), json::Json::Int(1L)]),
+    json::Json::Array([comma_protocol::jstr(g_tm_key), json::Json::Int(2L)]),
+  ])))
+  g.store.set("acct:g_h:snapshots:v1:0", comma_protocol::encode(comma_protocol::jobj([("key", comma_protocol::jstr(g_dev_key)), ("value", comma_protocol::jobj([("page", json::parse(sd_page([sd_dev("x", "X", true, "full")])).unwrap_or(json::Json::Null))]))])))
+  g.store.set("acct:g_h:snapshots:v1:1", comma_protocol::encode(comma_protocol::jobj([("key", comma_protocol::jstr(g_mem_key)), ("value", json::parse(cs_memberships([("c1", "t1", "g_h")])).unwrap_or(json::Json::Null))])))
+  g.store.set("acct:g_h:snapshots:v1:2", comma_protocol::encode(comma_protocol::jobj([("key", comma_protocol::jstr(g_tm_key)), ("value", json::parse(tme_page("admin", ["u1"], 1, 50, 0, "")).unwrap_or(json::Json::Null))])))
+  g.start()
+  debug_assert(g.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"44444444-4444-4444-8444-444444444444\",\"user\":{\"id\":\"g_h\",\"email\":\"guest@example.com\",\"kind\":\"guest\"}}"), "guest session")
+  debug_assert(g.respond("GET", comma_protocol::WORKSPACES_PATH, 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Guest\",\"kind\":\"team\",\"status\":\"ready\"}]}"), "guest workspace")
+  debug_assert(g.core.is_guest(), "is guest")
+  debug_assert(cs_member_ids(g) == "<none>", "guest never reads memberships snapshot")
+  g.cmd(sd(DevicesCmd::Open("")))
+  debug_assert(g.core.settings_devices().loading && g.core.settings_devices().devices.length() == 0, "guest never reads devices snapshot")
+  g.cmd(tx(TeamCmd::OpenTeamAdmin("ws_1", 50, 0, "")))
+  debug_assert(g.core.team_members("ws_1").is_none(), "guest never reads team members snapshot")
+  // Even after receiving 200 responses, guest never writes snapshots.
+  let gw = FakeHost::new(web_cookie_host_info())
+  gw.now = 1700000000000L
+  gw.start()
+  debug_assert(gw.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"44444444-4444-4444-8444-444444444445\",\"user\":{\"id\":\"g_w\",\"email\":\"guest@example.com\",\"kind\":\"guest\"}}"), "guest w session")
+  debug_assert(gw.respond("GET", comma_protocol::WORKSPACES_PATH, 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Guest\",\"kind\":\"team\",\"status\":\"ready\"}]}"), "guest w workspace")
+  gw.cmd(sd(DevicesCmd::Open("")))
+  debug_assert(gw.respond("GET", SD_WS + "?limit=20", 200, sd_page([sd_dev("d1", "D1", true, "full")])), "guest devices 200")
+  tw(gw, TaskWorkCmd::ReadMemberships)
+  debug_assert(gw.respond("GET", "/v1/comma/collaborations?workspace_id=ws_1", 200, cs_memberships([("c1", "t1", "g_h")])), "guest memberships 200")
+  gw.cmd(tx(TeamCmd::OpenTeamAdmin("ws_1", 50, 0, "")))
+  debug_assert(respond_exact(gw, "GET", "/v1/comma/workspaces/ws_1/team-admin/members?limit=50", 200, tme_page("admin", ["u1"], 1, 50, 0, "")), "guest team members 200")
+  for k in gw.store.keys() {
+    debug_assert(!k.starts_with("acct:g_w:snapshots:"), "guest never writes snapshots")
+  }
+}
+
+test "cold snapshot: 401/403/404 clears snapshots durably and in memory; 500 preserves cache" {
+  // Transient 500 must keep cached snapshots.
+  let h5 = cs_host()
+  cs_seed_all(h5)
+  let r5 = cs_restart(h5)
+  r5.cmd(sd(DevicesCmd::Open("mac-1")))
+  debug_assert(r5.respond("GET", SD_WS + "?limit=20", 500, "{}"), "dev 500")
+  debug_assert(r5.respond("GET", SD_WS + "/mac-1", 200, sd_dev("mac-1", "Lin's Mac", true, "full")), "local 200")
+  debug_assert(r5.core.snapshot(snapshot_key("ws_1", "devices", "")).is_some(), "500 keeps devices snapshot")
+  tw(r5, TaskWorkCmd::ReadMemberships)
+  debug_assert(r5.respond("GET", "/v1/comma/collaborations?workspace_id=ws_1", 500, "{}"), "mem 500")
+  debug_assert(r5.core.snapshot(snapshot_key("ws_1", "memberships", "")).is_some() && !r5.core.work.joined_live, "500 keeps memberships snapshot and stays non-live")
+  r5.cmd(tx(TeamCmd::OpenTeamAdmin("ws_1", 50, 0, "")))
+  debug_assert(respond_exact(r5, "GET", "/v1/comma/workspaces/ws_1/team-admin/members?limit=50", 500, "{}"), "tm 500")
+  debug_assert(r5.core.snapshot(snapshot_key("ws_1", "team_members", "")).is_some(), "500 keeps team members snapshot")
+
+  for status in [401, 403, 404] {
+    // Devices (isolated host because 401 invalidates the bearer lease).
+    let hd = cs_host()
+    cs_seed_all(hd)
+    let rd = cs_restart(hd)
+    rd.cmd(sd(DevicesCmd::Open("mac-1")))
+    debug_assert(rd.respond("GET", SD_WS + "?limit=20", status, "{\"error\":{\"code\":\"denied\"}}"), "dev access lost")
+    debug_assert(rd.core.settings_devices().devices.length() == 0 && rd.core.settings_devices().cloud.is_none(), "dev cleared in memory")
+    debug_assert(rd.core.snapshot(snapshot_key("ws_1", "devices", "")).is_none(), "dev snapshot cleared")
+    let after_d = cs_restart(rd)
+    after_d.cmd(sd(DevicesCmd::Open("mac-1")))
+    debug_assert(after_d.core.settings_devices().loading && after_d.core.settings_devices().devices.length() == 0, "no stale devices after restart")
+
+    // Memberships
+    let hm = cs_host()
+    cs_seed_all(hm)
+    let rm = cs_restart(hm)
+    tw(rm, TaskWorkCmd::ReadMemberships)
+    debug_assert(rm.respond("GET", "/v1/comma/collaborations?workspace_id=ws_1", status, "{\"error\":{\"code\":\"denied\"}}"), "mem access lost")
+    debug_assert(cs_member_ids(rm) == "<none>" && !rm.core.work.joined_live, "mem cleared in memory")
+    debug_assert(rm.core.snapshot(snapshot_key("ws_1", "memberships", "")).is_none(), "mem snapshot cleared")
+    let after_m = cs_restart(rm)
+    debug_assert(cs_member_ids(after_m) == "<none>", "no stale memberships after restart")
+
+    // Team Members
+    let ht = cs_host()
+    cs_seed_all(ht)
+    let rt = cs_restart(ht)
+    rt.cmd(tx(TeamCmd::OpenTeamAdmin("ws_1", 50, 0, "")))
+    debug_assert(respond_exact(rt, "GET", "/v1/comma/workspaces/ws_1/team-admin/members?limit=50", status, "{\"error\":{\"code\":\"denied\"}}"), "tm access lost")
+    debug_assert(rt.core.team_members("ws_1").is_none(), "tm cleared in memory")
+    debug_assert(rt.core.snapshot(snapshot_key("ws_1", "team_members", "")).is_none(), "tm snapshot cleared")
+    let after_t = cs_restart(rt)
+    after_t.cmd(tx(TeamCmd::OpenTeamAdmin("ws_1", 50, 0, "")))
+    debug_assert(after_t.core.team_members("ws_1").is_none(), "no stale team members after restart")
+  }
+}
+
+test "cold snapshot: device, membership, and team member mutations invalidate snapshots and block stale GETs" {
+  // Devices: Rename, SetAccess, Remove each clear snapshot and reject stale pre-mutation GET.
+  let hd = cs_host()
+  hd.cmd(sd(DevicesCmd::Open("")))
+  debug_assert(hd.respond("GET", SD_WS + "?limit=20", 200, sd_page([sd_dev("mbp-2", "Old", true, "read")])), "dev initial")
+  hd.cmd(sd(DevicesCmd::Refresh))
+  let stale_dev_id = cs_req_id(hd, "GET", SD_WS + "?limit=20")
+  hd.cmd(sd(DevicesCmd::Rename("mbp-2", "New")))
+  debug_assert(hd.respond("PUT", SD_WS + "/mbp-2", 200, sd_dev("mbp-2", "New", true, "read")), "rename ok")
+  debug_assert(hd.core.snapshot(snapshot_key("ws_1", "devices", "")).is_none(), "rename cleared snapshot")
+  cs_answer(hd, stale_dev_id, 200, sd_page([sd_dev("mbp-2", "Old", true, "read")]))
+  debug_assert(hd.core.snapshot(snapshot_key("ws_1", "devices", "")).is_none(), "stale pre-rename GET did not repopulate")
+  let rd1 = cs_restart(hd)
+  rd1.cmd(sd(DevicesCmd::Open("")))
+  debug_assert(rd1.core.settings_devices().loading, "no stale old name after restart")
+
+  // SetAccess
+  debug_assert(rd1.respond("GET", SD_WS + "?limit=20", 200, sd_page([sd_dev("mbp-2", "New", true, "read")])), "reload")
+  rd1.cmd(sd(DevicesCmd::SetAccess("mbp-2", "full")))
+  debug_assert(rd1.respond("PUT", SD_WS + "/mbp-2/access", 200, "{\"access\":\"full\",\"allows_operations\":true}"), "access ok")
+  debug_assert(rd1.core.snapshot(snapshot_key("ws_1", "devices", "")).is_none(), "access cleared snapshot")
+  let rd2 = cs_restart(rd1)
+  rd2.cmd(sd(DevicesCmd::Open("")))
+  debug_assert(rd2.core.settings_devices().loading, "no stale old access after restart")
+
+  // Remove
+  debug_assert(rd2.respond("GET", SD_WS + "?limit=20", 200, sd_page([sd_dev("mbp-2", "New", true, "full")])), "reload 2")
+  rd2.cmd(sd(DevicesCmd::Remove("mbp-2", false)))
+  debug_assert(rd2.respond("DELETE", SD_WS + "/mbp-2", 200, "{\"removed\":true}"), "remove ok")
+  debug_assert(rd2.core.snapshot(snapshot_key("ws_1", "devices", "")).is_none(), "remove cleared snapshot")
+  let rd3 = cs_restart(rd2)
+  rd3.cmd(sd(DevicesCmd::Open("")))
+  debug_assert(rd3.core.settings_devices().loading && rd3.core.settings_devices().devices.length() == 0, "no removed device after restart")
+
+  // Memberships: Leave clears snapshot immediately, forces re-read, and drops stale GET.
+  let hm = cs_host()
+  tw(hm, TaskWorkCmd::ReadMemberships)
+  debug_assert(hm.respond("GET", "/v1/comma/collaborations?workspace_id=ws_1", 200, cs_memberships([("col_1", "t1", "g_h")])), "mem initial")
+  hm.cmd(CoreCmd::OpenTaskIn("g_h", "t1"))
+  tw(hm, TaskWorkCmd::ReadMemberships)
+  let stale_mem_id = cs_req_id(hm, "GET", "/v1/comma/collaborations?workspace_id=ws_1")
+  tw(hm, TaskWorkCmd::LeaveTask("col_1"))
+  debug_assert(hm.respond("POST", "/v1/comma/collaborations/col_1/leave", 200, "{\"id\":\"col_1\",\"status\":\"left\"}"), "leave ok")
+  let fresh_mem_id = cs_req_id_last(hm, "GET", "/v1/comma/collaborations?workspace_id=ws_1")
+  debug_assert(fresh_mem_id != stale_mem_id, "leave triggered distinct fresh memberships GET")
+  debug_assert(hm.core.snapshot(snapshot_key("ws_1", "memberships", "")).is_none(), "leave cleared snapshot")
+  cs_answer(hm, stale_mem_id, 200, cs_memberships([("col_1", "t1", "g_h")]))
+  debug_assert(hm.core.snapshot(snapshot_key("ws_1", "memberships", "")).is_none(), "stale pre-leave GET ignored")
+  let rm = cs_restart(hm)
+  debug_assert(cs_member_ids(rm) == "<none>", "no left membership after restart")
+
+  // Team Members: member mutations clear snapshot and fence stale pre-mutation GETs.
+  let ht = cs_host()
+  let tm_url = "/v1/comma/workspaces/ws_1/team-admin/members"
+  ht.cmd(tx(TeamCmd::OpenTeamAdmin("ws_1", 50, 0, "")))
+  debug_assert(respond_exact(ht, "GET", tm_url + "?limit=50", 200, tme_page("admin", ["u1", "u2"], 2, 50, 0, "")), "tm initial")
+  ht.cmd(tx(TeamCmd::ReadTeamMembers("ws_1", 50, 0, "")))
+  let stale_tm_id = cs_req_id(ht, "GET", tm_url + "?limit=50")
+  ht.cmd(tx(TeamCmd::RemoveTeamMember("ws_1", "u2")))
+  debug_assert(ht.respond("DELETE", tm_url + "/u2", 200, "{}"), "remove member ok")
+  let fresh_tm_id = cs_req_id_last(ht, "GET", tm_url + "?limit=50")
+  debug_assert(fresh_tm_id != stale_tm_id, "remove triggered distinct fresh team GET")
+  debug_assert(ht.core.snapshot(snapshot_key("ws_1", "team_members", "")).is_none(), "remove member cleared snapshot")
+  cs_answer(ht, stale_tm_id, 200, tme_page("admin", ["u1", "u2"], 2, 50, 0, ""))
+  debug_assert(ht.core.snapshot(snapshot_key("ws_1", "team_members", "")).is_none(), "stale pre-remove team GET ignored")
+  let rt = cs_restart(ht)
+  rt.cmd(tx(TeamCmd::OpenTeamAdmin("ws_1", 50, 0, "")))
+  debug_assert(rt.core.team_members("ws_1").is_none(), "no removed member after restart")
+  debug_assert(respond_exact(rt, "GET", tm_url + "?limit=50", 200, tme_page("admin", ["u1"], 1, 50, 0, "")), "tm reload")
+  // Invite, Role, Cap, Unbind each clear snapshot.
+  rt.cmd(tx(TeamCmd::InviteMember("ws_1", "new@example.com", "member", "", -1L)))
+  debug_assert(rt.respond("POST", tm_url, 200, "{\"member\":{}}"), "invite ok")
+  debug_assert(rt.core.snapshot(snapshot_key("ws_1", "team_members", "")).is_none(), "invite cleared snapshot")
+  debug_assert(respond_exact(rt, "GET", tm_url + "?limit=50", 200, tme_page("admin", ["u1"], 1, 50, 0, "")), "tm reload 2")
+  rt.cmd(tx(TeamCmd::SetMemberRole("ws_1", "u1", "admin")))
+  debug_assert(rt.respond("PATCH", tm_url + "/u1/role", 200, "{\"member\":{}}"), "role ok")
+  debug_assert(rt.core.snapshot(snapshot_key("ws_1", "team_members", "")).is_none(), "role cleared snapshot")
+  debug_assert(respond_exact(rt, "GET", tm_url + "?limit=50", 200, tme_page("admin", ["u1"], 1, 50, 0, "")), "tm reload 3")
+  rt.cmd(tx(TeamCmd::SetMemberCap("ws_1", "u1", 100L)))
+  debug_assert(rt.respond("PATCH", tm_url + "/u1/cap", 200, "{\"member\":{}}"), "cap ok")
+  debug_assert(rt.core.snapshot(snapshot_key("ws_1", "team_members", "")).is_none(), "cap cleared snapshot")
+  debug_assert(respond_exact(rt, "GET", tm_url + "?limit=50", 200, tme_page("admin", ["u1"], 1, 50, 0, "")), "tm reload 4")
+  rt.cmd(tx(TeamCmd::UnbindMember("ws_1", "u1")))
+  debug_assert(rt.respond("DELETE", tm_url + "/u1/binding", 200, "{}"), "unbind ok")
+  debug_assert(rt.core.snapshot(snapshot_key("ws_1", "team_members", "")).is_none(), "unbind cleared snapshot")
+  debug_assert(respond_exact(rt, "GET", tm_url + "?limit=50", 200, tme_page("admin", ["u1"], 1, 50, 0, "")), "tm reload 5")
+  rt.cmd(tx(TeamCmd::LeaveTeam("ws_1")))
+  debug_assert(rt.respond("POST", comma_protocol::team_leave_path("ws_1"), 200, "{}"), "leave team ok")
+  debug_assert(rt.core.snapshot(snapshot_key("ws_1", "team_members", "")).is_none(), "leave team cleared snapshot")
+}
+
+test "cold snapshot: hold_open opens cached t1 immediately on member route and holds unknown t2 until live Memberships returns" {
+  let h = cs_host()
+  tw(h, TaskWorkCmd::ReadMemberships)
+  debug_assert(h.respond("GET", "/v1/comma/collaborations?workspace_id=ws_1", 200, cs_memberships([("col_1", "t1", "g_h")])), "seed t1")
+
+  // Case A: open cached t1 right after restart -> member route immediately + background refresh sent.
+  let b1 = cs_restart(h)
+  debug_assert(cs_member_ids(b1) == "t1" && !b1.core.work.joined_live, "cached non-live")
+  b1.cmd(CoreCmd::OpenTaskIn("g_h", "t1"))
+  debug_assert(b1.has_request("GET", "/v1/comma/collaborations/g_h/t1"), "t1 opens immediately on member route")
+  debug_assert(!b1.has_request("GET", "/v1/comma/groups/g_h/"), "t1 never hits host group route")
+  debug_assert(b1.has_request("GET", "/v1/comma/collaborations?workspace_id=ws_1"), "background memberships refresh triggered")
+
+  // Case B: open newly joined t2 (not in cache, !joined_live) -> held until live Memberships returns, then member route.
+  let b2 = cs_restart(h)
+  debug_assert(cs_member_ids(b2) == "t1" && !b2.core.work.joined_live, "cached non-live b2")
+  b2.cmd(CoreCmd::OpenTaskIn("g_h", "t2"))
+  debug_assert(!b2.has_request("GET", "/v1/comma/groups/g_h/"), "t2 must not hit host group route while held")
+  debug_assert(!b2.has_request("GET", "/v1/comma/collaborations/g_h/t2"), "t2 waits for live memberships")
+  debug_assert(b2.respond("GET", "/v1/comma/collaborations?workspace_id=ws_1", 200, cs_memberships([("col_1", "t1", "g_h"), ("col_2", "t2", "g_h")])), "live memberships with t2")
+  debug_assert(b2.core.work.joined_live, "joined_live set after 200")
+  debug_assert(b2.has_request("GET", "/v1/comma/collaborations/g_h/t2"), "t2 opens on member route after live memberships")
+  debug_assert(!b2.has_request("GET", "/v1/comma/groups/g_h/"), "t2 still never hits host group route")
+
+  // Case C: ReadTask with cached non-live memberships still refreshes live memberships.
+  let b3 = cs_restart(h)
+  tw(b3, TaskWorkCmd::ReadTask("t1"))
+  debug_assert(b3.has_request("GET", "/v1/comma/collaborations?workspace_id=ws_1"), "ReadTask refreshes non-live memberships")
+}
+
+fn cs_seed_raw(h : FakeHost, entries : Array[(String, json::Json)]) -> Unit {
+  let index : Array[json::Json] = []
+  for i, e in entries {
+    index.push(json::Json::Array([comma_protocol::jstr(e.0), json::Json::Int(i.to_int64())]))
+    h.store.set("acct:u_1:snapshots:v1:" + i.to_string(), comma_protocol::encode(comma_protocol::jobj([("key", comma_protocol::jstr(e.0)), ("value", e.1)])))
+  }
+  h.store.set("acct:u_1:snapshots:v1", comma_protocol::encode(json::Json::Array(index)))
+}
+
+test "cold snapshot: corrupt JSON or invalid schema falls back cleanly without panic" {
+  // Invalid schema payloads persisted directly in KV store.
+  let h = cs_host()
+  cs_seed_raw(h, [
+    (snapshot_key("ws_1", "devices", ""), comma_protocol::jobj([("page", comma_protocol::jstr("not-an-object"))])),
+    (snapshot_key("ws_1", "memberships", ""), comma_protocol::jobj([("data", comma_protocol::jstr("bad"))])),
+    (snapshot_key("ws_1", "team_members", ""), comma_protocol::jobj([("members", comma_protocol::jstr("bad"))])),
+  ])
+  debug_assert(h.store.get("acct:u_1:snapshots:v1:0").is_some() && h.store.get("acct:u_1:snapshots:v1:1").is_some() && h.store.get("acct:u_1:snapshots:v1:2").is_some(), "corrupt slots seeded in store")
+  let b = cs_restart(h)
+  debug_assert(cs_member_ids(b) == "<none>", "corrupt memberships ignored on read")
+  tw(b, TaskWorkCmd::ReadMemberships)
+  debug_assert(b.core.snapshot(snapshot_key("ws_1", "memberships", "")).is_none() && b.store.get("acct:u_1:snapshots:v1:1").is_none(), "corrupt memberships dropped from store")
+  b.cmd(sd(DevicesCmd::Open("mac-1")))
+  debug_assert(b.core.settings_devices().loading && b.core.settings_devices().devices.length() == 0, "corrupt devices falls back to loading")
+  debug_assert(b.core.snapshot(snapshot_key("ws_1", "devices", "")).is_none() && b.store.get("acct:u_1:snapshots:v1:0").is_none(), "corrupt devices dropped from store")
+  b.cmd(tx(TeamCmd::OpenTeamAdmin("ws_1", 50, 0, "")))
+  debug_assert(b.core.team_members("ws_1").is_none() && b.core.snapshot(snapshot_key("ws_1", "team_members", "")).is_none() && b.store.get("acct:u_1:snapshots:v1:2").is_none(), "corrupt team members dropped from store")
+
+  // Corrupt local device JSON with valid page JSON.
+  let h2 = cs_host()
+  let valid_page = json::parse(sd_page([sd_dev("mbp-2", "Studio", true, "full")])).unwrap_or(json::Json::Null)
+  cs_seed_raw(h2, [
+    (snapshot_key("ws_1", "devices", ""), comma_protocol::jobj([("page", valid_page), ("local", comma_protocol::jstr("bad-local"))])),
+  ])
+  debug_assert(h2.store.get("acct:u_1:snapshots:v1:0").is_some(), "corrupt local slot seeded in store")
+  let b2 = cs_restart(h2)
+  b2.cmd(sd(DevicesCmd::Open("mac-1")))
+  debug_assert(b2.core.settings_devices().loading && b2.core.settings_devices().devices.length() == 0, "corrupt local falls back to loading")
+  debug_assert(b2.core.snapshot(snapshot_key("ws_1", "devices", "")).is_none() && b2.store.get("acct:u_1:snapshots:v1:0").is_none(), "corrupt local snapshot dropped from store")
+
+  // Unparseable raw KV JSON.
+  let h3 = cs_host()
+  h3.store.set("acct:u_1:snapshots:v1", "{broken")
+  h3.store.set("acct:u_1:snapshots:v1:0", "{broken")
+  let b3 = cs_restart(h3)
+  debug_assert(cs_member_ids(b3) == "<none>", "unparseable memberships safe")
+  b3.cmd(sd(DevicesCmd::Open("mac-1")))
+  debug_assert(b3.core.settings_devices().loading, "unparseable devices safe")
+  b3.cmd(tx(TeamCmd::OpenTeamAdmin("ws_1", 50, 0, "")))
+  debug_assert(b3.core.team_members("ws_1").is_none(), "unparseable team members safe")
+}
+
+test "cold snapshot: AnswerCollaboration leave, decline, and accept clear memberships snapshot before restart" {
+  let mem_url = "/v1/comma/collaborations?workspace_id=ws_1"
+  for answer in ["leave", "decline", "accept"] {
+    let h = cs_host()
+    tw(h, TaskWorkCmd::ReadMemberships)
+    debug_assert(h.respond("GET", mem_url, 200, cs_memberships([("col_1", "t1", "g_h")])), "seed memberships " + answer)
+    debug_assert(h.core.snapshot(snapshot_key("ws_1", "memberships", "")).is_some(), "snapshot seeded " + answer)
+    // Pre-fire an in-flight ReadMemberships GET before AnswerCollaboration completes.
+    tw(h, TaskWorkCmd::ReadMemberships)
+    let stale_id = cs_req_id(h, "GET", mem_url)
+    h.cmd(mx(ChatMoreCmd::AnswerCollaboration("col_1", answer)))
+    debug_assert(h.respond("POST", "/v1/comma/collaborations/col_1/" + answer, 200, "{\"id\":\"col_1\",\"status\":\"" + answer + "\"}"), "answer 200 " + answer)
+    let fresh_id = cs_req_id_last(h, "GET", mem_url)
+    debug_assert(fresh_id != stale_id, "answer triggered distinct fresh GET for " + answer)
+    debug_assert(h.core.snapshot(snapshot_key("ws_1", "memberships", "")).is_none(), "snapshot cleared after " + answer)
+    debug_assert(!h.core.memberships_live(), "memberships_live revoked after " + answer)
+    if answer == "accept" {
+      debug_assert(h.core.memberships() is None, "accept without extra.collabs row clears joined")
+    } else {
+      debug_assert(cs_member_ids(h) == "", answer + " removed row from joined")
+    }
+    // Stale pre-answer GET must not repopulate memory or disk snapshot.
+    cs_answer(h, stale_id, 200, cs_memberships([("col_1", "t1", "g_h")]))
+    debug_assert(h.core.snapshot(snapshot_key("ws_1", "memberships", "")).is_none(), "stale GET blocked after " + answer)
+    debug_assert(!h.core.memberships_live(), "stale GET cannot set live after " + answer)
+    if answer != "accept" {
+      debug_assert(cs_member_ids(h) == "", "stale GET did not restore removed row after " + answer)
+    }
+    let b = cs_restart(h)
+    debug_assert(cs_member_ids(b) == "<none>" && !b.core.memberships_live(), "no stale memberships after restart for " + answer)
+  }
+
+  // Cross-workspace AnswerCollaboration in ws_1 completed while in ws_2 clears ws_1 only and keeps ws_2 intact.
+  let h = cs_host()
+  tw(h, TaskWorkCmd::ReadMemberships)
+  debug_assert(h.respond("GET", mem_url, 200, cs_memberships([("col_1", "t1", "g_h")])), "seed ws_1")
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  tw(h, TaskWorkCmd::ReadMemberships)
+  debug_assert(h.respond("GET", "/v1/comma/collaborations?workspace_id=ws_2", 200, cs_memberships([("col_2", "t2", "g_h2")])), "seed ws_2")
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  h.cmd(mx(ChatMoreCmd::AnswerCollaboration("col_1", "leave")))
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(h.respond("POST", "/v1/comma/collaborations/col_1/leave", 200, "{\"id\":\"col_1\",\"status\":\"left\"}"), "ws_1 leave while in ws_2")
+  debug_assert(h.core.snapshot(snapshot_key("ws_1", "memberships", "")).is_none(), "ws_1 snapshot cleared")
+  debug_assert(h.core.snapshot(snapshot_key("ws_2", "memberships", "")).is_some(), "ws_2 snapshot preserved")
+  debug_assert(cs_member_ids(h) == "t2", "ws_2 in-memory joined preserved")
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  debug_assert(cs_member_ids(h) == "<none>", "ws_1 stays cleared on return")
+}
+
+test "cold snapshot: memberships A->B->A fences old GET, hold_open never leaks across workspaces, LeaveTask+500 clears row" {
+  // 1) A -> B -> A: new 403 arrives first, old A 200 arrives later and must not repopulate.
+  let h = cs_host()
+  tw(h, TaskWorkCmd::ReadMemberships)
+  let old_a_id = cs_req_id(h, "GET", "/v1/comma/collaborations?workspace_id=ws_1")
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  tw(h, TaskWorkCmd::ReadMemberships)
+  let new_a_id = cs_req_id_last(h, "GET", "/v1/comma/collaborations?workspace_id=ws_1")
+  debug_assert(new_a_id != old_a_id, "distinct A GET after A->B->A")
+  cs_answer(h, new_a_id, 403, "{\"error\":{\"code\":\"forbidden\"}}")
+  debug_assert(cs_member_ids(h) == "<none>" && !h.core.memberships_live(), "new 403 cleared A")
+  cs_answer(h, old_a_id, 200, cs_memberships([("col_1", "t1", "g_h")]))
+  debug_assert(cs_member_ids(h) == "<none>" && !h.core.memberships_live(), "old A 200 ignored after A->B->A")
+  debug_assert(h.core.snapshot(snapshot_key("ws_1", "memberships", "")).is_none(), "old A 200 did not write disk")
+
+  // 2) hold_open in ws_1 then switch to ws_2: ws_2 memberships 200 must never open ws_1 task t_a.
+  let hh = cs_host()
+  hh.cmd(CoreCmd::OpenTaskIn("g_h", "t_a"))
+  debug_assert(!hh.has_request("GET", "/v1/comma/groups/g_h/"), "t_a held in ws_1")
+  hh.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  tw(hh, TaskWorkCmd::ReadMemberships)
+  debug_assert(hh.respond("GET", "/v1/comma/collaborations?workspace_id=ws_2", 200, "{\"data\":[]}"), "ws_2 memberships 200")
+  debug_assert(!hh.has_request("GET", "/v1/comma/groups/g_h/") && !hh.has_request("GET", "/v1/comma/collaborations/g_h/t_a"), "ws_2 response must not open ws_1 held task")
+
+  // 3) LeaveTask + forced refresh 500 removes exited row immediately and revokes joined_live.
+  let hl = cs_host()
+  tw(hl, TaskWorkCmd::ReadMemberships)
+  debug_assert(hl.respond("GET", "/v1/comma/collaborations?workspace_id=ws_1", 200, cs_memberships([("col_1", "t1", "g_h"), ("col_2", "t2", "g_h")])), "seed t1,t2")
+  tw(hl, TaskWorkCmd::LeaveTask("col_1"))
+  debug_assert(hl.respond("POST", "/v1/comma/collaborations/col_1/leave", 200, "{\"id\":\"col_1\",\"status\":\"left\"}"), "leave col_1")
+  let refresh_id = cs_req_id(hl, "GET", "/v1/comma/collaborations?workspace_id=ws_1")
+  cs_answer(hl, refresh_id, 500, "{}")
+  debug_assert(cs_member_ids(hl) == "t2" && !hl.core.memberships_live(), "t1 removed and non-live after LeaveTask+500")
+  debug_assert(hl.core.snapshot(snapshot_key("ws_1", "memberships", "")).is_none(), "snapshot stays cleared after LeaveTask+500")
+  hl.cmd(CoreCmd::OpenTaskIn("g_h", "t1"))
+  debug_assert(!hl.has_request("GET", "/v1/comma/collaborations/g_h/t1") && !hl.has_request("GET", "/v1/comma/groups/g_h/"), "left t1 is held, not opened on member route")
+}
+
+test "cold snapshot: team members workspace-scoped write gen, read seq, page binding, remove+500, and AcceptInvitation" {
+  let tm_a = "/v1/comma/workspaces/ws_1/team-admin/members"
+  let tm_b = "/v1/comma/workspaces/ws_2/team-admin/members"
+
+  // 1) A write in flight + B opens homepage: A write 200 must not discard B 200.
+  let h1 = cs_host()
+  h1.cmd(tx(TeamCmd::OpenTeamAdmin("ws_1", 50, 0, "")))
+  debug_assert(respond_exact(h1, "GET", tm_a + "?limit=50", 200, tme_page("admin", ["u1", "u2"], 2, 50, 0, "")), "seed A")
+  h1.cmd(tx(TeamCmd::RemoveTeamMember("ws_1", "u2")))
+  h1.cmd(tx(TeamCmd::OpenTeamAdmin("ws_2", 50, 0, "")))
+  let b_get_id = cs_req_id(h1, "GET", tm_b + "?limit=50")
+  debug_assert(h1.respond("DELETE", tm_a + "/u2", 200, "{}"), "A delete 200")
+  cs_answer(h1, b_get_id, 200, tme_page("admin", ["ub1"], 1, 50, 0, ""))
+  debug_assert(tme_ids(h1.core.team_members("ws_2")) == "ub1", "B homepage applied despite A write")
+  debug_assert(h1.core.snapshot(snapshot_key("ws_2", "team_members", "")).is_some(), "B snapshot saved")
+
+  // 2) Same-workspace dual GET: newer 403 arrives first, older 200 arrives second and is dropped.
+  let h2 = cs_host()
+  h2.cmd(tx(TeamCmd::ReadTeamMembers("ws_1", 50, 0, "")))
+  let id1 = cs_req_id(h2, "GET", tm_a + "?limit=50")
+  h2.cmd(tx(TeamCmd::ReadTeamMembers("ws_1", 50, 0, "")))
+  let id2 = cs_req_id_last(h2, "GET", tm_a + "?limit=50")
+  debug_assert(id2 != id1, "distinct dual team GET ids")
+  cs_answer(h2, id2, 403, "{\"error\":{\"code\":\"forbidden\"}}")
+  debug_assert(h2.core.team_members("ws_1").is_none() && h2.core.snapshot(snapshot_key("ws_1", "team_members", "")).is_none(), "newer 403 cleared A")
+  cs_answer(h2, id1, 200, tme_page("admin", ["u1"], 1, 50, 0, ""))
+  debug_assert(h2.core.team_members("ws_1").is_none() && h2.core.snapshot(snapshot_key("ws_1", "team_members", "")).is_none(), "older 200 dropped after newer 403")
+
+  // 3) Homepage switched to search before old homepage 403 returns: disk snapshot still cleared.
+  let h3 = cs_host()
+  h3.cmd(tx(TeamCmd::OpenTeamAdmin("ws_1", 50, 0, "")))
+  debug_assert(respond_exact(h3, "GET", tm_a + "?limit=50", 200, tme_page("admin", ["u1", "u2"], 2, 50, 0, "")), "seed h3")
+  h3.cmd(tx(TeamCmd::ReadTeamMembers("ws_1", 50, 0, "")))
+  let home_id = cs_req_id(h3, "GET", tm_a + "?limit=50")
+  h3.cmd(tx(TeamCmd::ReadTeamMembers("ws_1", 20, 0, "kai")))
+  cs_answer(h3, home_id, 403, "{\"error\":{\"code\":\"forbidden\"}}")
+  debug_assert(h3.core.snapshot(snapshot_key("ws_1", "team_members", "")).is_none(), "old homepage 403 cleared disk even after switching to search")
+
+  // 4) Remove + 500 refresh leaves no stale row in memory or on disk.
+  let h4 = cs_host()
+  h4.cmd(tx(TeamCmd::OpenTeamAdmin("ws_1", 50, 0, "")))
+  debug_assert(respond_exact(h4, "GET", tm_a + "?limit=50", 200, tme_page("admin", ["u1", "u2"], 2, 50, 0, "")), "seed h4")
+  h4.cmd(tx(TeamCmd::RemoveTeamMember("ws_1", "u2")))
+  debug_assert(h4.respond("DELETE", tm_a + "/u2", 200, "{}"), "remove ok h4")
+  let ref_id = cs_req_id(h4, "GET", tm_a + "?limit=50")
+  cs_answer(h4, ref_id, 500, "{}")
+  debug_assert(h4.core.team_members("ws_1").is_none() && h4.core.snapshot(snapshot_key("ws_1", "team_members", "")).is_none(), "remove+500 clears memory and disk")
+
+  // 5) Search page in memory does not block restoring default homepage snapshot on reopen.
+  let h5 = cs_host()
+  h5.cmd(tx(TeamCmd::OpenTeamAdmin("ws_1", 50, 0, "")))
+  debug_assert(respond_exact(h5, "GET", tm_a + "?limit=50", 200, tme_page("admin", ["u1", "u2"], 2, 50, 0, "")), "seed h5")
+  let r5 = cs_restart(h5)
+  r5.cmd(tx(TeamCmd::ReadTeamMembers("ws_1", 20, 0, "kai")))
+  debug_assert(respond_exact(r5, "GET", tm_a + "?limit=20&query=kai", 200, tme_page("admin", ["u99"], 1, 20, 0, "kai")), "search result")
+  debug_assert(tme_ids(r5.core.team_members("ws_1")) == "u99", "search in memory")
+  r5.cmd(tx(TeamCmd::ReadTeamMembers("ws_1", 50, 0, "")))
+  debug_assert(tme_ids(r5.core.team_members("ws_1")) == "u1,u2", "default homepage snapshot restored over search page")
+
+  // 6) AcceptInvitation clears target workspace's team_members snapshot and memory.
+  let h6 = cs_host()
+  h6.cmd(tx(TeamCmd::OpenTeamAdmin("ws_1", 50, 0, "")))
+  debug_assert(respond_exact(h6, "GET", tm_a + "?limit=50", 200, tme_page("admin", ["u1"], 1, 50, 0, "")), "seed h6")
+  h6.cmd(tx(TeamCmd::AcceptInvitation("b_1", 1L)))
+  debug_assert(h6.respond("POST", comma_protocol::team_invitation_path("b_1", "accept"), 200, "{\"workspace\":{\"id\":\"ws_1\"}}"), "accept invitation 200")
+  debug_assert(h6.core.team_members("ws_1").is_none() && h6.core.snapshot(snapshot_key("ws_1", "team_members", "")).is_none(), "AcceptInvitation cleared target ws snapshot and memory")
+}
+
+test "cold snapshot: devices dual-order Local 403, More 403, cross-workspace write invalidation, and Local 404 consistency" {
+  // 1) Page 200 + Local 403 in both orders clear memory and disk snapshot.
+  for page_first in [true, false] {
+    let h = cs_host()
+    cs_seed_all(h)
+    let r = cs_restart(h)
+    r.cmd(sd(DevicesCmd::Open("mac-1")))
+    let pid = cs_req_id(r, "GET", SD_WS + "?limit=20")
+    let lid = cs_req_id(r, "GET", SD_WS + "/mac-1")
+    if page_first {
+      cs_answer(r, pid, 200, sd_page([sd_dev("mbp-2", "Studio", true, "full")]))
+      cs_answer(r, lid, 403, "{\"error\":{\"code\":\"forbidden\"}}")
+    } else {
+      cs_answer(r, lid, 403, "{\"error\":{\"code\":\"forbidden\"}}")
+      cs_answer(r, pid, 200, sd_page([sd_dev("mbp-2", "Studio", true, "full")]))
+    }
+    let dv = r.core.settings_devices()
+    debug_assert(dv.devices.length() == 0 && dv.cloud.is_none() && !dv.has_more, "Local 403 cleared memory")
+    debug_assert(r.core.snapshot(snapshot_key("ws_1", "devices", "")).is_none(), "Local 403 cleared disk snapshot")
+  }
+
+  // 2) More 403 clears memory and disk snapshot.
+  let hm = cs_host()
+  hm.cmd(sd(DevicesCmd::Open("")))
+  debug_assert(hm.respond("GET", SD_WS + "?limit=20", 200, sd_page([sd_dev("mbp-2", "Studio", true, "full")], next="\"c2\"")), "page 1")
+  hm.cmd(sd(DevicesCmd::More))
+  let mid = cs_req_id(hm, "GET", SD_WS + "?limit=20&cursor=c2")
+  cs_answer(hm, mid, 403, "{\"error\":{\"code\":\"forbidden\"}}")
+  debug_assert(hm.core.settings_devices().devices.length() == 0 && !hm.core.settings_devices().has_more, "More 403 cleared memory")
+  debug_assert(hm.core.snapshot(snapshot_key("ws_1", "devices", "")).is_none(), "More 403 cleared disk snapshot")
+
+  // 3) Cross-workspace Rename and Remove still clear ws_1 disk snapshot and bump ws_ver["ws_1"].
+  for remove_op in [false, true] {
+    let hc = cs_host()
+    hc.cmd(sd(DevicesCmd::Open("")))
+    debug_assert(hc.respond("GET", SD_WS + "?limit=20", 200, sd_page([sd_dev("mbp-2", "Old", true, "read")])), "seed ws_1 dev")
+    let ver_before = hc.core.sdev.ws_ver.get("ws_1").unwrap_or(0)
+    if remove_op {
+      hc.cmd(sd(DevicesCmd::Remove("mbp-2", false)))
+    } else {
+      hc.cmd(sd(DevicesCmd::Rename("mbp-2", "New")))
+    }
+    hc.cmd(CoreCmd::SelectWorkspace("ws_2"))
+    hc.cmd(sd(DevicesCmd::Open("")))
+    if remove_op {
+      debug_assert(hc.respond("DELETE", SD_WS + "/mbp-2", 200, "{\"removed\":true}"), "ws_1 remove while in ws_2")
+    } else {
+      debug_assert(hc.respond("PUT", SD_WS + "/mbp-2", 200, sd_dev("mbp-2", "New", true, "read")), "ws_1 rename while in ws_2")
+    }
+    debug_assert(hc.core.sdev.ws_ver.get("ws_1").unwrap_or(0) == ver_before + 1, "ws_ver bumped cross-workspace")
+    debug_assert(hc.core.snapshot(snapshot_key("ws_1", "devices", "")).is_none(), "ws_1 disk snapshot cleared cross-workspace")
+    let rc = cs_restart(hc)
+    rc.cmd(sd(DevicesCmd::Open("")))
+    debug_assert(rc.core.settings_devices().loading, "no stale ws_1 devices after restart")
+  }
+
+  // 4) Page containing local + Local 404: live and restarted snapshot both exclude local.
+  let h4 = cs_host()
+  h4.cmd(sd(DevicesCmd::Open("mac-1")))
+  debug_assert(h4.respond("GET", SD_WS + "?limit=20", 200, sd_page([sd_dev("mac-1", "Lin's Mac", true, "full"), sd_dev("mbp-2", "Studio", true, "full")])), "page with local")
+  debug_assert(h4.respond("GET", SD_WS + "/mac-1", 404, "{\"error\":{\"code\":\"not_found\"}}"), "local 404")
+  let d4 = h4.core.settings_devices()
+  debug_assert(d4.devices.length() == 1 && d4.devices[0].id == "mbp-2", "live excludes 404 local")
+  let r4 = cs_restart(h4)
+  r4.cmd(sd(DevicesCmd::Open("mac-1")))
+  let d4r = r4.core.settings_devices()
+  debug_assert(!d4r.loading && d4r.devices.length() == 1 && d4r.devices[0].id == "mbp-2", "restored snapshot excludes 404 local")
+}
+
+test "cold snapshot: devices cross-visit write after return to ws_1 + stale GET 200 + refresh 500 and cloud delete guard" {
+  // 1) Remove in ws_1 -> switch B -> switch back to A (restores snapshot, starts old GET) -> Remove 200 -> old GET 200 -> new GET 500.
+  let h = cs_host()
+  let cloud = sd_dev("cloud-1", "Cloud VM", true, "full")
+  h.cmd(sd(DevicesCmd::Open("")))
+  debug_assert(h.respond("GET", SD_WS + "?limit=20", 200, sd_page([sd_dev("mbp-2", "Studio", true, "full"), sd_dev("mbp-3", "Mini", true, "full")], cloud~)), "seed ws_1 with two devs + cloud")
+  h.cmd(sd(DevicesCmd::Remove("mbp-2", false)))
+  let rem_id = cs_req_id(h, "DELETE", SD_WS + "/mbp-2")
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(sd(DevicesCmd::Open("")))
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  h.cmd(sd(DevicesCmd::Open("")))
+  debug_assert(!h.core.settings_devices().loading && h.core.settings_devices().devices.length() == 2, "restored ws_1 snapshot on return")
+  let old_get = cs_req_id_last(h, "GET", SD_WS + "?limit=20")
+  let done_before = h.core.settings_devices().manage_done
+  cs_answer(h, rem_id, 200, "{\"removed\":true}")
+  debug_assert(h.core.settings_devices().manage_done == done_before, "inactive remove must not bump manage_done")
+  debug_assert(h.core.settings_devices().devices.length() == 1 && h.core.settings_devices().devices[0].id == "mbp-3", "inactive remove patched memory immediately")
+  debug_assert(h.core.snapshot(snapshot_key("ws_1", "devices", "")).is_none(), "inactive remove cleared disk snapshot")
+  cs_answer(h, old_get, 200, sd_page([sd_dev("mbp-2", "Studio", true, "full"), sd_dev("mbp-3", "Mini", true, "full")], cloud~))
+  debug_assert(h.core.settings_devices().devices.length() == 1 && h.core.settings_devices().devices[0].id == "mbp-3", "old GET did not resurrect removed mbp-2")
+  debug_assert(h.core.snapshot(snapshot_key("ws_1", "devices", "")).is_none(), "old GET did not rewrite disk snapshot")
+  let new_get = cs_req_id_last(h, "GET", SD_WS + "?limit=20")
+  debug_assert(new_get != old_get, "new homepage GET queued after inactive remove")
+  cs_answer(h, new_get, 500, "{}")
+  debug_assert(h.core.settings_devices().devices.length() == 1 && h.core.settings_devices().devices[0].id == "mbp-3", "refresh 500 kept mbp-2 removed")
+  debug_assert(h.core.snapshot(snapshot_key("ws_1", "devices", "")).is_none(), "disk stays cleared after refresh 500")
+  let r = cs_restart(h)
+  r.cmd(sd(DevicesCmd::Open("")))
+  debug_assert(r.core.settings_devices().loading && r.core.settings_devices().devices.length() == 0, "restart has no stale mbp-2")
+
+  // 2) Rename and SetAccess cross-visit completion after returning to ws_1 patch memory and block stale GET 200.
+  for is_access in [false, true] {
+    let hw = cs_host()
+    hw.cmd(sd(DevicesCmd::Open("")))
+    debug_assert(hw.respond("GET", SD_WS + "?limit=20", 200, sd_page([sd_dev("mbp-2", "Old", true, "full")])), "seed hw")
+    let wid = if is_access {
+      hw.cmd(sd(DevicesCmd::SetAccess("mbp-2", "read")))
+      cs_req_id(hw, "PUT", SD_WS + "/mbp-2/access")
+    } else {
+      hw.cmd(sd(DevicesCmd::Rename("mbp-2", "New")))
+      cs_req_id(hw, "PUT", SD_WS + "/mbp-2")
+    }
+    hw.cmd(CoreCmd::SelectWorkspace("ws_2"))
+    hw.cmd(sd(DevicesCmd::Open("")))
+    hw.cmd(CoreCmd::SelectWorkspace("ws_1"))
+    hw.cmd(sd(DevicesCmd::Open("")))
+    let stale_p = cs_req_id_last(hw, "GET", SD_WS + "?limit=20")
+    let md_before = hw.core.settings_devices().manage_done
+    if is_access {
+      cs_answer(hw, wid, 200, "{\"access\":\"read\",\"allows_operations\":true}")
+    } else {
+      cs_answer(hw, wid, 200, sd_dev("mbp-2", "New", true, "full"))
+      debug_assert(hw.core.settings_devices().manage_done == md_before, "inactive rename must not bump manage_done")
+    }
+    let after_w = hw.core.settings_devices().devices[0]
+    debug_assert(if is_access { after_w.access == "read" } else { after_w.name == "New" }, "inactive write patched memory")
+    cs_answer(hw, stale_p, 200, sd_page([sd_dev("mbp-2", "Old", true, "full")]))
+    let after_stale = hw.core.settings_devices().devices[0]
+    debug_assert(if is_access { after_stale.access == "read" } else { after_stale.name == "New" }, "stale GET kept patched row")
+    let retry_p = cs_req_id_last(hw, "GET", SD_WS + "?limit=20")
+    debug_assert(retry_p != stale_p, "inactive write scheduled refresh")
+    cs_answer(hw, retry_p, 500, "{}")
+    debug_assert(hw.core.snapshot(snapshot_key("ws_1", "devices", "")).is_none(), "disk stays cleared after refresh 500")
+  }
+
+  // 3) Cloud VM deleted in-memory while stale GET is in flight is not resurrected by sdev_read_answer.
+  let cloud_c = sd_dev("cloud-1", "Cloud VM", true, "full")
+  let hc = cs_host()
+  hc.cmd(sd(DevicesCmd::Open("")))
+  debug_assert(hc.respond("GET", SD_WS + "?limit=20", 200, sd_page([sd_dev("mbp-2", "Studio", true, "full")], cloud=cloud_c)), "seed cloud")
+  hc.cmd(sd(DevicesCmd::Refresh))
+  let stale_cloud_p = cs_req_id(hc, "GET", SD_WS + "?limit=20")
+  hc.core.sdev_patch("cloud-1", fn(_r : comma_protocol::DeviceRecord) { None })
+  debug_assert(hc.core.settings_devices().cloud.is_none(), "cloud patched out")
+  cs_answer(hc, stale_cloud_p, 200, sd_page([sd_dev("mbp-2", "Studio", true, "full")], cloud=cloud_c))
+  debug_assert(hc.core.settings_devices().cloud.is_none(), "stale GET did not resurrect deleted cloud")
+}
+
+test "cold snapshot: devices SetLocal A->B race discards mac-a 404 in both orders without hiding mac-b" {
+  for page_first in [true, false] {
+    // Seed a snapshot containing mac-b so we also verify mac-b stays visible if follow-up refresh fails with 500.
+    let seed = cs_host()
+    seed.cmd(sd(DevicesCmd::Open("mac-b")))
+    debug_assert(seed.respond("GET", SD_WS + "?limit=20", 200, sd_page([sd_dev("mac-b", "Book B", true, "full"), sd_dev("mbp-2", "Studio", true, "full")])), "seed page")
+    debug_assert(seed.respond("GET", SD_WS + "/mac-b", 200, sd_dev("mac-b", "Book B", true, "full")), "seed local mac-b")
+    let h = cs_restart(seed)
+    h.cmd(sd(DevicesCmd::Open("mac-a")))
+    let p1 = cs_req_id(h, "GET", SD_WS + "?limit=20")
+    let l1 = cs_req_id(h, "GET", SD_WS + "/mac-a")
+    h.cmd(sd(DevicesCmd::SetLocal("mac-b", false)))
+    if page_first {
+      cs_answer(h, p1, 200, sd_page([sd_dev("mac-b", "Book B", true, "full"), sd_dev("mbp-2", "Studio", true, "full")]))
+      cs_answer(h, l1, 404, "{\"error\":{\"code\":\"not_found\"}}")
+    } else {
+      cs_answer(h, l1, 404, "{\"error\":{\"code\":\"not_found\"}}")
+      cs_answer(h, p1, 200, sd_page([sd_dev("mac-b", "Book B", true, "full"), sd_dev("mbp-2", "Studio", true, "full")]))
+    }
+    debug_assert(!h.core.settings_devices().failed, "discarded mac-a round must not fail page")
+    debug_assert(h.core.settings_devices().devices.length() == 2 && sdev_find(h.core.settings_devices().devices, "mac-b").is_some(), "mac-b not removed by mac-a 404")
+    match h.core.snapshot(snapshot_key("ws_1", "devices", "")) {
+      Some(v) =>
+        debug_assert(match v.get("local_absent") { Some(json::Json::Str(s)) => s != "mac-b"; _ => true }, "snapshot never marks mac-b absent")
+      None => debug_assert(false, "prior snapshot preserved when stale round discarded")
+    }
+    let p2 = cs_req_id_last(h, "GET", SD_WS + "?limit=20")
+    let l2 = cs_req_id_last(h, "GET", SD_WS + "/mac-b")
+    debug_assert(p2 != p1 && l2 != l1, "follow-up read scheduled for mac-b")
+    // Refresh 500 and restart must still keep mac-b visible.
+    cs_answer(h, p2, 500, "{}")
+    cs_answer(h, l2, 500, "{}")
+    debug_assert(sdev_find(h.core.settings_devices().devices, "mac-b").is_some(), "mac-b survives refresh 500")
+    let r = cs_restart(h)
+    r.cmd(sd(DevicesCmd::Open("mac-b")))
+    debug_assert(!r.core.settings_devices().loading && sdev_find(r.core.settings_devices().devices, "mac-b").is_some(), "restart still shows mac-b")
+  }
+}
+
+fn cs_fail_pending_dev_gets(h : FakeHost) -> Unit {
+  let mut tries = 0
+  while tries < 8 {
+    let mut found = -1
+    for r in h.waiting() {
+      if r.req.method == "GET" && r.req.path == SD_WS + "?limit=20" {
+        found = r.id
+      }
+    }
+    if found < 0 { return }
+    cs_answer(h, found, 500, "{}")
+    tries = tries + 1
+  }
+}
+
+test "cold snapshot: devices out-of-order cross-visit Rename/SetAccess and Rename+SetAccess interleaving" {
+  // 1) Cross-visit Rename: Y sent -> switch B -> switch A -> Z sent & returns 200 first -> late Y returns 200 -> refresh 500.
+  let hr = cs_host()
+  hr.cmd(sd(DevicesCmd::Open("")))
+  debug_assert(hr.respond("GET", SD_WS + "?limit=20", 200, sd_page([sd_dev("mbp-2", "X", true, "full")])), "seed rename race")
+  hr.cmd(sd(DevicesCmd::Rename("mbp-2", "Y")))
+  let ry = cs_req_id(hr, "PUT", SD_WS + "/mbp-2")
+  hr.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  hr.cmd(sd(DevicesCmd::Open("")))
+  hr.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  hr.cmd(sd(DevicesCmd::Open("")))
+  hr.cmd(sd(DevicesCmd::Rename("mbp-2", "Z")))
+  let rz = cs_req_id_last(hr, "PUT", SD_WS + "/mbp-2")
+  debug_assert(rz != ry, "distinct rename request ids")
+  cs_answer(hr, rz, 200, sd_dev("mbp-2", "Z", true, "full"))
+  let done_z = hr.core.settings_devices().manage_done
+  debug_assert(hr.core.settings_devices().manage_busy == "" && hr.core.settings_devices().devices[0].name == "Z", "Z applied")
+  cs_answer(hr, ry, 200, sd_dev("mbp-2", "Y", true, "full"))
+  cs_fail_pending_dev_gets(hr)
+  debug_assert(hr.core.settings_devices().devices[0].name == "Z", "late Y did not overwrite Z")
+  debug_assert(hr.core.settings_devices().manage_done == done_z && hr.core.settings_devices().manage_busy == "", "late Y did not affect manage_done/manage_busy")
+  debug_assert(hr.core.snapshot(snapshot_key("ws_1", "devices", "")).is_none(), "disk snapshot stays cleared after rename race + 500")
+
+  // 2) Cross-visit SetAccess: read sent -> switch B -> switch A -> off sent & returns 200 first -> late read returns 200 -> refresh 500.
+  let ha = cs_host()
+  ha.cmd(sd(DevicesCmd::Open("")))
+  debug_assert(ha.respond("GET", SD_WS + "?limit=20", 200, sd_page([sd_dev("mbp-2", "X", true, "full")])), "seed access race")
+  ha.cmd(sd(DevicesCmd::SetAccess("mbp-2", "read")))
+  let ar = cs_req_id(ha, "PUT", SD_WS + "/mbp-2/access")
+  ha.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  ha.cmd(sd(DevicesCmd::Open("")))
+  ha.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  ha.cmd(sd(DevicesCmd::Open("")))
+  ha.cmd(sd(DevicesCmd::SetAccess("mbp-2", "off")))
+  let ao = cs_req_id_last(ha, "PUT", SD_WS + "/mbp-2/access")
+  debug_assert(ao != ar, "distinct access request ids")
+  cs_answer(ha, ao, 200, "{\"access\":\"off\",\"allows_operations\":false}")
+  debug_assert(ha.core.settings_devices().access_busy.length() == 0 && !ha.core.settings_devices().access_failed, "off settled cleanly")
+  debug_assert(ha.core.settings_devices().devices[0].access == "off", "off applied")
+  cs_answer(ha, ar, 200, "{\"access\":\"read\",\"allows_operations\":true}")
+  cs_fail_pending_dev_gets(ha)
+  debug_assert(ha.core.settings_devices().devices[0].access == "off", "late read did not overwrite off")
+  debug_assert(ha.core.settings_devices().access_busy.length() == 0 && !ha.core.settings_devices().access_failed, "late read did not affect access_busy/access_failed")
+  debug_assert(ha.core.snapshot(snapshot_key("ws_1", "devices", "")).is_none(), "disk snapshot stays cleared after access race + 500")
+
+  // 3) Rename + SetAccess interleaving (both same-visit and cross-visit): stale access in Rename 200 never clobbers SetAccess("read").
+  for cross_visit in [false, true] {
+    let hi = cs_host()
+    hi.cmd(sd(DevicesCmd::Open("")))
+    debug_assert(hi.respond("GET", SD_WS + "?limit=20", 200, sd_page([sd_dev("mbp-2", "X", true, "full")])), "seed interleave")
+    hi.cmd(sd(DevicesCmd::Rename("mbp-2", "Y")))
+    let rn = cs_req_id(hi, "PUT", SD_WS + "/mbp-2")
+    if cross_visit {
+      hi.cmd(CoreCmd::SelectWorkspace("ws_2"))
+      hi.cmd(sd(DevicesCmd::Open("")))
+      hi.cmd(CoreCmd::SelectWorkspace("ws_1"))
+      hi.cmd(sd(DevicesCmd::Open("")))
+    }
+    hi.cmd(sd(DevicesCmd::SetAccess("mbp-2", "read")))
+    let ac = cs_req_id(hi, "PUT", SD_WS + "/mbp-2/access")
+    cs_answer(hi, ac, 200, "{\"access\":\"read\",\"allows_operations\":true}")
+    cs_answer(hi, rn, 200, sd_dev("mbp-2", "Y", true, "full"))
+    cs_fail_pending_dev_gets(hi)
+    let row = hi.core.settings_devices().devices[0]
+    debug_assert(row.name == "Y" && row.access == "read", "both name=Y and access=read preserved after Rename carrying stale access=full")
+  }
+}

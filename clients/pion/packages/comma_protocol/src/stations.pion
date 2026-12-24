@@ -475,6 +475,26 @@ fn zruns_on(v : Option[json::Json]) -> Option[json::Json] {
   if ok { Some(json::Json::obj(out)) } else { None }
 }
 
+///|
+/// Where a station-hosted chat's Task runs when placed on another station (`runsOnSchema`).
+#derive(Eq)
+pub struct StationRunsOn {
+  pub station : String
+  pub runtime : String
+  pub model : String
+}
+
+///|
+/// Decodes a station chat `runsOn` object using `zruns_on`'s UTF-16 length limits (`station-api.ts:85-91`).
+pub fn decode_station_runs_on(v : json::Json) -> Option[StationRunsOn] {
+  let obj = zruns_on(Some(v))?
+  Some(StationRunsOn::{
+    station: obj.get_str("station").unwrap_or(""),
+    runtime: obj.get_str("runtime").unwrap_or(""),
+    model: obj.get_str("model").unwrap_or(""),
+  })
+}
+
 /// A chat row as `chatRowSchema` gives it (keys it does not name dropped, its defaults filled), or None.
 fn zchat_row(v : Option[json::Json]) -> Option[json::Json] {
   let o = zobj(v)?

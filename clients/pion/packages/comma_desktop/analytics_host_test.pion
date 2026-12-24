@@ -49,7 +49,7 @@ test "analytics host: one anonymous id per number for the run, sent under its ge
       out.to_string()
     },
     fn() { 1765411200123L },
-    fn(g : Int, host : String, body : String) { sent.push((g, host, body)) },
+    fn(g : Int, _tag : Int, host : String, body : String) { sent.push((g, host, body)) },
     fn(g : Int) { stops.push(g) },
   )
   h.sink(host_rec("$pageview", comma_app_state::AnalyticsWho::Anonymous(3), [("route", json::Json::Str("/"))]))

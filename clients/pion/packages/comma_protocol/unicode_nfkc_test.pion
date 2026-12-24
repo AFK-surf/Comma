@@ -1,0 +1,201 @@
+// Unit tests for ECMAScript String.prototype.trim(), full Unicode NFKC normalization,
+// trim-then-NFKC ordering, and 128-scalar truncation in `bounded_search_query`.
+
+test "trim_es_whitespace matches all 25 ECMAScript WhiteSpace and LineTerminator scalars" {
+  let ws : Array[String] = [
+    "\u{0009}", "\u{000A}", "\u{000B}", "\u{000C}", "\u{000D}",
+    "\u{0020}", "\u{00A0}", "\u{1680}",
+    "\u{2000}", "\u{2001}", "\u{2002}", "\u{2003}", "\u{2004}", "\u{2005}",
+    "\u{2006}", "\u{2007}", "\u{2008}", "\u{2009}", "\u{200A}",
+    "\u{2028}", "\u{2029}", "\u{202F}", "\u{205F}", "\u{3000}", "\u{FEFF}",
+  ]
+  for ch in ws {
+    debug_assert(trim_es_whitespace(ch) == "", "single ES ws trims to empty")
+    debug_assert(trim_es_whitespace(ch + "ok" + ch) == "ok", "leading/trailing ES ws trimmed")
+  }
+  debug_assert(trim_es_whitespace("\t\n\r\u{00A0}\u{1680}\u{2000}\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}") == "", "all ES ws combined")
+  debug_assert(trim_es_whitespace("\u{0085}x\u{180E}") == "\u{0085}x\u{180E}", "NEL and MVS not trimmed")
+  debug_assert(trim_es_whitespace("\u{200B}x\u{2060}") == "\u{200B}x\u{2060}", "ZWSP and WJ not trimmed")
+  debug_assert(trim_es_whitespace("  a\u{3000}b  ") == "a\u{3000}b", "interior whitespace kept")
+}
+
+test "normalize_nfkc handles composition, CCC reordering, blocking, Hangul, compatibility, exclusions, and recursion" {
+  // ASCII fast path
+  debug_assert(normalize_nfkc("") == "", "empty")
+  debug_assert(normalize_nfkc("archive 123!") == "archive 123!", "ascii unchanged")
+  // Canonical composition & singletons
+  debug_assert(normalize_nfkc("e\u{0301}") == "\u{00E9}", "e + acute")
+  debug_assert(normalize_nfkc("A\u{030A}") == "\u{00C5}", "A + ring")
+  debug_assert(normalize_nfkc("\u{212B}") == "\u{00C5}", "angstrom singleton")
+  debug_assert(normalize_nfkc("\u{2126}") == "\u{03A9}", "ohm singleton")
+  // Multi-CCC reordering & intermediate composition
+  debug_assert(normalize_nfkc("a\u{0323}\u{0302}") == "\u{1EAD}", "multi CCC order 1")
+  debug_assert(normalize_nfkc("a\u{0302}\u{0323}") == "\u{1EAD}", "multi CCC order 2")
+  debug_assert(normalize_nfkc("a\u{0300}\u{0315}\u{0300}\u{05AE}") == "\u{00E0}\u{05AE}\u{0300}\u{0315}", "CCC reorder with blocking")
+  debug_assert(normalize_nfkc("\u{004F}\u{0303}\u{031B}") == "\u{1EE0}", "O + tilde + horn")
+  debug_assert(normalize_nfkc("\u{00D5}\u{031B}") == "\u{1EE0}", "precomposed O-tilde + horn")
+  debug_assert(normalize_nfkc("a\u{0300}\u{0301}") == "\u{00E0}\u{0301}", "a + grave composes before trailing acute")
+  debug_assert(normalize_nfkc("a\u{030B}\u{0301}") == "a\u{030B}\u{0301}", "same CCC blocks composition")
+  // Algorithmic Hangul Jamo composition/decomposition
+  debug_assert(normalize_nfkc("\u{1100}\u{1161}") == "\u{AC00}", "Hangul L+V")
+  debug_assert(normalize_nfkc("\u{1100}\u{1161}\u{11A8}") == "\u{AC01}", "Hangul L+V+T")
+  debug_assert(normalize_nfkc("\u{AC00}\u{11A8}") == "\u{AC01}", "Hangul LV+T")
+  debug_assert(normalize_nfkc("\u{1112}\u{1175}\u{11C2}") == "\u{D7A3}", "Hangul last syllable")
+  debug_assert(normalize_nfkc("\u{1100}\u{0300}\u{1161}") == "\u{1100}\u{0300}\u{1161}", "blocked Hangul L+V")
+  debug_assert(normalize_nfkc("\u{AC01}\u{11A8}") == "\u{AC01}\u{11A8}", "LVT+T does not compose")
+  // Fullwidth, halfwidth katakana, ligatures, superscripts, fractions
+  debug_assert(normalize_nfkc("ＡＢＣ１２３") == "ABC123", "fullwidth ASCII")
+  debug_assert(normalize_nfkc("ｶﾞ") == "ガ", "halfwidth ka + voiced")
+  debug_assert(normalize_nfkc("ﾊﾟ") == "パ", "halfwidth ha + semi-voiced")
+  debug_assert(normalize_nfkc("ﬁ") == "fi", "fi ligature")
+  debug_assert(normalize_nfkc("²") == "2", "superscript 2")
+  debug_assert(normalize_nfkc("\u{00BD}") == "1\u{2044}2", "fraction 1/2")
+  // Recursive compatibility decompositions and Unicode 17.0 entry
+  debug_assert(normalize_nfkc("\u{03D3}") == "\u{038E}", "recursive Greek upsilon")
+  debug_assert(normalize_nfkc("\u{03D4}") == "\u{03AB}", "recursive Greek upsilon diaeresis")
+  debug_assert(normalize_nfkc("\u{1E9B}\u{0323}") == "\u{1E69}", "long s dot + dot below")
+  debug_assert(normalize_nfkc("\u{0344}") == "\u{0308}\u{0301}", "decomposable CCC combining mark")
+  debug_assert(normalize_nfkc("\u{0F73}") == "\u{0F71}\u{0F72}", "Tibetan U+0F73")
+  debug_assert(normalize_nfkc("\u{0F75}") == "\u{0F71}\u{0F74}", "Tibetan U+0F75")
+  debug_assert(normalize_nfkc("\u{0F81}") == "\u{0F71}\u{0F80}", "Tibetan U+0F81")
+  debug_assert(normalize_nfkc("\u{3300}") == "アパート", "square katakana U+3300")
+  debug_assert(normalize_nfkc("\u{FDFA}") == "\u{0635}\u{0644}\u{0649} \u{0627}\u{0644}\u{0644}\u{0647} \u{0639}\u{0644}\u{064A}\u{0647} \u{0648}\u{0633}\u{0644}\u{0645}", "Arabic ligature U+FDFA")
+  debug_assert(normalize_nfkc("\u{A7F1}") == "S", "Unicode 17.0 modifier capital S")
+  // Composition exclusions must remain decomposed
+  debug_assert(normalize_nfkc("\u{0958}") == "\u{0915}\u{093C}", "exclusion U+0958")
+  debug_assert(normalize_nfkc("\u{095C}") == "\u{0921}\u{093C}", "exclusion U+095C")
+  debug_assert(normalize_nfkc("\u{FB1D}") == "\u{05D9}\u{05B4}", "exclusion U+FB1D")
+  debug_assert(normalize_nfkc("\u{2ADC}") == "\u{2ADD}\u{0338}", "exclusion U+2ADC")
+}
+
+test "bounded_search_query trims before NFKC without re-trimming and truncates at 128 Unicode scalars" {
+  // Trim runs before NFKC; leading space created by NFKC is kept
+  debug_assert(bounded_search_query("\t \u{00A8} \u{3000}") == " \u{0308}", "U+00A8 keeps leading space")
+  debug_assert(bounded_search_query(" \u{309B} ") == " \u{3099}", "U+309B keeps leading space")
+  debug_assert(bounded_search_query("\u{2000}ＡＢＣ\u{2003}") == "ABC", "trim ES ws then NFKC")
+  debug_assert(bounded_search_query("\t \u{3000}\n\u{FEFF}") == "", "pure ES ws becomes empty")
+  // 128 Unicode scalar truncation (emoji counts as 1 scalar, not 2 UTF-16 units or 4 UTF-8 bytes)
+  let s127 = StringBuilder::new()
+  for _ in 0..<127 { s127.write_string("a") }
+  s127.write_string("🔎z")
+  let got128 = bounded_search_query(s127.to_string())
+  debug_assert(got128.length() == 131 && got128.ends_with("🔎"), "127 ascii + 1 emoji kept, trailing z dropped")
+  let e130 = StringBuilder::new()
+  for _ in 0..<130 { e130.write_string("🔎") }
+  debug_assert(bounded_search_query(e130.to_string()).length() == 512, "130 emoji truncated to 128 scalars (512 UTF-8 bytes)")
+  // NFKC expansion happens before truncation; composition happens before truncation
+  let fi130 = StringBuilder::new()
+  for _ in 0..<130 { fi130.write_string("ﬁ") }
+  let fi_got = bounded_search_query(fi130.to_string())
+  debug_assert(fi_got.length() == 128 && fi_got.starts_with("fifi"), "fi expands then truncates to 128")
+  let e_acute = StringBuilder::new()
+  for _ in 0..<130 { e_acute.write_string("e\u{0301}") }
+  let ea_got = bounded_search_query(e_acute.to_string())
+  debug_assert(ea_got.length() == 256, "130 decomposed e+acute compose then truncate to 128 é (256 bytes)")
+}
+
+fn utf8_raw(bytes : Array[Int]) -> String {
+  let sb = StringBuilder::new()
+  for b in bytes { sb.write_byte(b.to_byte()) }
+  sb.to_string()
+}
+
+test "invalid, truncated, and overlong UTF-8 sequences degrade to U+FFFD without swallowing tail bytes" {
+  debug_assert(normalize_nfkc(utf8_raw([0x80])) == "\u{FFFD}", "lone continuation")
+  debug_assert(normalize_nfkc(utf8_raw([0xC0, 0xAF])) == "\u{FFFD}\u{FFFD}", "overlong 2-byte slash")
+  debug_assert(normalize_nfkc(utf8_raw([0xC1, 0x80])) == "\u{FFFD}\u{FFFD}", "overlong 2-byte C1")
+  debug_assert(normalize_nfkc(utf8_raw([0xE0, 0x80, 0xAF])) == "\u{FFFD}\u{FFFD}\u{FFFD}", "overlong 3-byte")
+  debug_assert(normalize_nfkc(utf8_raw([0xED, 0xA0, 0x80])) == "\u{FFFD}\u{FFFD}\u{FFFD}", "UTF-16 surrogate")
+  debug_assert(normalize_nfkc(utf8_raw([0xF4, 0x90, 0x80, 0x80])) == "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}", "above U+10FFFF")
+  debug_assert(normalize_nfkc(utf8_raw([0xFF, 0x78])) == "\u{FFFD}x", "0xFF keeps tail byte")
+  debug_assert(normalize_nfkc(utf8_raw([0xC3])) == "\u{FFFD}", "truncated 2-byte")
+  debug_assert(normalize_nfkc(utf8_raw([0xC3, 0x61])) == "\u{FFFD}a", "truncated 2-byte keeps tail byte")
+  debug_assert(normalize_nfkc(utf8_raw([0xE2, 0x82])) == "\u{FFFD}\u{FFFD}", "truncated 3-byte")
+  debug_assert(normalize_nfkc(utf8_raw([0xE2, 0x82, 0x61])) == "\u{FFFD}\u{FFFD}a", "truncated 3-byte keeps tail byte")
+  debug_assert(normalize_nfkc(utf8_raw([0xF0, 0x9F, 0x94])) == "\u{FFFD}\u{FFFD}\u{FFFD}", "truncated 4-byte")
+  debug_assert(normalize_nfkc(utf8_raw([0xF0, 0x9F, 0x94, 0x61])) == "\u{FFFD}\u{FFFD}\u{FFFD}a", "truncated 4-byte keeps tail byte")
+  // trim_es_whitespace leaves malformed sequences intact and trims surrounding ES whitespace
+  let raw_lead_bad = utf8_raw([0xE2, 0x80, 0x80, 0xC3])
+  debug_assert(trim_es_whitespace(raw_lead_bad) == utf8_raw([0xC3]), "trim leading U+2000 before truncated lead")
+  let raw_trail_bad = utf8_raw([0xC3, 0xE2, 0x80, 0x80])
+  debug_assert(trim_es_whitespace(raw_trail_bad) == utf8_raw([0xC3]), "trim trailing U+2000 after truncated lead")
+  let raw_nbsp_cont = utf8_raw([0xC2, 0xA0, 0x80, 0xC2, 0xA0])
+  debug_assert(trim_es_whitespace(raw_nbsp_cont) == utf8_raw([0x80]), "trim NBSP around lone continuation")
+  let raw_u2000_cont = utf8_raw([0x61, 0xE2, 0x80, 0x80, 0x80])
+  debug_assert(trim_es_whitespace(raw_u2000_cont) == raw_u2000_cont, "stray continuation blocks trailing trim")
+  debug_assert(trim_es_whitespace(utf8_raw([0x20, 0xE2, 0x82, 0x20])) == utf8_raw([0xE2, 0x82]), "truncated 3-byte preserved")
+}
+
+test "normalize_nfkc stably bucket-sorts long non-zero CCC runs in linear time" {
+  // 2000 * U+0315 (CCC 232) followed by 1000 * (U+0300, U+0301) (both CCC 230)
+  // Must stably keep alternating U+0300, U+0301 before all 2000 * U+0315.
+  let inp = StringBuilder::new()
+  let exp = StringBuilder::new()
+  for _ in 0..<2000 { inp.write_string("\u{0315}") }
+  for _ in 0..<1000 {
+    inp.write_string("\u{0300}\u{0301}")
+    exp.write_string("\u{0300}\u{0301}")
+  }
+  for _ in 0..<2000 { exp.write_string("\u{0315}") }
+  debug_assert(normalize_nfkc(inp.to_string()) == exp.to_string(), "4000-mark run stably sorted")
+  // Starter + 2000 * U+0315 + 2000 * U+0300 -> à + 1999 * U+0300 + 2000 * U+0315
+  let s_inp = StringBuilder::new()
+  let s_exp = StringBuilder::new()
+  s_inp.write_string("a")
+  for _ in 0..<2000 { s_inp.write_string("\u{0315}") }
+  for _ in 0..<2000 { s_inp.write_string("\u{0300}") }
+  s_exp.write_string("\u{00E0}")
+  for _ in 0..<1999 { s_exp.write_string("\u{0300}") }
+  for _ in 0..<2000 { s_exp.write_string("\u{0315}") }
+  debug_assert(normalize_nfkc(s_inp.to_string()) == s_exp.to_string(), "starter composes with first reordered mark")
+}
+
+test "unicode_lower, normalize_nfkc_lower, split_es_whitespace, and fold_nfkc_lower_spans align with JS" {
+  debug_assert(unicode_lower("CAFÉ") == "café", "accented uppercase")
+  debug_assert(unicode_lower("İ") == "i\u{0307}", "Turkish dotted capital I expands")
+  debug_assert(unicode_lower("ẞ") == "ß" && unicode_lower("ß") == "ß", "sharp s")
+  debug_assert(unicode_lower("ΟΣ") == "ος" && unicode_lower("Σ") == "σ", "Greek final sigma")
+  debug_assert(normalize_nfkc_lower("Ｓｅｔｔｉｎｇｓ") == "settings", "fullwidth settings")
+  debug_assert(normalize_nfkc_lower("Cafe\u{0301}\u{3000}ﬁle") == "café file", "combining + ideographic space + ligature")
+  debug_assert(split_es_whitespace(" \u{3000}a\tb\nc\u{00A0}\u{FEFF}d ") == ["a", "b", "c", "d"], "splits ES whitespace runs")
+  debug_assert(split_es_whitespace("\u{3000}\t\r\n").length() == 0, "all ES whitespace yields empty")
+
+  let (f_fw, s_fw, e_fw) = fold_nfkc_lower_spans("Ｓｅｔ")
+  debug_assert(f_fw == "set" && s_fw == [0, 3, 6] && e_fw == [3, 6, 9], "fullwidth original byte spans")
+  let (f_i, s_i, e_i) = fold_nfkc_lower_spans("aİb")
+  debug_assert(f_i == "ai\u{0307}b" && s_i == [0, 1, 1, 3] && e_i == [1, 3, 3, 4], "U+0130 expansion shares original span")
+  let (f_cmp, s_cmp, e_cmp) = fold_nfkc_lower_spans("e\u{0301}x")
+  debug_assert(f_cmp == "éx" && s_cmp == [0, 3] && e_cmp == [3, 4], "composed é merges e + acute span")
+  let (f_lig, s_lig, e_lig) = fold_nfkc_lower_spans("ﬁ")
+  debug_assert(f_lig == "fi" && s_lig == [0, 0] && e_lig == [3, 3], "ligature shares original span")
+  let (f_reo, s_reo, e_reo) = fold_nfkc_lower_spans("x\u{0300}\u{0323}y")
+  debug_assert(f_reo == "x\u{0323}\u{0300}y" && s_reo == [0, 3, 1, 5] && e_reo == [1, 5, 3, 6], "reordered CCC spans tracked")
+  let bad = utf8_raw([0xFF, 0x41])
+  let (f_bad, s_bad, e_bad) = fold_nfkc_lower_spans(bad)
+  debug_assert(f_bad == "\u{FFFD}a" && s_bad == [0, 1] && e_bad == [1, 2], "malformed byte maps safely")
+
+  // >16 combining mark run exercises stable bucket-sort span tracking
+  let long_inp = StringBuilder::new()
+  let long_exp = StringBuilder::new()
+  long_inp.write_string("q")
+  long_exp.write_string("q")
+  for _ in 0..<10 { long_inp.write_string("\u{0315}") }
+  for _ in 0..<4 {
+    long_inp.write_string("\u{0300}\u{0301}")
+    long_exp.write_string("\u{0300}\u{0301}")
+  }
+  for _ in 0..<10 { long_exp.write_string("\u{0315}") }
+  let (f_long, s_long, e_long) = fold_nfkc_lower_spans(long_inp.to_string())
+  let exp_s = [0, 21, 23, 25, 27, 29, 31, 33, 35, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19]
+  let exp_e = [1, 23, 25, 27, 29, 31, 33, 35, 37, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21]
+  debug_assert(f_long == long_exp.to_string() && s_long == exp_s && e_long == exp_e, "bucket-sort >16 CCC run preserves exact spans")
+}
+
+test "unicode_nfkd and normalize_nfkd_lower decompose without recomposing" {
+  debug_assert(unicode_nfkd("Café") == "Cafe\u{0301}", "NFKD decomposes é without recomposing")
+  debug_assert(normalize_nfkd_lower("CAFÉ") == "cafe\u{0301}", "NFKD + lowercase keeps decomposed combining mark")
+  debug_assert(normalize_nfkd_lower("Café").contains("cafe"), "decomposed Café contains plain cafe")
+  debug_assert(normalize_nfkd_lower("a\u{0302}\u{0323}") == "a\u{0323}\u{0302}", "CCC reordered without composition")
+  debug_assert(normalize_nfkd_lower("Ｓｅｔﬁ") == "setfi", "fullwidth and ligature still decomposed")
+  debug_assert(normalize_nfkd_lower("ÜΩ") == "u\u{0308}ω", "Ü decomposes and Ω lowercases")
+}

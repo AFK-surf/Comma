@@ -1,69 +1,66 @@
-// The one wait of the mesh's thread (`comma_mesh_next` in native/mesh_native.c, `MeshCaller::next_or_woken`), with no
-// library: a stand-in instance the shim answers on (`comma_mesh_test_answer`). Each case is a fixed order on one
-// thread, so nothing here waits on a race or on time. One test: the shim's state is the process's, so the cases run
-// in order, never side by side.
+// The one wait of the mesh's thread (`Gate::next`, `MeshCaller::next_or_woken`), the mesh itself not running. Each case is
+// a fixed order on one thread, so nothing here waits on a race or on time. One test: the gate is the process's, so the
+// cases run in order, never side by side.
 
 fn raw_next(timeout_ms : Int) -> Int64 {
-  let p = comma_mesh_next(timeout_ms)
-  if ptr_is_null(p) {
-    return -1L
+  match next_answer(timeout_ms) {
+    Some(a) => a.id
+    None => -1L
   }
-  take_answer(p).id
 }
 
 test "the wait of the mesh's thread: answer only, wake only, both, closed, deadline" {
   // an answer alone is given
-  comma_mesh_test_answer(7L)
-  debug_assert(raw_next(-1) == 7L, "the answer")
-  comma_mesh_test_end()
+  the_gate.set_open(true)
+  the_gate.say(said(7L))
+  if !(raw_next(-1) == 7L) { panic("the answer") }
+  the_gate.set_open(false)
   // a wake alone ends the wait at once, and is used up by it
-  comma_mesh_test_answer(1L)
-  let _ = raw_next(0)
+  the_gate.set_open(true)
   mesh_wake()
-  debug_assert(raw_next(-1) == -1L, "a wake given before the wait is told, with no limit to the wait")
-  debug_assert(raw_next(0) == -1L, "and told once: nothing is left")
-  comma_mesh_test_end()
+  if !(raw_next(-1) == -1L) { panic("a wake given before the wait is told, with no limit to the wait") }
+  if !(raw_next(0) == -1L) { panic("and told once: nothing is left") }
+  the_gate.set_open(false)
   // a wake and an answer both ready: the wake is told first, and the answer kept for the next call
-  comma_mesh_test_answer(1L)
-  let _ = raw_next(0)
-  comma_mesh_test_answer(42L)
+  the_gate.set_open(true)
+  the_gate.say(said(42L))
   mesh_wake()
-  debug_assert(raw_next(-1) == -1L, "the wake first: the thread goes back to its jobs")
-  debug_assert(raw_next(-1) == 42L, "then the answer, still there")
-  comma_mesh_test_end()
+  if !(raw_next(-1) == -1L) { panic("the wake first: the thread goes back to its jobs") }
+  if !(raw_next(-1) == 42L) { panic("then the answer, still there") }
+  the_gate.set_open(false)
   // a caller with an answer it wants and a wake both ready returns none, then the answer
+  the_gate.set_open(true)
   let c1 = MeshCaller::new()
   c1.pending.set(5L, true)
-  comma_mesh_test_answer(5L)
+  the_gate.say(said(5L))
   mesh_wake()
-  debug_assert(c1.next_or_woken(fn(k : Int64) { k == 5L }, -1) is None, "the wake first")
+  if !(c1.next_or_woken(fn(k : Int64) { k == 5L }, -1) is None) { panic("the wake first") }
   match c1.next_or_woken(fn(k : Int64) { k == 5L }, -1) {
-    Some(a) => debug_assert(a.id == 5L, "the answer is handled after")
-    None => debug_assert(false, "the answer is lost")
+    Some(a) => if !(a.id == 5L) { panic("the answer is handled after") }
+    None => if !(false) { panic("the answer is lost") }
   }
-  comma_mesh_test_end()
+  the_gate.set_open(false)
   // an answer no one waits for (forgotten) and a wake both ready, no deadline: the wake is told
+  the_gate.set_open(true)
   let c2 = MeshCaller::new()
-  comma_mesh_test_answer(9L)
+  the_gate.say(said(9L))
   mesh_wake()
-  // (before the fix the shim gave the forgotten answer and cleared the wake, and this waited for ever)
-  debug_assert(c2.next_or_woken(fn(_k : Int64) { true }, -1) is None, "the wake is told")
-  comma_mesh_test_end()
+  // (before the fix the wait gave the forgotten answer and cleared the wake, and this waited for ever)
+  if !(c2.next_or_woken(fn(_k : Int64) { true }, -1) is None) { panic("the wake is told") }
+  the_gate.set_open(false)
   // a poll that may not wait (0) takes an answer and leaves the wake for the next wait: after a job, answers go on
-  comma_mesh_test_answer(1L)
-  let _ = raw_next(0)
-  comma_mesh_test_answer(43L)
+  the_gate.set_open(true)
+  the_gate.say(said(43L))
   mesh_wake()
-  debug_assert(raw_next(0) == 43L, "the answer, though a wake is pending")
-  debug_assert(raw_next(-1) == -1L, "the wake still told to the next wait")
-  comma_mesh_test_end()
+  if !(raw_next(0) == 43L) { panic("the answer, though a wake is pending") }
+  if !(raw_next(-1) == -1L) { panic("the wake still told to the next wait") }
+  the_gate.set_open(false)
   // a closed mesh ends the wait at once
-  comma_mesh_test_answer(1L)
-  comma_mesh_test_end()
-  debug_assert(raw_next(-1) == -1L, "no instance: nothing to wait for")
+  the_gate.set_open(true)
+  the_gate.set_open(false)
+  if !(raw_next(-1) == -1L) { panic("no instance: nothing to wait for") }
   // a deadline ends the wait with nothing
-  comma_mesh_test_answer(1L)
-  let _ = raw_next(0)
-  debug_assert(raw_next(20) == -1L, "nothing came within the deadline")
-  comma_mesh_test_end()
+  the_gate.set_open(true)
+  if !(raw_next(20) == -1L) { panic("nothing came within the deadline") }
+  the_gate.set_open(false)
 }

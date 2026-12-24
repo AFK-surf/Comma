@@ -9132,6 +9132,44 @@
         "postgres.index/agent_session_history_summaries=valid"
       ],
       "repair": "concurrent_index_retry"
+    },
+    {
+      "id": "billing-20261224000101",
+      "owner": "billing_core",
+      "store": "postgres",
+      "version": 20261224000101,
+      "source": "systems/apps/billing_core/priv/repo/migrations/20261224000101_seed_claude_56_pricing.exs",
+      "checksum": "sha256:cfb0f273b2b484ac39a7a83a5f886414f44cb9bb33848840b0db72dd1a6e9567",
+      "execution": {
+        "idempotent": true
+      },
+      "postconditions": [
+        "billing_core.meter_pricing_catalog/anthropic:claude-opus-5-6-and-sonnet-5-6=prices-seeded",
+        "billing_core.meter_pricing_catalog/cloudflare-ai-gateway:claude-opus-5-6-and-sonnet-5-6=prices-seeded",
+        "billing_core.meter_pricing_catalog/openrouter:claude-opus-5-6-and-sonnet-5-6=prices-seeded",
+        "billing_core.meter_pricing_catalog/vercel-ai-gateway:claude-opus-5-6-and-sonnet-5-6=prices-seeded",
+        "billing_core.meter_pricing_catalog/opencode:claude-opus-5-6-and-sonnet-5-6=prices-seeded",
+        "billing_core.meter_pricing_catalog/azure-openai:claude-opus-5-6-and-sonnet-5-6=prices-seeded"
+      ]
+    },
+    {
+      "id": "comma-20261224083000",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261224083000,
+      "phase": "expand",
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261224083000_add_open_thread_recheck.exs",
+      "checksum": "sha256:34ad548b5be50871ae3359af5acbdf670a0113df8c666893d827a4a73a6f05f5",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "timeoutSeconds": 60
+      },
+      "postconditions": [
+        "postgres.column/comma_open_threads.next_recheck_at=present",
+        "postgres.index/public.comma_open_threads_due_recheck_index=valid"
+      ],
+      "repair": "concurrent_index_retry"
     }
   ],
   "orderingConstraints": [

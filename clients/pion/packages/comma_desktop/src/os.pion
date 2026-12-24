@@ -22,6 +22,7 @@ extern "C" fn comma_os_notch_stop() -> Int
 extern "C" fn comma_os_listen_any(port : Ptr) -> Int
 extern "C" fn comma_os_bonjour_start(name : Ptr, regtype : Ptr, port : Int, lan_id : Ptr, airdrop : Ptr) -> Int
 extern "C" fn comma_os_bonjour_stop() -> Int
+extern "C" fn comma_os_tz_offset_sec(tz : Ptr, instant_ms : Int64, out_sec : Ptr) -> Int
 
 pub enum DesktopOs {
   MacOS
@@ -231,4 +232,25 @@ pub fn os_bonjour_start(name : String, regtype : String, port : Int, lan_id : St
 /// Unregisters the in-process macOS Bonjour advertisement (no-op if none is active or off macOS).
 pub fn os_bonjour_stop() -> Unit {
   let _ = comma_os_bonjour_stop()
+}
+
+///|
+/// Returns the UTC offset in seconds (positive east of UTC) for an IANA timezone name at `instant_ms` (Unix ms),
+/// or `None` if the timezone name is invalid or unknown to the platform timezone database.
+pub fn os_tz_offset_sec(tz : String, instant_ms : Int64) -> Option[Int] {
+  if tz == "" || tz.length() > 128 {
+    return None
+  }
+  for i in 0..<tz.length() {
+    if tz.code_unit_at(i) == 0 {
+      return None
+    }
+  }
+  let out = ptr_alloc(8L)
+  ptr_write_i64(out, 0L, 0L)
+  let ok = comma_os_tz_offset_sec(tz.as_cstr(), instant_ms, out)
+  let sec = ptr_read_i32(out, 0L)
+  ptr_free(out)
+  let _ = tz.length()
+  if ok != 0 { Some(sec) } else { None }
 }

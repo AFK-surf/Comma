@@ -38,6 +38,7 @@ defmodule CommaWeb.ProactiveResearch do
   alias Comma.Data.RecommendationProfile
 
   alias CommaWeb.{
+    MemberPortrait,
     ProactiveAttentionSource,
     ProactiveEvidence,
     ProactiveOwner,
@@ -228,11 +229,20 @@ defmodule CommaWeb.ProactiveResearch do
       _ ->
         []
     end)
-    |> Enum.uniq_by(&{&1["source"], String.downcase(&1["query"])})
+    |> Enum.uniq_by(&query_key/1)
     |> Enum.take(@max_queries)
   end
 
   def normalize_queries(_other, _opts), do: []
+
+  @doc false
+  def query_key(%{"source" => "github_file", "query" => query}) do
+    # GitHub folds repository names, but refs and paths are case sensitive.
+    [repo | suffix] = String.split(query, ~r/(?=[@:])/, parts: 2)
+    {"github_file", String.downcase(repo) <> Enum.join(suffix)}
+  end
+
+  def query_key(%{"source" => source, "query" => query}), do: {source, String.downcase(query)}
 
   @doc """
   Zero-cost automatic read-only local cross-source lookup (`memory` + `pool`)
@@ -341,7 +351,7 @@ defmodule CommaWeb.ProactiveResearch do
             |> Enum.map(&web_match/1)
 
           _ ->
-            []
+            {:error, :unavailable}
         end
       end,
       fn url ->
@@ -378,7 +388,13 @@ defmodule CommaWeb.ProactiveResearch do
       end,
       slack_search_telemetry: true
     )
+    |> snapshot_reader(:memory, snap[:memory_docs_status])
+    |> snapshot_reader(:pool, snap[:pool_docs_status])
   end
+
+  defp snapshot_reader(env, _, {:ok, _}), do: env
+  defp snapshot_reader(env, _, :ok), do: env
+  defp snapshot_reader(env, key, _), do: Map.put(env, key, fn _ -> {:error, :unavailable} end)
 
   @doc "Builds a deterministic replay lookup environment from a replay case map."
   def from_replay(kase, exclude_url \\ nil, opts \\ []) do
@@ -396,7 +412,9 @@ defmodule CommaWeb.ProactiveResearch do
       for %{"path" => path, "text" => text} <- kase["memory"] || [],
           is_binary(path) and is_binary(text) and not String.starts_with?(path, "/memory/scoped/"),
           not episode_path?(path) or is_nil(today) or fresh_episode_path?(path, today),
-          do: %{"path" => path, "text" => text}
+          cleaned = MemberPortrait.research_text(path, text),
+          String.trim(cleaned) != "",
+          do: %{"path" => path, "text" => cleaned}
 
     pool_docs =
       (kase["pool_items"] || [])
@@ -543,12 +561,17 @@ defmodule CommaWeb.ProactiveResearch do
 
   @doc "Runs bounded parallel read-only queries and returns total-byte-capped findings."
   def run(queries, env, opts \\ []) when is_list(queries) and is_map(env) do
+    run_batch(queries, env, opts).findings
+  end
+
+  @doc false
+  def run_batch(queries, env, opts) do
     normalized = normalize_queries(queries, opts)
     timeout_ms = Keyword.get(opts, :timeout_ms, @timeout_ms)
     telemetry? = Map.get(env, :slack_search_telemetry) == true
 
     if normalized == [] do
-      []
+      batch([], [])
     else
       run_started_ms = if telemetry?, do: SystemsClock.monotonic_time(:millisecond)
 
@@ -557,11 +580,13 @@ defmodule CommaWeb.ProactiveResearch do
         fn %{"source" => source, "query" => query} ->
           {matches, telemetry} = execute_one(env, source, query)
 
-          {%{
-             "source" => source,
-             "query" => display_research_query(source, query),
-             "matches" => matches
-           }, telemetry}
+          result = %{
+            "source" => source,
+            "query" => display_research_query(source, query),
+            "matches" => matches
+          }
+
+          {mark_read(result, telemetry), telemetry}
         end,
         max_concurrency: @max_queries,
         timeout: SystemsClock.timeout(timeout_ms),
@@ -584,10 +609,99 @@ defmodule CommaWeb.ProactiveResearch do
             log_slack_search_telemetry(%{outcome: outcome, duration_ms: duration_ms})
           end
 
-          %{"source" => source, "query" => display_research_query(source, query), "matches" => []}
+          failed_query(source, query, reason)
       end)
-      |> bound_findings(@max_total_bytes)
+      |> then(&batch(normalized, &1))
     end
+  end
+
+  @doc false
+  def failed_queries(queries, reason) do
+    Enum.map(queries, &failed_query(&1["source"], &1["query"], reason))
+  end
+
+  defp failed_query(source, query, reason) do
+    %{
+      "source" => source,
+      "query" => display_research_query(source, query),
+      "matches" => [],
+      "status" => if(reason == :timeout, do: "timeout", else: "unavailable")
+    }
+  end
+
+  @doc false
+  def batch(_queries, %{query_outcomes: _, findings: _} = batch), do: batch
+
+  def batch(queries, entries) do
+    # Capture every result before either the round or the cumulative budget cuts text.
+    outcomes =
+      queries
+      |> Enum.with_index()
+      |> Map.new(fn {%{"source" => source, "query" => target} = q, index} ->
+        display = display_research_query(source, target)
+
+        status =
+          case Enum.at(entries, index) do
+            %{"source" => ^source, "query" => ^display} = result -> outcome(result)
+            _ -> :unavailable
+          end
+
+        {query_key(q), status}
+      end)
+
+    %{query_outcomes: outcomes, findings: bound_findings(entries, @max_total_bytes)}
+  end
+
+  for status <- [:denied, :unavailable, :timeout, :no_grant, :partial] do
+    defp outcome(%{"status" => unquote(Atom.to_string(status))}), do: unquote(status)
+  end
+
+  defp outcome(%{"source" => "github_file", "matches" => [%{"text" => text}]})
+       when is_binary(text) and text != "", do: :ok
+
+  defp outcome(%{"source" => "github_file"}), do: :unavailable
+  defp outcome(_), do: :ok
+
+  defp mark_read(result, reason) do
+    status =
+      case reason do
+        {:error, {:oauth_provider_http, code}} when code in [401, 403] ->
+          :denied
+
+        {:error, reason} when reason in [:timeout, :member_read_deadline] ->
+          :timeout
+
+        {:error, :no_grant} ->
+          :no_grant
+
+        {:error, _} ->
+          :unavailable
+
+        :partial ->
+          :partial
+
+        %{outcome: "no_grant"} ->
+          :no_grant
+
+        %{outcome: outcome} when outcome != "ok" ->
+          :unavailable
+
+        _ ->
+          if result["matches"] == [] and
+               result["source"] in ~w(github_file github_issue github_run_jobs web_read),
+             do: :unavailable,
+             else: :ok
+      end
+
+    if status == :ok, do: result, else: Map.put(result, "status", Atom.to_string(status))
+  end
+
+  defp fit_text(_, budget) when budget <= 0, do: ""
+
+  defp fit_text(text, budget) do
+    prefix = slice_utf8(text, budget)
+    excess = byte_size(Jason.encode!(prefix)) - 2 - budget
+    if excess <= 0, do: prefix, else: fit_text(prefix, div(budget * budget, budget + excess))
   end
 
   defp execute_one(env, source, query) do
@@ -607,9 +721,17 @@ defmodule CommaWeb.ProactiveResearch do
                   if meta[:outcome] == "ok",
                     do: Map.put(meta, :kept_matches, length(kept)),
                     else: meta
+                else
+                  meta
                 end
 
               {kept, telemetry}
+
+            {:partial, list} when source == "github_issue" and is_list(list) ->
+              {list, :partial}
+
+            {:error, _} = error when not track? ->
+              {[], error}
 
             list when is_list(list) ->
               kept = Enum.take(list, @max_matches_per_query)
@@ -634,7 +756,7 @@ defmodule CommaWeb.ProactiveResearch do
                     duration_ms: max(SystemsClock.monotonic_time(:millisecond) - started_ms, 0)
                   }
 
-              {[], telemetry}
+              {[], telemetry || {:error, :unavailable}}
           end
 
         _ ->
@@ -645,7 +767,7 @@ defmodule CommaWeb.ProactiveResearch do
                 duration_ms: max(SystemsClock.monotonic_time(:millisecond) - started_ms, 0)
               }
 
-          {[], telemetry}
+          {[], telemetry || {:error, :unavailable}}
       end
     rescue
       _ ->
@@ -656,7 +778,7 @@ defmodule CommaWeb.ProactiveResearch do
               duration_ms: max(SystemsClock.monotonic_time(:millisecond) - started_ms, 0)
             }
 
-        {[], telemetry}
+        {[], telemetry || {:error, :unavailable}}
     catch
       _, _ ->
         telemetry =
@@ -666,7 +788,7 @@ defmodule CommaWeb.ProactiveResearch do
               duration_ms: max(SystemsClock.monotonic_time(:millisecond) - started_ms, 0)
             }
 
-        {[], telemetry}
+        {[], telemetry || {:error, :unavailable}}
     end
   end
 
@@ -751,7 +873,8 @@ defmodule CommaWeb.ProactiveResearch do
             case Blob.get(agent, ref) do
               {:ok, body} when is_binary(body) and body != "" ->
                 if String.valid?(body) do
-                  capped = slice_utf8(body, min(@memory_file_bytes, remaining))
+                  text = MemberPortrait.research_text(path, body)
+                  capped = slice_utf8(text, min(@memory_file_bytes, remaining))
 
                   paras =
                     capped
@@ -994,7 +1117,7 @@ defmodule CommaWeb.ProactiveResearch do
     |> Map.reject(fn {_k, v} -> v in [nil, ""] end)
   end
 
-  defp runtime_github_workflow_runs(_workspace, _user_id, nil, _query), do: []
+  defp runtime_github_workflow_runs(_workspace, _user_id, nil, _query), do: {:error, :no_grant}
 
   defp runtime_github_workflow_runs(workspace, user_id, source, query) do
     with {:ok, _canonical, {owner, repo, workflow}} <- parse_github_workflow_runs_query(query),
@@ -1009,11 +1132,12 @@ defmodule CommaWeb.ProactiveResearch do
            ) do
       format_github_workflow_runs(runs)
     else
-      _ -> []
+      {:error, _} = error -> error
+      _ -> {:error, :unavailable}
     end
   end
 
-  defp runtime_github_run_jobs(_workspace, _user_id, nil, _query), do: []
+  defp runtime_github_run_jobs(_workspace, _user_id, nil, _query), do: {:error, :no_grant}
 
   defp runtime_github_run_jobs(workspace, user_id, source, query) do
     with {:ok, _canonical, {owner, repo, run_id}} <- parse_github_run_jobs_query(query),
@@ -1028,11 +1152,12 @@ defmodule CommaWeb.ProactiveResearch do
            ) do
       format_github_run_jobs(jobs)
     else
-      _ -> []
+      {:error, _} = error -> error
+      _ -> {:error, :unavailable}
     end
   end
 
-  defp runtime_github_file(_workspace, _user_id, nil, _query), do: []
+  defp runtime_github_file(_workspace, _user_id, nil, _query), do: {:error, :no_grant}
 
   defp runtime_github_file(workspace, user_id, source, query) do
     with {:ok, _canonical, {owner, repo, ref, path}} <- parse_github_file_query(query),
@@ -1048,11 +1173,12 @@ defmodule CommaWeb.ProactiveResearch do
            ) do
       [format_github_file(file, ref)]
     else
+      {:error, reason} -> {:error, reason}
       _ -> []
     end
   end
 
-  defp runtime_github_issue(_workspace, _user_id, nil, _query), do: []
+  defp runtime_github_issue(_workspace, _user_id, nil, _query), do: {:error, :no_grant}
 
   defp runtime_github_issue(workspace, user_id, source, query) do
     with {:ok, _canonical, {owner, repo, number}} <- parse_github_issue_query(query) do
@@ -1169,10 +1295,22 @@ defmodule CommaWeb.ProactiveResearch do
                 {[], true}
             end
 
-          [format_github_issue(obj, comments, truncated?)]
+          matches = [format_github_issue(obj, comments, truncated?)]
+
+          partial? =
+            page_stale? or (pr? and not match?({:ok, %{}}, pull_res)) or
+              (match?({:ok, %{"comments" => []}}, comments_res) and
+                 Enum.any?([total_comments, final_comments], &(is_integer(&1) and &1 > 0))) or
+              not match?({:ok, %{"comments" => list}} when is_list(list), comments_res) or
+              (need_last_page? and not match?({:ok, %{"comments" => [_ | _]}}, tail_res))
+
+          if partial?, do: {:partial, matches}, else: matches
+
+        {:error, _} = error ->
+          error
 
         _ ->
-          []
+          {:error, :unavailable}
       end
     else
       _ -> []
@@ -2268,7 +2406,10 @@ defmodule CommaWeb.ProactiveResearch do
       "url" => obj["html_url"] || obj["url"],
       "title" => slice_utf8(to_string(obj["title"] || ""), 200),
       "state" => obj["state"],
-      "merged" => if(pr?, do: obj["merged"] == true or is_binary(merged_at)),
+      "merged" =>
+        if(pr? and (is_boolean(obj["merged"]) or is_binary(merged_at)),
+          do: obj["merged"] == true or is_binary(merged_at)
+        ),
       "draft" => if(Map.has_key?(obj, "draft"), do: obj["draft"] == true),
       "author" => get_in(obj, ["user", "login"]) || obj["author"],
       "assignees" => assignees,
@@ -2882,42 +3023,61 @@ defmodule CommaWeb.ProactiveResearch do
     |> Enum.reverse()
   end
 
+  defp bound_findings([], _), do: []
+
   defp bound_findings(findings, max_bytes) do
+    # Pay for the array delimiters and each separator before splitting the budget.
+    available = max_bytes - length(findings) - 1
+
     findings
-    |> Enum.reduce_while({[], max_bytes}, fn entry, {kept, budget} ->
-      size = byte_size(Jason.encode!(entry))
-
-      cond do
-        size <= budget ->
-          {:cont, {[entry | kept], budget - size}}
-
-        budget > 200 ->
-          trimmed = trim_finding(entry, budget)
-          trimmed_size = byte_size(Jason.encode!(trimmed))
-
-          if trimmed_size <= budget,
-            do: {:halt, {[trimmed | kept], budget - trimmed_size}},
-            else: {:halt, {kept, budget}}
-
-        true ->
-          {:halt, {kept, budget}}
-      end
+    |> Enum.with_index()
+    |> Enum.sort_by(fn {entry, _} -> byte_size(Jason.encode!(entry)) end)
+    |> Enum.map_reduce({length(findings), available}, fn {entry, index}, {left, bytes} ->
+      # Small results return unused space to the remaining queries.
+      kept = trim_finding(entry, div(bytes, left))
+      {{index, kept}, {left - 1, bytes - byte_size(Jason.encode!(kept))}}
     end)
     |> elem(0)
-    |> Enum.reverse()
+    |> Enum.sort()
+    |> Enum.map(&elem(&1, 1))
+    |> Enum.reject(&is_nil/1)
   end
 
   defp trim_finding(entry, budget) do
-    matches =
-      entry["matches"]
-      |> Enum.reduce_while({[], max(budget - 160, 0)}, fn match, {acc, rem} ->
-        size = byte_size(Jason.encode!(match))
-        if size <= rem, do: {:cont, {[match | acc], rem - size}}, else: {:halt, {acc, rem}}
-      end)
-      |> elem(0)
-      |> Enum.reverse()
+    cond do
+      byte_size(Jason.encode!(entry)) <= budget ->
+        entry
 
-    Map.put(entry, "matches", matches)
+      byte_size(Jason.encode!(%{entry | "matches" => []})) > budget ->
+        nil
+
+      true ->
+        empty = %{entry | "matches" => []}
+        bytes = budget - byte_size(Jason.encode!(empty))
+        matches = bound_items(entry["matches"], bytes - length(entry["matches"]) + 1)
+
+        case {matches, entry["matches"]} do
+          {[], [first | _]} ->
+            field = Enum.find(~w(text snippet excerpt body title), &is_binary(first[&1]))
+
+            if field do
+              trimmed = first |> Map.put(field, "") |> Map.put("truncated", true)
+              room = bytes - byte_size(Jason.encode!(trimmed))
+
+              if room > 0,
+                do: %{
+                  entry
+                  | "matches" => [Map.put(trimmed, field, fit_text(first[field], room))]
+                },
+                else: empty
+            else
+              empty
+            end
+
+          _ ->
+            %{entry | "matches" => matches}
+        end
+    end
   end
 
   defp strip_urls(text) when is_binary(text) do

@@ -88,3 +88,118 @@ test "P-401 dictation mid-stream read failure emits SavedInterrupted and exits t
   rec_w.close()
   comma_wav_discard(0, wav_path.as_cstr())
 }
+
+test "audio: a dictation given up is cancelled, one stopped is kept; a meeting's recording hears neither" {
+  let (_, bridge) = test_bridge()
+  let (rec_w, _rec_ctx) : (ui::Worker[AudioCmd, AudioEv], ui::WorkerCtx[AudioCmd, AudioEv]) = ui::Worker::pair()
+  let audio = AudioHost::new(bridge, rec_w, test_tmp_dir(), scripted=4800)
+  let t = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+  debug_assert(audio.start(dictation=false), "a meeting")
+  audio.heard(AudioEv::Started(48000, 2))
+  audio.stop_dictation()
+  audio.cancel_dictation()
+  debug_assert(audio.ctl.load() == 0 && audio.phase.get() == RecPhase::RecRecording, "the meeting goes on")
+  audio.stop()
+  audio.heard(AudioEv::Cancelled)
+  debug_assert(audio.start(dictation=true), "a dictation")
+  audio.heard(AudioEv::Started(48000, 2))
+  audio.stop_dictation()
+  debug_assert(audio.ctl.load() == 2, "stopped, kept")
+  audio.cancel_dictation()
+  debug_assert(audio.ctl.load() == 3, "given up after")
+  audio.heard(AudioEv::Cancelled)
+  t.dispose()
+  rec_w.close()
+}
+
+test "audio: told to end before the device opens, or while it does, it keeps no device and no file" (w : World) {
+  let path = test_tmp_dir() + "/comma-precancel-" + os_random_hex(6) + ".wav"
+  let opens = signals::ref_new(0)
+  let closes = signals::ref_new(0)
+  let ctl = AtomicInt::new(3)
+  let mic = fn(on_open : () -> Unit) {
+    RecordMicIO::{
+      open: fn(_dev : String, _rate : Int, _ch : Int) { opens.v = opens.v + 1; on_open(); 1 },
+      rate: fn(_h : Int) { 16000 },
+      channels: fn(_h : Int) { 1 },
+      read: fn(_h : Int, _out : Ptr, _max : Int, _ms : Int) { -1 },
+      close: fn(_h : Int) { closes.v = closes.v + 1 },
+    }
+  }
+  let run = fn(on_open : () -> Unit) {
+    let said : Array[AudioEv] = []
+    record_with(w, "mic-1", path, 0, ctl, ui::EventQueue::new(), fn(ev : AudioEv) { said.push(ev) }, mic(on_open))
+    debug_assert(!ls_fs_exists(path), "no file")
+    said
+  }
+  let before = run(fn() { () })
+  debug_assert(before.length() == 1 && before[0] is AudioEv::Cancelled && opens.v == 0, "given up before: only that, the device never opened (\{opens.v})")
+  // (stopped, its words are waited on: said as nothing heard, never left waiting)
+  ctl.store(2)
+  let stopped = run(fn() { () })
+  debug_assert(stopped.length() == 1 && stopped[0] is AudioEv::NoAudio && opens.v == 0, "stopped before: nothing heard")
+  ctl.store(0)
+  let during = run(fn() { ctl.store(3) })
+  debug_assert(during.length() == 1 && during[0] is AudioEv::Cancelled && opens.v == 1 && closes.v == 1, "given up as it opened: the device let go of")
+}
+
+test "audio: a dictation given up as its capture ends leaves no file, and quitting does not wait on it" (w : World) {
+  let (_, bridge) = test_bridge()
+  let (rec_w, _rec_ctx) : (ui::Worker[AudioCmd, AudioEv], ui::WorkerCtx[AudioCmd, AudioEv]) = ui::Worker::pair()
+  let audio = AudioHost::new(bridge, rec_w, test_tmp_dir(), scripted=4800)
+  let t = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+  for quit in [false, true] {
+    debug_assert(audio.start(dictation=true), "a dictation")
+    audio.heard(AudioEv::Started(48000, 2))
+    audio.stop_dictation()
+    let path = audio.active_path
+    debug_assert(fs_write_bytes(w, path, "RIFF".to_bytes()) is Ok(_), "its file finished")
+    // (the recording thread is done; what it said is not heard yet)
+    audio.ctl.store(4)
+    if !quit {
+      audio.cancel_dictation()
+    }
+    let slept = signals::ref_new(0)
+    debug_assert(audio.shutdown_and_wait_with(fn(ms : Int) { slept.v = slept.v + ms }) && slept.v == 0, "nothing to wait for (\{slept.v} ms)")
+    debug_assert(audio.ctl.load() == 4 && !ls_fs_exists(path), "still told as ended, its file gone")
+    audio.heard(AudioEv::Saved(path, 100L, [].to_imm()))
+    debug_assert(audio.phase.get() == RecPhase::RecIdle && audio.last_said == "cancelled", "over")
+  }
+  t.dispose()
+  rec_w.close()
+}
+
+test "audio: quitting right after a dictation is given up waits for its capture and leaves no file, its last word unheard" (w : World) {
+  let (_, bridge) = test_bridge()
+  let asked : Array[AudioCmd] = []
+  let worker : ui::Worker[AudioCmd, AudioEv] = ui::Worker::inline(fn(cmd : AudioCmd, _emit : (AudioEv) -> Unit) { asked.push(cmd) })
+  let audio = AudioHost::new(bridge, worker, test_tmp_dir(), scripted=4800)
+  let t = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+  for raced in [false, true] {
+    asked.clear()
+    debug_assert(audio.start(dictation=true), "a dictation")
+    audio.heard(AudioEv::Started(48000, 2))
+    audio.stop_dictation()
+    audio.cancel_dictation()
+    let path = audio.active_path
+    let slept = signals::ref_new(0)
+    let over = audio.shutdown_and_wait_with(fn(ms : Int) {
+      slept.v = slept.v + ms
+      if slept.v == ms {
+        // (the recording thread ends now, its file finished; what it says is heard by no one)
+        for cmd in asked {
+          audio_step(w, cmd, fn(_ev : AudioEv) { () })
+        }
+        debug_assert(fs_write_bytes(w, path, "RIFF".to_bytes()) is Ok(_), "its file finished")
+        if raced {
+          // (the window's cancel written over the thread's own word on the control)
+          audio.ctl.store(3)
+        }
+      }
+    })
+    debug_assert(over && slept.v == 10, "waited until it ended, no longer (\{slept.v} ms, raced \{raced})")
+    debug_assert(!ls_fs_exists(path) && audio.active_path == "", "no file left (raced \{raced})")
+    audio.heard(AudioEv::Cancelled)
+  }
+  t.dispose()
+}

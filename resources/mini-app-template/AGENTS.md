@@ -83,6 +83,7 @@ check its last section before each deploy. In short:
    Fix every error it returns and call it again. The user sees the new
    version in the chat. Report its app ID and Version to the Router.
    The Router can publish with `internal.apps.publish` after this Task is ready for review.
+   In messages people read, use plain human words and do not mention `Router` or `Worker`.
 6. Backend errors: call the station tool `app_logs`.
 
 Run `npm run build` before each `app_deploy`. Never edit `dist/` or
@@ -93,6 +94,10 @@ Run `npm run build` before each `app_deploy`. Never edit `dist/` or
 - Use only `comma` from `src/comma/sdk.ts` for effects. The app has no network:
   `fetch`, `XMLHttpRequest`, `WebSocket`, remote images, fonts and scripts fail.
   Put every asset into the bundle (imports of images and fonts become data URLs).
+  Offline browser APIs that need no network (such as `speechSynthesis` when
+  present) may be kept when the user asks or the source app already uses them;
+  feature-check at runtime, verify in the target Comma app, and still follow
+  the storage, device-permission, and SDK rules below.
 - Keep data only in `comma.storage`. List each store you use in
   `comma-app.json` `storage`. Keys use letters, digits and `. _ / -` (at most
   256). Use `put(key, value, { ifVersion })` to avoid lost updates.

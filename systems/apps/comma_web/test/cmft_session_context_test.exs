@@ -96,6 +96,111 @@ defmodule CommaWeb.CmftSessionContextTest do
              worker_bundle["system_instructions"]
   end
 
+  test "CmftContextBundle forwards workspace_grants from tool_disclosure to filter capability-gated skills",
+       %{agent_id: agent_id} do
+    previous = SystemsRuntime.get_env(:comma_web, :cmft_session_config_fn)
+    on_exit(fn -> restore(:comma_web, :cmft_session_config_fn, previous) end)
+
+    skills = [
+      %{
+        "skill_id" => "general-skill",
+        "name" => "general-skill",
+        "description" => "always visible"
+      },
+      %{
+        "skill_id" => "swarm-skill",
+        "name" => "swarm-skill",
+        "description" => "requires cft_swarms",
+        "workspace_capability" => :cft_swarms
+      },
+      %{
+        "skill_id" => "admin-skill",
+        "name" => "admin-skill",
+        "description" => "requires team_admin",
+        "workspace_capability" => :team_admin
+      }
+    ]
+
+    build_with_disclosure = fn disclosure ->
+      SystemsRuntime.put_env(:comma_web, :cmft_session_config_fn, fn _, _, _ ->
+        {:ok,
+         %{
+           tool_disclosure: Map.put(disclosure, "tools", []),
+           miniskill_projection: %{skills: skills}
+         }}
+      end)
+
+      CommaWeb.CmftContextBundle.build(agent_id, "worker", %{}, :workspace)
+    end
+
+    active_team =
+      build_with_disclosure.(%{
+        "workspace_kind" => "team",
+        "org_id" => "org_1",
+        "workspace_status" => "active"
+      })
+
+    assert active_team["system_instructions"] =~ "- general-skill:"
+    assert active_team["system_instructions"] =~ "- swarm-skill:"
+    assert active_team["system_instructions"] =~ "- admin-skill:"
+
+    suspended_team =
+      build_with_disclosure.(%{
+        "workspace_kind" => "team",
+        "org_id" => "org_1",
+        "workspace_status" => "suspended"
+      })
+
+    assert suspended_team["system_instructions"] =~ "- general-skill:"
+    assert suspended_team["system_instructions"] =~ "- swarm-skill:"
+    refute suspended_team["system_instructions"] =~ "- admin-skill:"
+
+    standard = build_with_disclosure.(%{"workspace_kind" => "standard"})
+    assert standard["system_instructions"] =~ "- general-skill:"
+    refute standard["system_instructions"] =~ "- swarm-skill:"
+    refute standard["system_instructions"] =~ "- admin-skill:"
+  end
+
+  test "cmft_contract/3 differentiates workspace vs station targets and workspace modes" do
+    station_worker = CommaWeb.CmftContextBundle.cmft_contract("worker", %{}, :station)
+
+    ws_worker_only =
+      CommaWeb.CmftContextBundle.cmft_contract(
+        "worker",
+        %{cmft_workspace_mode: "workers_only"},
+        :workspace
+      )
+
+    ws_worker_full =
+      CommaWeb.CmftContextBundle.cmft_contract(
+        "worker",
+        %{cmft_workspace_mode: "full"},
+        :workspace
+      )
+
+    ws_router_full =
+      CommaWeb.CmftContextBundle.cmft_contract(
+        "router",
+        %{cmft_workspace_mode: "full"},
+        :workspace
+      )
+
+    assert byte_size(ws_worker_only) > byte_size(station_worker)
+    assert ws_worker_only != ws_worker_full
+    assert ws_worker_full != ws_router_full
+
+    for contract <- [ws_worker_only, ws_worker_full] do
+      assert contract =~ "chat_create"
+      assert contract =~ "station_task"
+      assert contract =~ "im_api.internal.task.create"
+    end
+
+    assert ws_router_full =~ "im_api.internal.task.create"
+    refute ws_router_full =~ "chat_create"
+    refute ws_router_full =~ "station_task"
+    refute station_worker =~ "chat_create"
+  end
+
   defp restore(app, key, nil), do: SystemsRuntime.delete_env(app, key)
   defp restore(app, key, value), do: SystemsRuntime.put_env(app, key, value)
 

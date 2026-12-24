@@ -241,6 +241,213 @@ defmodule SalixAgent.ToolPolicyTest do
     assert desc["bytes"] <= 71_680
   end
 
+  test "SystemPromptDump aligns router disabled tools and unrendered skills_chars with RoundConfig" do
+    router =
+      SalixAgent.SystemPromptDump.describe(
+        role: "router",
+        cloud_vm_retired: true,
+        with_screens: true,
+        builtin_skills: true,
+        agent_prompt: nil
+      )
+
+    base_ctx =
+      SalixAgent.PolicyDecoder.ordinary_defaults()
+      |> Map.merge(%{
+        disabled_tools: [],
+        recommendation_policy: :ordinary,
+        cloud_vm_retired: true
+      })
+
+    unfiltered_disclosure = ToolDisclosure.materialize_static("router", :internal, base_ctx)
+
+    expected_disclosure =
+      ToolDisclosure.materialize_static(
+        "router",
+        :internal,
+        %{base_ctx | disabled_tools: ToolPolicy.role_disabled_tools("router")}
+      )
+
+    assert router["sections"]["listed_tools"] ==
+             length(ToolDisclosure.listed_tools(expected_disclosure))
+
+    assert router["sections"]["tool_disclosure_chars"] ==
+             String.length(ToolDisclosure.prompt_section(expected_disclosure, :internal))
+
+    assert router["sections"]["listed_tools"] <
+             length(ToolDisclosure.listed_tools(unfiltered_disclosure))
+
+    triage =
+      SalixAgent.SystemPromptDump.describe(
+        role: "worker",
+        cloud_vm_retired: true,
+        triage: true,
+        builtin_skills: true,
+        agent_prompt: nil
+      )
+
+    assert triage["sections"]["skills_chars"] == 0
+
+    assert triage["sections"]["prose_chars"] ==
+             triage["chars"] - triage["sections"]["tool_disclosure_chars"]
+
+    meeting =
+      SalixAgent.SystemPromptDump.describe(
+        role: "meeting",
+        include_skill: true,
+        builtin_skills: true,
+        agent_prompt: nil
+      )
+
+    assert meeting["sections"]["skills_chars"] == 0
+  end
+
+  test "team workspaces omit compatibility checks while personal workspaces keep them" do
+    ctx = SalixAgent.TestSupport.with_plugin_projection(%{agent_id: "worker-agent"})
+    disclosure = ToolDisclosure.materialize_static("worker", :internal, ctx)
+    marker = "UNIQUE_AGENT_INSTRUCTIONS_MARKER"
+    prompts = %{"system_prompt" => marker}
+
+    personal =
+      ToolPolicy.compose_session_prompt(
+        "worker",
+        prompts,
+        nil,
+        :internal,
+        Map.put(disclosure, "workspace_kind", "personal"),
+        nil
+      )
+
+    team =
+      ToolPolicy.compose_session_prompt(
+        "worker",
+        prompts,
+        nil,
+        :internal,
+        Map.put(disclosure, "workspace_kind", "team"),
+        nil
+      )
+
+    [_, personal_tail] = String.split(personal, marker, parts: 2)
+    [_, team_tail] = String.split(team, marker, parts: 2)
+    assert byte_size(team_tail) < byte_size(personal_tail)
+  end
+
+  test "router task requests sub-sections gate independently on callable report, sender, and collaboration tools" do
+    base_disclosure = %{
+      "tools" => [],
+      "cloud_vm_retired" => true
+    }
+
+    tool = fn name ->
+      %{"name" => name, "callable" => true, "prompt_visibility" => "hidden"}
+    end
+
+    base_prompt =
+      ToolPolicy.compose_session_prompt("router", %{}, nil, :internal, base_disclosure, nil)
+
+    # task.request_create alone does not inject report/sender/collaboration rules.
+    create_only_prompt =
+      ToolPolicy.compose_session_prompt(
+        "router",
+        %{},
+        nil,
+        :internal,
+        Map.put(base_disclosure, "tools", [tool.("task.request_create")]),
+        nil
+      )
+
+    assert create_only_prompt == base_prompt
+
+    # Disabling task.request_create while keeping task_request.report preserves report rules.
+    report_prompt =
+      ToolPolicy.compose_session_prompt(
+        "router",
+        %{},
+        nil,
+        :internal,
+        Map.put(base_disclosure, "tools", [tool.("task_request.report")]),
+        nil
+      )
+
+    assert byte_size(report_prompt) > byte_size(base_prompt)
+    assert String.contains?(report_prompt, "task_request.report")
+    refute String.contains?(report_prompt, "task_request.list")
+    refute String.contains?(report_prompt, "collaboration.list")
+
+    sender_prompt =
+      ToolPolicy.compose_session_prompt(
+        "router",
+        %{},
+        nil,
+        :internal,
+        Map.put(base_disclosure, "tools", [tool.("task_request.list")]),
+        nil
+      )
+
+    assert byte_size(sender_prompt) > byte_size(base_prompt)
+    assert String.contains?(sender_prompt, "task_request.list")
+    refute String.contains?(sender_prompt, "task_request.report")
+    refute String.contains?(sender_prompt, "collaboration.list")
+
+    collab_prompt =
+      ToolPolicy.compose_session_prompt(
+        "router",
+        %{},
+        nil,
+        :internal,
+        Map.put(base_disclosure, "tools", [tool.("collaboration.list")]),
+        nil
+      )
+
+    assert byte_size(collab_prompt) > byte_size(base_prompt)
+    assert String.contains?(collab_prompt, "collaboration.list")
+    refute String.contains?(collab_prompt, "task_request.report")
+    refute String.contains?(collab_prompt, "task_request.list")
+
+    # Stillfail lookup and cmft_workspace coding placement hooks.
+    station_prompt =
+      ToolPolicy.compose_session_prompt(
+        "router",
+        %{},
+        nil,
+        :internal,
+        Map.put(base_disclosure, "tools", [tool.("station.list")]),
+        nil
+      )
+
+    cmft_prompt =
+      ToolPolicy.compose_session_prompt(
+        "router",
+        %{},
+        nil,
+        :internal,
+        Map.put(base_disclosure, "cmft_workspace", true),
+        nil
+      )
+
+    assert byte_size(station_prompt) > byte_size(base_prompt)
+    assert cmft_prompt != base_prompt
+    assert cmft_prompt != station_prompt
+  end
+
+  test "external worker full session prompt omits internal wait_for and end_turn controls while internal keeps them" do
+    ctx = SalixAgent.TestSupport.with_plugin_projection(%{agent_id: "worker-agent"})
+    internal_disclosure = ToolDisclosure.materialize_static("worker", :internal, ctx)
+    external_disclosure = ToolDisclosure.materialize_static("worker", :external, ctx)
+
+    internal_prompt =
+      ToolPolicy.compose_session_prompt("worker", %{}, nil, :internal, internal_disclosure, nil)
+
+    external_prompt =
+      ToolPolicy.compose_session_prompt("worker", %{}, nil, :external, external_disclosure, nil)
+
+    assert String.contains?(internal_prompt, "wait_for")
+    assert String.contains?(internal_prompt, "end_turn")
+    refute String.contains?(external_prompt, "wait_for")
+    refute String.contains?(external_prompt, "end_turn")
+  end
+
   defp callable_names(role) do
     ctx = SalixAgent.TestSupport.with_plugin_projection(%{agent_id: "policy-agent"})
     disclosure = ToolDisclosure.materialize(role, :internal, ctx)

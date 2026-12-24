@@ -6,15 +6,17 @@ defmodule Comma.OpenThreads do
   the source, the provider thread and the kind, so a later message in the same
   thread updates it instead of adding another.
 
-  `CommaWeb.OpenThreads` is the only writer of content. The owner, through the
+  `CommaWeb.OpenThreads` extracts outgoing threads. Screening adds assigned
+  obligations through `upsert_assigned/3`. The owner, through the
   Router, may mark a thread `resolved`, `dismissed` or `open` again. A thread
   the owner resolved or dismissed (`corrected_at`) keeps that status and its
   text until it expires: no extraction changes it, and the profile's bound
   never drops it, so a message still in the 30-day read window cannot bring
   it back. Marking it `open` returns it to the extraction. Silence never
   closes a thread; the notebook only stops listing one without news for a
-  week (`CommaWeb.ProactiveNotebook`). A thread expires 45 days after its latest evidence: readers no longer see it,
-  and the hourly retention sweep deletes it
+  week (`CommaWeb.ProactiveNotebook`). Threads normally expire 45 days after their latest
+  evidence. The hourly sweep extends retention for open dated threads
+  through seven days after the due date, up to 90 days from first sight
   (`Comma.Workers.MemberSourceItemRetention`).
 
   Rows share the member source item pool's lifecycle: revoking, removing or
@@ -55,6 +57,180 @@ defmodule Comma.OpenThreads do
     )
     |> Repo.all()
   end
+
+  @doc "Open, uncorrected threads due on or before the profile's local date, including unscheduled older rows."
+  def due_for_recheck(%RecommendationProfile{} = profile, %DateTime{} = now) do
+    profile
+    |> due_query(now)
+    |> order_by([t], desc: t.evidence_at, asc: t.id)
+    |> Repo.all()
+  end
+
+  @doc false
+  def due_query(profile, now, include_waiting \\ false) do
+    today = local_date(now, profile.timezone)
+    tomorrow = midnight(Date.add(today, 1), profile.timezone)
+    cutoff = cutoff(now)
+    hard_cutoff = DateTime.add(now, -@due_retention_max_days, :day)
+    due_floor = Date.add(DateTime.to_date(now), -@due_retention_grace_days)
+    enabled = Comma.MemberSourceItems.enabled_source_ids(profile)
+
+    failed_sources =
+      from(s in Comma.Data.MemberSourceState,
+        where: s.profile_id == ^profile.id and not is_nil(s.failure),
+        select: s.source_id
+      )
+
+    from(t in open_query(profile.id),
+      where: t.source_id not in subquery(failed_sources),
+      where: is_nil(t.corrected_at) and not is_nil(t.due_on) and t.due_on <= ^today,
+      where: t.source_id in ^enabled,
+      # Earlier writers can move due_on without its timestamp. A valid retry
+      # or completed review waits no later than the next local midnight.
+      where:
+        ^include_waiting or is_nil(t.next_recheck_at) or t.next_recheck_at <= ^now or
+          t.next_recheck_at > ^tomorrow,
+      where:
+        t.evidence_at >= ^cutoff or (t.first_seen_at >= ^hard_cutoff and t.due_on >= ^due_floor)
+    )
+  end
+
+  @doc "Identify one review snapshot without copying thread content into Home metadata."
+  def review_version(%OpenThread{} = t) do
+    fields = [
+      t.profile_id,
+      t.id,
+      t.source_id,
+      t.kind,
+      t.due_on,
+      t.changed_at,
+      t.evidence_at,
+      t.summary,
+      t.quote,
+      t.counterpart,
+      t.url
+    ]
+
+    :crypto.hash(:sha256, Jason.encode!(fields)) |> Base.url_encode64(padding: false)
+  end
+
+  @doc "Validate a snapshot in a short transaction before contacting Home."
+  def still_due?(profile, %{profile_id: id, version: version, day: day}) do
+    {:ok, eligible} =
+      Repo.transaction(fn ->
+        current =
+          Repo.one(from(p in RecommendationProfile, where: p.id == ^id, lock: "FOR SHARE"))
+
+        now = SystemsClock.utc_now()
+
+        match?(%RecommendationProfile{}, current) and current.id == profile.id and
+          current.timezone == profile.timezone and
+          day == Date.to_iso8601(local_date(now, current.timezone)) and
+          Enum.any?(due_for_recheck(current, now), &(review_version(&1) == version))
+      end)
+
+    eligible
+  end
+
+  @doc false
+  def review_order(thread, zone) do
+    at = thread.next_recheck_at
+
+    if is_nil(at) or at == midnight(thread.due_on, zone) or
+         at == midnight(local_date(at, zone), zone),
+       do: {0, 0},
+       else: {1, DateTime.to_unix(at, :microsecond)}
+  end
+
+  @doc "Give incomplete reviews an hour before retrying the same versions."
+  def retry_review(profile_id, versions, day) do
+    now = SystemsClock.utc_now()
+    defer_reviewed(profile_id, versions, day, now, DateTime.add(now, 1, :hour))
+  end
+
+  @doc "Defer only the exact versions reviewed on this local day."
+  def defer_reviewed(profile_id, versions, brief_date, now, until_at \\ nil) do
+    {:ok, _} =
+      Repo.transaction(fn ->
+        with %RecommendationProfile{} = profile <-
+               Repo.one(
+                 from(p in RecommendationProfile, where: p.id == ^profile_id, lock: "FOR UPDATE")
+               ),
+             today = local_date(now, profile.timezone),
+             true <- Date.to_iso8601(today) == brief_date do
+          tomorrow = midnight(Date.add(today, 1), profile.timezone)
+          target = Enum.min([until_at || tomorrow, tomorrow], DateTime) |> ensure_usec_precision()
+          rows = Repo.all(due_query(profile, now, is_nil(until_at)))
+
+          ids =
+            for t <- rows, review_version(t) in versions, t.next_recheck_at != target, do: t.id
+
+          if ids != [] do
+            from(t in open_query(profile_id), where: t.id in ^ids)
+            |> Repo.update_all(set: [next_recheck_at: target])
+          end
+        end
+      end)
+
+    :ok
+  end
+
+  @doc "Move the next local review date with a locked profile when its time zone changes."
+  def retime_rechecks(%RecommendationProfile{} = profile, old_zone) do
+    if profile.timezone != old_zone do
+      from(t in open_query(profile.id), where: not is_nil(t.due_on) and is_nil(t.corrected_at))
+      |> Repo.all()
+      |> Enum.each(fn thread ->
+        day =
+          if thread.next_recheck_at,
+            do: local_date(thread.next_recheck_at, old_zone),
+            else: thread.due_on
+
+        target =
+          if thread.next_recheck_at && thread.next_recheck_at != midnight(day, old_zone),
+            do: thread.next_recheck_at,
+            else: midnight(day, profile.timezone)
+
+        thread
+        |> Ecto.Changeset.change(next_recheck_at: target)
+        |> Repo.update!()
+      end)
+    end
+  end
+
+  defp local_date(dt, zone) do
+    case DateTime.shift_zone(dt, zone || "Etc/UTC") do
+      {:ok, local} -> DateTime.to_date(local)
+      _ -> DateTime.to_date(dt)
+    end
+  end
+
+  defp midnight(nil, _zone), do: nil
+
+  defp midnight(day, zone) do
+    case DateTime.new(day, ~T[00:00:00.000000], zone || "Etc/UTC") do
+      {:ok, dt} -> dt
+      {:ambiguous, first, _} -> first
+      {:gap, _, after_gap} -> after_gap
+      _ -> DateTime.new!(day, ~T[00:00:00.000000])
+    end
+    |> DateTime.shift_zone!("Etc/UTC")
+    |> ensure_usec_precision()
+  end
+
+  defp recheck_at(thread, "open", %Date{} = due, zone, now) do
+    scheduled = midnight(due, zone)
+    tomorrow = midnight(Date.add(local_date(now, zone), 1), zone)
+
+    if thread.status == "open" and thread.due_on == due and
+         DateTime.compare(scheduled, now) != :gt and not is_nil(thread.next_recheck_at) and
+         DateTime.compare(thread.next_recheck_at, scheduled) == :gt and
+         DateTime.compare(thread.next_recheck_at, tomorrow) != :gt,
+       do: thread.next_recheck_at,
+       else: scheduled
+  end
+
+  defp recheck_at(_thread, _status, _due, _zone, _now), do: nil
 
   defp cutoff(now), do: DateTime.add(now, -@retention_days * 86_400, :second)
 
@@ -130,7 +306,7 @@ defmodule Comma.OpenThreads do
       |> Enum.filter(&valid?/1)
       |> collapse_entries()
       |> Enum.each(
-        &put(existing[{&1["thread_key"], &1["kind"]}], profile_id, source_id, toolkit, &1, now)
+        &put(existing[{&1["thread_key"], &1["kind"]}], profile, source_id, toolkit, &1, now)
       )
 
       track(
@@ -193,6 +369,7 @@ defmodule Comma.OpenThreads do
           changes =
             %{
               status: "resolved",
+              next_recheck_at: nil,
               changed_at: now,
               evidence_at: later_datetime(thread.evidence_at, meta.evidence_at),
               checked_ts: later_ts(thread.checked_ts, meta.checked_ts)
@@ -400,11 +577,12 @@ defmodule Comma.OpenThreads do
       is_struct(entry["evidence_at"], DateTime)
   end
 
-  defp put(nil, _profile_id, _source_id, _toolkit, %{"status" => "resolved"}, _now), do: :ok
+  defp put(nil, _profile, _source_id, _toolkit, %{"status" => "resolved"}, _now), do: :ok
 
-  defp put(nil, profile_id, source_id, toolkit, entry, now) do
+  defp put(nil, profile, source_id, toolkit, entry, now) do
     Repo.insert!(%OpenThread{
-      profile_id: profile_id,
+      profile_id: profile.id,
+      next_recheck_at: midnight(entry["due_on"], profile.timezone),
       source_id: source_id,
       toolkit: toolkit,
       thread_key: entry["thread_key"],
@@ -425,7 +603,7 @@ defmodule Comma.OpenThreads do
   # The owner's correction stands until they open the thread again.
   defp put(
          %OpenThread{corrected_at: %DateTime{}},
-         _profile_id,
+         _profile,
          _source_id,
          _toolkit,
          _entry,
@@ -433,7 +611,7 @@ defmodule Comma.OpenThreads do
        ),
        do: :ok
 
-  defp put(%OpenThread{} = thread, _profile_id, _source_id, _toolkit, entry, now) do
+  defp put(%OpenThread{} = thread, profile, _source_id, _toolkit, entry, now) do
     status =
       SalixStore.ProactiveKernel.merge_thread_status(
         thread.status,
@@ -470,9 +648,10 @@ defmodule Comma.OpenThreads do
 
       changed = Enum.any?(changes, fn {field, value} -> Map.fetch!(thread, field) != value end)
 
-      if changed,
-        do: thread |> Ecto.Changeset.change(Map.put(changes, :changed_at, now)) |> Repo.update!(),
-        else: :ok
+      changes = if changed, do: Map.put(changes, :changed_at, now), else: changes
+      snapshot = if changed, do: %{thread | next_recheck_at: nil}, else: thread
+      next = recheck_at(snapshot, status, entry["due_on"], profile.timezone, now)
+      thread |> Ecto.Changeset.change(Map.put(changes, :next_recheck_at, next)) |> Repo.update!()
     end
   end
 
@@ -592,7 +771,7 @@ defmodule Comma.OpenThreads do
                   kind: "assigned"
                 )
 
-              put(existing, profile_id, source_id, toolkit, entry, now)
+              put(existing, profile, source_id, toolkit, entry, now)
               expire(profile_id, now)
               :ok
             else
@@ -651,7 +830,7 @@ defmodule Comma.OpenThreads do
             0
           else
             Enum.each(threads, fn thread ->
-              changes = %{status: "resolved", changed_at: now}
+              changes = %{status: "resolved", next_recheck_at: nil, changed_at: now}
               changes = if corrected?, do: Map.put(changes, :corrected_at, now), else: changes
               thread |> Ecto.Changeset.change(changes) |> Repo.update!()
             end)
@@ -700,7 +879,18 @@ defmodule Comma.OpenThreads do
                from(p in RecommendationProfile, where: p.id == ^profile_id, lock: "FOR UPDATE")
              ) do
           %RecommendationProfile{} = profile ->
-            enabled_ids = Comma.MemberSourceItems.enabled_source_ids(profile)
+            enabled = Comma.MemberSourceItems.enabled_source_ids(profile)
+
+            failed_ids =
+              from(s in Comma.Data.MemberSourceState,
+                where: s.profile_id == ^profile_id and s.source_id in ^enabled,
+                select: {s.source_id, not is_nil(s.failure)},
+                lock: "FOR SHARE"
+              )
+              |> Repo.all()
+              |> Enum.flat_map(fn {id, failed?} -> if failed?, do: [id], else: [] end)
+
+            enabled_ids = enabled -- failed_ids
             enabled_set = MapSet.new(enabled_ids)
 
             if enabled_ids == [] do
@@ -766,6 +956,7 @@ defmodule Comma.OpenThreads do
                   thread
                   |> Ecto.Changeset.change(%{
                     status: "resolved",
+                    next_recheck_at: nil,
                     evidence_at: next_evidence_at,
                     changed_at: ensure_usec_precision(now)
                   })
@@ -889,15 +1080,21 @@ defmodule Comma.OpenThreads do
       # The extraction records under this lock, so a correction lands wholly
       # before or after it, never on the copy it read.
       Repo.transaction(fn ->
-        from(p in RecommendationProfile, where: p.id == ^profile_id, lock: "FOR UPDATE")
-        |> Repo.one()
+        profile =
+          from(p in RecommendationProfile, where: p.id == ^profile_id, lock: "FOR UPDATE")
+          |> Repo.one()
 
         case Repo.get_by(OpenThread, id: uuid, profile_id: profile_id) do
           %OpenThread{} = thread ->
             corrected_at = if status == "open", do: nil, else: now
 
             thread
-            |> Ecto.Changeset.change(status: status, corrected_at: corrected_at, changed_at: now)
+            |> Ecto.Changeset.change(
+              status: status,
+              corrected_at: corrected_at,
+              changed_at: now,
+              next_recheck_at: recheck_at(thread, status, thread.due_on, profile.timezone, now)
+            )
             |> Repo.update!()
 
           nil ->

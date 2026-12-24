@@ -33,13 +33,17 @@ static NSString *simConsumedText = nil;
 @interface SimPanel : NSObject
 @property(nonatomic) BOOL visible;
 @property(nonatomic) NSWindowAnimationBehavior animationBehavior;
-@property(nonatomic) int outs, fronts;
+@property(nonatomic) BOOL ignoresMouseEvents;
+@property(nonatomic) int outs, fronts, keyed;  // keyed: how often AppKit gave it the keys
 @end
 static NSArray<SimPanel *> *simPanels = nil;
 static SimPanel *simKeyPanel = nil;  // unretained: simPanels owns every panel
+static SimPanel *simFrontPanel = nil;  // the one last ordered front
 @implementation SimPanel
 - (BOOL)isVisible { return _visible; }
 - (BOOL)isKeyWindow { return self == simKeyPanel; }
+- (BOOL)canBecomeKeyWindow { return YES; }
+- (NSWindowLevel)level { return NSStatusWindowLevel; }
 - (NSWindowStyleMask)styleMask { return NSWindowStyleMaskNonactivatingPanel; }
 // As AppKit may: the next visible panel becomes key when the key panel is ordered out.
 - (void)orderOut:(id)sender {
@@ -47,12 +51,13 @@ static SimPanel *simKeyPanel = nil;  // unretained: simPanels owns every panel
   _visible = NO; _outs++;
   if (simKeyPanel != self) return;
   simKeyPanel = nil;
-  for (SimPanel *p in simPanels) if (p.visible) { simKeyPanel = p; break; }
+  for (SimPanel *p in simPanels) if (p.visible) { simKeyPanel = p; p.keyed++; break; }
 }
-- (void)orderFrontRegardless { _visible = YES; _fronts++; }
+- (void)orderFrontRegardless { _visible = YES; _fronts++; simFrontPanel = self; }
 @end
 void comma_point_end_session(void);
 void comma_point_generation(int gen);
+void comma_point_release_key(void);
 static pid_t simPidOf(AXUIElementRef el) {
   pid_t p = 0;
   if (el) AXUIElementGetPid(el, &p);
@@ -1235,6 +1240,22 @@ static void checkFillBackEndToEnd(void) {
     NSString *finalPB = [simPB stringForType:NSPasteboardTypeString];
     assert(finalPB && [finalPB isEqualToString:@"USER-OLD-CLIPBOARD"]);
     comma_point_free(json);
+  }
+
+  // Closed with nothing sent: the panel and the overlay are both in sight, the panel gives the keys back and stays in
+  // front. The overlay never has them: its blur, told late, would end the next selection. Closed after a question: the
+  // panel alone.
+  for (int both = 1; both >= 0; --both) {
+    panelA.visible = YES; panelB.visible = both ? YES : NO;
+    for (SimPanel *p in simPanels) { p.outs = p.fronts = p.keyed = 0; p.ignoresMouseEvents = YES; }
+    simKeyPanel = panelA; simFrontPanel = nil;
+    comma_point_release_key();
+    assert(simKeyPanel == nil);
+    assert(panelA.keyed == 0 && panelB.keyed == 0);
+    assert(panelA.visible && panelA.outs == 1 && panelA.fronts == 1 && simFrontPanel == panelA);
+    assert(panelB.visible == (both ? YES : NO) && panelB.outs == both && panelB.fronts == both);
+    comma_point_release_key();
+    assert(panelA.outs == 1 && panelB.outs == both);
   }
 
   CFRelease(fieldA);

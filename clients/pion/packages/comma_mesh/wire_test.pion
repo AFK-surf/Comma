@@ -20,19 +20,19 @@ test "mesh frames: a hello is a big-endian length and its JSON, and reads back t
     Err(_) => abort("encode")
   }
   let text = "{\"type\":\"hello\",\"version\":1,\"credential\":\"cred-1\"}"
-  debug_assert(hello.length() == 4 + text.length(), "length prefix and body")
-  debug_assert(hello[0].to_int() == 0 && hello[3].to_int() == text.length(), "big-endian length")
+  if !(hello.length() == 4 + text.length()) { panic("length prefix and body") }
+  if !(hello[0].to_int() == 0 && hello[3].to_int() == text.length()) { panic("big-endian length") }
   let r = MeshFrameReader::new()
   r.feed(hello.slice(0, 3))
-  debug_assert(r.next_frame() is Ok(MeshRead::NeedMore), "inside the length")
+  if !(r.next_frame() is Ok(MeshRead::NeedMore)) { panic("inside the length") }
   r.feed(hello.slice(3, hello.length()).concat("body".to_bytes()))
   match r.next_frame() {
-    Ok(MeshRead::Frame(v)) => debug_assert(mesh_control_frame(v) == Ok(MeshControl::Hello("cred-1")), "hello read back")
+    Ok(MeshRead::Frame(v)) => if !(mesh_control_frame(v) == Ok(MeshControl::Hello("cred-1"))) { panic("hello read back") }
     _ => abort("a frame")
   }
-  debug_assert(r.take_rest().to_string() == "body", "the body's first bytes stay for the body")
+  if !(r.take_rest().to_string() == "body") { panic("the body's first bytes stay for the body") }
   r.end()
-  debug_assert(r.next_frame() is Ok(MeshRead::Ended), "ended between frames")
+  if !(r.next_frame() is Ok(MeshRead::Ended)) { panic("ended between frames") }
 }
 
 test "mesh frames: a stream that ends inside a frame, a frame over 64 KiB and a frame without a type are protocol errors" {
@@ -40,7 +40,7 @@ test "mesh frames: a stream that ends inside a frame, a frame over 64 KiB and a 
   r.feed(frame_bytes("{\"type\":\"welcome\"}").slice(0, 8))
   r.end()
   match r.next_frame() {
-    Err(e) => debug_assert(e == MeshError::new("protocol", "The stream ended inside a frame."), "ended inside")
+    Err(e) => if !(e == MeshError::new("protocol", "The stream ended inside a frame.")) { panic("ended inside") }
     _ => abort("ended inside")
   }
   let big = Bytes::new(8)
@@ -50,13 +50,13 @@ test "mesh frames: a stream that ends inside a frame, a frame over 64 KiB and a 
   let r2 = MeshFrameReader::new()
   r2.feed(big)
   match r2.next_frame() {
-    Err(e) => debug_assert(e.code == "frame_too_large", "65537 bytes is over")
+    Err(e) => if !(e.code == "frame_too_large") { panic("65537 bytes is over") }
     _ => abort("over the limit")
   }
   let r3 = MeshFrameReader::new()
   r3.feed(frame_bytes("{\"kind\":1}"))
   match r3.next_frame() {
-    Err(e) => debug_assert(e.code == "protocol", "no type")
+    Err(e) => if !(e.code == "protocol") { panic("no type") }
     _ => abort("no type")
   }
   let huge = StringBuilder::new()
@@ -64,23 +64,23 @@ test "mesh frames: a stream that ends inside a frame, a frame over 64 KiB and a 
     huge.write_string("a")
   }
   match mesh_encode_frame(json::Json::obj([("type", json::Json::Str("credential")), ("credential", json::Json::Str(huge.to_string()))])) {
-    Err(e) => debug_assert(e.code == "frame_too_large", "the sender refuses one too")
+    Err(e) => if !(e.code == "frame_too_large") { panic("the sender refuses one too") }
     Ok(_) => abort("over the limit sent")
   }
 }
 
 test "mesh frames: requests and replies keep their headers and say a refusal, an error and a bad status apart" {
   let req = MeshRequest::{ method: "POST", path: "/sessions", headers: [("content-type", "application/json")] }
-  debug_assert(mesh_request_frame(mesh_request_json(req)) == Ok(req), "request round trip")
-  debug_assert(mesh_request_frame(mesh_request_json(MeshRequest::{ method: "GET", path: "sessions", headers: [] })) is Err(_), "a path starts with /")
+  if !(mesh_request_frame(mesh_request_json(req)) == Ok(req)) { panic("request round trip") }
+  if !(mesh_request_frame(mesh_request_json(MeshRequest::{ method: "GET", path: "sessions", headers: [] })) is Err(_)) { panic("a path starts with /") }
   let ok = MeshReply::Response(204, [])
-  debug_assert(mesh_reply_frame(mesh_reply_json(ok)) == Ok(ok), "204 round trip")
+  if !(mesh_reply_frame(mesh_reply_json(ok)) == Ok(ok)) { panic("204 round trip") }
   let failed = MeshReply::Failed(MeshError::new("credential_expired", "Renew it."))
-  debug_assert(mesh_reply_frame(mesh_reply_json(failed)) == Ok(failed), "error round trip")
+  if !(mesh_reply_frame(mesh_reply_json(failed)) == Ok(failed)) { panic("error round trip") }
   let bad = json::Json::obj([("type", json::Json::Str("response")), ("status", json::Json::Int(700L)), ("headers", json::Json::Array([]))])
-  debug_assert(mesh_reply_frame(bad) is Err(_), "a status past 599")
+  if !(mesh_reply_frame(bad) is Err(_)) { panic("a status past 599") }
   let refused = MeshControl::Refused("unauthorized", "The credential was refused.")
-  debug_assert(mesh_control_frame(mesh_control_json(refused)) == Ok(refused), "refused round trip")
+  if !(mesh_control_frame(mesh_control_json(refused)) == Ok(refused)) { panic("refused round trip") }
   let old = json::Json::obj([("type", json::Json::Str("hello")), ("version", json::Json::Int(2L)), ("credential", json::Json::Str("c"))])
-  debug_assert(mesh_control_frame(old) is Err(_), "only version 1")
+  if !(mesh_control_frame(old) is Err(_)) { panic("only version 1") }
 }

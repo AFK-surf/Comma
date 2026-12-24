@@ -1,5 +1,6 @@
 import { baseLocale, messages } from "@comma/i18n";
 import type {
+  QuickCuaAction,
   QuickCuaCommand,
   QuickCuaConfirm,
   QuickCuaStep,
@@ -21,6 +22,8 @@ type Host = Partial<Pick<SkydiveHost, "control" | "onTextStatus">> &
 
 export interface SkydiveClientOptions {
   host: Host;
+  platform?: "macos" | "windows" | "other";
+  onAction?(id: QuickCuaAction["id"]): void;
   /** To the overlay: on macOS QuickChatHost, on Windows Skydive's own overlay window. */
   tell(command: QuickCuaCommand): void;
   /** Settings › Debug's Dry Run (`quickControlComputerDryRun`), read at each listening. */
@@ -47,6 +50,7 @@ export class SkydiveClient implements QuickChatCua {
   /** Skydive takes the microphone itself: Quick Chat asks no dictation ticket for it. */
   readonly liveAudio = true;
   #epoch: number | undefined;
+  #actions: QuickCuaAction[] | undefined;
   #steps: QuickCuaStep[] = [];
   #gen = -1;
   #stoppedGen = -1;
@@ -104,14 +108,32 @@ export class SkydiveClient implements QuickChatCua {
     const epoch = this.#epoch;
     const auth = await this.opts.host.authState();
     if (epoch === undefined || this.#epoch !== epoch) return;
+    this.#actions = undefined;
     if (auth.status === "unavailable")
       return this.#finish(
         messages.quick_control_computer_skydive_unavailable({}, this.#words())
       );
-    if (auth.status !== "signed_in")
+    if (auth.status !== "signed_in") {
+      const mac = this.opts.platform === "macos";
+      const words = this.#words();
+      this.#actions = [
+        {
+          id: "open_debug_settings",
+          label: messages.quick_control_computer_open_debug_settings({}, words),
+          primary: true,
+        },
+      ];
+      if (mac)
+        this.#actions.push({
+          id: "switch_live_control",
+          label: messages.quick_control_computer_switch_live_control({}, words),
+        });
       return this.#finish(
-        messages.quick_control_computer_skydive_signed_out({}, this.#words())
+        mac
+          ? messages.quick_control_computer_skydive_signed_out_macos({}, words)
+          : messages.quick_control_computer_skydive_signed_out({}, words)
       );
+    }
     const started = await this.opts.host.start({ dryRun: this.opts.dryRun(), prompt });
     if (this.#epoch !== epoch) return;
     if (!started)
@@ -133,6 +155,12 @@ export class SkydiveClient implements QuickChatCua {
     this.opts.host.confirmReply(commandId, proceed ? "continued" : "cancelled");
     this.#confirm = null;
     this.#status();
+  }
+
+  action(id: QuickCuaAction["id"]) {
+    if (!this.#actions?.some((action) => action.id === id)) return;
+    this.#end();
+    this.opts.onAction?.(id);
   }
 
   cancel() {
@@ -191,6 +219,7 @@ export class SkydiveClient implements QuickChatCua {
       this.#drafts = [];
     }
     this.#controls = { paused: false, micOn: false, annotationsCount: 0 };
+    this.#actions = undefined;
     this.#steps = [];
     this.#activity = "";
     this.#speech = "";
@@ -207,6 +236,7 @@ export class SkydiveClient implements QuickChatCua {
     // A later run's snapshots supersede; an earlier run's or an older revision's never show.
     if (s.sessionGen < this.#gen || (s.sessionGen === this.#gen && s.rev <= this.#rev))
       return;
+    this.#actions = undefined;
     if (s.sessionGen === this.#gen && this.#phase !== "idle" && s.phase === "idle") {
       this.#stoppedGen = this.#gen;
       this.#epoch = undefined;
@@ -298,6 +328,7 @@ export class SkydiveClient implements QuickChatCua {
       epoch,
       running,
       steps: this.#steps,
+      ...(this.#actions?.length ? { actions: this.#actions } : {}),
       draftSession: this.#draftSession,
       ...(draft ? { draft, draftNonce: ++this.#draftNonce, drafts: this.#drafts } : {}),
       speech: this.#speech,
@@ -366,6 +397,10 @@ export class QuickCuaRouter implements QuickChatCua {
 
   warm(workspace: string | undefined, draft?: string) {
     this.#current()?.warm?.(workspace, draft);
+  }
+
+  action(id: QuickCuaAction["id"]) {
+    this.#active?.action?.(id);
   }
 
   cancel(workspace: string) {

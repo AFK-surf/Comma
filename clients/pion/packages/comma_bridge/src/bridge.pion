@@ -73,6 +73,8 @@ pub struct Bridge {
   // The account whose profile was given this device's language once (AuthGate.tsx `localeOffered`: one per account).
   mut locale_offered : String
   mut user_id_seen : String
+  // The generation of the session signed in, last seen (0 none): the same account's may change under it (409).
+  mut session_gen_seen : Int
   mut guest_state_seen : (Bool, Bool, Bool)
   mut guest_sign_up_pending_seen : Bool
   mut guest_imports_seen : Int
@@ -125,6 +127,8 @@ pub struct Bridge {
   mut account_seen : String
   // The desktop shell's part of the model's effects (login items, the tray, updates, notifications).
   mut shell : (comma_app_state::Effect) -> Unit
+  // Told as a dictation's transcription ends by itself (dictation.pion).
+  mut dictation_ended : () -> Unit
   // The host's way to read this device's position for a location request (`Bridge::on_locate`); none: it has none.
   mut locate : Option[(String, Bool) -> Unit]
   // Native OS sample timestamp (Unix ms) captured per location request card id so `always` preserves CLLocation.timestamp.
@@ -139,6 +143,8 @@ pub struct Bridge {
   // its resolution was last said to be, the words sent before it was known (given back should it fail), and the
   // Retries asked for that were taken.
   mut home_opened : Bool
+  mut home_projection : Option[(Int, Int, Int, Bool, comma_i18n::Locale)]
+  mut home_deadline : Bool
   mut home_seen : Array[comma_app_state::Message]
   // The sent rows last given the model for each thread (AppAction::SentRows; sent_rows_to_model).
   sent_given : Map[String, Array[(String, String, Int)]]
@@ -266,6 +272,7 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     login_account_note_seen: 0,
     locale_offered: "",
     user_id_seen: "",
+    session_gen_seen: 0,
     guest_state_seen: (false, false, false),
     guest_sign_up_pending_seen: false,
     guest_imports_seen: 0,
@@ -307,6 +314,7 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     title_seen: ("", ""),
     account_seen: "",
     shell: fn(_e : comma_app_state::Effect) { () },
+    dictation_ended: fn() { () },
     locate: None,
     card_location_ts: Map::new(),
     location_share_ask: None,
@@ -314,6 +322,8 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     location_answers: None,
     captcha_in_view: false,
     home_opened: false,
+    home_projection: None,
+    home_deadline: false,
     home_seen: [],
     sent_given: Map::new(),
     sends_given: 0,
@@ -465,13 +475,17 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
       self.direct_to_model()
     }
     comma_app_state::Effect::SendMessage(thread, words) => {
+    let target = self.resolve_thread_conv(thread)
+    if target != "" && self.ports.core.is_conv_unavailable(target) {
+      return
+    }
     let asked = self.analytics_send_asked(thread)
     if self.try_send_staged_local_files(thread, words) {
       ()
     } else if thread == "home" {
       // (Home's thread is the workspace's Router chat: the core holds the words until it is resolved, and they come
       // back to the composer should it fail (RouteScreens.tsx `setPendingDraft`))
-      if self.ports.core.home_chat().status != "ready" {
+      if self.home_view().status != "ready" {
         self.home_waiting.push(words)
       }
       send(comma_core::CoreCmd::SendHomeMessage(words))
@@ -484,6 +498,10 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
     // (a message sent while its files upload: the core holds it, sending, till they are in: queued_send.pion;
     // when local-staged snapshot files are also present, coordinate both before dispatching SendLocalFiles)
     comma_app_state::Effect::SendAfterUploads(thread, words, files) => {
+    let target = self.resolve_thread_conv(thread)
+    if target != "" && self.ports.core.is_conv_unavailable(target) {
+      return
+    }
     let asked = self.analytics_send_asked(thread)
     if self.try_send_mixed_local_files(thread, words, files, reply_to=None) {
       ()
@@ -493,11 +511,14 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
     self.analytics_send_dispatched(asked)
     }
     comma_app_state::Effect::SendReplyAfterUploads(thread, words, files, reply_to) => {
+    let target = self.resolve_thread_conv(thread)
+    if target != "" && self.ports.core.is_conv_unavailable(target) {
+      return
+    }
     let asked = self.analytics_send_asked(thread)
     if self.try_send_mixed_local_files(thread, words, files, reply_to=Some(reply_to)) {
       ()
     } else {
-      let target = self.resolve_thread_conv(thread)
       if target != "" {
         send(comma_core::CoreCmd::SetReplyTo(target, Some(reply_to)))
       }
@@ -617,6 +638,7 @@ fn Bridge::answer_card(self : Bridge, id : String, pick : String) -> Unit {
       Some(s) => {
         // (an answer that fails again is told again: the marks are worked out afresh after it)
         self.marks_seen = []
+        self.home_projection = None
         self.home_marks_seen = []
         if s.answer == comma_app_state::CardAnswer::Skipped {
           send(comma_core::CoreCmd::AnswerCard(conv, question, [].to_imm(), None, true))
@@ -825,6 +847,8 @@ fn Bridge::forget_session(self : Bridge) -> Unit {
     (self.ports.dispatch)(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::UnsubscribeCloudBotReminder))
   }
   self.forget_follow()
+  // (a dictation's transcription under way goes with its session; the model gives up the microphone as it is told)
+  self.drop_transcription()
   self.more.forget()
   self.wire.forget()
   self.forget_quick_chat()
@@ -884,7 +908,11 @@ fn Bridge::from_core(self : Bridge) -> Unit {
     self.model_do(comma_app_state::AppAction::AccountSwitched(active_uid))
     (self.ports.dispatch)(comma_core::CoreCmd::SetTaskFilter(None))
     self.filter_seen = None
+  } else if on && self.session_gen_seen > 0 && session.generation != self.session_gen_seen {
+    // (the same account in another session, 409 `session_changed`: the dictation was the old one's; the rest stays)
+    self.give_up_dictation()
   }
+  self.session_gen_seen = if on { session.generation } else { 0 }
   let ls = self.ports.core.location_sharing_enabled()
   if ls != self.location_sharing_seen {
     self.location_sharing_seen = ls
@@ -1446,9 +1474,9 @@ fn user_parts_of_decoded(decoded : comma_protocol::DecodedUserMessage) -> Array[
     Some(cmd) => "/" + cmd
     None => comma_protocol::format_user_mentions(decoded.body)
   }
+  let mut first_task = -1
   if body.trim().to_string() != "" {
     let segs = comma_protocol::split_user_task_mentions(body)
-    let mut first_task = -1
     for i, s in segs {
       match s {
         comma_protocol::UserTextSegment::TaskRef(_, _) if first_task < 0 => first_task = i
@@ -1482,6 +1510,9 @@ fn user_parts_of_decoded(decoded : comma_protocol::DecodedUserMessage) -> Array[
       }
       parts.push(comma_app_state::Part::TaskMention(before.to_string(), task_id, after.to_string()))
     }
+  }
+  if decoded.command is None && decoded.body.trim().to_string() != "" && (decoded.body != body || first_task >= 0) {
+    parts.push(comma_app_state::Part::CopyBody(decoded.body))
   }
   parts
 }

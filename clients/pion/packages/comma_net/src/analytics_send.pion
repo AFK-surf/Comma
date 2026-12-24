@@ -6,8 +6,9 @@
 // answer of 3xx is a failure and is never followed. A failure of the network or a 5xx is tried again (the same body: its
 // uuid and time) at most `ANALYTICS_RETRIES` times, `ANALYTICS_BACKOFF_MS` later and twice that each time after; a 4xx
 // is not. A stop (the consent turned off) moves the generation on: what waits of an older one is dropped, the request
-// under way shut and never tried again. Only the event's generation and status are ever said
-// (`NetEvent::AnalyticsDone`): never its body, the URL or the answer.
+// under way shut and never tried again. Only the event's generation, tag and status are ever said
+// (`NetEvent::AnalyticsDone`): never its body, the URL or the answer. An event with a tag above 0 (a crash report's) has
+// exactly one end said, however it ends; 0 is every other event.
 
 ///|
 /// The most events waiting at once.
@@ -34,9 +35,11 @@ pub let ANALYTICS_BACKOFF_MS : Int = 2000
 pub let ANALYTICS_ENDED : Int = 2147483647
 
 ///|
-/// One event waiting: its generation, where it goes, its request, its size and when it was queued (µs, monotonic).
+/// One event waiting: its generation, its tag (0 none), where it goes, its request, its size and when it was queued (µs,
+/// monotonic).
 pub struct AnalyticsItem {
   gen : Int
+  tag : Int
   origin : Origin
   request : String
   queued_us : Int64
@@ -64,52 +67,57 @@ pub fn AnalyticsQueue::length(self : AnalyticsQueue) -> Int {
 
 ///|
 /// `item` added last; the oldest dropped while more than `ANALYTICS_QUEUE_MAX` wait or their bytes pass
-/// `ANALYTICS_QUEUE_BYTES` (one bigger than that alone is dropped too). Answers how many were dropped.
-pub fn AnalyticsQueue::push(self : AnalyticsQueue, item : AnalyticsItem) -> Int {
+/// `ANALYTICS_QUEUE_BYTES` (one bigger than that alone is dropped too). Answers those dropped.
+pub fn AnalyticsQueue::push(self : AnalyticsQueue, item : AnalyticsItem) -> Array[AnalyticsItem] {
   self.items.push(item)
   self.bytes = self.bytes + item.request.length()
-  let mut dropped = 0
+  let dropped : Array[AnalyticsItem] = []
   while self.items.length() > 0 && (self.items.length() > ANALYTICS_QUEUE_MAX || self.bytes > ANALYTICS_QUEUE_BYTES) {
     let old = self.items.remove(0)
     self.bytes = self.bytes - old.request.length()
-    dropped = dropped + 1
+    dropped.push(old)
   }
   dropped
 }
 
 ///|
 /// The next to send at `now_us` under generation `gen`: those of an older generation or waiting longer than
-/// `ANALYTICS_MAX_AGE_US` are dropped first. None when nothing is left.
-pub fn AnalyticsQueue::next(self : AnalyticsQueue, now_us : Int64, gen : Int) -> Option[AnalyticsItem] {
+/// `ANALYTICS_MAX_AGE_US` are dropped first, onto `dropped`. None when nothing is left.
+pub fn AnalyticsQueue::next(self : AnalyticsQueue, now_us : Int64, gen : Int, dropped : Array[AnalyticsItem]) -> Option[AnalyticsItem] {
   while self.items.length() > 0 {
     let it = self.items.remove(0)
     self.bytes = self.bytes - it.request.length()
     if it.gen == gen && now_us - it.queued_us <= ANALYTICS_MAX_AGE_US {
       return Some(it)
     }
+    dropped.push(it)
   }
   None
 }
 
 ///|
-/// Everything waiting dropped.
-pub fn AnalyticsQueue::clear(self : AnalyticsQueue) -> Unit {
+/// Everything waiting dropped: answers what was.
+pub fn AnalyticsQueue::clear(self : AnalyticsQueue) -> Array[AnalyticsItem] {
+  let dropped = self.items.copy()
   self.items.clear()
   self.bytes = 0
+  dropped
 }
 
 ///|
-/// The sender's state: the generation now, the events waiting, and the way to stop the request under way.
+/// The sender's state: the generation now, the events waiting, and the way to stop the request under way;
+/// `backoff_ms`, the wait before the first try again.
 pub struct AnalyticsSends {
   generation : AtomicInt
   queue : Mutex[AnalyticsQueue]
   current : Mutex[Array[comma_tls::Interrupt]]
+  backoff_ms : Int
 }
 
 ///|
-/// Nothing waiting, generation 0.
-pub fn AnalyticsSends::new() -> AnalyticsSends {
-  AnalyticsSends::{ generation: AtomicInt::new(0), queue: Mutex::new(AnalyticsQueue::new()), current: Mutex::new([]) }
+/// Nothing waiting, generation 0. A test gives `backoff_ms` 0: tried again at once.
+pub fn AnalyticsSends::new(backoff_ms~ : Int = ANALYTICS_BACKOFF_MS) -> AnalyticsSends {
+  AnalyticsSends::{ generation: AtomicInt::new(0), queue: Mutex::new(AnalyticsQueue::new()), current: Mutex::new([]), backoff_ms }
 }
 
 ///|
@@ -139,10 +147,12 @@ pub fn analytics_request(origin : Origin, path : String, body : String) -> Resul
 
 ///|
 /// The consent turned off: generation `gen` from now on; what waits is dropped, the request under way shut, never tried
-/// again.
-pub fn AnalyticsSends::stop(self : AnalyticsSends, gen : Int) -> Unit {
+/// again. The end of each tagged one that waited is said here; the one under way's by the sender.
+pub fn AnalyticsSends::stop(self : AnalyticsSends, gen : Int, events : Channel[NetEvent]) -> Unit {
   self.generation.store(gen)
-  self.queue.with_lock(fn(q : AnalyticsQueue) -> Unit { q.clear() })
+  let mut dropped : Array[AnalyticsItem] = []
+  self.queue.with_lock(fn(q : AnalyticsQueue) -> Unit { dropped = q.clear() })
+  say_tagged_dropped(dropped, events)
   self.current.with_lock(fn(all : Array[comma_tls::Interrupt]) -> Unit {
     for i in all {
       i.fire()
@@ -150,31 +160,40 @@ pub fn AnalyticsSends::stop(self : AnalyticsSends, gen : Int) -> Unit {
   })
 }
 
+// (the ends of the tagged among `dropped`: whoever waits for one must hear it)
+fn say_tagged_dropped(dropped : Array[AnalyticsItem], events : Channel[NetEvent]) -> Unit {
+  for it in dropped {
+    if it.tag > 0 {
+      let _ = events.send(NetEvent::AnalyticsDone(it.gen, it.tag, 0))
+    }
+  }
+}
+
 fn NetHost::analytics_stop(self : NetHost, gen : Int) -> Unit {
-  self.analytics.stop(gen)
+  self.analytics.stop(gen, self.events)
 }
 
 ///|
-/// One event's request to `origin` under generation `gen`, queued; the one sender started in `s` if it does not run.
+/// One event's request to `origin` under generation `gen` and tag `tag` (0 none), queued; the one sender started in `s` if it does
+/// not run.
 /// `events` is told of each event's end (`NetEvent::AnalyticsDone`: status 0, dropped or failed). The https host is
 /// checked by the caller (`NetHost::analytics_capture`); the tests' local receiver comes in here.
-pub fn AnalyticsSends::enqueue(self : AnalyticsSends, w : World, s : Scope, gen : Int, origin : Origin, request : String, events : Channel[NetEvent]) -> Unit {
-  let done = fn(g : Int, st : Int) { events.send(NetEvent::AnalyticsDone(g, st)) }
+pub fn AnalyticsSends::enqueue(self : AnalyticsSends, w : World, s : Scope, gen : Int, tag : Int, origin : Origin, request : String, events : Channel[NetEvent]) -> Unit {
   if gen != self.generation.load() {
-    done(gen, 0)
+    events.send(NetEvent::AnalyticsDone(gen, tag, 0))
     return
   }
   let mut start = false
-  let mut dropped = 0
+  let mut dropped : Array[AnalyticsItem] = []
   self.queue.with_lock(fn(q : AnalyticsQueue) -> Unit {
-    dropped = q.push(AnalyticsItem::{ gen, origin, request, queued_us: clock_monotonic_us() })
+    dropped = q.push(AnalyticsItem::{ gen, tag, origin, request, queued_us: clock_monotonic_us() })
     if !q.running {
       q.running = true
       start = true
     }
   })
-  for _ in 0..<dropped {
-    done(gen, 0)
+  for old in dropped {
+    events.send(NetEvent::AnalyticsDone(old.gen, old.tag, 0))
   }
   if start {
     spawn(s, fn() -> Unit { self.drain(w, events) })
@@ -186,18 +205,20 @@ pub fn AnalyticsSends::enqueue(self : AnalyticsSends, w : World, s : Scope, gen 
 fn AnalyticsSends::drain(self : AnalyticsSends, w : World, events : Channel[NetEvent]) -> Unit {
   while true {
     let mut next : Option[AnalyticsItem] = None
+    let stale : Array[AnalyticsItem] = []
     let gen_now = self.generation.load()
     self.queue.with_lock(fn(q : AnalyticsQueue) -> Unit {
-      next = q.next(clock_monotonic_us(), gen_now)
+      next = q.next(clock_monotonic_us(), gen_now, stale)
       if next is None {
         q.running = false
       }
     })
+    say_tagged_dropped(stale, events)
     match next {
       None => return
       Some(it) => {
         let status = self.send_one(w, it)
-        events.send(NetEvent::AnalyticsDone(it.gen, if status >= 200 && status < 300 { status } else { 0 }))
+        events.send(NetEvent::AnalyticsDone(it.gen, it.tag, if status >= 200 && status < 300 { status } else { 0 }))
       }
     }
   }
@@ -217,7 +238,7 @@ fn AnalyticsSends::send_one(self : AnalyticsSends, w : World, it : AnalyticsItem
   })
   let mut status = 0
   let mut attempt = 0
-  let mut wait_ms = ANALYTICS_BACKOFF_MS
+  let mut wait_ms = self.backoff_ms
   while true {
     if self.stopped(it.gen) || intr.fired() {
       status = 0
@@ -256,19 +277,19 @@ fn AnalyticsSends::send_one(self : AnalyticsSends, w : World, it : AnalyticsItem
   if self.stopped(it.gen) { 0 } else { status }
 }
 
-fn NetHost::analytics_capture(self : NetHost, w : World, s : Scope, gen : Int, base : String, body : String) -> Unit {
+fn NetHost::analytics_capture(self : NetHost, w : World, s : Scope, gen : Int, tag : Int, base : String, body : String) -> Unit {
   let events = self.events
-  let done = fn(g : Int, st : Int) { events.send(NetEvent::AnalyticsDone(g, st)) }
+  let refused = fn() { events.send(NetEvent::AnalyticsDone(gen, tag, 0)) }
   let (origin, path) = match analytics_target(base) {
     Ok(t) => t
     Err(_) => {
-      done(gen, 0)
+      refused()
       return
     }
   }
   let to = self.analytics_fixture.unwrap_or(origin)
   match analytics_request(origin, path, body) {
-    Ok(r) => self.analytics.enqueue(w, s, gen, to, r, events)
-    Err(_) => done(gen, 0)
+    Ok(r) => self.analytics.enqueue(w, s, gen, tag, to, r, events)
+    Err(_) => refused()
   }
 }

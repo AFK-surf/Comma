@@ -65,7 +65,7 @@ export function isComputerUseCiPath(path) {
     path === `${helperRoot}scripts/package-computer-use-helper.sh` ||
     path === `${helperRoot}scripts/test_packaged_computer_use.py` ||
     path === `${helperRoot}scripts/fixtures/permission_flow_panel.swift` ||
-    path === "clients/apps/electron/e2e/computer-use-permissions.spec.ts"
+    path === "clients/apps/electron/e2e/computer-use-permissions.test.ts"
   );
 }
 

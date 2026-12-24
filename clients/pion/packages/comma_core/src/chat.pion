@@ -9,8 +9,60 @@
 import "comma_protocol"
 import "json"
 
+let ACTIVITY_RETIRED_EPOCH_CAP : Int = 32
+
+pub struct ActivityCursor {
+  mut snapshot_inc : Int
+  mut producer_epoch : String
+  mut producer_seq : Int64
+  mut cursor_inc : Int
+  retired_epochs : Array[String]
+}
+
+fn new_activity_cursor() -> ActivityCursor {
+  ActivityCursor::{ snapshot_inc: -1, producer_epoch: "", producer_seq: 0L, cursor_inc: -1, retired_epochs: [] }
+}
+
+fn reset_activity_cursor(c : ChatState) -> Unit {
+  let cur = c.activity_cursor
+  cur.snapshot_inc = -1
+  cur.producer_epoch = ""
+  cur.producer_seq = 0L
+  cur.cursor_inc = -1
+  cur.retired_epochs.clear()
+}
+
+fn Core::accept_activity_cursor(self : Core, c : ChatState, epoch : String, seq : Int64, inc : Int) -> Bool {
+  let cur = c.activity_cursor
+  if cur.producer_epoch == "" {
+    cur.producer_epoch = epoch; cur.producer_seq = seq; cur.cursor_inc = inc
+    return true
+  }
+  if epoch == cur.producer_epoch {
+    let first_of_inc = inc != cur.cursor_inc
+    if (if first_of_inc { seq < cur.producer_seq } else { seq <= cur.producer_seq }) {
+      return false
+    }
+    cur.cursor_inc = inc; cur.producer_seq = seq
+    return true
+  }
+  if cur.retired_epochs.contains(epoch) {
+    return false
+  }
+  if inc != cur.cursor_inc {
+    cur.retired_epochs.push(cur.producer_epoch)
+    if cur.retired_epochs.length() > ACTIVITY_RETIRED_EPOCH_CAP { let _ = cur.retired_epochs.remove(0) }
+    cur.producer_epoch = epoch; cur.producer_seq = seq; cur.cursor_inc = inc
+    return true
+  }
+  self.restart_chat_stream(c)
+  false
+}
+
 fn new_chat(group : String, conv : String) -> ChatState {
   ChatState::{
+    draft_tick: 0,
+    stream_history: None,
     group_id: group,
     conversation_id: conv,
     messages: [],
@@ -35,6 +87,7 @@ fn new_chat(group : String, conv : String) -> ChatState {
     reply_for: Map::new(),
     participant_status: None,
     activity: None,
+    activity_cursor: new_activity_cursor(),
     activity_history: [],
     activity_before: None,
     reading_activity: false,
@@ -949,7 +1002,7 @@ fn Core::open_chat_now(self : Core, group : String, conv : String) -> Unit {
 // failed, or unresolved attachment blocker so subsequent messages never overtake an earlier row. Called on chat open
 // and whenever a blocker is discarded or accepted so queued restored followups advance immediately in strict FIFO order.
 fn Core::advance_restored_sends(self : Core, c : ChatState) -> Unit {
-  if !c.open || self.live.inflight_sends.get(c.conversation_id).is_some() {
+  if !c.open || self.session_probe_in_flight() || self.live.inflight_sends.get(c.conversation_id).is_some() || is_conversation_unavailable(c).is_some() {
     return
   }
   for x in c.sends.copy() {
@@ -1164,7 +1217,7 @@ fn Core::on_older_page(self : Core, gen : Int, conv : String, round : Int, req :
         let shown = visible_count(c)
         let visible = filter_visible_thread_messages(c, page.messages)
         record_root_summaries(c, visible)
-        merge_messages(c, visible)
+        merge_messages(c, visible, prepend=true)
         reconcile_sends_against(c, page.messages)
         page_question_answers(c, page)
         page_coverage(c, page, before=Some(before))
@@ -1396,8 +1449,9 @@ fn Core::message_context_ended(self : Core, conv : String, id : Int) -> Unit {
   }
 }
 
-// Merges canonical messages by id; ordered by seq where the server gave one, else by arrival.
-fn merge_messages(c : ChatState, incoming : Array[comma_protocol::SalixMessage]) -> Unit {
+// Replace known IDs in place. Only new IDs belong to the incoming page.
+fn merge_messages(c : ChatState, incoming : Array[comma_protocol::SalixMessage], prepend~ : Bool = false) -> Unit {
+  let held = c.messages.length()
   for m in incoming {
     let mut replaced = false
     for i, existing in c.messages {
@@ -1411,34 +1465,31 @@ fn merge_messages(c : ChatState, incoming : Array[comma_protocol::SalixMessage])
       c.messages.push(m)
     }
   }
-  // Stable ordering: sequenced messages sorted ascending by seq, followed by unsequenced messages in arrival order.
-  let seqed : Array[comma_protocol::SalixMessage] = []
-  let unseqed : Array[comma_protocol::SalixMessage] = []
+  // Like conversationChannel.bySeq, keep page order unless every message has a sequence.
+  if prepend && held > 0 && held < c.messages.length() {
+    let page : Array[comma_protocol::SalixMessage] = []
+    for i in held..<c.messages.length() { page.push(c.messages[i]) }
+    for i in 0..<held { page.push(c.messages[i]) }
+    c.messages = page
+  }
+  let mut needs_sort = false
+  let mut previous = 0L
   for m in c.messages {
-    if m.seq.is_some() {
-      seqed.push(m)
-    } else {
-      unseqed.push(m)
+    let seq = m.seq.unwrap_or(0L)
+    if seq <= 0L {
+      needs_sort = false
+      break
     }
+    if seq < previous { needs_sort = true }
+    previous = seq
   }
-  let mut i = 1
-  while i < seqed.length() {
-    let mut j = i
-    while j > 0 {
-      let a = seqed[j - 1].seq.unwrap_or(0L)
-      let b = seqed[j].seq.unwrap_or(0L)
-      if a <= b {
-        break
-      }
-      seqed.swap(j - 1, j)
-      j = j - 1
-    }
-    i = i + 1
+  if needs_sort {
+    c.messages = core_mergesort(c.messages, fn(a, b) {
+      let x = a.seq.unwrap_or(0L)
+      let y = b.seq.unwrap_or(0L)
+      if x < y { -1 } else if x > y { 1 } else { 0 }
+    })
   }
-  for m in unseqed {
-    seqed.push(m)
-  }
-  c.messages = seqed
   c.activity_data_rev = c.activity_data_rev + 1
   // A send the server took shows as its canonical message: the pending copy goes.
   let keep : Array[PendingSend] = []
@@ -1528,6 +1579,7 @@ fn Core::merge_canonical(
     c.sync_warning = ""
   }
   self.note_committed_local_files(incoming)
+  self.reconcile_qc_canonical(c, incoming)
   let shown : Map[String, Bool] = Map::new()
   let mut newest : Option[Int64] = None
   for m in c.messages {
@@ -1916,7 +1968,7 @@ fn Core::on_messages(self : Core, conv : String, older : Bool, v : json::Json) -
       // (the newest page is the transcript read; a page before it is history (`applyPage`): what it proves read
       // joins the ranges, within the server's bounds)
       if older {
-        merge_messages(c, page.messages)
+        merge_messages(c, page.messages, prepend=true)
         page_question_answers(c, page)
       } else {
         self.merge_canonical(c, page.messages, applied_scope=page.applied_scope, threads_indexed=page.threads_indexed, question_answers=page.question_answers)
@@ -1956,6 +2008,11 @@ fn Core::on_messages_error(self : Core, conv : String, older : Bool, e : comma_p
 ///|
 /// How long typed words wait before they are written to the device's store: a burst of keystrokes is one write.
 pub let DRAFT_FLUSH_MS : Int64 = 500L
+
+fn Core::bump_draft_view(self : Core, conv : String) -> Unit {
+  self.ver_drafts += 1
+  if self.home_conversation() == Some(conv) { self.ver_home_drafts += 1 }
+}
 
 // The composer's unsent words for `conv` (a conversation's id, or a key of the app's own such as Home's
 // `home:<workspace>`), kept for this account on the device whether or not the conversation is open: written
@@ -1997,7 +2054,8 @@ fn Core::set_composer(self : Core, conv : String, text : String) -> Unit {
   match self.chats.get(conv) {
     Some(c) => {
       c.composer = text
-      self.ver_chats = self.ver_chats + 1
+      // A local edit changes ChatView, but neither the transcript nor the streamed reply.
+      self.bump_draft_view(conv)
     }
     None => ()
   }
@@ -2044,10 +2102,31 @@ pub fn Core::drafts(self : Core) -> Array[(String, String)] {
   out
 }
 
+/// Whether conversation `conv` (or `"home"`) is currently refused by the server as `not_found` or `forbidden`.
+pub fn Core::is_conv_unavailable(self : Core, conv : String) -> Bool {
+  match self.chats.get(self.resolve_conv(conv)) {
+    Some(c) => is_conversation_unavailable(c).is_some()
+    None => false
+  }
+}
+
+// Server-refused conversation states that block new sends and retries until a read recovers (`sendGates.ts:48-56`).
+// Transient errors (e.g. 500, network) and `unauthorized` (401) are not blocked here.
+fn is_conversation_unavailable(c : ChatState) -> Option[String] {
+  match c.error {
+    Some("not_found") | Some("http_404") => Some("not_found")
+    Some("forbidden") | Some("http_403") => Some("forbidden")
+    _ => None
+  }
+}
+
 fn Core::send(self : Core, conv : String) -> Unit {
   let c = match self.chats.get(conv) {
     Some(c) => c
     None => return
+  }
+  if is_conversation_unavailable(c).is_some() {
+    return
   }
   let text = c.composer.trim()
   if text == "" {
@@ -2059,6 +2138,9 @@ fn Core::send(self : Core, conv : String) -> Unit {
 // (words `text` sent into `c` (conversation `conv`): from its composer (`composer`: the reply target goes with them and
 // the composer is emptied), or apart from it, neither touched. Its `client_request_id`)
 fn Core::send_text(self : Core, c : ChatState, conv : String, text : String, composer : Bool) -> String {
+  if is_conversation_unavailable(c).is_some() {
+    return ""
+  }
   let crid = self.send_id()
   self.note_send_made()
   c.sends.push(PendingSend::{ client_request_id: crid, text, status: SendStatus::Sending, created_at: self.now, message_type: None })
@@ -2244,6 +2326,10 @@ fn Core::send_direct(self : Core, conv : String, text : String, key : String, re
     Some(t) if words != "" && self.chats.get(t) is Some(_) => t
     _ => return refuse("refused")
   }
+  match self.chats.get(target) {
+    Some(c) if is_conversation_unavailable(c) is Some(why) => return refuse(why)
+    _ => ()
+  }
   let mut going = 0
   for x in self.direct_sends {
     if self.direct_state(x).0 == 0 {
@@ -2290,6 +2376,13 @@ fn Core::direct_signed_out(self : Core) -> Unit {
 }
 
 fn Core::post_send(self : Core, c : ChatState, crid : String, text : String) -> Unit {
+  match is_conversation_unavailable(c) {
+    Some(why) => {
+      self.set_send_status(c, crid, SendStatus::Failed(why))
+      return
+    }
+    None => ()
+  }
   self.stop_ahead()
   // A legacy disk row has no screen context. Never retry it as text.
   if is_point_request(crid) {
@@ -2302,6 +2395,7 @@ fn Core::post_send(self : Core, c : ChatState, crid : String, text : String) -> 
   }
   let gen = self.lease_gen()
   let loc = self.location_for_group(c.group_id)
+  let dev = self.client_device_for_group(c.group_id)
   // A card's answer goes as its `question_answer` (cards.pion); a local-file snapshot send goes as `local_file`
   // content blocks (`local_station.pion`); a Quick Chat message preserves `message_type: "quick_chat"` through the
   // same frozen request encoder used by Quick Chat panel sends (`quick_chat_send_body`), while normal chat omits it.
@@ -2313,15 +2407,15 @@ fn Core::post_send(self : Core, c : ChatState, crid : String, text : String) -> 
     }
   }
   let body = match self.live.card_answers.get(crid) {
-    Some(a) => comma_protocol::send_question_answer_body(text, a, self.info.timezone, client_location=loc)
+    Some(a) => comma_protocol::send_question_answer_body(text, a, self.info.timezone, client_location=loc, client_device_id=dev)
     None =>
       match self.host_rpc.local_file_sends.get(crid) {
-        Some(files) if files.length() > 0 => comma_protocol::send_local_files_body(text, files, crid, c.reply_for.get(crid), self.info.timezone, skills=self.mentioned_skills(text))
+        Some(files) if files.length() > 0 => comma_protocol::send_local_files_body(text, files, crid, c.reply_for.get(crid), self.info.timezone, skills=self.skills_for_chat(c, text), client_location=loc, client_device_id=dev)
         _ =>
           if msg_type == Some("quick_chat") {
-            comma_protocol::quick_chat_send_body(text, crid, self.info.timezone)
+            comma_protocol::quick_chat_send_body(text, crid, self.info.timezone, client_location=loc, client_device_id=dev)
           } else {
-            comma_protocol::send_text_body(text, crid, c.reply_for.get(crid), self.info.timezone, skills=self.mentioned_skills(text), client_location=loc)
+            comma_protocol::send_text_body(text, crid, c.reply_for.get(crid), self.info.timezone, skills=self.skills_for_chat(c, text), client_location=loc, client_device_id=dev)
           }
       }
   }
@@ -2378,6 +2472,9 @@ fn Core::retry_send(self : Core, conv : String, crid : String) -> Unit {
   let target = self.resolve_conv(conv)
   match self.chats.get(target) {
     Some(c) => {
+      if is_conversation_unavailable(c).is_some() {
+        return
+      }
       for s in c.sends {
         if s.client_request_id == crid {
           match s.status {
@@ -2419,7 +2516,7 @@ fn Core::retry_send(self : Core, conv : String, crid : String) -> Unit {
                   }
                   self.set_send_status(c, crid, SendStatus::Sending)
                   self.await_reply(c, crid)
-                  self.insert_held_in_send_order(c, HeldSend::{ thread: target, conv: target, crid, text: s.text, files: files.copy(), reply_to: c.reply_for.get(crid), created_at: s.created_at, quick_chat_ws: "" })
+                  self.insert_held_in_send_order(c, HeldSend::{ thread: target, conv: target, crid, text: s.text, files: files.copy(), reply_to: c.reply_for.get(crid), created_at: s.created_at, quick_chat_ws: "", qc_retry: None })
                   for u in station_retries {
                     self.station_upload(u.key, target, u.station, u.name, u.path, u.size, u.data)
                   }
@@ -2429,13 +2526,14 @@ fn Core::retry_send(self : Core, conv : String, crid : String) -> Unit {
                   self.release_held()
                 }
                 None => {
+                  let retry_text = if self.host_rpc.local_file_empty_text.get(crid) == Some(true) { "" } else { s.text }
                   self.set_send_status(c, crid, SendStatus::Sending)
                   self.await_reply(c, crid)
-                  if self.live.inflight_sends.get(target).is_some() || self.has_earlier_pending_send(c, crid) {
-                    self.insert_held_in_send_order(c, HeldSend::{ thread: target, conv: target, crid, text: s.text, files: [], reply_to: c.reply_for.get(crid), created_at: s.created_at, quick_chat_ws: "" })
+                  if self.conv_busy(target, crid~) {
+                    self.insert_held_in_send_order(c, HeldSend::{ thread: target, conv: target, crid, text: retry_text, files: [], reply_to: c.reply_for.get(crid), created_at: s.created_at, quick_chat_ws: "", qc_retry: None })
                     self.release_held()
                   } else {
-                    self.post_send(c, crid, s.text)
+                    self.post_send(c, crid, retry_text)
                   }
                 }
               }
@@ -2797,22 +2895,24 @@ fn Core::on_stream_opened(self : Core, id : Int, status : Int, body : Bytes) -> 
           comma_protocol::SessionRefusal::Unauthorized => {
             self.emit(Effect::CloseStream(id))
             self.tasks.stream_id = None
+            self.tasks.stream_opened_at = None
             self.product_unauthorized()
           }
           comma_protocol::SessionRefusal::SessionChanged => {
             self.emit(Effect::CloseStream(id))
             self.tasks.stream_id = None
+            self.tasks.stream_opened_at = None
             self.product_session_changed()
           }
-          comma_protocol::SessionRefusal::NotSession => self.tasks_stream_failed()
+          comma_protocol::SessionRefusal::NotSession => self.tasks_stream_ended(true)
         }
       } else {
-        // (answered again after it had failed: the connection is back)
+        // (answered again after it had failed: the connection is back; steady timer gates retry reset, tasks.ts:934)
         if self.tasks.down {
           self.tasks.down = false
           self.tasks.back = self.tasks.back + 1
         }
-        self.tasks.retry = 0
+        self.tasks.stream_opened_at = Some(self.now)
       }
     } else if self.history_slot_of(id) is Some(hs) {
       self.on_history_stream_opened(hs, id, status, body)
@@ -2867,14 +2967,7 @@ fn Core::on_stream_ended(self : Core, id : Int, reason : Option[String]) -> Unit
     if self.tasks.stream_id == Some(id) {
       self.tasks.stream_id = None
       self.tasks.stream_reader.finish()
-      if reason.is_none() {
-        self.tasks.retry = 0
-        if self.lease().is_some() && self.tasks.stream_group != "" {
-          self.ensure_tasks_stream(self.tasks.stream_group)
-        }
-      } else {
-        self.tasks_stream_failed()
-      }
+      self.tasks_stream_ended(reason.is_some())
     } else if self.history_slot_of(id) is Some(hs) {
       self.on_history_stream_ended(hs, id, reason)
     } else if self.steps_owns_stream(id) {
@@ -2890,6 +2983,7 @@ fn Core::reopen_streams(self : Core) -> Unit {
   if self.current_workspace.is_some() {
     self.refresh_tasks()
   }
+  self.recheck_active_preview()
   for conv in self.chats.keys() {
     match self.chats.get(conv) {
       Some(c) =>
@@ -2906,6 +3000,10 @@ fn Core::on_chat_chunk(self : Core, c : ChatState, id : Int, bytes : Bytes) -> U
   let events : Array[comma_protocol::SseEvent] = []
   let r = c.stream_reader.feed(bytes, fn(e : comma_protocol::SseEvent) { events.push(e) }, fn(_i : String) { () })
   let inc = c.incarnation
+  // Only a whole batch of continuing deltas may bypass the structural version. A
+  // first live frame can also clear a stale warning, even if its payload is text.
+  if events.length() == 0 && r is Ok(_) { return }
+  let mut draft_only = c.live && c.sync_warning != "stale"
   for e in events {
     // A restart inside this batch makes the rest of it an old incarnation's (its stream fenced: read_leave).
     if c.incarnation != inc || c.stream_id != Some(id) || c.phase != ReadPhase::Following {
@@ -2913,15 +3011,26 @@ fn Core::on_chat_chunk(self : Core, c : ChatState, id : Int, bytes : Bytes) -> U
     }
     // (a Task's stream is its list events: its participants' statuses are the line's; a new version reads its detail)
     if self.read_mode(c) == "task" {
+      draft_only = false
       self.read_task_event(c, e)
       continue
     }
     match comma_protocol::decode_conversation_event(e.value, "$") {
       Ok(ev) => {
         self.read_frame_taken(c)
+        let prev = c.presentation
         self.handle_chat_event(c, ev, e.event.unwrap_or("message"))
+        if draft_only {
+          draft_only = ev.ty == "message_draft_delta" && prev.active_thread_root == c.presentation.active_thread_root &&
+            (match (prev.active, c.presentation.active) {
+              (Some(a), Some(b)) =>
+                a.draft_id == b.draft_id && a.response_key == b.response_key &&
+                a.status is comma_protocol::DraftStatus::Streaming && b.status is comma_protocol::DraftStatus::Streaming
+              _ => false
+            })
+        }
       }
-      Err(_) => ()
+      Err(_) => draft_only = false
     }
   }
   match r {
@@ -2932,7 +3041,12 @@ fn Core::on_chat_chunk(self : Core, c : ChatState, id : Int, bytes : Bytes) -> U
         self.read_failed(c, comma_protocol::ApiError::{ code: "bad_response", message: "a frame not JSON", status: None })
       }
   }
-  self.ver_chats = self.ver_chats + 1
+  if draft_only && r is Ok(_) && c.incarnation == inc && c.stream_id == Some(id) && c.phase == ReadPhase::Following {
+    self.bump_draft_view(c.conversation_id)
+    c.draft_tick += 1
+  } else {
+    self.ver_chats += 1
+  }
 }
 
 // `handleEvent` (conversationChannel.ts:2295), the events this wave renders.
@@ -2977,15 +3091,23 @@ fn Core::handle_chat_event(self : Core, c : ChatState, ev : comma_protocol::Conv
     return
   }
   if is_ev("activity") {
-    match ev.activity {
-      // (the round's idle frame ends its own presentation, a failure frame before it kept: applyActivity)
-      Some(a) if a.status == "idle" =>
-        match c.activity {
-          Some(cur) if cur.response_key == a.response_key && cur.status != "failed" => c.activity = None
-          _ => ()
-        }
-      Some(a) => if ev.conversation_id.unwrap_or(c.conversation_id) == c.conversation_id { c.activity = Some(a) }
-      None => ()
+    match ev.conversation_id {
+      Some(id) if id != "" && id != c.conversation_id => return
+      _ => ()
+    }
+    if c.activity_cursor.snapshot_inc != c.incarnation { return }
+    let a = match ev.activity {
+      Some(a) if a.source_message_ids.length() > 0 => a
+      _ => return
+    }
+    if !self.accept_activity_cursor(c, a.producer_epoch, a.sequence, c.incarnation) { return }
+    if a.status == "idle" {
+      match c.activity {
+        Some(cur) if cur.response_key == a.response_key && comma_protocol::same_ordered_ids(cur.source_message_ids, a.source_message_ids) && cur.status != "failed" => c.activity = None
+        _ => ()
+      }
+    } else {
+      c.activity = Some(a)
     }
     return
   }
@@ -3026,6 +3148,8 @@ fn Core::handle_chat_event(self : Core, c : ChatState, ev : comma_protocol::Conv
     None => ()
   }
   self.note_awaiting(c)
+  // Clear any prior refusal before releasing queued uploads or restored sends.
+  c.error = None
   match ev.messages {
     Some(ms) => {
       self.merge_canonical(c, ms, resumed=ev.after_seq.is_some(), applied_scope=ev.applied_scope, threads_indexed=ev.threads_indexed, question_answers=ev.question_answers)
@@ -3043,7 +3167,6 @@ fn Core::handle_chat_event(self : Core, c : ChatState, ev : comma_protocol::Conv
     Some(t) => c.title = t
     None => ()
   }
-  c.error = None
   c.presentation = comma_protocol::reconcile_draft_snapshot(c.presentation, c.incarnation, ev.participant_draft)
   self.rt_observe_snapshot(c, ev.unread_thread_count, ev.threads_indexed)
   self.rt_observe_draft(c)
@@ -3051,6 +3174,7 @@ fn Core::handle_chat_event(self : Core, c : ChatState, ev : comma_protocol::Conv
     Some(ps) if ps.conversation_id == c.conversation_id => c.participant_status = Some(ps)
     _ => ()
   }
+  c.activity_cursor.snapshot_inc = c.incarnation
 }
 
 // Switches `scope=main|all` for a `user_chat` without losing composer, sends, reply_to, or participant_status.
@@ -3129,6 +3253,7 @@ fn Core::apply_live_message_event(self : Core, c : ChatState, ev : comma_protoco
     }
     None => ()
   }
+  self.reconcile_qc_canonical(c, [m])
   if is_reply && fold_replies {
     // (the person's folded reply decides its question, unconfirmed until an authoritative read; a degraded stream's
     // only where it is this device's own answer)
@@ -3196,6 +3321,7 @@ fn Core::apply_live_message_event(self : Core, c : ChatState, ev : comma_protoco
     match self.notice_of(c, m, incoming_summary=ev.thread_summary) { Some(n) => self.push_chat_notices([n]); None => () }
   }
   self.rt_observe_message(c, m, ev.thread_summary); self.ver_chats = self.ver_chats + 1
+  self.resume_held_after_probe()
 }
 
 ///|

@@ -2,8 +2,10 @@
 // versions moved: syncs with nothing new in the core leave the model as it is, and every change (a Task list read,
 // an Inbox mark, a membership, the language, another workspace, another account) shows on the next sync.
 
+import "comma_app"
 import "comma_app_state"
 import "comma_core"
+import "comma_i18n"
 import "comma_protocol"
 
 fn svg_task(id : String, status : String, at : Int, more~ : String = "") -> String {
@@ -84,6 +86,13 @@ test "sync gate: idle syncs move nothing; Tasks, Inbox marks, together, language
     debug_assert(host.respond("GET", "/v1/comma/groups/" + group + "/conversations?", 200, "{\"data\":[" + rows.join(",") + "]}"), "list of " + group)
     settle()
   }
+  let resolve = fn(group : String, conv : String) {
+    let path = "/v1/comma/groups/" + group + "/assistant-chat"
+    debug_assert(svg_answer(host, "POST", path, "{\"group_id\":\"" + group + "\",\"id\":\"" + conv + "\",\"title\":\"Home\",\"kind\":\"user_chat\",\"status\":\"active\"}"), "resolve " + group)
+    debug_assert(b.resolve_thread_conv("home") == conv, "fresh before signals apply")
+    settle()
+    debug_assert(b.rt.conv == conv && b.resolve_thread_conv("home") == conv && b.home_view().chat is Some(v) && v.group_id == group, "same sync " + conv)
+  }
   host.start()
   settle()
   sign_in("lin@example.com", "u_1", "ws_a", "g_a")
@@ -130,9 +139,12 @@ test "sync gate: idle syncs move nothing; Tasks, Inbox marks, together, language
   debug_assert(svg_ids(m) == "t-a3,t-a1" && svg_inbox(m).0 == "t-a3,t-a1", "a change after it shows: \{svg_ids(m)}")
   debug_assert(b.wire.together == ["t-x"], "a Task together gone from the list is gone: \{b.wire.together.join(",")}")
 
+  resolve("g_a", "r_a")
   // Another workspace: its own list, nothing of the one before.
   b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_b")))
   settle()
+  debug_assert(b.resolve_thread_conv("home") == "" && b.rt.conv == "", "previous Home cleared")
+  resolve("g_b", "r_b")
   debug_assert(host.respond("GET", "/v1/comma/groups/g_b/conversations?", 200, "{\"data\":[" + svg_task("t-b1", "active", 400).replace("g_a", "g_b") + "]}"), "ws_b list")
   settle()
   debug_assert(svg_ids(m) == "t-b1" && svg_inbox(m).0 == "t-b1", "ws_b's Tasks and Inbox: \{svg_ids(m)} / \{svg_inbox(m).0}")
@@ -141,8 +153,256 @@ test "sync gate: idle syncs move nothing; Tasks, Inbox marks, together, language
   b.act(comma_app_state::AppAction::SignOut)
   settle()
   debug_assert(svg_ids(m) == "", "signed out: no Tasks")
+  debug_assert(b.resolve_thread_conv("home") == "" && b.rt.conv == "" && b.home_view().chat.is_none(), "signed out: no Home")
   sign_in("kai@example.com", "u_2", "ws_c", "g_c")
+  resolve("g_c", "r_c")
   debug_assert(host.respond("GET", "/v1/comma/groups/g_c/conversations?", 200, "{\"data\":[" + svg_task("t-c1", "active", 500).replace("g_a", "g_c") + "]}"), "ws_c list")
   settle()
   debug_assert(svg_ids(m) == "t-c1" && svg_inbox(m).0 == "t-c1", "the other account's Tasks and Inbox: \{svg_ids(m)} / \{svg_inbox(m).0}")
+}
+
+test "background SSE and typing reuse Home and Router threads through sync" {
+  let r = signed_in()
+  let h = r.app.host
+  let path = "/v1/comma/groups/g_demo/conversations/bg/events"
+  let sync = fn() {
+    let _ = r.app.signals.apply(h.core)
+    r.b.sync()
+  }
+  h.cmd(comma_core::CoreCmd::OpenChat("g_demo", "bg"))
+  let rows : Array[String] = []
+  for i in 1..<201 { rows.push(demo_msg("m\{i}", i, "user", "hi", "")) }
+  debug_assert(h.answer_detail("g_demo", "bg", "{\"data\":[" + rows.join(",") + "]}", kind="user_chat"), "detail")
+  debug_assert(h.stream_accept(path, 200, ""), "accepted")
+  debug_assert(h.stream_push(path, "data: {\"type\":\"snapshot\"}\n\n"), "snapshot")
+  let push = fn(url : String, rev : Int, body : String) {
+    let kind = if rev == 0 { "started" } else { "delta" }
+    debug_assert(h.stream_push(url, "data: {\"type\":\"message_draft_\{kind}\",\"draft_id\":\"d\",\"revision\":\{rev},\"response_key\":\"k\",\"source_message_ids\":[\"m200\"],\"delta\":\"x\",\"text\":\"\{body}\"}\n\n"), "SSE")
+    sync()
+  }
+  push(path, 0, "x")
+  debug_assert(h.core.chat_view("bg") is Some(v) && v.rows.length() == 201, "warm history and draft")
+  let before = h.core.chat_projection_counts()
+  let rt = r.b.rt.projections
+  let mut body = "x"
+  for i in 1..<51 {
+    body = body + "x"
+    push(path, i, body)
+    debug_assert(h.core.chat_view("bg") is Some(v) && v.rows[200] is comma_core::ChatRow::Draft(d) && d.text == body, "delta \{i}")
+  }
+  let after = h.core.chat_projection_counts()
+  let panes = r.b.rt.projections - rt
+  debug_assert(h.stream_push(path, "data: {\"type\":\"message_created\",\"role\":\"assistant\",\"message_id\":\"m201\"}\n\n"), "created")
+  debug_assert(h.stream_accept(path, 200, ""), "reopened")
+  debug_assert(h.stream_push(path, "data: {\"type\":\"snapshot\",\"after_seq\":200,\"messages\":[" + demo_msg("m201", 201, "agent", "final", "") + "]}\n\n"), "committed")
+  sync()
+  debug_assert(h.core.chat_view("bg") is Some(v) && v.rows.length() == 201 && v.rows[200] is comma_core::ChatRow::Message(m) && m.text() == "final", "canonical replaces draft")
+  let base = h.core.chat_projection_counts()
+  let start = r.b.rt.projections
+  for i in 1..<51 {
+    h.cmd(comma_core::CoreCmd::SetComposer("bg", "edit\{i}"))
+    sync()
+  }
+  let reads = h.core.chat_projection_counts().1 - base.1
+  let typed = r.b.rt.projections - start
+  debug_assert(after == before && panes == 0 && reads == 0 && typed == 0,
+    "SSE history=\{after.0 - before.0} Home=\{after.1 - before.1} RT=\{panes} typing Home=\{reads} RT=\{typed}")
+  push(HOME_EVENTS, 0, "x")
+  push(HOME_EVENTS, 1, "xx")
+  debug_assert(said(r.b.model.chat.get(), "xx"), "Home streams into the model")
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("home", "reply"))))
+  debug_assert(r.b.model.draft_for("home") == "reply" && h.core.drafts().contains(("home:ws_demo", "reply")), "workspace draft")
+}
+
+test "Home's cached cards still follow a plugin's install" {
+  let r = home_with_question()
+  let h = r.app.host
+  debug_assert(h.stream_push("/v1/comma/groups/g_demo/conversations/r-demo/requests/events", "event: request\ndata: " + HOME_REQUEST + "\n\n"), "the request streamed")
+  r.app.settle()
+  let activity = fn() {
+    match must_card(r.b.model.chat.get(), "rq:rq-linear") {
+      comma_app_state::Card::Agent(a) => a.activity
+      _ => ""
+    }
+  }
+  debug_assert(activity() == "idle", "not started: \{activity()}")
+  h.cmd(comma_core::CoreCmd::InstallPlugin(comma_core::plugin_ask("ws_demo", "linear")))
+  let _ = r.app.signals.apply(h.core)
+  r.b.sync()
+  let want = h.core.plugin_activity("ws_demo", "linear")
+  debug_assert(want != "idle" && activity() == want, "the card says \{activity()}, the core \{want}")
+}
+
+// (one sync over what the core did, nothing more answered)
+fn svg_sync(r : Run) -> Unit {
+  let _ = r.app.signals.apply(r.app.host.core)
+  r.b.sync()
+}
+
+test "Home follows its workspace: gone from the list there is no Home, listed again its own is back" {
+  let r = signed_in()
+  let h = r.app.host
+  let core = h.core
+  let router = "{\"group_id\":\"g_team\",\"id\":\"r-team\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"
+  let at = fn(conv : String, when : String) {
+    debug_assert(r.b.resolve_thread_conv("home") == conv && r.b.rt.conv == conv, "\{when}: Home \{r.b.resolve_thread_conv("home")}, its threads \{r.b.rt.conv}, the core \{core.home_chat().conversation_id.unwrap_or("-")}")
+  }
+  r.b.team(comma_core::TeamCmd::CreateTeam("Smoke Team", "smoke-team"))
+  r.app.settle()
+  let _ = h.respond("POST", "/v1/comma/groups/g_team/assistant-chat", 200, router)
+  r.app.settle()
+  debug_assert(core.current_workspace() == Some("ws_team"), "working in the team")
+  at("r-team", "in the team")
+  r.b.team(comma_core::TeamCmd::LeaveTeam("ws_team"))
+  r.app.settle()
+  debug_assert(core.current_workspace() is None && core.home_chat().conversation_id is None, "the workspace is lost")
+  at("", "lost")
+  // (an invitation taken: the list read again, the team in it)
+  h.cmd(comma_core::CoreCmd::Team(comma_core::TeamCmd::AcceptInvitation("b1", 3L)))
+  debug_assert(h.respond("POST", "/v1/comma/me/team-workspace-invitations/b1/accept", 200, "{\"workspace\":{\"group_id\":\"g_team\",\"id\":\"ws_team\",\"name\":\"Smoke Team\"}}"), "accepted")
+  r.app.more.team_joined = true
+  r.app.settle()
+  let _ = h.respond("POST", "/v1/comma/groups/g_team/assistant-chat", 200, router)
+  r.app.settle()
+  debug_assert(core.current_workspace() == Some("ws_team"), "worked in again")
+  at("r-team", "listed again")
+}
+
+test "Home's cached cards still follow the Agent's browser: a request for it shows, asks for the browser once it is another's, and ends" {
+  let r = rp_home(demo_msg("u-1", 1, "user", "Book the table", ""))
+  let h = r.app.host
+  let browsers = "/v1/comma/workspaces/ws_demo/browsers?conversation_id=r-demo&participant_id=p_9"
+  let binding = fn(session : String, control : String) {
+    debug_assert(h.respond("GET", browsers, 200, "{\"browsers\":[{\"agent_id\":\"ag\",\"session_id\":\"\{session}\",\"status\":\"ready\",\"control\":\"\{control}\",\"busy\":false,\"shared_storage\":true,\"storage_error\":null,\"updated_at\":\"2026-12-09T10:00:00Z\"}]}"), "the browser read: \{session}")
+    svg_sync(r)
+  }
+  let request = fn(status : String) {
+    debug_assert(h.stream_push(RP_HOME_REQUESTS, "event: request\ndata: {\"id\":\"rq-br\",\"type\":\"browser_control\",\"status\":\"\{status}\",\"source_message_id\":\"u-1\",\"browser\":{\"agent_id\":\"ag\",\"session_id\":\"s-1\",\"url\":\"https://example.com/table\",\"title\":\"Table\"}}\n\n"), "the request \{status}")
+    svg_sync(r)
+  }
+  debug_assert(h.stream_push(HOME_EVENTS, "event: participant_status\ndata: {\"type\":\"participant_status\",\"conversation_id\":\"r-demo\",\"participant_id\":\"p_9\",\"state\":\"active\"}\n\n"), "the Router's participant")
+  svg_sync(r)
+  h.advance(comma_protocol::SESSION_BROWSER_POLL_MS + 1L)
+  binding("s-1", "handoff_pending")
+  let before = asked(r, "GET", browsers)
+  request("pending")
+  debug_assert(rp_ask(r.b.model.chat.get(), "rq:rq-br") is Some(_) && asked(r, "GET", browsers) == before, "the card shows; its browser is known")
+  // (the next poll finds another browser: read again at once, for the request)
+  h.advance(comma_protocol::SESSION_BROWSER_POLL_MS + 1L)
+  let polled = asked(r, "GET", browsers)
+  debug_assert(polled == before + 1, "polled")
+  binding("s-2", "agent")
+  debug_assert(asked(r, "GET", browsers) == polled + 1, "read again for the request: \{asked(r, "GET", browsers) - polled}")
+  request("cancelled")
+  debug_assert(!(rp_ask(r.b.model.chat.get(), "rq:rq-br") is Some((a, _)) && a.end(0L) == comma_app_state::AskEnd::AskOpen), "no longer asked")
+}
+
+let SVG_THREAD_REQUEST : String = "{\"id\":\"rq-gh\",\"type\":\"oauth_authorization\",\"status\":\"pending\",\"created_at\":10,\"source_message_id\":\"a-3\",\"oauth\":{\"provider\":\"cli\",\"alias\":\"gh\",\"reason\":\"To open the pull request\",\"authorization_url\":\"https://github.com/login/device\",\"input\":{\"kind\":\"device\",\"code\":\"ABCD-1234\"}}}"
+
+// (thread u-1 read ahead of being opened, its replies kept by the core; the bridge not synced)
+fn svg_prefetch(r : Run, root : String, replies : Array[String], summary : String) -> Unit {
+  let l = r.b.rt
+  r.app.host.cmd(comma_core::CoreCmd::RouterThreads(comma_core::RouterThreadsCmd::Prefetch(l.ws, l.group, l.conv, ["u-1"].to_imm())))
+  debug_assert(r.app.host.respond("GET", RTB_THREADS + "/u-1/messages", 200, "{\"root\":" + root + ",\"thread_summary\":" + summary + ",\"data\":[" + replies.join(",") + "],\"has_older\":false,\"has_newer\":false}"), "the thread read")
+}
+
+test "Home's cached cards still follow its threads: a request whose thread becomes known leaves the chat's turns, and is back as threads unfold" {
+  let sum = rtb_sum("u-1", 2, "a-5", 5)
+  let root = rtb_msg("u-1", 1, "user", "Open the pull request", summary=sum)
+  let r = rtb_home([root])
+  let m = r.b.model
+  debug_assert(r.app.host.stream_push(RP_HOME_REQUESTS, "event: snapshot\ndata: {\"data\":[" + SVG_THREAD_REQUEST + "]}\n\n"), "the request streamed")
+  r.app.settle()
+  debug_assert(rp_ask(m.chat.get(), "rq:rq-gh") is Some(_), "no thread is known to hold a-3: asked in the chat")
+  svg_prefetch(r, root, [rtb_msg("a-3", 3, "agent", "Sign in to GitHub first.", root="u-1"), rtb_msg("a-5", 5, "agent", "Then I go on.", root="u-1")], sum)
+  svg_sync(r)
+  debug_assert(rp_ask(m.chat.get(), "rq:rq-gh") is None, "the thread's now, not in the chat's turns")
+  // (the reader's setting alone, before the core hears of another scope)
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::thread_replies_in_main_pref, "true"))))
+  r.b.home_from_core()
+  debug_assert(rp_ask(m.chat.get(), "rq:rq-gh") is Some(_), "replies shown in the chat: asked there again")
+}
+
+test "Home's cached marks still follow the thread that opens: a question of it answered before shows answered" {
+  let sum = rtb_sum("u-1", 2, "a-3", 3)
+  let root = rtb_msg("u-1", 1, "user", "Plan the offsite", summary=sum)
+  let r = rtb_home([root])
+  let m = r.b.model
+  let question = rtb_msg("a-2", 2, "agent", "Pick a week", root="u-1", more=",{\"type\":\"question\",\"prompt\":\"Which week?\",\"choices\":[{\"id\":\"w1\",\"label\":\"Week 1\"},{\"id\":\"w2\",\"label\":\"Week 2\"}]}")
+  let answer = rtb_msg("a-3", 3, "user", "Week 2", root="u-1", more=",{\"type\":\"question_answer\",\"question_message_id\":\"a-2\",\"choice_ids\":[\"w2\"]}")
+  svg_prefetch(r, root, [question, answer], sum)
+  svg_sync(r)
+  let versions = fn() { (r.app.host.core.home_chat_version(), r.app.host.core.version_cards(), r.app.host.core.version_router_threads()) }
+  let before = versions()
+  r.b.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Open("u-1", comma_app_state::ThreadIntent::ThreadBrowse, "")))
+  debug_assert(versions() == before, "the core had the whole thread: nothing of it moved")
+  let card = must_card(rtb_pane(r).replies, "a-2")
+  debug_assert(m.card_state(card).answer == comma_app_state::CardAnswer::Picked("w2"), "its question shows its answer")
+}
+
+test "Home's cached cards still count down: a request's deadline passes with nothing new in the core" {
+  let r = rp_home(demo_msg("u-1", 1, "user", "Find a cafe", ""))
+  let h = r.app.host
+  let m = r.b.model
+  let until = h.now() / 1000L + 3L
+  debug_assert(h.stream_push(RP_HOME_REQUESTS, "event: snapshot\ndata: {\"data\":[{\"id\":\"rq-loc\",\"type\":\"location\",\"status\":\"pending\",\"expires_at\":\{until},\"source_message_id\":\"u-1\",\"location\":{\"reason\":\"To find a cafe near you\"}}]}\n\n"), "the request streamed")
+  r.app.settle()
+  let end = fn() {
+    match rp_ask(m.chat.get(), "rq:rq-loc") {
+      Some((a, _)) => a.end(m.ask_now())
+      None => panic()
+    }
+  }
+  debug_assert(end() == comma_app_state::AskEnd::AskOpen, "still time")
+  let before = (h.core.home_chat_version(), h.core.version_cards())
+  h.advance(4000L)
+  // (the core tells the time of its last step: any step does, this one finds nothing to do)
+  h.cmd(comma_core::CoreCmd::RefreshSessionBrowser)
+  svg_sync(r)
+  debug_assert((h.core.home_chat_version(), h.core.version_cards()) == before, "nothing new in the core")
+  debug_assert(end() == comma_app_state::AskEnd::AskExpired, "its time is up at \{m.ask_now()}")
+}
+
+test "Home's question refused, then sent again where the core takes no answer, opens again" {
+  let hold = Hold::{ on: false }
+  let r = held_question(hold)
+  let h = r.app.host
+  let m = r.b.model
+  let card = must_card(m.chat.get(), "m-hq")
+  let open = fn() { m.card_state(card).answer == comma_app_state::CardAnswer::Open && m.card_state(card).failed }
+  hold.on = true
+  r.b.act(comma_app_state::AppAction::CardSubmit(card))
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_demo/conversations/r-demo/messages", 500, "{\"error\":\"internal_error\"}"), "the answer refused")
+  svg_sync(r)
+  debug_assert(open(), "open again, failed")
+  // (the chat refused twice: it takes no answer until it is read again)
+  debug_assert(h.stream_accept(HOME_EVENTS, 403, "{\"error\":\"forbidden\"}"), "refused")
+  h.advance(1300L)
+  let _ = h.stream_accept(HOME_EVENTS, 403, "{\"error\":\"forbidden\"}")
+  svg_sync(r)
+  // (once more: the threads, read after Home, have Home read again on the sync after)
+  svg_sync(r)
+  debug_assert(h.core.is_conv_unavailable("r-demo") && open(), "unavailable, the card as it was")
+  let sent = posted(r, "r-demo").length()
+  r.b.act(comma_app_state::AppAction::CardSubmit(card))
+  debug_assert(posted(r, "r-demo").length() == sent, "nothing sent")
+  debug_assert(open(), "open for another try, not left as if answered")
+}
+
+test "Home's cached cards still follow the language" {
+  let r = home_with_question()
+  debug_assert(r.app.host.stream_push(RP_HOME_REQUESTS, "event: request\ndata: " + HOME_REQUEST + "\n\n"), "the request streamed")
+  r.app.settle()
+  let title = fn() {
+    match rp_ask(r.b.model.chat.get(), "rq:rq-linear") {
+      Some((a, _)) => a.title
+      None => panic()
+    }
+  }
+  let en = title()
+  comma_app::set_locale(comma_i18n::Locale::ZhCn)
+  r.b.home_from_core()
+  let (zh, want) = (title(), comma_app::msg("agent_request_plugin_title", args=[("name", "Linear")]))
+  comma_app::set_locale(comma_i18n::Locale::En)
+  debug_assert(zh == want && zh != en, "\{en} -> \{zh}")
 }

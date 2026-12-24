@@ -554,6 +554,8 @@ struct OpenPreview {
 }
 
 struct LoadingPreview {
+  // (its own request: `EphemeralPreviewManager::seq` as it was asked)
+  seq : Int
   workspace_id : String
   draft_id : String
   draft_rev : Option[Int]
@@ -937,16 +939,11 @@ pub fn EphemeralPreviewManager::preview_draft(
   if self.open is None {
     self.publish(ProactiveDraftPreviewState::Loading(workspace_id, draft_id, known_rev))
   }
-  let loading = LoadingPreview::{ workspace_id, draft_id, draft_rev: known_rev, closed: false, discarded_rev: None }
+  let loading = LoadingPreview::{ seq, workspace_id, draft_id, draft_rev: known_rev, closed: false, discarded_rev: None }
   self.loading = Some(loading)
   (self.deps.api.preview)(workspace_id, draft_id, known_rev, PREVIEW_REQUEST_TIMEOUT_MS, fn(result : Result[ProactiveDraftPreview, PreviewApiError]) {
-    match self.loading {
-      Some(cur) =>
-        if cur.workspace_id == loading.workspace_id && cur.draft_id == loading.draft_id && cur.draft_rev == loading.draft_rev {
-          self.loading = None
-        }
-      None => ()
-    }
+    // (only what this very request was loading: the same draft may be loading again)
+    if self.loading is Some(cur) && cur.seq == seq { self.loading = None }
     match result {
       Ok(p) => {
         let rev_mismatch = match loading.draft_rev {

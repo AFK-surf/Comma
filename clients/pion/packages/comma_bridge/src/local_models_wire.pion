@@ -13,6 +13,7 @@ pub struct MixedLocalSend {
   text : String
   reply_to : Option[String]
   cloud_files : Array[(String, String)]
+  cloud_orders : Array[Int]
   local_items : Array[(String, String, String, String, Int64)]
   mut local_blocks : Option[Array[(String, String, String, Int64)]]
 }
@@ -36,8 +37,8 @@ pub struct LocalModelsBridge {
   mut on_local_files_committed : Option[(Array[String]) -> Unit]
   // thread -> [(key, path, name, media_type, size)]
   staged_local_files : Map[String, Array[(String, String, String, String, Int64)]]
-  // req_id -> (conv, thread, reply_to, [(key, path, name, media_type, size)]) preserved while snapshot/register is in flight
-  in_flight_local_files : Map[Int, (String, String, Option[String], Array[(String, String, String, String, Int64)])]
+  // req_id -> (conv, thread, text, reply_to, [(key, path, name, media_type, size)]) preserved while snapshot/register is in flight
+  in_flight_local_files : Map[Int, (String, String, String, Option[String], Array[(String, String, String, String, Int64)])]
   // Mixed sends combining in-flight cloud uploads and local-file snapshots, matched strictly by req_id
   mixed_sends : Array[MixedLocalSend]
 }
@@ -99,6 +100,10 @@ pub fn Bridge::dispatch_host_rpc(self : Bridge, cmd : comma_core::HostRpcCmd) ->
   (self.ports.dispatch)(comma_core::CoreCmd::HostRpc(cmd))
 }
 
+pub fn Bridge::set_client_device(self : Bridge, ws : String, device_id : Option[String]) -> Unit {
+  (self.ports.dispatch)(comma_core::CoreCmd::HostRpc(comma_core::HostRpcCmd::SetClientDevice(ws, device_id)))
+}
+
 fn Bridge::restore_local_items(self : Bridge, thread : String, items : Array[(String, String, String, String, Int64)]) -> Unit {
   let cur = match self.extra.local_models.staged_local_files.get(thread) {
     Some(xs) => xs
@@ -119,12 +124,169 @@ fn Bridge::restore_local_items(self : Bridge, thread : String, items : Array[(St
     }
   }
   self.extra.local_models.staged_local_files.set(thread, cur)
-  let (with_added, _) = existing.add(to_add, false)
+  let (with_added, _) = existing.add_uploads(to_add, false)
   let mut restored = with_added
   for item in items {
     restored = restored.mark_local_staged(item.0)
   }
   self.more.attachments = self.more.attachments.with(thread, restored)
+}
+
+fn Bridge::clear_local_items(self : Bridge, thread : String, items : Array[(String, String, String, String, Int64)]) -> Unit {
+  let mut atts = self.more.attachments.of(thread)
+  for item in items {
+    atts = atts.remove(item.0)
+  }
+  self.more.attachments = self.more.attachments.with(thread, atts)
+}
+
+fn Bridge::can_restore_local_send(
+  self : Bridge,
+  conv : String,
+  thread : String,
+  text : String,
+  reply_to : Option[String],
+  local_items : Array[(String, String, String, String, Int64)],
+) -> Bool {
+  let cur_draft = signals::untracked(fn() { self.model.draft_for(thread) })
+  if cur_draft != "" && cur_draft != text {
+    return false
+  }
+  if signals::untracked(fn() { self.model.attachments_for(thread).length() }) > 0 {
+    return false
+  }
+  for it in self.more.attachments.of(thread).items {
+    let mut owned = false
+    for loc in local_items {
+      if it.key == loc.0 {
+        owned = true
+      }
+    }
+    if !owned {
+      return false
+    }
+  }
+  match (self.model.peek_reply_to(thread), reply_to) {
+    (None, _) => ()
+    (Some(cur), Some(orig)) if cur == orig => ()
+    _ => return false
+  }
+  match self.ports.core.chat_view(conv) {
+    Some(v) =>
+      match (v.reply_to, reply_to) {
+        (None, _) => true
+        (Some(cur), Some(orig)) => cur == orig
+        (Some(_), None) => false
+      }
+    None => true
+  }
+}
+
+fn Bridge::sort_attachments_by_order(
+  self : Bridge,
+  items : Array[comma_app_state::DraftAttachment],
+) -> Array[comma_app_state::DraftAttachment] {
+  let out : Array[comma_app_state::DraftAttachment] = []
+  for it in items {
+    let ord = self.model.attachment_order_of(it.key)
+    let mut at = out.length()
+    for i, existing in out {
+      if ord < self.model.attachment_order_of(existing.key) {
+        at = i
+        break
+      }
+    }
+    out.push(it)
+    let mut j = out.length() - 1
+    while j > at {
+      out[j] = out[j - 1]
+      j = j - 1
+    }
+    out[at] = it
+  }
+  out
+}
+
+fn Bridge::restore_cloud_items(
+  self : Bridge,
+  thread : String,
+  cloud_files : Array[(String, String)],
+  cloud_orders : Array[Int],
+  cloud_named : Array[(String, String)],
+) -> Unit {
+  let existing = self.more.attachments.of(thread)
+  let items = existing.items.copy()
+  for idx, pair in cloud_named {
+    let key = if idx < cloud_files.length() && cloud_files[idx].1 != "" {
+      cloud_files[idx].1
+    } else {
+      "mixed-restored-" + idx.to_string()
+    }
+    let mut present = false
+    for it in items {
+      if it.key == key {
+        present = true
+      }
+    }
+    if !present {
+      let ord = if idx < cloud_orders.length() { cloud_orders[idx] } else { 0 }
+      if ord > 0 {
+        self.model.restore_attachment_order(key, ord)
+      } else {
+        let _ = self.model.note_attachment_order(key)
+      }
+      items.push(comma_app_state::DraftAttachment::{
+        key,
+        name: pair.0,
+        size: 1L,
+        pasted: false,
+        status: comma_app_state::AttachmentStatus::Uploaded(pair.1),
+      })
+    }
+  }
+  self.more.attachments = self.more.attachments.with(
+    thread,
+    comma_app_state::Attachments::{ ..existing, items: self.sort_attachments_by_order(items) },
+  )
+}
+
+fn Bridge::restore_unavailable_local_send(
+  self : Bridge,
+  conv : String,
+  thread : String,
+  text : String,
+  reply_to : Option[String],
+  local_items : Array[(String, String, String, String, Int64)],
+  cloud_files~ : Array[(String, String)] = [],
+  cloud_orders~ : Array[Int] = [],
+  cloud_named~ : Array[(String, String)] = [],
+) -> Unit {
+  if self.can_restore_local_send(conv, thread, text, reply_to, local_items) {
+    let cur_draft = signals::untracked(fn() { self.model.draft_for(thread) })
+    self.restore_local_items(thread, local_items)
+    if cloud_named.length() > 0 {
+      self.restore_cloud_items(thread, cloud_files, cloud_orders, cloud_named)
+    }
+    if text != "" && cur_draft == "" {
+      self.model_do(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft(thread, text))))
+    }
+    match reply_to {
+      Some(rid) if rid != "" =>
+        match self.ports.core.chat_view(conv) {
+          Some(v) if v.reply_to is None => (self.ports.dispatch)(comma_core::CoreCmd::SetReplyTo(conv, Some(rid)))
+          _ => ()
+        }
+      _ => ()
+    }
+  } else {
+    // User already started a new draft (text, attachment, or reply target): clear stale Uploading placeholders only.
+    self.clear_local_items(thread, local_items)
+  }
+  self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
+    comma_app::msg("chat_cannot_open"),
+    "",
+    comma_app_state::NoticeTone::NoticeFailed,
+  )))
 }
 
 fn Bridge::flush_mixed_local_sends(self : Bridge) -> Unit {
@@ -147,7 +309,11 @@ fn Bridge::flush_mixed_local_sends(self : Bridge) -> Unit {
     }
     if cloud_failed {
       self.analytics_local_failed(ms.req_id)
-      self.restore_local_items(ms.thread, ms.local_items)
+      if self.can_restore_local_send(ms.conv, ms.thread, ms.text, ms.reply_to, ms.local_items) {
+        self.restore_local_items(ms.thread, ms.local_items)
+      } else {
+        self.clear_local_items(ms.thread, ms.local_items)
+      }
       self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
         comma_app::msg("chat_attach_upload_partial_failed"),
         "chat_upload_failed",
@@ -158,6 +324,21 @@ fn Bridge::flush_mixed_local_sends(self : Bridge) -> Unit {
     }
     match (cloud_waiting, ms.local_blocks) {
       (false, Some(blocks)) => {
+        if self.ports.core.is_conv_unavailable(ms.conv) {
+          self.analytics_local_failed(ms.req_id)
+          self.restore_unavailable_local_send(
+            ms.conv,
+            ms.thread,
+            ms.text,
+            ms.reply_to,
+            ms.local_items,
+            cloud_files=ms.cloud_files,
+            cloud_orders=ms.cloud_orders,
+            cloud_named=cloud_named,
+          )
+          changed = true
+          continue
+        }
         for item in ms.local_items {
           self.more.attachments = self.more.attachments.remove(item.0)
         }
@@ -200,12 +381,19 @@ pub fn Bridge::send_local_files(self : Bridge, req_id : Int, conv : String, text
     }
   }
   match self.extra.local_models.in_flight_local_files.get(req_id) {
-    Some((saved_conv, _thread, reply_to, items)) => {
+    Some((saved_conv, thread, saved_text, reply_to, items)) => {
       self.extra.local_models.in_flight_local_files.remove(req_id)
+      let target_conv = if saved_conv != "" { saved_conv } else { conv }
+      let orig_text = if saved_text != "" { saved_text } else { text }
+      if self.ports.core.is_conv_unavailable(target_conv) {
+        self.analytics_local_failed(req_id)
+        self.restore_unavailable_local_send(target_conv, thread, orig_text, reply_to, items)
+        self.sync()
+        return
+      }
       for item in items {
         self.more.attachments = self.more.attachments.remove(item.0)
       }
-      let target_conv = if saved_conv != "" { saved_conv } else { conv }
       match reply_to {
         Some(rid) if rid != "" => (self.ports.dispatch)(comma_core::CoreCmd::SetReplyTo(target_conv, Some(rid)))
         _ => ()
@@ -233,7 +421,11 @@ pub fn Bridge::local_files_failed(self : Bridge, req_id : Int, _conv : String, r
     for ms in ms_list {
       if !matched && ms.req_id == req_id {
         matched = true
-        self.restore_local_items(ms.thread, ms.local_items)
+        if self.can_restore_local_send(ms.conv, ms.thread, ms.text, ms.reply_to, ms.local_items) {
+          self.restore_local_items(ms.thread, ms.local_items)
+        } else {
+          self.clear_local_items(ms.thread, ms.local_items)
+        }
       } else {
         keep.push(ms)
       }
@@ -247,10 +439,15 @@ pub fn Bridge::local_files_failed(self : Bridge, req_id : Int, _conv : String, r
   }
   if !matched {
     match self.extra.local_models.in_flight_local_files.get(req_id) {
-      Some((_c, thread, _reply_to, items)) => {
+      Some((saved_conv, thread, text, reply_to, items)) => {
         matched = true
         self.extra.local_models.in_flight_local_files.remove(req_id)
-        self.restore_local_items(thread, items)
+        let target_conv = if saved_conv != "" { saved_conv } else { _conv }
+        if self.can_restore_local_send(target_conv, thread, text, reply_to, items) {
+          self.restore_local_items(thread, items)
+        } else {
+          self.clear_local_items(thread, items)
+        }
       }
       None => ()
     }
@@ -372,12 +569,12 @@ fn Bridge::try_send_staged_local_files(self : Bridge, thread : String, text : St
   }
   let ws = self.upload_workspace_for(thread)
   let conv = self.resolve_thread_conv(thread)
-  if ws == "" || conv == "" {
+  if ws == "" || conv == "" || self.ports.core.is_conv_unavailable(conv) {
     return false
   }
   self.extra.local_models.staged_local_files.remove(thread)
   let req_id = self.extra.local_models.fresh_send_id()
-  self.extra.local_models.in_flight_local_files.set(req_id, (conv, thread, reply_to, staged))
+  self.extra.local_models.in_flight_local_files.set(req_id, (conv, thread, text, reply_to, staged))
   let files : Array[(String, String, String)] = []
   let mut atts = self.more.attachments.of(thread)
   for item in staged {
@@ -418,7 +615,7 @@ fn Bridge::try_send_mixed_local_files(
   }
   let ws = self.upload_workspace_for(thread)
   let conv = self.resolve_thread_conv(thread)
-  if ws == "" || conv == "" {
+  if ws == "" || conv == "" || self.ports.core.is_conv_unavailable(conv) {
     return false
   }
   self.extra.local_models.staged_local_files.remove(thread)
@@ -430,6 +627,10 @@ fn Bridge::try_send_mixed_local_files(
     local_files.push((item.1, item.2, item.3))
   }
   self.more.attachments = self.more.attachments.with(thread, atts)
+  let cloud_orders : Array[Int] = []
+  for cf in cloud_files {
+    cloud_orders.push(self.model.attachment_order_of(cf.1))
+  }
   self.extra.local_models.mixed_sends.push(MixedLocalSend::{
     req_id,
     thread,
@@ -437,6 +638,7 @@ fn Bridge::try_send_mixed_local_files(
     text,
     reply_to,
     cloud_files: cloud_files.copy(),
+    cloud_orders,
     local_items: staged,
     local_blocks: None,
   })

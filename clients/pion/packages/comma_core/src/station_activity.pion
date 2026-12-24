@@ -200,6 +200,7 @@ fn Core::follow_stations(self : Core) -> Unit {
         if wanted.get(id) != Some(f.ws) {
           self.stop_following(f)
           st.followed.remove(id)
+          self.maybe_drop_computer_link(f.ws, f.station)
         }
       None => ()
     }
@@ -577,7 +578,7 @@ fn Core::on_mesh_chunk(self : Core, id : Int, bytes : Bytes) -> Unit {
 
 ///|
 /// Whether this host stays on and keeps the account's stations followed whether shown or not (`alwaysLinked`: the
-/// desktop app, where it carries the clients' iroh).
+/// desktop app).
 pub fn Core::set_stations_always(self : Core, on : Bool) -> Unit {
   self.stations.always = on
 }

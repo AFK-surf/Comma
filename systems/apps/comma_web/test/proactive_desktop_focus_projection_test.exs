@@ -494,6 +494,518 @@ defmodule CommaWeb.ProactiveDesktopFocusProjectionTest do
         assert item["url"] == long_valid_url
       end
     end
+
+    test "12 newer passive draft_ready items do not crowd out 3 older explicit feedback items" do
+      owner = "u_focus_reserve_explicit"
+      profile = base_profile(owner)
+
+      conv =
+        %{"metadata" => %{}}
+        |> tr!(owner, "tr_observe", "exp_acc", @now_ms - 60_000, %{
+          "anchor" => "github:acme/payments/pull/1001",
+          "source_url" => "https://github.com/acme/payments/pull/1001",
+          "title" => "Accepted billing retry",
+          "source_refs" => [ref_github()]
+        })
+        |> accept_and_link!(owner, "exp_acc", @now_ms - 60_000, "task_exp_acc")
+        |> tr!(owner, "tr_observe", "exp_dis", @now_ms - 55_000, %{
+          "anchor" => "github:acme/payments/pull/1002",
+          "source_url" => "https://github.com/acme/payments/pull/1002",
+          "title" => "Dismissed noisy digest",
+          "source_refs" => [ref_github()]
+        })
+        |> tr!(owner, "tr_dismiss", "exp_dis", @now_ms - 55_000)
+        |> tr!(owner, "tr_observe", "exp_str", @now_ms - 51_000, %{
+          "anchor" => "github:acme/payments/pull/1003",
+          "source_url" => "https://github.com/acme/payments/pull/1003",
+          "title" => "Steered rollout plan",
+          "source_refs" => [ref_github()]
+        })
+        |> tr!(owner, "tr_draft", "exp_str", @now_ms - 50_500, %{
+          "draft_id" => "pdr_exp_str",
+          "draft_rev" => 1,
+          "source_refs" => [ref_github()]
+        })
+        |> tr!(owner, "tr_draft", "exp_str", @now_ms - 50_000, %{
+          "draft_id" => "pdr_exp_str",
+          "draft_rev" => 2,
+          "steer" => true,
+          "source_refs" => [ref_github()]
+        })
+
+      {conv, passive_drafts} =
+        Enum.reduce(1..12, {conv, []}, fn i, {c, rows} ->
+          root = "pas_#{String.pad_leading(Integer.to_string(i), 2, "0")}"
+          draft_id = "pdr_#{root}"
+          ts = @now_ms - 30_000 + i * 1_000
+
+          c =
+            c
+            |> tr!(owner, "tr_observe", root, ts - 100, %{
+              "anchor" => "github:acme/payments/pull/#{2000 + i}",
+              "source_url" => "https://g.co/p/#{i}",
+              "title" => "Passive #{i}",
+              "source_refs" => [ref_github()]
+            })
+            |> tr!(owner, "tr_draft", root, ts, %{
+              "draft_id" => draft_id,
+              "draft_rev" => 1,
+              "source_refs" => [ref_github()]
+            })
+
+          epoch = MailInteraction.tr_entries(c)[MailInteraction.tr_key(root)]["message_id"]
+
+          row =
+            draft_row(%{
+              id: draft_id,
+              root_key: root,
+              title: "Passive #{i}",
+              intent_epoch: epoch
+            })
+
+          {c, [row | rows]}
+        end)
+
+      entries = MailInteraction.tr_entries(conv)
+      steered_epoch = entries[MailInteraction.tr_key("exp_str")]["message_id"]
+
+      drafts = [
+        draft_row(%{
+          id: "pdr_exp_str",
+          draft_rev: 2,
+          root_key: "exp_str",
+          title: "Steered rollout plan",
+          intent_epoch: steered_epoch
+        })
+        | passive_drafts
+      ]
+
+      projected =
+        ProactiveOwnerContext.project_desktop_focus(entries, drafts, owner, profile, conv, @now)
+
+      assert length(projected) <= 8
+      assert byte_size(Jason.encode!(projected)) <= 1_200
+
+      explicit_statuses =
+        projected
+        |> Enum.map(& &1["status"])
+        |> Enum.filter(&(&1 in ~w(accepted_task draft_steered dismissed)))
+
+      assert explicit_statuses == ["draft_steered", "dismissed", "accepted_task"]
+      assert Enum.any?(projected, &(&1["status"] == "draft_ready"))
+      assert hd(projected)["title"] == "Passive 12"
+
+      updated_at_list = Enum.map(projected, & &1["updatedAt"])
+      assert updated_at_list == Enum.sort(updated_at_list, :desc)
+    end
+
+    test "6 heavy explicit items and 5 passive items share byte budget without starving either side" do
+      owner = "u_focus_heavy_mix"
+      profile = base_profile(owner)
+      heavy_url = "https://github.com/acme/payments/pull/" <> String.duplicate("8", 220)
+
+      conv =
+        Enum.reduce(1..6, %{"metadata" => %{}}, fn i, c ->
+          root = "hexp_#{i}"
+          ts = @now_ms - 50_000 + i * 1_000
+
+          c
+          |> tr!(owner, "tr_observe", root, ts, %{
+            "anchor" => "github:acme/payments/pull/#{3000 + i}",
+            "source_url" => heavy_url,
+            "title" => "Heavy explicit #{i} " <> String.duplicate("x", 40),
+            "source_refs" => [ref_github()]
+          })
+          |> accept_and_link!(owner, root, ts, "task_hexp_#{i}")
+        end)
+
+      {conv, passive_drafts} =
+        Enum.reduce(1..5, {conv, []}, fn i, {c, rows} ->
+          root = "hpas_#{i}"
+          draft_id = "pdr_#{root}"
+          ts = @now_ms - 10_000 + i * 1_000
+
+          c =
+            c
+            |> tr!(owner, "tr_observe", root, ts - 100, %{
+              "anchor" => "github:acme/payments/pull/#{3100 + i}",
+              "source_url" => "https://g.co/hp/#{i}",
+              "title" => "Short passive #{i}",
+              "source_refs" => [ref_github()]
+            })
+            |> tr!(owner, "tr_draft", root, ts, %{
+              "draft_id" => draft_id,
+              "draft_rev" => 1,
+              "source_refs" => [ref_github()]
+            })
+
+          epoch = MailInteraction.tr_entries(c)[MailInteraction.tr_key(root)]["message_id"]
+
+          row =
+            draft_row(%{
+              id: draft_id,
+              root_key: root,
+              title: "Short passive #{i}",
+              intent_epoch: epoch
+            })
+
+          {c, [row | rows]}
+        end)
+
+      projected =
+        ProactiveOwnerContext.project_desktop_focus(
+          MailInteraction.tr_entries(conv),
+          passive_drafts,
+          owner,
+          profile,
+          conv,
+          @now
+        )
+
+      assert byte_size(Jason.encode!(projected)) <= 1_200
+      assert length(projected) <= 8
+      assert Enum.any?(projected, &(&1["status"] == "accepted_task"))
+      assert Enum.any?(projected, &(&1["status"] == "draft_ready"))
+
+      updated_at_list = Enum.map(projected, & &1["updatedAt"])
+      assert updated_at_list == Enum.sort(updated_at_list, :desc)
+    end
+
+    test "5 short explicit items and 1 passive item backfill all 6 items in recency order" do
+      owner = "u_focus_backfill"
+      profile = base_profile(owner)
+
+      conv =
+        Enum.reduce(1..5, %{"metadata" => %{}}, fn i, c ->
+          root = "bfexp_#{i}"
+          ts = @now_ms - 20_000 + i * 1_000
+
+          c
+          |> tr!(owner, "tr_observe", root, ts, %{
+            "anchor" => "github:acme/payments/pull/#{4000 + i}",
+            "source_url" => "https://g.co/be/#{i}",
+            "title" => "E#{i}",
+            "source_refs" => [ref_github()]
+          })
+          |> accept_and_link!(owner, root, ts, "task_bfexp_#{i}")
+        end)
+        |> tr!(owner, "tr_observe", "bfpas_1", @now_ms - 5_100, %{
+          "anchor" => "github:acme/payments/pull/4101",
+          "source_url" => "https://g.co/bp/1",
+          "title" => "P1",
+          "source_refs" => [ref_github()]
+        })
+        |> tr!(owner, "tr_draft", "bfpas_1", @now_ms - 5_000, %{
+          "draft_id" => "pdr_bfpas_1",
+          "draft_rev" => 1,
+          "source_refs" => [ref_github()]
+        })
+
+      entries = MailInteraction.tr_entries(conv)
+      epoch = entries[MailInteraction.tr_key("bfpas_1")]["message_id"]
+
+      drafts = [
+        draft_row(%{
+          id: "pdr_bfpas_1",
+          root_key: "bfpas_1",
+          title: "P1",
+          intent_epoch: epoch
+        })
+      ]
+
+      projected =
+        ProactiveOwnerContext.project_desktop_focus(entries, drafts, owner, profile, conv, @now)
+
+      assert length(projected) == 6
+      assert byte_size(Jason.encode!(projected)) <= 1_200
+      assert Enum.map(projected, & &1["title"]) == ["P1", "E5", "E4", "E3", "E2", "E1"]
+    end
+
+    test "single explicit item larger than 2/3 byte reserve (and unable to coexist with passive) is preserved over passive" do
+      owner = "u_focus_long_single"
+      profile = base_profile(owner)
+      long_url = "https://github.com/acme/payments/pull/" <> String.duplicate("7", 470)
+      long_title = String.duplicate("A", 120)
+
+      conv =
+        %{"metadata" => %{}}
+        |> tr!(owner, "tr_observe", "big_exp", @now_ms - 10_000, %{
+          "anchor" => "github:acme/payments/pull/5001",
+          "source_url" => long_url,
+          "title" => long_title,
+          "source_refs" => [ref_github()]
+        })
+        |> accept_and_link!(owner, "big_exp", @now_ms - 10_000, "task_big_exp")
+        |> tr!(owner, "tr_observe", "small_pas", @now_ms - 5_100, %{
+          "anchor" => "github:acme/payments/pull/5002",
+          "source_url" => "https://g.co/sp/1",
+          "title" => "SP1",
+          "source_refs" => [ref_github()]
+        })
+        |> tr!(owner, "tr_draft", "small_pas", @now_ms - 5_000, %{
+          "draft_id" => "pdr_small_pas",
+          "draft_rev" => 1,
+          "source_refs" => [ref_github()]
+        })
+
+      entries = MailInteraction.tr_entries(conv)
+      epoch = entries[MailInteraction.tr_key("small_pas")]["message_id"]
+
+      drafts = [
+        draft_row(%{
+          id: "pdr_small_pas",
+          root_key: "small_pas",
+          title: "SP1",
+          intent_epoch: epoch
+        })
+      ]
+
+      # At max_bytes = 800, explicit_byte_reserve = 533; the single explicit item (~734B)
+      # exceeds 533B and cannot coexist with the passive item (~135B), so explicit wins alone.
+      projected =
+        ProactiveOwnerContext.project_desktop_focus(
+          entries,
+          drafts,
+          owner,
+          profile,
+          conv,
+          @now,
+          max_bytes: 800
+        )
+
+      assert length(projected) == 1
+      assert hd(projected)["status"] == "accepted_task"
+      assert byte_size(Jason.encode!(projected)) > div(800 * 2, 3)
+      assert byte_size(Jason.encode!(projected)) <= 800
+    end
+
+    test "oversized newest explicit item does not block smaller explicit feedback under tight byte budget" do
+      owner = "u_focus_oversized_explicit"
+      profile = base_profile(owner)
+      oversized_url = "https://github.com/acme/payments/pull/" <> String.duplicate("9", 220)
+
+      conv =
+        %{"metadata" => %{}}
+        |> tr!(owner, "tr_observe", "e3", @now_ms - 40_000, %{
+          "anchor" => "github:acme/payments/pull/7003",
+          "source_url" => "https://g.co/3",
+          "title" => "E3",
+          "source_refs" => [ref_github()]
+        })
+        |> accept_and_link!(owner, "e3", @now_ms - 40_000, "task_e3")
+        |> tr!(owner, "tr_observe", "e2", @now_ms - 30_000, %{
+          "anchor" => "github:acme/payments/pull/7002",
+          "source_url" => oversized_url,
+          "title" => "E2 oversized",
+          "source_refs" => [ref_github()]
+        })
+        |> accept_and_link!(owner, "e2", @now_ms - 30_000, "task_e2")
+        |> tr!(owner, "tr_observe", "p2", @now_ms - 20_100, %{
+          "anchor" => "github:acme/payments/pull/7012",
+          "source_url" => "https://g.co/2",
+          "title" => "P2",
+          "source_refs" => [ref_github()]
+        })
+        |> tr!(owner, "tr_draft", "p2", @now_ms - 20_000, %{
+          "draft_id" => "pdr_p2",
+          "draft_rev" => 1,
+          "source_refs" => [ref_github()]
+        })
+        |> tr!(owner, "tr_observe", "p3", @now_ms - 10_100, %{
+          "anchor" => "github:acme/payments/pull/7013",
+          "source_url" => "https://g.co/p3",
+          "title" => "P3",
+          "source_refs" => [ref_github()]
+        })
+        |> tr!(owner, "tr_draft", "p3", @now_ms - 10_000, %{
+          "draft_id" => "pdr_p3",
+          "draft_rev" => 1,
+          "source_refs" => [ref_github()]
+        })
+
+      entries = MailInteraction.tr_entries(conv)
+
+      drafts = [
+        draft_row(%{
+          id: "pdr_p2",
+          root_key: "p2",
+          title: "P2",
+          intent_epoch: entries[MailInteraction.tr_key("p2")]["message_id"]
+        }),
+        draft_row(%{
+          id: "pdr_p3",
+          root_key: "p3",
+          title: "P3",
+          intent_epoch: entries[MailInteraction.tr_key("p3")]["message_id"]
+        })
+      ]
+
+      # max_items: 2, max_bytes: 300 -> E2 (>300B) is skipped, P3 and E3 coexist.
+      two_slots =
+        ProactiveOwnerContext.project_desktop_focus(
+          entries,
+          drafts,
+          owner,
+          profile,
+          conv,
+          @now,
+          max_items: 2,
+          max_bytes: 300
+        )
+
+      assert Enum.map(two_slots, & &1["title"]) == ["P3", "E3"]
+      assert byte_size(Jason.encode!(two_slots)) <= 300
+
+      # max_items: 1, max_bytes: 300 -> explicit feedback E3 wins the sole slot.
+      one_slot =
+        ProactiveOwnerContext.project_desktop_focus(
+          entries,
+          drafts,
+          owner,
+          profile,
+          conv,
+          @now,
+          max_items: 1,
+          max_bytes: 300
+        )
+
+      assert Enum.map(one_slot, & &1["title"]) == ["E3"]
+      assert byte_size(Jason.encode!(one_slot)) <= 300
+    end
+
+    test "two medium explicit items do not starve a larger newest passive draft under default 1,200B budget" do
+      owner = "u_focus_no_passive_starve"
+      profile = base_profile(owner)
+      medium_exp_url = "https://github.com/acme/payments/pull/" <> String.duplicate("6", 200)
+      large_pas_url = "https://github.com/acme/payments/pull/" <> String.duplicate("5", 330)
+
+      conv =
+        %{"metadata" => %{}}
+        |> tr!(owner, "tr_observe", "e1", @now_ms - 30_000, %{
+          "anchor" => "github:acme/payments/pull/8001",
+          "source_url" => medium_exp_url,
+          "title" => "E1 " <> String.duplicate("x", 20),
+          "source_refs" => [ref_github()]
+        })
+        |> accept_and_link!(owner, "e1", @now_ms - 30_000, "task_e1")
+        |> tr!(owner, "tr_observe", "e2", @now_ms - 20_000, %{
+          "anchor" => "github:acme/payments/pull/8002",
+          "source_url" => medium_exp_url,
+          "title" => "E2 " <> String.duplicate("x", 20),
+          "source_refs" => [ref_github()]
+        })
+        |> accept_and_link!(owner, "e2", @now_ms - 20_000, "task_e2")
+        |> tr!(owner, "tr_observe", "p1", @now_ms - 10_100, %{
+          "anchor" => "github:acme/payments/pull/8003",
+          "source_url" => large_pas_url,
+          "title" => "P1 " <> String.duplicate("y", 20),
+          "source_refs" => [ref_github()]
+        })
+        |> tr!(owner, "tr_draft", "p1", @now_ms - 10_000, %{
+          "draft_id" => "pdr_p1",
+          "draft_rev" => 1,
+          "source_refs" => [ref_github()]
+        })
+
+      entries = MailInteraction.tr_entries(conv)
+
+      drafts = [
+        draft_row(%{
+          id: "pdr_p1",
+          root_key: "p1",
+          title: "P1 " <> String.duplicate("y", 20),
+          intent_epoch: entries[MailInteraction.tr_key("p1")]["message_id"]
+        })
+      ]
+
+      projected =
+        ProactiveOwnerContext.project_desktop_focus(entries, drafts, owner, profile, conv, @now)
+
+      assert Enum.map(projected, & &1["status"]) == ["draft_ready", "accepted_task"]
+      assert Enum.map(projected, &String.slice(&1["title"], 0, 2)) == ["P1", "E2"]
+      assert byte_size(Jason.encode!(projected)) <= 1_200
+    end
+
+    test "passive-only, explicit-only, and explicit :statuses filter keep original behavior" do
+      owner = "u_focus_pure_and_filtered"
+      profile = base_profile(owner)
+
+      {pas_conv, pas_drafts} =
+        Enum.reduce(1..10, {%{"metadata" => %{}}, []}, fn i, {c, rows} ->
+          root = "only_pas_#{i}"
+          draft_id = "pdr_#{root}"
+          ts = @now_ms - 20_000 + i * 1_000
+
+          c =
+            c
+            |> tr!(owner, "tr_observe", root, ts - 100, %{
+              "anchor" => "github:acme/payments/pull/#{6000 + i}",
+              "source_url" => "https://g.co/op/#{i}",
+              "title" => "OP#{i}",
+              "source_refs" => [ref_github()]
+            })
+            |> tr!(owner, "tr_draft", root, ts, %{
+              "draft_id" => draft_id,
+              "draft_rev" => 1,
+              "source_refs" => [ref_github()]
+            })
+
+          epoch = MailInteraction.tr_entries(c)[MailInteraction.tr_key(root)]["message_id"]
+          row = draft_row(%{id: draft_id, root_key: root, title: "OP#{i}", intent_epoch: epoch})
+          {c, [row | rows]}
+        end)
+
+      pas_projected =
+        ProactiveOwnerContext.project_desktop_focus(
+          MailInteraction.tr_entries(pas_conv),
+          pas_drafts,
+          owner,
+          profile,
+          pas_conv,
+          @now
+        )
+
+      assert length(pas_projected) == 8
+      assert Enum.map(pas_projected, & &1["title"]) == Enum.map(10..3//-1, &"OP#{&1}")
+
+      # Explicit :statuses filter only returns matching statuses and ignores cross-category reserve.
+      mixed_conv =
+        pas_conv
+        |> tr!(owner, "tr_observe", "filt_exp", @now_ms - 30_000, %{
+          "anchor" => "github:acme/payments/pull/6999",
+          "source_url" => "https://g.co/fe/1",
+          "title" => "FE1",
+          "source_refs" => [ref_github()]
+        })
+        |> accept_and_link!(owner, "filt_exp", @now_ms - 30_000, "task_filt_exp")
+
+      filtered_passive =
+        ProactiveOwnerContext.project_desktop_focus(
+          MailInteraction.tr_entries(mixed_conv),
+          pas_drafts,
+          owner,
+          profile,
+          mixed_conv,
+          @now,
+          statuses: ["draft_ready"]
+        )
+
+      assert length(filtered_passive) == 8
+      assert Enum.all?(filtered_passive, &(&1["status"] == "draft_ready"))
+
+      filtered_explicit =
+        ProactiveOwnerContext.project_desktop_focus(
+          MailInteraction.tr_entries(mixed_conv),
+          pas_drafts,
+          owner,
+          profile,
+          mixed_conv,
+          @now,
+          statuses: ["accepted_task"]
+        )
+
+      assert Enum.map(filtered_explicit, & &1["title"]) == ["FE1"]
+    end
   end
 
   describe "privacy, revocation, scope mute, and state isolation negative cases" do
@@ -1030,7 +1542,7 @@ defmodule CommaWeb.ProactiveDesktopFocusProjectionTest do
       refute rendered_zh =~ "Item 6 overflow"
     end
 
-    test "attention_input/9 omits empty desktopFocus and attention_messages/5 places desktopFocus in KV-cache prefix between notebook and matters" do
+    test "attention omits empty desktopFocus and puts it before sorted extras and candidates when present" do
       item_a = %{
         "id" => "cand_a",
         "title" => "Candidate A",
@@ -1056,8 +1568,7 @@ defmodule CommaWeb.ProactiveDesktopFocusProjectionTest do
         }
       ]
 
-      notebook =
-        "# Comma notebook\n\n## Active on desktop\n\n- [PR #42](#{@github_url}) — draft ready (PRD)\n"
+      notebook = "# Comma notebook"
 
       focus = [
         %{
@@ -1083,31 +1594,56 @@ defmodule CommaWeb.ProactiveDesktopFocusProjectionTest do
         ProactiveCheck.attention_input([item_b], [], [], @now, matters, notebook, nil, [], focus)
 
       assert input_a["desktopFocus"] == focus
+      extras = %{"zExtra" => 1, "aExtra" => 2}
 
       [
         _,
         %{role: "user", content: prefix_a},
         %{role: "user", runtime_trailing: true, content: suffix_a}
       ] =
-        RecommendationRenderer.attention_messages(input_a, "en", "UTC", @now)
+        RecommendationRenderer.attention_messages(
+          Map.merge(input_a, extras),
+          "en",
+          "UTC",
+          @now
+        )
 
       [
         _,
         %{role: "user", content: prefix_b},
         %{role: "user", runtime_trailing: true, content: suffix_b}
       ] =
-        RecommendationRenderer.attention_messages(input_b, "en", "UTC", @now)
+        RecommendationRenderer.attention_messages(
+          Map.merge(input_b, extras),
+          "en",
+          "UTC",
+          @now
+        )
 
-      {nb_pos, _} = :binary.match(prefix_a, "\"notebook\":")
-      {df_pos, _} = :binary.match(prefix_a, "\"desktopFocus\":")
-      {matters_pos, _} = :binary.match(prefix_a, "\"matters\":")
+      assert %{"notebook" => ^notebook, "matters" => ^matters, "conversation" => []} =
+               Jason.decode!(prefix_a)
 
-      assert nb_pos < df_pos
-      assert df_pos < matters_pos
       assert prefix_a == prefix_b
-      refute String.contains?(prefix_a, "\"candidates\":")
-      assert String.contains?(suffix_a, "\"candidates\":")
-      assert String.contains?(suffix_b, "\"candidates\":")
+
+      for {input, now} <- [{empty_input, @now}, {input_a, DateTime.add(@now, 60, :second)}] do
+        [_, %{content: ^prefix_a}, %{runtime_trailing: true, content: tail}] =
+          RecommendationRenderer.attention_messages(Map.merge(input, extras), "en", "UTC", now)
+
+        refute tail == suffix_a
+        assert Jason.decode!(tail)["desktopFocus"] == input["desktopFocus"]
+        assert Jason.decode!(tail)["currentTime"] == DateTime.to_iso8601(now)
+      end
+
+      for tail <- [suffix_a, suffix_b] do
+        keys = Jason.decode!(tail, objects: :ordered_objects) |> Enum.map(&elem(&1, 0))
+
+        assert keys ==
+                 ~w(desktopFocus aExtra zExtra contentSchema canInvestigate currentTime candidates)
+
+        assert Jason.decode!(tail)["desktopFocus"] == focus
+      end
+
+      refute Map.has_key?(Jason.decode!(prefix_a), "candidates")
     end
   end
 

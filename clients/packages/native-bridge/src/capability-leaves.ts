@@ -4774,6 +4774,8 @@ export type BrowserSitePermissionsInput = z.infer<
 /** Page actions in the browser page menu that the caller window performs. */
 export const browserPageMenuItemSchema = z.enum(["import-sign-ins", "open-external"]);
 export type BrowserPageMenuItem = z.infer<typeof browserPageMenuItemSchema>;
+/** How long a closed panel takes to go back to its label. Main keeps the window up for it. */
+export const pointToAskCloseMs = 240;
 // The window gets only what it draws. Main keeps the selection, file and Home identities.
 const pointToAskView = z.object({
   selection: z.number(),
@@ -4781,7 +4783,16 @@ const pointToAskView = z.object({
   bridgeOwned: z.boolean().optional(),
   originX: z.number(),
   originY: z.number(),
-  anchor: z.object({ x: z.number(), y: z.number() }).optional(),
+  /** The panel's near corner, whether it grows up from there, and the limits it stays in. */
+  anchor: z
+    .object({
+      x: z.number(),
+      y: z.number(),
+      up: z.boolean(),
+      top: z.number(),
+      bottom: z.number(),
+    })
+    .optional(),
   bounds: z
     .object({ x: z.number(), y: z.number(), w: z.number(), h: z.number() })
     .optional(),
@@ -4839,7 +4850,9 @@ const pointToAskView = z.object({
 export type PointToAskView = z.infer<typeof pointToAskView>;
 const pointToAskAction = z.union([
   z.object({ action: z.literal("interactive"), value: z.boolean() }).strict(),
-  z.object({ action: z.enum(["ready", "cancel", "retry", "openMain"]) }).strict(),
+  z
+    .object({ action: z.enum(["ready", "paint", "cancel", "retry", "openMain"]) })
+    .strict(),
   z
     .object({ action: z.enum(["hover", "select"]), x: z.number(), y: z.number() })
     .strict(),
@@ -4854,13 +4867,6 @@ const pointToAskAction = z.union([
     .strict(),
   z.object({ action: z.literal("submit"), text: z.string().min(1) }).strict(),
   z.object({ action: z.literal("fillBack"), messageId: z.string().min(1) }).strict(),
-  z
-    .object({
-      action: z.literal("paint"),
-      mode: z.enum(["picking", "panel"]),
-      height: z.number().positive(),
-    })
-    .strict(),
 ]);
 export type PointToAskAction = z.infer<typeof pointToAskAction>;
 export const pointToAskActCapability = defineNativeCapability({

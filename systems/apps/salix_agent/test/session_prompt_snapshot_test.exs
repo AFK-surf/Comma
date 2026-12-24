@@ -78,6 +78,407 @@ defmodule SalixAgent.SessionPromptSnapshotTest do
     {:ok, agent: agent}
   end
 
+  test "only the current platform Router prompt can enter the Codex prefix", %{agent: agent} do
+    record = SalixAgent.TestSupport.create_control_agent!(agent, %{"role" => "router"})
+    {:ok, id} = SalixStore.RuntimeIds.persisted_router_session_id(record)
+    {:ok, _} = Fleet.ensure_started(agent, create: false)
+
+    deliver = fn source ->
+      billing = %{"surface" => "comma", "entrypoint" => "im_router", "router_agent_id" => agent}
+      payload = %{content: "hello", session_id: id, billing_context: billing}
+      CaptureLLM.script([done_response("done")])
+      {:ok, _} = SalixAgent.deliver(agent, payload, source_message_id: source)
+      assert_agent_sessions_settled!(agent)
+      assert_received {:llm_request, [head | _], [_ | _]}
+      head
+    end
+
+    head = deliver.("initial")
+    assert head[:static_router_instructions] == true
+    assert head.content == read_session!(agent, id).system_prompt
+    {:ok, config} = SalixAgent.RoundConfig.build_runtime_session_config(agent, "router", %{})
+    runtime = SalixAgent.AgentRuntimeConfig.from_control(record)
+
+    assert head.content ==
+             SalixAgent.ToolPolicy.session_prompt(
+               "router",
+               runtime.prompts,
+               agent,
+               :internal,
+               config.tool_disclosure,
+               config
+             )
+
+    {:ok, _} = SalixAgent.Control.configure(agent, %{"router_system_prompt" => "Custom"})
+    refute deliver.("custom")[:static_router_instructions]
+    {:ok, _} = SalixAgent.Control.configure(agent, %{"router_system_prompt" => ""})
+
+    assert deliver.("reset")[:static_router_instructions]
+    ctx = %{agent_id: agent, tenant_id: record["tenant_id"], group_id: record["group_id"]}
+
+    {:ok, event} =
+      SalixAgent.SkillStore.prepare_group_create(ctx, %{
+        "skill_id" => "custom",
+        "name" => "custom",
+        "description" => "Group text",
+        "content" => "Custom"
+      })
+
+    {:ok, :created} =
+      SalixAgent.SkillStore.commit_operation("create-" <> agent, :created, [event])
+
+    refute deliver.("skill")[:static_router_instructions]
+  end
+
+  test "fallback agent instructions and guest policy exclude a Router", %{agent: agent} do
+    record = SalixAgent.TestSupport.create_control_agent!(agent, %{"role" => "router"})
+    runtime = SalixAgent.AgentRuntimeConfig.from_control(record)
+
+    for override <- [
+          %{prompts: %{"system_prompt" => "Custom"}},
+          %{purpose: SalixStore.TenantProfiles.guest_router_purpose()}
+        ] do
+      {:ok, config} =
+        SalixAgent.RoundConfig.build_runtime_session_config(agent, "router", %{
+          control_record: Map.merge(runtime, override)
+        })
+
+      refute config[:static_router_prompt]
+    end
+  end
+
+  test "a Group search manual with editable target names stays in instructions", %{agent: agent} do
+    record = SalixAgent.TestSupport.create_control_agent!(agent, %{"role" => "router"})
+    target = SalixStore.Ids.new_group_id(record["tenant_id"])
+    SalixAgent.TestSupport.create_control_group!(target, %{"name" => "Editable"})
+
+    SalixAgent.TestSupport.create_control_group!(record["group_id"], %{
+      "search_group_ids" => [target]
+    })
+
+    {:ok, config} = SalixAgent.RoundConfig.build_runtime_session_config(agent, "router", %{})
+
+    assert Enum.any?(
+             config.tool_disclosure["tools"],
+             &(&1["name"] == "group.search_conversations")
+           )
+
+    refute config[:static_router_prompt]
+  end
+
+  @route %{
+    base_url: "subscription://worker/v1",
+    model: "gpt-6.2-sol",
+    prompt_cache_key: "key",
+    reasoning: %{"effort" => "high"}
+  }
+  @tools [%{"name" => "read", "input_schema" => %{"type" => "object"}}]
+  @billing %{"surface" => "comma", "entrypoint" => "im_router", "router_agent_id" => "agent"}
+  @im_input %{
+    id: 1,
+    role: "user",
+    content: "Question",
+    source_message_id: "im",
+    accepted_input:
+      {1, "user_message", "im", %{"source_message_id" => "im", "billing_context" => @billing}}
+  }
+  @prompt "  Fixed instructions\n"
+  @config %{
+    "role" => "router",
+    "canonical_router" => true,
+    "restricted" => false,
+    "tools" => @tools,
+    "protocol" => :neutral,
+    "mode" => "stream",
+    static_router_prompt: @prompt
+  }
+
+  defp request(config, patch \\ %{}) do
+    session =
+      SalixVerifiedKernel.Session.new("agent", @session_id)
+      |> SalixVerifiedKernel.Session.export()
+      |> Map.merge(%{
+        status: :idle,
+        system_prompt: @prompt,
+        billing_context: @billing,
+        messages: [@im_input],
+        next_message_id: 2
+      })
+      |> Map.merge(patch)
+      |> SalixVerifiedKernel.Session.open()
+
+    {:ok, result, _} = SalixVerifiedKernel.Session.query(session, :round_request, config)
+    result
+  end
+
+  for context <- [:absent, :empty] do
+    test "a schedule with #{context} billing after an IM turn keeps ordinary instructions", %{
+      agent: agent
+    } do
+      record = SalixAgent.TestSupport.create_control_agent!(agent, %{"role" => "router"})
+      {:ok, id} = SalixStore.RuntimeIds.persisted_router_session_id(record)
+      {:ok, _} = Fleet.ensure_started(agent, create: false)
+
+      help = %{
+        id: "lookup",
+        name: "call",
+        args: %{"tool" => "help", "params" => %{"tool" => "fs.read_file"}}
+      }
+
+      CaptureLLM.script([{:assistant, "", [help]}, done_response("done")])
+      billing = %{@billing | "router_agent_id" => agent}
+      payload = %{content: "hello", session_id: id, billing_context: billing}
+      {:ok, _} = SalixAgent.deliver(agent, payload, source_message_id: "im")
+      assert_agent_sessions_settled!(agent)
+      assert_received {:llm_request, [initial | _], [_ | _]}
+      assert_received {:llm_request, [continued | history], [_ | _]}
+      assert initial[:static_router_instructions]
+      assert continued[:static_router_instructions]
+      assert Enum.any?(history, &(&1[:tool_call_id] == "lookup"))
+
+      schedule = %{content: "run", session_id: id, kind: "schedule", role: "user"}
+
+      schedule =
+        if unquote(context) == :empty,
+          do: Map.put(schedule, :billing_context, %{}),
+          else: schedule
+
+      CaptureLLM.script([done_response("done")])
+
+      {:ok, _} =
+        SalixAgent.deliver(agent, schedule,
+          source_message_id: "schedule:1:1",
+          surface: "schedule"
+        )
+
+      assert_agent_sessions_settled!(agent)
+      assert_received {:llm_request, [next | _] = messages, tools}
+      assert read_session!(agent, id).billing_context == billing
+      refute next[:static_router_instructions]
+
+      assert :json.decode(encode(@route, messages, tools, "stream"))["instructions"] ==
+               String.trim(next.content)
+    end
+  end
+
+  test "an inherited billing context cannot qualify an empty or mixed activation" do
+    other = %{
+      id: 2,
+      role: "user",
+      content: "schedule",
+      source_message_id: "other",
+      accepted_input: {2, "user_message", "other", %{"source_message_id" => "other"}}
+    }
+
+    foreign = %{@billing | "router_agent_id" => "other"}
+
+    wrong = %{
+      other
+      | accepted_input:
+          {2, "user_message", "other",
+           %{"source_message_id" => "other", "billing_context" => foreign}}
+    }
+
+    for messages <- [
+          [],
+          [Map.delete(@im_input, :accepted_input)],
+          [%{@im_input | source_message_id: "different"}],
+          [%{other | id: 1}, %{@im_input | id: 2}],
+          [@im_input, other],
+          [@im_input, wrong],
+          [@im_input, %{id: 2, role: "runtime", content: "wake"}]
+        ] do
+      refute hd(request(@config, %{messages: messages, next_message_id: 3}))[
+               :static_router_instructions
+             ]
+    end
+  end
+
+  test "a tool wake must match a call from the current IM activation" do
+    assistant = %{
+      id: 2,
+      role: "assistant",
+      content: "",
+      tool_calls: [%{id: "a", name: "read", args: %{}}]
+    }
+
+    result = %{id: 3, role: "tool", tool_call_id: "a", content: "ok"}
+    payload = %{"type" => "tool_call_completed", "source_tool_call_id" => "a"}
+
+    wake = %{
+      id: 5,
+      role: "runtime",
+      type: payload["type"],
+      source_tool_call_id: "a",
+      content: "done",
+      accepted_input: {3, "runtime_message", "result", payload}
+    }
+
+    call = [@im_input, assistant, result]
+
+    current = %{
+      @im_input
+      | id: 4,
+        source_message_id: "new",
+        accepted_input:
+          {2, "user_message", "new",
+           %{"source_message_id" => "new", "billing_context" => @billing}}
+    }
+
+    eligible = fn messages, ack ->
+      hd(request(@config, %{messages: messages, last_ack_message_id: ack, next_message_id: 6}))[
+        :static_router_instructions
+      ]
+    end
+
+    assert eligible.(call ++ [wake], 0)
+    refute eligible.(call ++ [wake], 3)
+    refute eligible.(call ++ [current, wake], 3)
+    refute eligible.([@im_input, wake], 0)
+    refute eligible.(call ++ [Map.put(wake, :trusted_origin_source_message_ids, ["other"])], 0)
+  end
+
+  test "defaulted modes never authorize the Router prefix" do
+    config = Map.merge(@config, %{"protocol" => "responses", "cfg" => @route})
+
+    for candidate <- [
+          Map.delete(config, "mode"),
+          %{config | "mode" => nil},
+          %{config | "mode" => false}
+        ] do
+      assert request(candidate) == request(Map.delete(candidate, :static_router_prompt))
+    end
+  end
+
+  test "the kernel binds the marker to the current canonical Comma IM Router snapshot" do
+    [head | _] = request(@config)
+
+    assert %{role: "summary", system_part: "static_prompt", static_router_instructions: true} =
+             head
+
+    for change <- [
+          %{"role" => "worker"},
+          %{"role" => "guest"},
+          %{"restricted" => true},
+          %{"canonical_router" => false},
+          %{static_router_prompt: "other"}
+        ] do
+      refute hd(request(Map.merge(@config, change)))[:static_router_instructions]
+    end
+
+    for key <- ["role", "restricted", "canonical_router", :static_router_prompt] do
+      refute hd(request(Map.delete(@config, key)))[:static_router_instructions]
+    end
+
+    for billing <- [
+          %{@billing | "surface" => "bridge"},
+          %{@billing | "entrypoint" => "conversation_message"},
+          %{@billing | "router_agent_id" => "other"}
+          | Enum.map(Map.keys(@billing), &Map.delete(@billing, &1))
+        ] do
+      refute hd(request(@config, %{billing_context: billing}))[:static_router_instructions]
+    end
+  end
+
+  test "both request paths preserve tool calls, reverse results and Codex options" do
+    call = fn id -> %{id: id, name: "read", args: %{}} end
+
+    history = [
+      @im_input,
+      %{id: 2, role: "assistant", content: "", tool_calls: [call.("a"), call.("b")]},
+      %{id: 3, role: "tool", tool_call_id: "b", content: "second"},
+      %{id: 4, role: "tool", tool_call_id: "a", content: "first"},
+      %{id: 5, role: "assistant", content: "", tool_calls: [call.("c")]},
+      %{id: 6, role: "tool", tool_call_id: "c", content: "third"}
+    ]
+
+    state = %{messages: history, next_message_id: 7}
+
+    for mode <- ["complete", "stream"], model <- ["gpt-6.2-sol", "gpt-6.3-astra"] do
+      route = %{@route | model: model}
+      config = Map.merge(@config, %{"protocol" => "responses", "cfg" => route, "mode" => mode})
+      plain = :json.decode(request(Map.delete(config, :static_router_prompt), state))
+      encoded = request(config, state)
+      assert encoded == encode(route, request(@config, state), @tools, mode)
+      body = :json.decode(encoded)
+      assert byte_size(body["instructions"]) == 47
+      assert plain["instructions"] == String.trim(@prompt)
+
+      developer = %{
+        "role" => "developer",
+        "content" => [%{"type" => "input_text", "text" => plain["instructions"]}]
+      }
+
+      assert body == %{
+               plain
+               | "instructions" => body["instructions"],
+                 "input" => [developer | plain["input"]]
+             }
+
+      assert Enum.flat_map(body["input"], &List.wrap(&1["call_id"])) == ~w(a b b a c c)
+      assert [_ | _] = body["tools"]
+      assert body["prompt_cache_key"] == route.prompt_cache_key
+      assert body["reasoning"] == route.reasoning
+    end
+  end
+
+  defp encode(route, messages, tools, mode),
+    do:
+      SalixVerifiedKernel.Provider.call(
+        :encoded_body,
+        {"responses", route, messages, tools, mode}
+      )
+
+  test "other routes, compacted history and mixed instructions keep the original bytes" do
+    for patch <- [
+          %{handover: %{"generation" => 1}},
+          %{summary: "History"},
+          %{
+            provider_compaction: %{
+              "protocol" => "responses",
+              "items" => [%{"type" => "compaction"}]
+            }
+          }
+        ] do
+      config =
+        Map.merge(@config, %{"protocol" => "responses", "cfg" => @route, "mode" => "stream"})
+
+      assert request(config, patch) == request(Map.delete(config, :static_router_prompt), patch)
+    end
+
+    [head, user] = request(@config)
+
+    replay = %{
+      role: "assistant",
+      provider_meta: %{"responses_items" => [%{"type" => "compaction"}]}
+    }
+
+    for {route, first, tail, tools, mode} <- [
+          {%{@route | model: "gpt-6.1-sol"}, head, [user], @tools, "stream"},
+          {%{@route | base_url: "https://api.openai.com/v1"}, head, [user], @tools, "complete"},
+          {@route, head, [user], [], "stream"},
+          {@route, head, [user], @tools, "compact"},
+          {@route, %{head | content: " "}, [user], @tools, "stream"},
+          {@route, %{head | system_part: "handover_preamble"}, [user], @tools, "stream"},
+          {@route, head, [%{role: "provider_context", content: ""}, user], @tools, "stream"},
+          {@route, head, [%{role: "summary", content: ""}, user], @tools, "stream"},
+          {@route, head, [%{role: "system", content: "Other"}, user], @tools, "stream"},
+          {@route, head, [user, head], @tools, "stream"},
+          {@route, head, [user, replay], @tools, "stream"}
+        ] do
+      plain = Map.delete(first, :static_router_instructions)
+
+      assert encode(route, [first | tail], tools, mode) ==
+               encode(route, [plain | tail], tools, mode)
+    end
+
+    plain = Map.delete(head, :static_router_instructions)
+    forged = Map.put(plain, "static_router_instructions", true)
+
+    assert encode(@route, [forged, user], @tools, "stream") ==
+             encode(@route, [plain, user], @tools, "stream")
+  end
+
   test "normal activations apply configured instructions and retain earlier messages", %{
     agent: agent
   } do

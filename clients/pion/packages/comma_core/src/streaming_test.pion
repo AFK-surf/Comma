@@ -1,0 +1,163 @@
+import "comma_protocol"
+import "json"
+
+fn stream_frame(core : Core, c : ChatState, rev : Int, text : String) -> Unit {
+  let kind = if rev == 0 { "started" } else { "delta" }
+  let frame = "data: {\"type\":\"message_draft_\{kind}\",\"draft_id\":\"d\",\"response_key\":\"k\",\"revision\":\{rev},\"source_message_ids\":[\"m200\"],\"delta\":\"x\",\"text\":\"\{text}\"}\n\n"
+  core.on_chat_chunk(c, 1, frame.to_bytes())
+}
+
+fn stream_view(core : Core, id : String) -> ChatView {
+  match core.chat_view(id) { Some(v) => v; None => abort("chat missing") }
+}
+
+test "streaming draft keeps history and unrelated signals stable" {
+  let core = FakeHost::new(test_host_info()).core
+  let c = core.chat("g", "b")
+  c.kind = "user_chat"
+  c.stream_id = Some(1)
+  c.phase = ReadPhase::Following
+  c.presentation = comma_protocol::reconcile_draft_snapshot(comma_protocol::begin_draft_stream(c.presentation, c.incarnation), c.incarnation, None)
+  fill_history(c)
+  let other = core.chat("g", "a")
+  other.messages.push(c.messages[0])
+  core.live.home.status = HomeStatus::Ready("a")
+  stream_frame(core, c, 0, "x")
+  let signals = CoreSignals::new(core)
+  let first = stream_view(core, "b")
+  let before = core.projected_rows
+  let mut home = 0
+  let mut cards = 0
+  let mut body = "x"
+  for i in 1..<51 {
+    let h = signals.seen_home
+    let k = signals.cards_version.untracked()
+    body = body + "x"
+    stream_frame(core, c, i, body)
+    let _ = signals.apply(core)
+    if signals.seen_home != h { home += 1 }
+    if signals.cards_version.untracked() != k { cards += 1 }
+    debug_assert(core.draft_tick("a") == 0 && core.draft_tick("b") == i, "only B advanced")
+    debug_assert(stream_view(core, "a").rows.length() == 1, "other chat")
+    let v = stream_view(core, "b")
+    debug_assert(v.rows.length() == 201 && v.rows[200] is ChatRow::Draft(d) && d.text == body, "draft \{i}")
+  }
+  let built = core.projected_rows - before
+  debug_assert(first.rows[200] is ChatRow::Draft(d) && d.text == "x", "prior snapshot")
+  debug_assert(built == 0 && home == 0 && cards == 0, "history=\{built} home=\{home} cards=\{cards}")
+
+  let cached = stream_view(core, "b")
+  c.stream_history = None
+  let fresh = stream_view(core, "b")
+  for i in 0..<200 {
+    debug_assert(cached.rows[i] is ChatRow::Message(x) && fresh.rows[i] is ChatRow::Message(y) && x.raw.eq(y.raw), "history \{i}")
+  }
+  debug_assert(cached.rows[200] is ChatRow::Draft(x) && fresh.rows[200] is ChatRow::Draft(y) &&
+    x.text == y.text && x.revision == y.revision && x.response_key == y.response_key && x.draft_id == y.draft_id &&
+    x.conversation_id == y.conversation_id && x.source_message_ids == y.source_message_ids &&
+    x.status is comma_protocol::DraftStatus::Streaming && y.status is comma_protocol::DraftStatus::Streaming, "full draft")
+
+  core.live.home.status = HomeStatus::Ready("b")
+  core.live.ver_home += 1
+  let _ = signals.apply(core)
+  let prior = signals.cards_version.untracked()
+  stream_frame(core, c, 51, body + "x")
+  let _ = signals.apply(core)
+  debug_assert(signals.home_chat.untracked().chat is Some(v) && v.rows[200] is ChatRow::Draft(d) &&
+    d.text == body + "x" && signals.cards_version.untracked() == prior, "Home streams without touching cards")
+
+  c.canonical = true
+  let update = "data: {\"type\":\"message\",\"message\":{\"message_id\":\"m1\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"edited\"}]}}\n\n"
+  let delta = "data: {\"type\":\"message_draft_delta\",\"draft_id\":\"d\",\"response_key\":\"k\",\"revision\":52,\"source_message_ids\":[\"m200\"],\"delta\":\"x\"}\n\n"
+  core.on_chat_chunk(c, 1, (delta + update).to_bytes())
+  let _ = signals.apply(core)
+  debug_assert(signals.cards_version.untracked() > prior && signals.home_chat.untracked().chat is Some(v) &&
+    v.rows[0] is ChatRow::Message(m) && m.text() == "edited", "mixed batch refreshes history")
+  let version = signals.cards_version.untracked()
+  merge_messages(c, [qd_question("q", 201)])
+  core.bump_cards()
+  let _ = signals.apply(core)
+  debug_assert(signals.cards_version.untracked() > version && core.chat_cards("b").questions.length() == 1 &&
+    stream_view(core, "b").rows[200] is ChatRow::Message(m) && m.message_id == "q", "card inserted")
+  merge_messages(c, [qd_answer("answer", "q", seq=202)])
+  core.bump_cards()
+  let _ = signals.apply(core)
+  debug_assert(core.chat_cards("b").questions[0].state is CardState::Answered(_) &&
+    stream_view(core, "b").rows.length() == 203, "answer replaces open state")
+  c.sends.push(PendingSend::{ client_request_id: "send", text: "retry", status: SendStatus::Sending, created_at: 0L, message_type: None })
+  core.set_send_status(c, "send", SendStatus::Sending)
+  debug_assert(stream_view(core, "b").rows[202] is ChatRow::Outgoing(s) && s.status is SendStatus::Sending, "pending")
+  core.set_send_status(c, "send", SendStatus::Failed("offline"))
+  debug_assert(stream_view(core, "b").rows[202] is ChatRow::Outgoing(s) && s.status is SendStatus::Failed(_), "send failed")
+  core.discard_send("b", "send")
+  debug_assert(stream_view(core, "b").rows[202] is ChatRow::Draft(_), "discard removes pending row")
+  core.set_chat_scope("b", Some(comma_protocol::ThreadScope::Main))
+  debug_assert(stream_view(core, "b").rows.length() == 1, "removed history stays gone")
+  core.read_failed(c, comma_protocol::ApiError::{ code: "session_changed", status: Some(409), message: "" })
+  debug_assert(stream_view(core, "b").error == Some("session_changed") && !stream_view(core, "b").live, "lease ended")
+  core.forget_task_snapshot("g", "b")
+  debug_assert(core.chat_view("b").is_none(), "evicted")
+  core.forget_account_state()
+  let _ = core.chat("g", "a")
+  debug_assert(stream_view(core, "a").rows.length() == 0, "same id on a different account")
+}
+
+
+test "streaming draft keeps context until the same message enters history" {
+  let core = FakeHost::new(test_host_info()).core
+  let c = core.chat("g", "ctx")
+  let _ = stream_view(core, "ctx")
+  c.context_req = 9
+  let page = "{\"data\":[{\"message_id\":\"old\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"before\"}]}]}"
+  core.on_message_context("ctx", 9, "old", json::parse(page).unwrap_or(json::Json::Null))
+  debug_assert(stream_view(core, "ctx").rows.length() == 1, "context appears")
+  merge_messages(c, [qd_question("old", 1)], prepend=true)
+  let v = stream_view(core, "ctx")
+  debug_assert(v.rows.length() == 1 && v.rows[0] is ChatRow::Message(m) && question_of(m).is_some(), "history supersedes context")
+}
+
+fn fill_history(c : ChatState) -> Unit {
+  for i in 1..<201 {
+    let raw = "{\"message_id\":\"m\{i}\",\"seq\":\{i},\"kind\":\"message\",\"actor_type\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}"
+    match comma_protocol::decode_message(json::parse(raw).unwrap_or(json::Json::Null), "$") {
+      Ok(m) => c.messages.push(m)
+      Err(_) => abort("history")
+    }
+  }
+}
+
+test "typing updates the composer and its write without projecting history or unrelated signals" {
+  let h = FakeHost::new(test_host_info())
+  let core = h.core
+  core.account_key = "u"
+  let c = core.chat("g", "b")
+  fill_history(c)
+  core.live.home.status = HomeStatus::Ready("a")
+  let _ = core.chat("g", "a")
+  let signals = CoreSignals::new(core)
+  debug_assert(stream_view(core, "b").rows.length() == 200, "warm")
+  let before = core.projected_rows
+  let mut home = 0
+  let mut cards = 0
+  let mut text = ""
+  for _ in 0..<50 {
+    let old = signals.chats_version.untracked()
+    let hv = signals.seen_home
+    let cv = signals.cards_version.untracked()
+    text = text + "x"
+    core.set_composer("b", text)
+    let _ = signals.apply(core)
+    if signals.seen_home != hv { home += 1 }
+    if signals.cards_version.untracked() != cv { cards += 1 }
+    let v = stream_view(core, "b")
+    debug_assert(v.composer == text && v.rows.length() == 200 && signals.chats_version.untracked() != old, "live composer")
+    debug_assert(core.drafts().contains(("b", text)), "kept immediately")
+  }
+  let built = core.projected_rows - before
+  debug_assert(built == 0 && home == 0 && cards == 0, "typing history=\{built} home=\{home} cards=\{cards}")
+  let writes = core.take_draft_writes()
+  debug_assert(writes.length() == 1 && writes[0] is StoreOp::Put(_, value) && value == text, "exit writes latest")
+  core.set_composer("a", "home")
+  let _ = signals.apply(core)
+  debug_assert(signals.home_chat.untracked().chat is Some(v) && v.composer == "home", "direct Home edit")
+}

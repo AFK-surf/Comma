@@ -1,0 +1,549 @@
+// The Proactivity API worker against a server that takes a request and never answers it (a connection left half open by
+// sleep or a network change): the request ends by its timeout, or at once when what it runs under goes, and the next
+// one is answered. And the muted sites' cap.
+//
+// A loopback server on a real socket stands in for the API. It lets a silent connection go by itself after five
+// seconds, and every wait here has an end, so a client that never does fails its test instead of holding it.
+
+import "comma_host"
+import "comma_net"
+import "comma_store"
+import "comma_tls"
+import "ui"
+
+enum PtPeer {
+  // Takes the request, says nothing.
+  Silent
+  // Says 200 and a part of the body, then nothing.
+  Partial
+  // Refuses with 400 and no length: only the connection's close would end its answer, and it is held open.
+  Refusing
+}
+
+// How long a test waits for what must come, and an answered request's own time.
+let PT_WAIT_MS : Int64 = 20_000L
+
+let PT_DRAFTS : String = "{\"drafts\":[]}"
+
+fn pt_read_request(w : World, fd : Int) -> Unit {
+  let mut got = ""
+  while true {
+    if !comma_tls::plain_readable(fd, 5000) { return }
+    let more = tcp_read(w, fd, 65536)
+    if more.length() == 0 { return }
+    got = got + more
+    let at = got.index_of("\r\n\r\n")
+    if at < 0 { continue }
+    let mut body = 0
+    for line in got.slice(0, at).to_string().split("\r\n") {
+      let l = line.to_string()
+      if l.starts_with("content-length:") { body = l.slice(15, l.length()).to_string().trim().to_string().to_int().unwrap_or(0) }
+    }
+    if got.length() >= at + 4 + body { return }
+  }
+}
+
+// Runs `client` against a server whose first connections are `peers` and which answers every later one 200
+// `PT_DRAFTS`. `client` is given its address and a channel told as each of `peers` has its request. Says, for each of
+// `peers`, whether the client let go of it.
+fn pt_with_server(w : World, peers : Array[PtPeer], client : (String, Channel[Int]) -> Unit) -> Array[Bool] {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  debug_assert(listener >= 0, "loopback listener")
+  let origin = "http://127.0.0.1:" + tcp_local_port(w, listener).to_string()
+  let asked : Channel[Int] = Channel::new(16)
+  let let_go : Channel[Bool] = Channel::new(16)
+  let stop = AtomicInt::new(0)
+  let kinds = peers.to_imm()
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let mut n = 0
+      while stop.load() == 0 {
+        if !comma_tls::plain_readable(listener, 20) { continue }
+        let fd = tcp_accept(w, listener)
+        pt_read_request(w, fd)
+        if n < kinds.length() {
+          match kinds[n] {
+            PtPeer::Silent => ()
+            PtPeer::Partial => { let _ = tcp_write(w, fd, "HTTP/1.1 200 OK\r\ncontent-length: 4096\r\n\r\n{\"ok\":true,\"task_id\":\"t") }
+            PtPeer::Refusing => { let _ = tcp_write(w, fd, "HTTP/1.1 400 Bad Request\r\n\r\n{\"error\":\"denied\"}") }
+          }
+          let _ = asked.send(n)
+          let _ = let_go.send(comma_tls::plain_readable(fd, 5000) && tcp_read(w, fd, 1).length() == 0)
+        } else {
+          let _ = tcp_write(w, fd, "HTTP/1.1 200 OK\r\ncontent-length: " + PT_DRAFTS.length().to_string() + "\r\n\r\n" + PT_DRAFTS)
+        }
+        tcp_close(w, fd)
+        n = n + 1
+      }
+    })
+    client(origin, asked)
+    stop.store(1)
+  })
+  tcp_close(w, listener)
+  let out : Array[Bool] = []
+  while let_go.recv_timeout(0L) is Ok(Some(b)) { out.push(b) }
+  out
+}
+
+// The API worker's own loop and step, signed in as the test account, each answer also told on `said`.
+fn pt_worker(
+  w : World,
+  ctx : ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv],
+  origin : String,
+  live : Mutex[ProactivityLiveGate],
+  said : Channel[ProactivityApiEv],
+  timeout_ms : (ProactivityApiCmd) -> Int64,
+) -> Unit {
+  let place = comma_host::Place::{ memory: true, dir: comma_store::temp_dir(), keychain_service: "test" }
+  ctx.run_loop(fn(cmd : ProactivityApiCmd, emit : (ProactivityApiEv) -> Unit) {
+    proactivity_api_step(
+      w, origin, place, cmd,
+      fn(ev : ProactivityApiEv) { emit(ev); let _ = said.send(ev) },
+      live,
+      read_identity=Some(fn() { Some(("tok", "u1", "lin@example.com")) }),
+      timeout_ms~,
+    )
+  })
+}
+
+fn pt_next(said : Channel[ProactivityApiEv]) -> ProactivityApiEv {
+  match said.recv_timeout(PT_WAIT_MS) { Ok(Some(ev)) => ev; _ => abort("no answer from the worker") }
+}
+
+// Waits until the server has the request of its peer `n`.
+fn pt_on_wire(asked : Channel[Int], n : Int, what : String) -> Unit {
+  match asked.recv_timeout(PT_WAIT_MS) { Ok(Some(got)) => debug_assert(got == n, what); _ => abort(what) }
+}
+
+// The draft asked cut short, what follows it given its time.
+fn pt_short(cmd : ProactivityApiCmd) -> Int64 {
+  if cmd is ProactivityApiCmd::ListDrafts(_, _) { PT_WAIT_MS } else { 150L }
+}
+
+// Far past the server's five seconds: only a cut can end the request first.
+fn pt_long(_cmd : ProactivityApiCmd) -> Int64 {
+  60_000L
+}
+
+// The next request after a cut is answered 200: the worker went on.
+fn pt_goes_on(api_w : ui::Worker[ProactivityApiCmd, ProactivityApiEv], said : Channel[ProactivityApiEv], auth_epoch : Int, name : String) -> Unit {
+  let _ = api_w.send(ProactivityApiCmd::ListDrafts("ws-next", auth_epoch))
+  while true {
+    if pt_next(said) is ProactivityApiEv::DraftsListed("ws-next", _, ok, _) {
+      debug_assert(ok, name + ": the next request got its 200")
+      return
+    }
+  }
+}
+
+fn pt_gate() -> Mutex[ProactivityLiveGate] {
+  let live = proactivity_live_gate()
+  live.with_lock(fn(g : ProactivityLiveGate) -> Unit {
+    g.auth_epoch = 1
+    g.workspace_id = "ws-1"
+    g.proposals_enabled = true
+    g.preferences_enabled = true
+  })
+  live
+}
+
+test "proactivity timeout: a request never answered ends by its timeout, and the next one is answered" (w : World) {
+  let stamp = LiveStamp::{ session_id: r3_session(), auth_epoch: 1, privacy_epoch: 0, workspace_id: "ws-1", roots_gen: None }
+  let draft = ProactivityApiCmd::StreamDraft(7, "ws-1", "draft-1", Some(1), Some(stamp))
+  let lease = ProactivityApiCmd::PreviewLease(8, "ws-1", "draft-1", 1, 10_000L)
+  let apply = ProactivityApiCmd::ApplyTask("ws-1", "r-1", ProposalLane::LaneR, Some("draft-1"), Some(1), "ie-1", 1, true, ApplyCall::{ req_id: 3, station: None, live: Some(stamp) })
+  let timed = PreviewApiError::{ error_code: "timeout", retryable: true }
+  let network = PreviewApiError::{ error_code: "network", retryable: true }
+  // (an Apply cut off may have been taken: never told as one that did nothing)
+  let applied = ProactivityApiEv::ApplyTaskDone("r-1", Some(1), 1, true, ApplyTaskResult::Failed("network", true, false), 3)
+  for c in [
+    ("a draft, silent", PtPeer::Silent, draft, ProactivityApiEv::PreviewDone(7, Err(timed))),
+    ("a draft, cut in its body", PtPeer::Partial, draft, ProactivityApiEv::PreviewDone(7, Err(timed))),
+    ("a lease, silent", PtPeer::Silent, lease, ProactivityApiEv::PreviewLeaseDone(8, Err(network))),
+    ("an Apply, cut in its body", PtPeer::Partial, apply, applied),
+    ("an Apply, refused without an end", PtPeer::Refusing, apply, applied),
+  ] {
+    let (name, peer, cmd, want) = c
+    let live = pt_gate()
+    let (api_w, ctx) : (ui::Worker[ProactivityApiCmd, ProactivityApiEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) = ui::Worker::pair()
+    let said : Channel[ProactivityApiEv] = Channel::new(16)
+    let got : Array[ProactivityApiEv] = []
+    let let_go = pt_with_server(w, [peer], fn(origin, _asked) {
+      scope(w, fn(s : Scope) -> Unit {
+        spawn(s, fn() -> Unit { pt_worker(w, ctx, origin, live, said, pt_short) })
+        let _ = api_w.send(cmd)
+        let _ = api_w.send(ProactivityApiCmd::ListDrafts("ws-1", 1))
+        got.push(pt_next(said))
+        got.push(pt_next(said))
+        api_w.close()
+      })
+    })
+    debug_assert(let_go == [true], name + ": the client let the connection go")
+    debug_assert(got[0] == want, name + ": answered as timed out")
+    debug_assert(got[1] == ProactivityApiEv::DraftsListed("ws-1", 1, true, [].to_imm()), name + ": the next request got its 200")
+    debug_assert(live.with_lock(fn(g : ProactivityLiveGate) -> Bool { g.api_call is None }), name + ": nothing left on the wire")
+  }
+}
+
+test "proactivity timeout: quitting, another account or workspace, or closing the preview ends the draft on the wire at once" (w : World) {
+  for case in ["quit", "another account", "another workspace", "preview closed"] {
+    let now = 60_000L
+    let live = proactivity_live_gate()
+    let (api_w, ctx) : (ui::Worker[ProactivityApiCmd, ProactivityApiEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) = ui::Worker::pair()
+    let said : Channel[ProactivityApiEv] = Channel::new(64)
+    let host = ProactivityHost::new(None, None, supported=true, api_worker=Some(api_w), now_ms=fn() { now }, live~)
+    r3_boot_as(host, r3_session())
+    let anchor = r3_front(host, "https://github.com", now)
+    r3_offer(host, anchor, w2a_prop(), now)
+    // (what the start asked is not this test's)
+    while ctx.cmds.recv_timeout(0L) is Ok(Some(_)) { () }
+    let let_go = pt_with_server(w, [PtPeer::Silent], fn(origin, asked) {
+      scope(w, fn(s : Scope) -> Unit {
+        spawn(s, fn() -> Unit { pt_worker(w, ctx, origin, live, said, pt_long) })
+        let _ = r3_act(host, w2a_act(ProposalActionKind::Preview), now + 100L)
+        pt_on_wire(asked, 0, case + ": the draft's request is on the wire")
+        match case {
+          "quit" => host.dispose()
+          "another account" => host.apply_config(ProactivityConfig::{ ..restart_cfg(), session_id: "sess-other", workspace_id: "ws-1" })
+          "another workspace" => host.apply_config(ProactivityConfig::{ ..restart_cfg(), session_id: r3_session(), workspace_id: "ws-2" })
+          _ => { let _ = r3_act(host, w2a_act(ProposalActionKind::Collapse), now + 200L) }
+        }
+        debug_assert(pt_next(said) is ProactivityApiEv::PreviewDone(_, Err(_)), case + ": the draft's call is answered")
+        if case != "quit" {
+          pt_goes_on(api_w, said, host.service.governance.auth_epoch, case)
+          host.dispose()
+        }
+      })
+    })
+    debug_assert(let_go == [true], case + ": the client let the connection go")
+  }
+}
+
+test "proactivity timeout: a refinement ends the one before it still on the wire" (w : World) {
+  let now = 60_000L
+  let live = proactivity_live_gate()
+  let (api_w, ctx) : (ui::Worker[ProactivityApiCmd, ProactivityApiEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) = ui::Worker::pair()
+  let said : Channel[ProactivityApiEv] = Channel::new(64)
+  let host = ProactivityHost::new(None, None, supported=true, api_worker=Some(api_w), now_ms=fn() { now }, live~)
+  r3_boot_as(host, r3_session())
+  let anchor = r3_front(host, "https://github.com", now)
+  r3_offer(host, anchor, w2a_prop(), now)
+  let opened = w2a_call(r3_act(host, w2a_act(ProposalActionKind::Preview), now))
+  let _ = w2a_answer(host.service, opened, Ok(w2a_draft(2, "# Plan", false)), now)
+  while ctx.cmds.recv_timeout(0L) is Ok(Some(_)) { () }
+  let let_go = pt_with_server(w, [PtPeer::Silent, PtPeer::Silent], fn(origin, asked) {
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit { pt_worker(w, ctx, origin, live, said, pt_long) })
+      let first = w2a_call(r3_act(host, w2a_act(ProposalActionKind::Steer, instruction=Some("shorter")), now))
+      pt_on_wire(asked, 0, "the first refinement is on the wire")
+      // (the service gave the first one up; its request is still out)
+      let _ = w2a_answer(host.service, first, Err(PreviewApiError::{ error_code: "network", retryable: true }), now)
+      let second = w2a_call(r3_act(host, w2a_act(ProposalActionKind::Steer, instruction=Some("as a table")), now))
+      debug_assert(second is Some(_), "the second refinement is asked")
+      pt_on_wire(asked, 1, "the second refinement took its place")
+      debug_assert(pt_next(said) is ProactivityApiEv::PreviewDone(_, Err(_)), "the first one's call is answered")
+      let _ = host.drain()
+      debug_assert((match host.service.inline_preview() { Some(p) => p.steer_busy; None => false }), "its late answer leaves the second one running")
+      host.dispose()
+    })
+  })
+  debug_assert(let_go == [true, true], "the client let both go")
+}
+
+fn pt_preview(kind : PreviewArtifactKind, valid_until_ms : Int64) -> ProactiveDraftPreview {
+  let d = w2a_draft(2, "# Plan", false, valid=valid_until_ms)
+  ProactiveDraftPreview::{ ..d, artifact_kind: kind, expires_at_ms: valid_until_ms + 600_000L }
+}
+
+test "proactivity timeout: closing the preview's window ends its load or renewal on the wire at once" (w : World) {
+  for case in ["loading", "a draft's renewal", "an image's renewal", "loading, its revision unknown"] {
+    let mut now = 1_700_000_000_000L
+    let live = proactivity_live_gate()
+    let (api_w, ctx) : (ui::Worker[ProactivityApiCmd, ProactivityApiEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) = ui::Worker::pair()
+    let said : Channel[ProactivityApiEv] = Channel::new(64)
+    let ports = PreviewWindowPorts::{ ..preview_window_ports(), open: fn() { 99 }, front: fn(_wid) { true }, close: fn(_wid) { () }, wake_at: fn(_at) { () } }
+    let host = ProactivityHost::new(None, None, supported=true, api_worker=Some(api_w), now_ms=fn() { now }, wall_ms=Some(fn() { now }), preview_ports=ports, live~)
+    r3_boot_as(host, r3_session())
+    while ctx.cmds.recv_timeout(0L) is Ok(Some(_)) { () }
+    let renews = case == "a draft's renewal" || case == "an image's renewal"
+    if renews {
+      host.open_draft_preview("draft-1", Some(2))
+      let id = match ctx.cmds.recv_timeout(0L) { Ok(Some((_, ProactivityApiCmd::PreviewDraft(id, _, _, _, _)))) => id; _ => abort("no draft asked") }
+      let kind = if case == "a draft's renewal" { PreviewArtifactKind::Prd } else { PreviewArtifactKind::Image }
+      ctx.emit(ProactivityApiEv::PreviewDone(id, Ok(pt_preview(kind, now + 30_000L))))
+      host.drain()
+      debug_assert(host.preview_manager.shown() is Some(_), case + ": open")
+      now += 26_000L
+    }
+    let known = case != "loading, its revision unknown"
+    let let_go = pt_with_server(w, [PtPeer::Silent], fn(origin, asked) {
+      scope(w, fn(s : Scope) -> Unit {
+        spawn(s, fn() -> Unit { pt_worker(w, ctx, origin, live, said, pt_long) })
+        if renews { host.drain() } else { host.open_draft_preview("draft-1", if known { Some(2) } else { None }) }
+        pt_on_wire(asked, 0, case + ": its request is on the wire")
+        host.preview_window_closed(99)
+        if known {
+          let first = pt_next(said)
+          debug_assert((match first { ProactivityApiEv::PreviewDone(_, Err(_)) | ProactivityApiEv::PreviewLeaseDone(_, Err(_)) => true; _ => false }), case + ": its call is answered")
+          pt_goes_on(api_w, said, host.service.governance.auth_epoch, case)
+        } else {
+          // (as Electron's: its answer says which revision to discard, so it runs on to its own timeout)
+          let runs = live.with_lock(fn(g : ProactivityLiveGate) -> Bool { match g.api_call { Some(c) => !c.intr.fired(); None => false } })
+          debug_assert(runs, case + ": left to find its revision")
+        }
+        host.dispose()
+      })
+    })
+    debug_assert(let_go == [true], case + ": the client let the connection go")
+  }
+}
+
+// A signed-in host over `api_w`, its preview window 99.
+fn pt_window_host(api_w : ui::Worker[ProactivityApiCmd, ProactivityApiEv], live : Mutex[ProactivityLiveGate], now : () -> Int64) -> ProactivityHost {
+  let ports = PreviewWindowPorts::{ ..preview_window_ports(), open: fn() { 99 }, front: fn(_wid) { true }, close: fn(_wid) { () }, wake_at: fn(_at) { () } }
+  let host = ProactivityHost::new(None, None, supported=true, api_worker=Some(api_w), now_ms=now, wall_ms=Some(now), preview_ports=ports, live~)
+  r3_boot_as(host, r3_session())
+  host
+}
+
+fn pt_queued(ctx : ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) -> Array[ProactivityApiCmd] {
+  let out : Array[ProactivityApiCmd] = []
+  while ctx.cmds.recv_timeout(0L) is Ok(Some((_, cmd))) { out.push(cmd) }
+  out
+}
+
+fn pt_load_id(cmds : Array[ProactivityApiCmd]) -> Int {
+  for c in cmds { if c is ProactivityApiCmd::PreviewDraft(id, _, _, _, _) { return id } }
+  abort("no draft asked")
+}
+
+// The revision of `draft_id` asked discarded, if any was.
+fn pt_discards(cmds : Array[ProactivityApiCmd], draft_id : String) -> Option[Int] {
+  for c in cmds { if c is ProactivityApiCmd::PreviewDiscard(_, _, d, rev) && d == draft_id { return Some(rev) } }
+  None
+}
+
+test "proactivity timeout: a draft opened twice, the first load's failure in, closes for good" {
+  let now = 1_700_000_000_000L
+  let (api_w, ctx) : (ui::Worker[ProactivityApiCmd, ProactivityApiEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) = ui::Worker::pair()
+  let host = pt_window_host(api_w, proactivity_live_gate(), fn() { now })
+  let _ = pt_queued(ctx)
+  host.open_draft_preview("draft-1", Some(2))
+  let first = pt_load_id(pt_queued(ctx))
+  host.open_draft_preview("draft-1", Some(2))
+  let second = pt_load_id(pt_queued(ctx))
+  debug_assert(first != second, "asked twice")
+  ctx.emit(ProactivityApiEv::PreviewDone(first, Err(PreviewApiError::{ error_code: "network", retryable: true })))
+  host.drain()
+  host.preview_window_closed(99)
+  debug_assert(pt_discards(pt_queued(ctx), "draft-1") == Some(2), "closed: its revision discarded")
+  ctx.emit(ProactivityApiEv::PreviewDone(second, Ok(pt_preview(PreviewArtifactKind::Prd, now + 30_000L))))
+  host.drain()
+  debug_assert(host.preview_manager.shown() is None && host.preview_manager.state() is ProactiveDraftPreviewState::None, "the late draft opens nothing")
+  host.dispose()
+}
+
+test "proactivity timeout: another draft opened ends the renewal of the one shown" (w : World) {
+  let mut now = 1_700_000_000_000L
+  let live = proactivity_live_gate()
+  let said : Channel[ProactivityApiEv] = Channel::new(64)
+  let (api_w, ctx) : (ui::Worker[ProactivityApiCmd, ProactivityApiEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) = ui::Worker::pair()
+  let host = pt_window_host(api_w, live, fn() { now })
+  let _ = pt_queued(ctx)
+  host.open_draft_preview("draft-1", Some(2))
+  ctx.emit(ProactivityApiEv::PreviewDone(pt_load_id(pt_queued(ctx)), Ok(pt_preview(PreviewArtifactKind::Prd, now + 30_000L))))
+  host.drain()
+  now += 26_000L
+  let let_go = pt_with_server(w, [PtPeer::Silent, PtPeer::Silent], fn(origin, asked) {
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit { pt_worker(w, ctx, origin, live, said, pt_long) })
+      host.drain()
+      pt_on_wire(asked, 0, "the renewal is on the wire")
+      host.open_draft_preview("draft-2", Some(2))
+      pt_on_wire(asked, 1, "the other draft's load took its place")
+      debug_assert(pt_next(said) is ProactivityApiEv::PreviewDone(_, Err(_)), "the renewal is answered")
+      host.dispose()
+    })
+  })
+  debug_assert(let_go == [true, true], "the client let both go")
+}
+
+test "proactivity timeout: a load closed before its revision was known runs on past another preview, and is discarded" {
+  for moves in [false, true] {
+    let now = 1_700_000_000_000L
+    let live = proactivity_live_gate()
+    let (api_w, ctx) : (ui::Worker[ProactivityApiCmd, ProactivityApiEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) = ui::Worker::pair()
+    let host = pt_window_host(api_w, live, fn() { now })
+    let _ = pt_queued(ctx)
+    let epoch = host.service.governance.auth_epoch
+    host.open_draft_preview("draft-1", None)
+    let load = pt_queued(ctx)[0]
+    let id = pt_load_id([load])
+    let on_wire = match proactivity_api_begin(live, load, epoch) { Some(i) => i; None => abort("not sent") }
+    host.preview_window_closed(99)
+    host.open_draft_preview("draft-2", Some(2))
+    let other = pt_queued(ctx)
+    host.preview_window_closed(99)
+    debug_assert(!on_wire.fired(), "the first load runs on")
+    debug_assert(pt_discards(pt_queued(ctx), "draft-2") == Some(2), "the other is discarded at its revision")
+    if moves {
+      host.apply_config(ProactivityConfig::{ ..restart_cfg(), session_id: "sess-other", workspace_id: "ws-1" })
+      debug_assert(on_wire.fired(), "kept or not, another account ends it")
+    } else {
+      ctx.emit(ProactivityApiEv::PreviewDone(id, Ok(pt_preview(PreviewArtifactKind::Prd, now + 30_000L))))
+      host.drain()
+      debug_assert(host.preview_manager.shown() is None, "it opens nothing")
+      debug_assert(pt_discards(pt_queued(ctx), "draft-1") == Some(2), "discarded at the revision its answer said")
+      debug_assert(live.with_lock(fn(g : ProactivityLiveGate) -> Bool { g.preview_keep.length() == 0 }), "answered: kept no more")
+      live.with_lock(fn(g : ProactivityLiveGate) -> Unit { g.api_call = None })
+      debug_assert(proactivity_api_begin(live, other[0], epoch) is None, "the closed one is never sent")
+    }
+    host.dispose()
+  }
+}
+
+test "proactivity timeout: a kept load still queued as the account or workspace changes is never sent" (w : World) {
+  let place = comma_host::Place::{ memory: true, dir: comma_store::temp_dir(), keychain_service: "test" }
+  for case in ["another account", "another workspace"] {
+    let now = 1_700_000_000_000L
+    let live = proactivity_live_gate()
+    let (api_w, ctx) : (ui::Worker[ProactivityApiCmd, ProactivityApiEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) = ui::Worker::pair()
+    let host = pt_window_host(api_w, live, fn() { now })
+    let _ = pt_queued(ctx)
+    let mut reads = 0
+    let mut sent = 0
+    let step = fn(cmd : ProactivityApiCmd) -> Unit {
+      proactivity_api_step(
+        w, "https://127.0.0.1", place, cmd, fn(ev : ProactivityApiEv) { ctx.emit(ev) }, live,
+        read_identity=Some(fn() { reads += 1; Some(("tok-b", "u2", "mei@example.com")) }),
+        transport=Some(fn(_o, _req, on : (comma_net::ResponseEvent) -> Bool) {
+          sent += 1
+          let _ = on(comma_net::ResponseEvent::Head(200, []))
+          let _ = on(comma_net::ResponseEvent::End)
+        }),
+      )
+    }
+    host.open_draft_preview("draft-1", None)
+    let load = pt_queued(ctx)
+    host.preview_window_closed(99)
+    host.apply_config(match case {
+      "another account" => ProactivityConfig::{ ..restart_cfg(), session_id: "sess-other", workspace_id: "ws-1" }
+      _ => ProactivityConfig::{ ..restart_cfg(), session_id: r3_session(), workspace_id: "ws-2" }
+    })
+    // (only now does the worker come to it)
+    for cmd in load { step(cmd) }
+    debug_assert(sent == 0, case + ": the old load is never sent")
+    debug_assert(reads == 0, case + ": nor a bearer read for it")
+    host.drain()
+    debug_assert(host.preview_calls.in_flight() == 0, case + ": its call is answered")
+    let _ = pt_queued(ctx)
+    host.open_draft_preview("draft-2", Some(2))
+    for cmd in pt_queued(ctx) { step(cmd) }
+    debug_assert(sent == 1 && reads == 1, case + ": a new preview is sent")
+    host.dispose()
+  }
+}
+
+test "proactivity timeout: no call goes with another account's bearer, and no list with another account's drafts" (w : World) {
+  // The account changes just after the old one's bearer was read, the workspace the same: nothing is sent.
+  let place = comma_host::Place::{ memory: true, dir: comma_store::temp_dir(), keychain_service: "test" }
+  for moves in [false, true] {
+    for c in [
+      (ProactivityApiCmd::ListDrafts("ws-1", 1), ProactivityApiEv::DraftsListed("ws-1", 1, false, [].to_imm())),
+      (ProactivityApiCmd::PreviewDiscard(4, "ws-1", "draft-1", 2), ProactivityApiEv::PreviewDiscardDone(4, Err(PreviewApiError::{ error_code: "network", retryable: true }))),
+    ] {
+      let (cmd, dropped) = c
+      let live = pt_gate()
+      let mut sent = 0
+      let said : Array[ProactivityApiEv] = []
+      proactivity_api_step(
+        w, "https://127.0.0.1", place, cmd, fn(ev : ProactivityApiEv) { said.push(ev) }, live,
+        read_identity=Some(fn() {
+          if moves { live.with_lock(fn(g : ProactivityLiveGate) -> Unit { g.auth_epoch = 2 }) }
+          Some(("tok-a", "u1", "lin@example.com"))
+        }),
+        transport=Some(fn(_o, _req, on : (comma_net::ResponseEvent) -> Bool) {
+          sent += 1
+          let _ = on(comma_net::ResponseEvent::Head(200, []))
+          let _ = on(comma_net::ResponseEvent::End)
+        }),
+      )
+      debug_assert(sent == (if moves { 0 } else { 1 }), "sent only while its account stands")
+      debug_assert(!moves || said == [dropped], "let go, and its caller told")
+    }
+  }
+
+  // Settings' drafts across a change of account in one workspace: the old account's go at once, the new one's are
+  // asked, and an answer to the old account's request is never kept.
+  let (api_w, ctx) : (ui::Worker[ProactivityApiCmd, ProactivityApiEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) = ui::Worker::pair()
+  let host = ProactivityHost::new(None, None, supported=true, api_worker=Some(api_w), now_ms=fn() { 60_000L })
+  r3_boot_as(host, r3_session())
+  while ctx.cmds.recv_timeout(0L) is Ok(Some(_)) { () }
+  let titles = fn() -> Array[String] { let out : Array[String] = []; for d in host.settings_runtime().drafts { out.push(d.title) }; out }
+  let list = fn(cmd : ProactivityApiCmd, title : String) -> Unit {
+    let body = "{\"drafts\":[{\"draft_id\":\"d1\",\"draft_rev\":2,\"root_key\":\"r\",\"mail_key\":\"m\",\"title\":\"" + title + "\",\"expires_at_ms\":99}]}"
+    if interpret_proactivity_api_response(cmd, 200, body) is Some(ev) { ctx.emit(ev) }
+    host.drain()
+  }
+  let asked = fn() -> ProactivityApiCmd {
+    while true {
+      match ctx.cmds.recv_timeout(0L) { Ok(Some((_, ProactivityApiCmd::ListDrafts(ws, epoch)))) => return ProactivityApiCmd::ListDrafts(ws, epoch); Ok(Some(_)) => (); _ => break }
+    }
+    abort("no list asked")
+  }
+  host.list_drafts("ws-1")
+  let of_a = asked()
+  list(of_a, "A's draft")
+  debug_assert(titles() == ["A's draft"], "the first account's drafts")
+  host.apply_config(ProactivityConfig::{ ..restart_cfg(), session_id: "sess-other", workspace_id: "ws-1" })
+  debug_assert(titles().length() == 0, "gone with its account")
+  let of_b = asked()
+  debug_assert(of_a != of_b && proactivity_api_admits(host.live, of_b) && !proactivity_api_admits(host.live, of_a), "asked again, for the account now in")
+  list(of_a, "A's draft")
+  debug_assert(titles().length() == 0, "the old account's late answer is dropped")
+  list(of_b, "B's draft")
+  debug_assert(titles() == ["B's draft"], "the new account's own drafts")
+  host.dispose()
+}
+
+test "proactivity timeout: each kind of request has its Electron timeout" {
+  let ms = proactivity_api_timeout_ms
+  debug_assert(ms(ProactivityApiCmd::StreamDraft(1, "ws-1", "d", None, None)) == 90_000L, "a draft written")
+  debug_assert(ms(ProactivityApiCmd::SteerDraft(1, "ws-1", "d", 1, "shorter", true, None)) == 90_000L, "a draft refined")
+  debug_assert(proactivity_api_connect_ms(90_000L) == 10_000L && proactivity_api_connect_ms(4_500L) == 4_500L, "a connect: 10 s at most")
+  debug_assert(ms(ProactivityApiCmd::FileDecide("r", 1, "{}")) == 4_500L, "Lane F's budget")
+  debug_assert(ms(ProactivityApiCmd::PreviewLease(1, "ws-1", "d", 1, 2_500L)) == 2_500L, "what is left of the lease")
+  debug_assert(ms(ProactivityApiCmd::PreviewDraft(1, "ws-1", "d", Some(1), 2_500L)) == 2_500L, "a draft read again for its lease")
+  debug_assert(ms(ProactivityApiCmd::PreviewDraft(1, "ws-1", "d", None, 0L)) == 10_000L, "no time said: the usual one")
+  let (api_w, ctx) : (ui::Worker[ProactivityApiCmd, ProactivityApiEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) = ui::Worker::pair()
+  (PreviewCalls::new(Some(api_w)).api().preview)("ws-1", "d", Some(1), 2_500L, fn(_r) { () })
+  debug_assert(ctx.cmds.recv_timeout(0L) is Ok(Some((_, ProactivityApiCmd::PreviewDraft(_, "ws-1", "d", Some(1), 2_500L)))), "the preview's own time reaches its request")
+  debug_assert(ms(ProactivityApiCmd::ListDrafts("ws-1", 0)) == 10_000L && ms(ProactivityApiCmd::DismissProposal("ws-1", "r-1", "ie-1", None)) == 10_000L, "anything else")
+}
+
+test "proactivity mutes: at most 256 sites, the oldest let go; a restore never pushes one out" {
+  let site = fn(i : Int) -> String { "s" + i.to_string() + ".example.com" }
+  let (svc, anchor) = w2a_service()
+  for i in 0..<257 { let _ = svc.add_muted_site_host(site(i)) }
+  let kept = svc.persisted_governance(0L, 3_000L)
+  debug_assert(kept.muted_site_hosts.length() == 256, "257 muted: 256 kept")
+  debug_assert(kept.muted_site_hosts[0] == site(1) && kept.muted_site_hosts[255] == site(256), "the oldest went, in order")
+  debug_assert(!svc.is_site_muted(site(0)) && svc.is_site_muted(site(1)) && svc.is_site_muted(site(256)), "and only it")
+  // Muted again, a site keeps its place and nothing goes.
+  debug_assert(svc.add_muted_site_host(site(1)).length() == 0 && svc.is_site_muted(site(2)), "already muted: nothing changes")
+
+  // The same from the `···` menu, once the server says it held.
+  let _ = w2a_offer(svc, anchor, w2a_prop(site_host=Some("menu.example.com")), 3_000L)
+  let req = w2a_mute_req(svc.on_file_card_host_event(w2a_act(ProposalActionKind::MuteSite, site_host=Some("menu.example.com")), 3_100L))
+  let _ = svc.on_mute_scope_done(req, "ws-1", Some("menu.example.com"), svc.governance.auth_epoch, true, 3_200L)
+  let after = svc.persisted_governance(0L, 3_300L).muted_site_hosts
+  debug_assert(after.length() == 256 && after[0] == site(2) && after[255] == "menu.example.com", "the menu's mute: the oldest goes too")
+
+  // Restored over a site muted meanwhile: that one stays, the saved ones fill what is left, first to last.
+  let (svc2, _) = w2a_service()
+  let _ = svc2.add_muted_site_host("new.example.com")
+  svc2.stage_persisted_preferences(kept, 0L, 3_000L)
+  let restored = svc2.persisted_governance(0L, 3_100L).muted_site_hosts
+  debug_assert(restored.length() == 256 && restored[0] == "new.example.com", "full, and the new one still there")
+  debug_assert(restored[255] == site(255) && !svc2.is_site_muted(site(256)), "the last saved one finds no room")
+}

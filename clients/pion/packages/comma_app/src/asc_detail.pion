@@ -19,6 +19,7 @@ fn asc_detail(p : view::View, m : comma_app_state::AppModel, layer : comma_ui::L
   let review_last_seq = signals::ref_new(signals::untracked(fn() { current().action_seq }))
   let (review_confirm, close_review_confirm) = asc_review_confirm_dialog(p, m, layer, current, review_leaving)
   let (review_edit, close_review_edit) = asc_review_dialog(p, m, layer, current)
+  let aso_ui = asc_aso_ui(p, m, layer, current)
   p.reacts(fn() {
     let v = current()
     let app_id = match v.status {
@@ -32,13 +33,19 @@ fn asc_detail(p : view::View, m : comma_app_state::AppModel, layer : comma_ui::L
       }
       _ => ""
     }
-    v.workspace + "\u{0}" + m.user_id() + "\u{0}" + app_id + "\u{0}" + sub_id
+    let ver_id = match v.detail {
+      Some(comma_protocol::AscDetail::Aso(aso)) => match aso_version_of(aso) { Some(mv) => mv.id; None => "" }
+      _ => ""
+    }
+    v.workspace + "\u{0}" + m.user_id() + "\u{0}" + app_id + "\u{0}" + v.aso_country + "\u{0}" + sub_id + "\u{0}" + ver_id
   }, fn(_scope : String) {
     if !signals::untracked(fn() { review_leaving.get() }).is_empty() {
       comma_ui::cause(fn() { review_leaving.set([]) })
     }
+    aso_ui.toast_mkt.v = ""
     close_review_confirm()
     close_review_edit()
+    aso_ui.close_all()
   }, at_start=false)
   p.reacts(fn() {
     let v = current()
@@ -50,6 +57,13 @@ fn asc_detail(p : view::View, m : comma_app_state::AppModel, layer : comma_ui::L
       review_last_seq.v = ev.0
       if ev.1 == "review-act" || ev.2 == "review-removed" {
         comma_ui::cause(fn() { review_leaving.set([]) })
+      }
+      if ev.1 == "aso-country" {
+        let pm = aso_ui.toast_mkt.v
+        aso_ui.toast_mkt.v = ""
+        if pm != "" {
+          m.say("", said="asc_aso_market_failed", said_args=[("market", asc_region(comma_protocol::ascii_upper(pm)))], tone=comma_app_state::NoticeTone::NoticeFailed)
+        }
       }
     }
   }, at_start=false)
@@ -63,6 +77,7 @@ fn asc_detail(p : view::View, m : comma_app_state::AppModel, layer : comma_ui::L
       Some(comma_protocol::AscDetail::AppClips(clips)) => asc_app_clips(page, m, current, clips, clip_dlg)
       Some(comma_protocol::AscDetail::XcodeCloud(xc)) => asc_xcode_cloud(page, m, current, xc, xc_open, xc_dlg)
       Some(comma_protocol::AscDetail::AppReview(rev)) => asc_app_review(page, m, layer, current, rev, review_leaving, review_confirm, review_edit)
+      Some(comma_protocol::AscDetail::Aso(aso)) => asc_aso(page, m, layer, current, aso, aso_ui)
       _ => asc_note(page, asc_description(name), wrap=true)
     }
   })

@@ -64,6 +64,29 @@ defmodule CommaWeb.ProactiveCheck.Closure do
 
   # One screened matter: settled now, or a handoff to dispose.
   @doc false
+  def settle_screened(
+        _ctx,
+        _home,
+        _profile,
+        _conversation,
+        %{"due_thread" => review},
+        result,
+        _now
+      ) do
+    case result do
+      {:ok, {:handoff, item, message}} ->
+        [{item, message}]
+
+      {:ok, {tag, _, _}} when tag in [:settle, :settle_local] ->
+        defer_thread(review)
+        []
+
+      _ ->
+        Comma.OpenThreads.retry_review(review.profile_id, [review.version], review.day)
+        []
+    end
+  end
+
   def settle_screened(ctx, home, profile, conversation, matter, result, now) do
     case result do
       {:ok, {:handoff, item, message}} ->
@@ -717,6 +740,8 @@ defmodule CommaWeb.ProactiveCheck.Closure do
   defp clip_resolution_text(_other, _max), do: nil
 
   @doc false
+  def maybe_record_assigned_obligation(_profile, %{"due_thread" => _}, _assessment, _now), do: :ok
+
   def maybe_record_assigned_obligation(
         %RecommendationProfile{id: profile_id} = profile,
         matter,
@@ -958,6 +983,27 @@ defmodule CommaWeb.ProactiveCheck.Closure do
     do: MapSet.member?(settled_ids, id)
 
   def primary_record_settled?(item, _settled_ids), do: QuietHours.synthetic?(item)
+
+  defp defer_thread(%{profile_id: id, version: version, day: day}) do
+    Comma.OpenThreads.defer_reviewed(id, [version], day, SystemsClock.utc_now())
+  end
+
+  defp do_settle([%{"due_thread" => review}], "deferred", _, _, opts, _) do
+    Comma.OpenThreads.defer_reviewed(
+      review.profile_id,
+      [review.version],
+      review.day,
+      SystemsClock.utc_now(),
+      DateTime.from_unix!(Keyword.fetch!(opts, :next_at), :millisecond)
+    )
+
+    {1, MapSet.new()}
+  end
+
+  defp do_settle([%{"due_thread" => review}], outcome, _, _, _, _) do
+    if outcome != "off", do: defer_thread(review)
+    {1, MapSet.new()}
+  end
 
   defp do_settle(items, outcome, urgency, assessment, opts, writer) do
     now_ms = SystemsClock.system_time(:millisecond)

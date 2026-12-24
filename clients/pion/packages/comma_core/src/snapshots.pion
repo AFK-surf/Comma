@@ -34,15 +34,39 @@ fn Core::save_slots(self : Core, slots : Array[(String, Int)]) -> Unit {
 }
 
 fn Core::snapshot(self : Core, key : String, touch~ : Bool = true) -> Option[json::Json] {
+  if self.account_key == "" || self.is_guest() { return None }
   let slots = self.snapshot_slots()
   for i, s in slots {
-    if s.0 == key && self.kept_json(snapshot_slot(s.1)) is Some(v) && v.get_str("key") == Some(key) {
-      if touch && i + 1 < slots.length() {
-        let _ = slots.remove(i)
-        slots.push(s)
-        self.save_slots(slots)
+    if s.0 == key {
+      match self.kept_json(snapshot_slot(s.1)) {
+        Some(v) =>
+        if v.get_str("key") == Some(key) {
+          match v.get("value") {
+            Some(payload) => {
+              if touch && i + 1 < slots.length() {
+                let _ = slots.remove(i)
+                slots.push(s)
+                self.save_slots(slots)
+              }
+              return Some(payload)
+            }
+            None =>
+            if touch {
+              self.kept_drop(snapshot_slot(s.1))
+              let _ = slots.remove(i)
+              self.save_slots(slots)
+              return None
+            }
+          }
+        }
+        None =>
+        if touch && self.kept.contains(self.acct_key(snapshot_slot(s.1))) {
+          self.kept_drop(snapshot_slot(s.1))
+          let _ = slots.remove(i)
+          self.save_slots(slots)
+          return None
+        }
       }
-      return v.get("value")
     }
   }
   None
@@ -122,19 +146,68 @@ fn access_lost(e : comma_protocol::ApiError) -> Bool {
   e.status == Some(401) || e.status == Some(403) || e.status == Some(404)
 }
 
+fn Core::drop_snapshots_prefix(self : Core, ws : String, resource : String) -> Unit {
+  if self.account_key == "" || self.is_guest() { return }
+  let prefix = snapshot_key(ws, resource, "")
+  let slots = self.snapshot_slots()
+  let keep : Array[(String, Int)] = []
+  let mut changed = false
+  for s in slots {
+    if s.0.starts_with(prefix) {
+      let slot = snapshot_slot(s.1)
+      let own = match self.kept_json(slot) {
+        Some(v) => v.get_str("key").unwrap_or("").starts_with(prefix)
+        None => true
+      }
+      if own {
+        self.kept_drop(slot)
+      }
+      changed = true
+    } else {
+      keep.push(s)
+    }
+  }
+  if changed { self.save_slots(keep) }
+}
+
+fn app_snapshot_fields(app : comma_protocol::MiniApp) -> Array[(String, json::Json)] {
+  let fields : Array[(String, json::Json)] = []
+  for name in ["id", "slug", "workspace_id", "name", "description", "visibility", "status", "installed",
+    "has_backend", "live_version", "latest_version", "created_at", "updated_at"] {
+    if app.raw.get(name) is Some(v) { fields.push((name, v)) }
+  }
+  fields
+}
+
 // Never store an app's capabilities or grants, links, broker state, or session payload.
 fn Core::keep_app_list(self : Core, ws : String, apps : Array[comma_protocol::MiniApp]) -> Unit {
   let rows : Array[json::Json] = []
   for app in apps {
     if app.workspace_id != ws { continue }
-    let fields : Array[(String, json::Json)] = []
-    for name in ["id", "slug", "workspace_id", "name", "description", "visibility", "status", "installed",
-      "has_backend", "live_version", "latest_version", "created_at", "updated_at"] {
-      if app.raw.get(name) is Some(v) { fields.push((name, v)) }
-    }
-    rows.push(comma_protocol::jobj(fields))
+    rows.push(comma_protocol::jobj(app_snapshot_fields(app)))
   }
   self.save_snapshot(snapshot_key(ws, "apps", ""), Some(comma_protocol::jobj([("data", json::Json::Array(rows))])))
+}
+
+fn Core::keep_app_detail(self : Core, ws : String, app : comma_protocol::MiniApp, versions : Array[comma_protocol::MiniAppVersion]) -> Unit {
+  if app.workspace_id != ws { return }
+  let fields = app_snapshot_fields(app)
+  let rows : Array[json::Json] = []
+  for ver in versions {
+    let vf : Array[(String, json::Json)] = [
+      ("number", comma_protocol::jint(ver.number)),
+      ("state", comma_protocol::jstr(ver.state)),
+      ("has_backend", json::Json::Bool(ver.has_backend)),
+      ("created_at", comma_protocol::jstr(ver.created_at)),
+      ("live", json::Json::Bool(ver.live)),
+    ]
+    if ver.commit is Some(c) { vf.push(("commit", comma_protocol::jstr(c))) }
+    if ver.digest is Some(d) { vf.push(("digest", comma_protocol::jstr(d))) }
+    if ver.notes is Some(n) { vf.push(("notes", comma_protocol::jstr(n))) }
+    rows.push(comma_protocol::jobj(vf))
+  }
+  fields.push(("versions", json::Json::Array(rows)))
+  self.save_snapshot(snapshot_key(ws, "app_detail", app.id), Some(comma_protocol::jobj(fields)))
 }
 
 fn Core::keep_drive_list(self : Core, key : String, v : json::Json) -> Unit {
@@ -144,6 +217,50 @@ fn Core::keep_drive_list(self : Core, key : String, v : json::Json) -> Unit {
   } else {
     self.save_snapshot(key, None)
   }
+}
+
+fn Core::keep_drive_tasks(self : Core, key : String, rows : Array[comma_protocol::TaskFile]) -> Unit {
+  let out : Array[json::Json] = []
+  for f in rows {
+    let mime = match f.mime_type { Some(m) => comma_protocol::jstr(m); None => json::Json::Null }
+    out.push(comma_protocol::jobj([
+      ("conversation_id", comma_protocol::jstr(f.conversation_id)),
+      ("task_title", comma_protocol::jstr(f.task_title)),
+      ("message_id", comma_protocol::jstr(f.message_id)),
+      ("seq", comma_protocol::jint(f.seq)),
+      ("index", comma_protocol::jint(f.index)),
+      ("type", comma_protocol::jstr(f.kind)),
+      ("file_name", comma_protocol::jstr(f.file_name)),
+      ("mime_type", mime),
+      ("size", comma_protocol::jint(f.size)),
+      ("created_at", comma_protocol::jint(f.created_at)),
+    ]))
+  }
+  self.save_snapshot(key, Some(comma_protocol::jobj([("data", json::Json::Array(out)), ("next_cursor", json::Json::Null)])))
+}
+
+fn Core::keep_upcoming_meetings(self : Core, key : String, p : comma_protocol::UpcomingMeetingsPayload) -> Unit {
+  let out : Array[json::Json] = []
+  for m in p.meetings {
+    out.push(comma_protocol::jobj([
+      ("id", comma_protocol::jstr(m.id)),
+      ("title", comma_protocol::jstr(m.title)),
+      ("start_at", comma_protocol::jstr(m.start_at)),
+      ("end_at", comma_protocol::jstr(m.end_at)),
+      ("attendee_count", comma_protocol::jint(m.attendee_count.to_int64())),
+      ("meeting_url", comma_protocol::jstr("")),
+      ("meeting_platform", comma_protocol::jstr(m.meeting_platform)),
+      ("meet_code", comma_protocol::jstr(m.meet_code)),
+      ("html_link", comma_protocol::jstr("")),
+      ("source_toolkit", comma_protocol::jstr(m.source_toolkit)),
+      ("organizer_self", json::Json::Bool(m.organizer_self)),
+      ("bot_eligible", json::Json::Bool(m.bot_eligible)),
+    ]))
+  }
+  self.save_snapshot(key, Some(comma_protocol::jobj([
+    ("calendar_connected", json::Json::Bool(p.calendar_connected)),
+    ("meetings", json::Json::Array(out)),
+  ])))
 }
 
 // Active conversations and outbox entries are owners of state, never disposable cache.

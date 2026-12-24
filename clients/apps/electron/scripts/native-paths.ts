@@ -197,15 +197,9 @@ export function macAppsHostDistPath(appDir: string) {
   return resolve(sharedMacOSNativeDistDir(appDir), macAppsBinaryName);
 }
 
-/** Prebuilt SkydiveHost binary and `skydive_rtc` media library from `monoid.garden` public release. */
+/** Prebuilt standalone SkydiveHost binary from `monoid.garden` public release. */
 export function skydiveHostBinaryName(platform: string = currentPlatform) {
   return platform === "win32" ? "SkydiveHost.exe" : "SkydiveHost";
-}
-
-export function skydiveRtcLibraryName(platform: string = currentPlatform) {
-  if (platform === "win32") return "skydive_rtc.dll";
-  if (platform === "darwin") return "libskydive_rtc.dylib";
-  return "libskydive_rtc.so";
 }
 
 export function skydiveHostDistPath(
@@ -216,16 +210,5 @@ export function skydiveHostDistPath(
   return resolve(
     platformNativeDistDir(appDir, platform, arch),
     skydiveHostBinaryName(platform)
-  );
-}
-
-export function skydiveRtcDistPath(
-  appDir: string,
-  platform: string = currentPlatform,
-  arch: string = currentArch
-) {
-  return resolve(
-    platformNativeDistDir(appDir, platform, arch),
-    skydiveRtcLibraryName(platform)
   );
 }

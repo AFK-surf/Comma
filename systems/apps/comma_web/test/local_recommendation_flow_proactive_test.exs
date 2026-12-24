@@ -39,6 +39,1086 @@ defmodule CommaWeb.LocalRecommendationFlowProactiveTest do
 
   setup do: setup_local_recommendation_flow!()
 
+  defmodule ThreadLLM do
+    def complete_stream(messages, _tools, _delta, _opts) do
+      input = Jason.decode!(List.last(messages).content)
+      callback = SystemsRuntime.get_env(:comma_web, :due_thread_response)
+
+      case callback.(input) do
+        {:error, _} = error -> error
+        answer -> {:final, Jason.encode!(answer)}
+      end
+    end
+  end
+
+  describe "silent due threads" do
+    setup do
+      f = withdrawal_fixture!()
+      SystemsRuntime.put_env(:comma_web, :proactive_direct_home_enabled, true)
+      SystemsRuntime.put_env(:salix_agent, :llm, ThreadLLM)
+      now = SystemsClock.utc_now()
+
+      zone =
+        Enum.find(
+          ~w(Asia/Shanghai Europe/Paris America/Chicago Pacific/Honolulu),
+          &(DateTime.shift_zone!(now, &1).hour in 10..19)
+        )
+
+      profile = Comma.Repo.get!(Comma.Data.RecommendationProfile, profile_id(f))
+      profile = Comma.Repo.update!(Ecto.Changeset.change(profile, timezone: zone))
+      today = DateTime.to_date(DateTime.shift_zone!(now, zone))
+      group = f.workspace["default_group_id"]
+      {:ok, _, _, home} = CommaWeb.HomeMail.context(f.user, %{}, group)
+      {:ok, f: f, profile: profile, now: now, today: today, group: group, home: home}
+    end
+
+    test "a quiet collection wakes one overdue version once and posts to Home", c do
+      thread = put_thread(c, Date.add(c.today, -1))
+      Comma.Repo.update!(Ecto.Changeset.change(thread, next_recheck_at: nil))
+      respond("interrupt")
+      original!(c, thread)
+      assert [job] = poll(c)
+      assert :ok = run_check(job)
+      assert_received {:screened, %{"priorAttention" => %{"daysOverdue" => 1}}}
+      assert [message] = reminders(c)
+      assert [%{"text" => text}] = message["content"]
+      assert text =~ "Approve the release"
+      {review, ctx, _} = due_command(c, thread)
+      assert {:error, {:brief_coverage_changed, [_]}} = append_stale_brief(c, ctx, review)
+      assert deferred?(c, thread)
+      assert [] = poll(c)
+      assert [^message] = reminders(c)
+    end
+
+    test "an old undated thread and a future date never wake a check", c do
+      put_thread(c, nil)
+      assert [] = poll(c)
+      put_thread(c, Date.add(c.today, 1))
+      assert [] = poll(c)
+      assert [] = reminders(c)
+    end
+
+    test "a different profile with the same source and URL cannot wake or settle here", c do
+      {:ok, user} =
+        Comma.Accounts.create_user(%{
+          "email" => "other-#{SystemsRuntime.Proc.unique_integer([:positive])}@comma.test"
+        })
+
+      workspace = Comma.WorkspaceTestSupport.create_ready_workspace!(user)
+      {:ok, other} = Recommendations.ensure_runtime_profile(workspace["id"], user["id"])
+
+      other =
+        Comma.Repo.update!(
+          Ecto.Changeset.change(other,
+            sources: c.profile.sources,
+            timezone: c.profile.timezone
+          )
+        )
+
+      foreign = put_thread(%{c | profile: other}, c.today)
+      assert [] = poll(c)
+      own = put_thread(c, c.today)
+      respond("briefing")
+      assert [job] = poll(c)
+      assert :ok = run_check(job)
+      assert_received {:screened, %{"id" => id, "priorAttention" => %{"daysOverdue" => 0}}}
+      assert id == own.id
+      assert deferred?(c, own)
+      assert [^foreign] = Comma.OpenThreads.due_for_recheck(other, c.now)
+    end
+
+    test "Home deduplicates a retry after the review write rolls back", c do
+      thread = put_thread(c, c.today)
+      respond("interrupt")
+      original!(c, thread)
+      assert [job] = poll(c)
+
+      assert {:error, :lost_write} =
+               Comma.Repo.transaction(fn ->
+                 assert :ok = run_check(job)
+                 Comma.Repo.rollback(:lost_write)
+               end)
+
+      assert [^thread] = Comma.OpenThreads.due_for_recheck(c.profile, c.now)
+      assert [message] = reminders(c)
+      assert :ok = run_check(job)
+      assert [^message] = reminders(c)
+      assert deferred?(c, thread)
+      assert [] = poll(c)
+    end
+
+    test "one job screens at most three threads and leaves the rest due", c do
+      for n <- 1..4, do: put_thread(c, c.today, "release-#{n}")
+      respond("briefing")
+      assert [job] = poll(c)
+      assert :ok = run_check(job)
+      assert [_] = Comma.OpenThreads.due_for_recheck(c.profile, c.now)
+      assert [next] = poll(c)
+      assert :ok = run_check(next)
+      assert [] = poll(c)
+    end
+
+    test "a verified closure never reaches screening or Home", c do
+      thread = put_thread(c, c.today)
+      assert [job] = poll(c)
+      %{url: url} = approval!(c, c.f.account)
+
+      SystemsRuntime.put_env(:comma_web, :due_thread_response, fn %{"openThreads" => [_]} ->
+        %{"closes" => [%{"id" => thread.id, "evidence_url" => url}]}
+      end)
+
+      assert :ok = run_check(job)
+      assert %{status: "resolved", next_recheck_at: nil} = Comma.Repo.reload!(thread)
+      assert [] = reminders(c)
+    end
+
+    test "a failed review applies a short retry without spending the day", c do
+      thread = put_thread(c, c.today)
+      assert [job] = poll(c)
+
+      SystemsRuntime.put_env(:comma_web, :due_thread_response, fn _ ->
+        {:error, %{"category" => "transport"}}
+      end)
+
+      assert match?({:error, {:model_error, _}}, run_check(job))
+      assert_short_retry(c, thread)
+      assert [] = reminders(c)
+    end
+
+    for review <- [%{"message" => ""}, %{"closes" => [nil]}, %{"closes" => [%{"id" => "A"}]}] do
+      @tag review: review
+      test "incomplete review #{inspect(review)} defers screening for an hour", c do
+        thread = put_thread(c, c.today)
+        assert [job] = poll(c)
+        owner = SystemsRuntime.Proc.self()
+
+        SystemsRuntime.put_env(:comma_web, :due_thread_response, fn input ->
+          if input["candidates"], do: SystemsRuntime.Proc.send(owner, :screened)
+          c.review
+        end)
+
+        assert {:error, :incomplete_thread_review} = run_check(job)
+        refute_received :screened
+        assert_short_retry(c, thread)
+        assert [] = reminders(c)
+      end
+    end
+
+    test "a source failure after enqueue cannot consume a review", c do
+      thread = put_thread(c, c.today)
+      assert [job] = poll(c)
+
+      state =
+        Comma.Repo.get_by!(Comma.Data.MemberSourceState,
+          profile_id: c.profile.id,
+          source_id: c.f.account
+        )
+
+      Comma.Repo.update!(Ecto.Changeset.change(state, failure: %{"class" => "timeout"}))
+      assert :ok = run_check(job)
+      assert Comma.Repo.reload!(thread) == thread
+      assert [] = reminders(c)
+      assert [_] = poll(c)
+    end
+
+    test "an incomplete screen backs off without spending the day", c do
+      thread = put_thread(c, c.today)
+      assert [job] = poll(c)
+      respond("unclear")
+      assert :ok = run_check(job)
+      assert_received {:screened, _}
+      assert_short_retry(c, thread)
+      assert [] = reminders(c)
+    end
+
+    test "a committed morning brief covers its version even after a lost cooldown", c do
+      thread = put_thread(c, c.today)
+      assert [job] = poll(c)
+
+      assert {:error, :lost_write} =
+               Comma.Repo.transaction(fn ->
+                 assert {:ok, :delivered} =
+                          CommaWeb.ProactiveMorningBrief.deliver(
+                            c.f.workspace,
+                            c.profile,
+                            %{id: "scheduled", trigger: "schedule"},
+                            "en",
+                            use_llm: false
+                          )
+
+                 Comma.Repo.rollback(:lost_write)
+               end)
+
+      assert [^thread] = Comma.OpenThreads.due_for_recheck(c.profile, c.now)
+      assert :ok = run_check(job)
+      assert deferred?(c, thread)
+      assert [] = reminders(c)
+      assert [] = poll(c)
+    end
+
+    for change <- [:quiet, :off, :rescheduled, :dismissed] do
+      @tag change: change
+      test "rechecks #{change} after screening", c do
+        thread = put_thread(c, c.today)
+        original!(c, thread)
+        assert [job] = poll(c)
+
+        respond("interrupt", fn ->
+          case c.change do
+            :off ->
+              SalixIM.ConversationServer.configure_proactive(
+                c.group,
+                c.home,
+                c.profile.user_id,
+                false,
+                "off"
+              )
+
+            :quiet ->
+              now = SystemsClock.system_time(:millisecond)
+
+              SalixIM.ConversationServer.configure_proactive_quiet_window(
+                c.group,
+                c.home,
+                c.profile.user_id,
+                %{"from_ms" => now - 1, "until_ms" => now + 60_000, "request_id" => "quiet"}
+              )
+
+            :rescheduled ->
+              put_thread(c, Date.add(c.today, -1))
+
+            :dismissed ->
+              Comma.OpenThreads.set_status(c.profile.id, thread.id, "dismissed")
+          end
+        end)
+
+        assert :ok = run_check(job)
+        assert_received {:screened, _}
+        assert [] = reminders(c)
+        updated = Comma.Repo.reload!(thread)
+
+        case c.change do
+          :rescheduled ->
+            assert updated.due_on == Date.add(c.today, -1)
+            assert [^updated] = Comma.OpenThreads.due_for_recheck(c.profile, c.now)
+
+          :dismissed ->
+            assert updated.status == "dismissed"
+
+          _ ->
+            assert updated.next_recheck_at == thread.next_recheck_at
+        end
+      end
+    end
+
+    test "a due delivery excludes both the thread and its active Home entry from the brief", c do
+      thread = put_thread(c, c.today)
+      respond("interrupt")
+      original!(c, thread)
+      assert [job] = poll(c)
+      assert :ok = run_check(job)
+      assert {:ok, :empty} = brief(c)
+      assert [_] = reminders(c)
+    end
+
+    test "a due delivery between brief projection and append invalidates the brief", c do
+      thread = put_thread(c, c.today)
+      respond("interrupt")
+      original!(c, thread)
+      assert [job] = poll(c)
+      reads = :atomics.new(1, [])
+
+      automatic = fn _, _ ->
+        if :atomics.add_get(reads, 1, 1) == 2, do: assert(:ok = run_check(job))
+        {:ok, true}
+      end
+
+      assert {:ok, :empty} = brief(c, automatic_fn: automatic)
+      assert [_] = reminders(c)
+    end
+
+    test "a brief committed while screening blocks the scheduled reminder", c do
+      thread = put_thread(c, c.today)
+      original!(c, thread)
+      assert [job] = poll(c)
+      respond("interrupt", fn -> assert {:ok, :delivered} = brief(c) end)
+      assert :ok = run_check(job)
+      assert_received {:screened, _}
+      assert [] = reminders(c)
+      assert deferred?(c, thread)
+    end
+
+    test "a meeting defers a due reminder through the two-minute buffer", c do
+      thread = put_thread(c, c.today)
+      respond("interrupt")
+      original!(c, thread)
+      assert [job] = poll(c)
+      finish = DateTime.add(c.now, 900, :second)
+
+      Comma.Repo.insert!(%Comma.Data.MemberSourceState{
+        profile_id: c.profile.id,
+        source_id: "cal",
+        toolkit: "googlecalendar",
+        current_keys: ["event"],
+        attempted_at: c.now,
+        collected_at: c.now,
+        baseline_at: c.now
+      })
+
+      Comma.Repo.insert!(%Comma.Data.MemberSourceItem{
+        profile_id: c.profile.id,
+        source_id: "cal",
+        toolkit: "googlecalendar",
+        item_key: "event",
+        title: "Review",
+        excerpt: "Sync",
+        url: "https://example.com/event",
+        facts: %{
+          "start" => DateTime.to_iso8601(DateTime.add(c.now, -600, :second)),
+          "end" => DateTime.to_iso8601(finish)
+        },
+        context: %{"status" => "confirmed"},
+        fingerprint: "v1",
+        baseline: true,
+        first_seen_at: c.now,
+        last_seen_at: c.now,
+        changed_at: c.now
+      })
+
+      assert :ok = run_check(job)
+      assert [] = reminders(c)
+      next = Comma.Repo.reload!(thread).next_recheck_at
+
+      assert DateTime.to_unix(next, :millisecond) ==
+               DateTime.to_unix(finish, :millisecond) + 120_000
+
+      assert put_thread(c, c.today).next_recheck_at == next
+      assert [] = Comma.OpenThreads.due_for_recheck(c.profile, c.now)
+      assert [_] = Comma.OpenThreads.due_for_recheck(c.profile, next)
+    end
+
+    test "failed screens yield their slots to the fourth thread", c do
+      for n <- 1..3, do: put_thread(c, Date.add(c.today, -1), "old-#{n}")
+      fourth = put_thread(c, c.today)
+      respond("unclear")
+      assert [job] = poll(c)
+      assert :ok = run_check(job)
+      assert [^fourth] = Comma.OpenThreads.due_for_recheck(c.profile, c.now)
+      respond("briefing")
+      assert [next] = poll(c)
+      assert :ok = run_check(next)
+      assert deferred?(c, fourth)
+      assert [] = poll(c)
+
+      assert [_, _, _] =
+               Comma.OpenThreads.due_for_recheck(c.profile, DateTime.add(c.now, 65, :minute))
+    end
+
+    test "ledger failures retain billing and provider classifications", c do
+      thread = put_thread(c, c.today)
+
+      for reason <- [:insufficient_credits, {:provider_unavailable, "rate_limit", 15_000}] do
+        Comma.Repo.update!(
+          Ecto.Changeset.change(Comma.Repo.reload!(thread), next_recheck_at: nil)
+        )
+
+        assert {:error, ^reason} =
+                 CommaWeb.ProactiveMorningBrief.review_due_threads(
+                   c.f.workspace,
+                   c.profile,
+                   "en",
+                   screen_limit: 3,
+                   llm_fn: fn _, _ -> {:error, reason} end
+                 )
+
+        assert_short_retry(c, thread)
+      end
+    end
+
+    test "a failure of the target source blocks closure from another healthy source", c do
+      thread = put_thread(c, c.today)
+      assert [job] = poll(c)
+      second = Map.put(hd(c.profile.sources), "connectionId", "other")
+      Comma.Repo.update!(Ecto.Changeset.change(c.profile, sources: [second | c.profile.sources]))
+
+      Comma.Repo.insert!(%Comma.Data.MemberSourceState{
+        profile_id: c.profile.id,
+        source_id: "other",
+        toolkit: "slack",
+        current_keys: ["confirmation"],
+        attempted_at: c.now,
+        collected_at: c.now,
+        baseline_at: c.now
+      })
+
+      %{url: url} = approval!(c, "other")
+
+      SystemsRuntime.put_env(:comma_web, :due_thread_response, fn %{"openThreads" => [_]} ->
+        state =
+          Comma.Repo.get_by!(Comma.Data.MemberSourceState,
+            profile_id: c.profile.id,
+            source_id: c.f.account
+          )
+
+        Comma.Repo.update!(Ecto.Changeset.change(state, failure: %{"class" => "timeout"}))
+        %{"closes" => [%{"id" => thread.id, "evidence_url" => url}]}
+      end)
+
+      assert :ok = run_check(job)
+      assert Comma.Repo.reload!(thread) == thread
+      assert [] = reminders(c)
+    end
+
+    test "a denied research query delays only the failed version", c do
+      thread = put_thread(c, c.today)
+
+      original!(c, thread)
+      matter = candidate(c, thread)
+      owner = SystemsRuntime.Proc.self()
+
+      env = %{
+        slack_search_telemetry: true,
+        slack_search: fn _ ->
+          SystemsRuntime.Proc.send(owner, :no_grant)
+          {:slack_search_result, [], %{outcome: "no_grant", duration_ms: 0}}
+        end
+      }
+
+      ports = fn _ ->
+        %{
+          decide: :skip,
+          sources: %{research_env: fn _ -> env end},
+          llm: fn input, _ ->
+            if input["research"] do
+              {:ok, %{"id" => thread.id, "decision" => "briefing", "role" => "reference"}}
+            else
+              {:ok,
+               %{
+                 "id" => thread.id,
+                 "decision" => "investigate",
+                 "queries" => [%{"source" => "slack_search", "query" => "approval"}]
+               }}
+            end
+          end
+        }
+      end
+
+      assert {:ok, [{item, result}], _} =
+               CommaWeb.ProactiveCheck.screen_batch_with_fallback([matter], %{}, ports, %{}, fn ->
+                 :none
+               end)
+
+      assert_received :no_grant
+
+      assert [] =
+               CommaWeb.ProactiveCheck.Closure.settle_screened(
+                 nil,
+                 c.home,
+                 c.profile,
+                 nil,
+                 item,
+                 result,
+                 c.now
+               )
+
+      assert_short_retry(c, thread)
+    end
+
+    for source <- [:junk, :missing] do
+      @tag source: source
+      test "assigned reminder research stays local when the original is #{source}", c do
+        thread = put_thread(c, c.today)
+        assert [job] = poll(c)
+
+        if c.source == :junk do
+          row = original!(c, thread)
+          Comma.Repo.update!(Ecto.Changeset.change(row, facts: %{"trust" => "untrusted"}))
+        end
+
+        respond("briefing")
+        assert :ok = run_check(job)
+        assert_received {:screened, item}
+        assert CommaWeb.ProactiveTrust.allowed_research_sources(item) == ~w(memory pool)
+      end
+    end
+
+    test "Home checks the quiet deadline and a newly configured window at reservation", c do
+      now = DateTime.to_unix(c.now, :millisecond)
+
+      command = %{
+        "action" => "present",
+        "automatic" => true,
+        "key" => "thread",
+        "account_id" => c.f.account,
+        "thread_id" => "release",
+        "message_id" => "due:today",
+        "text" => "Approve the release",
+        "request_id" => "due",
+        "present_before_ms" => now
+      }
+
+      {:ok, _, ctx, _} = CommaWeb.HomeMail.context(c.f.user, %{}, c.group)
+
+      reserve = fn cmd ->
+        SalixIM.ConversationServer.mail_interaction(
+          c.group,
+          c.home,
+          c.profile.user_id,
+          ctx.agent_id,
+          cmd
+        )
+      end
+
+      assert {:error, :withdrawn} = reserve.(command)
+
+      SalixIM.ConversationServer.configure_proactive_quiet_window(
+        c.group,
+        c.home,
+        c.profile.user_id,
+        %{"from_ms" => now - 1, "until_ms" => now + 60_000, "request_id" => "quiet"}
+      )
+
+      assert {:error, :withdrawn} = reserve.(%{command | "present_before_ms" => now + 90_000})
+    end
+
+    test "a failed due enqueue is visible and leaves work for the next poll", c do
+      put_thread(c, c.today)
+
+      assert {:error, :due_enqueue_failed} =
+               CommaWeb.MemberSourceIngest.ingest(c.f.workspace, c.profile.user_id,
+                 proactive: true,
+                 enqueue_due: fn _, _ -> {:error, :unavailable} end
+               )
+
+      assert [_] = poll(c)
+    end
+
+    test "a timed-out presentation releases the DB before waiting and excludes a queued brief",
+         c do
+      thread = put_thread(c, c.today)
+      {review, ctx, command} = due_command(c, thread)
+      {:ok, actor} = SalixIM.ConversationPlacement.ensure_started(c.group, c.home, [])
+
+      result =
+        CommaWeb.ProactiveMorningBrief.while_due(c.f.workspace, c.profile, review, fn ->
+          :ok = SystemsRuntime.Server.suspend(actor)
+
+          try do
+            assert {:timeout, _} =
+                     catch_exit(
+                       SystemsRuntime.Server.call(
+                         actor,
+                         {:mail_interaction, c.profile.user_id, ctx.agent_id, command},
+                         1
+                       )
+                     )
+
+            {:ok, Comma.Repo.in_transaction?()}
+          after
+            :ok = SystemsRuntime.Server.resume(actor)
+          end
+        end)
+
+      assert {:ok, false} = result
+      assert {:error, _} = append_stale_brief(c, ctx, review)
+      assert [_] = reminders(c)
+      assert {:ok, :empty} = brief(c)
+    end
+
+    test "a queued presentation cannot follow a committed brief covering its version", c do
+      thread = put_thread(c, c.today)
+      {_review, ctx, command} = due_command(c, thread)
+      assert {:ok, :delivered} = brief(c)
+
+      assert {:error, :withdrawn} =
+               SalixIM.ConversationServer.mail_interaction(
+                 c.group,
+                 c.home,
+                 c.profile.user_id,
+                 ctx.agent_id,
+                 command
+               )
+
+      assert [] = reminders(c)
+    end
+
+    test "a visible direct message covers its version while the Router context is pending", c do
+      thread = put_thread(c, c.today)
+      {review, ctx, command} = due_command(c, thread)
+
+      fail_insert(c, ctx, command, "idempotency:proactive-direct-ctx:")
+      assert [visible] = reminders(c)
+      {:ok, conv} = SalixIM.Conversations.get_group_conversation_record(c.group, c.home)
+      assert is_map(SalixIM.MailInteraction.raw_entry(conv, command["key"])["pending"])
+      assert {:ok, :empty} = brief(c)
+      assert {:error, _} = append_stale_brief(c, ctx, review)
+      assert [job] = poll(c)
+      assert :ok = run_check(job)
+      assert [^visible] = reminders(c)
+      assert deferred?(c, thread)
+      {:ok, repaired} = SalixIM.Conversations.get_group_conversation_record(c.group, c.home)
+      refute SalixIM.MailInteraction.raw_entry(repaired, command["key"])["pending"]
+    end
+
+    for replay <- [true, false] do
+      @tag replay: replay
+      test "a brief frees an unwritten reservation for the next version (replay: #{replay})", c do
+        thread = put_thread(c, c.today)
+        {_, ctx, command} = due_command(c, thread)
+
+        present = fn cmd ->
+          SalixIM.ConversationServer.mail_interaction(
+            c.group,
+            c.home,
+            c.profile.user_id,
+            ctx.agent_id,
+            cmd
+          )
+        end
+
+        entry = fn ->
+          {:ok, conv} = SalixIM.Conversations.get_group_conversation_record(c.group, c.home)
+          SalixIM.MailInteraction.raw_entry(conv, command["key"])
+        end
+
+        fail_insert(c, ctx, command, "client_request:proactive-direct:")
+        assert [] = reminders(c)
+        assert is_map(entry.()["pending"])
+        assert {:ok, :delivered} = brief(c)
+
+        if c.replay do
+          assert {:error, :withdrawn} = present.(command)
+          refute entry.()["pending"]
+        end
+
+        assert [] = reminders(c)
+        updated = put_thread(c, Date.add(c.today, -1))
+        {_, _, fresh} = due_command(c, updated)
+        assert {:ok, _} = present.(Map.put(fresh, "generation", entry.()["generation"]))
+        assert [_] = reminders(c)
+      end
+    end
+
+    test "direct interrupt withdraws if the source loses trust during screening", c do
+      thread = put_thread(c, c.today)
+      row = original!(c, thread)
+      assert [job] = poll(c)
+
+      respond("interrupt", fn ->
+        Comma.Repo.update!(Ecto.Changeset.change(row, facts: %{"trust" => "untrusted"}))
+      end)
+
+      assert :ok = run_check(job)
+      assert_received {:screened, _}
+      assert [] = reminders(c)
+      {:ok, conv} = SalixIM.Conversations.get_group_conversation_record(c.group, c.home)
+      assert %{} == SalixIM.MailInteraction.entries(conv)
+      refute deferred?(c, thread)
+    end
+
+    test "unchanged upserts preserve expired retries behind an untouched fourth thread", c do
+      upsert = fn -> for n <- 1..3, do: put_thread(c, Date.add(c.today, -1), "old-#{n}") end
+      old = upsert.()
+      fourth = put_thread(c, c.today)
+      respond("unclear")
+      assert [job] = poll(c)
+      assert :ok = run_check(job)
+      retries = Enum.map(old, &Comma.Repo.reload!(&1).next_recheck_at)
+      SystemsClock.advance(61 * 60_000)
+      assert retries == Enum.map(upsert.(), & &1.next_recheck_at)
+      respond("briefing")
+      assert [next] = poll(c)
+      assert :ok = run_check(next)
+      assert deferred?(c, fourth)
+    end
+
+    test "an hourly poll visits an untouched fourth thread before expired retries", c do
+      for n <- 1..3, do: put_thread(c, Date.add(c.today, -1), "old-#{n}")
+      fourth = put_thread(c, c.today)
+      respond("unclear")
+      assert [job] = poll(c)
+      assert :ok = run_check(job)
+      SystemsClock.advance(61 * 60_000)
+      respond("briefing")
+      assert [next] = poll(c)
+      assert :ok = run_check(next)
+      assert deferred?(c, fourth)
+    end
+
+    test "a raising due enqueue cannot prevent ordinary pending work", c do
+      assert [] = poll(c)
+      put_thread(c, c.today)
+      slack = SystemsRuntime.get_env(:comma_web, :member_slack_test)
+
+      SystemsRuntime.put_env(
+        :comma_web,
+        :member_slack_test,
+        Map.put(slack, :direct, [c.f.approval.("721")])
+      )
+
+      assert {:error, :due_enqueue_failed} =
+               CommaWeb.MemberSourceIngest.ingest(c.f.workspace, c.profile.user_id,
+                 proactive: true,
+                 enqueue_due: fn _, _ -> raise "queue unavailable" end
+               )
+
+      assert [_] = c.f.pending.()
+
+      assert [%Oban.Job{args: args}] =
+               Comma.Repo.all(
+                 from(j in Oban.Job,
+                   where:
+                     j.worker == "CommaWeb.ProactiveCheck" and j.state == "available" and
+                       fragment("?->>'profile_id' = ?", j.args, ^c.profile.id)
+                 )
+               )
+
+      refute args["due_threads"]
+    end
+
+    for change <- [:junk, :edited, :deleted, :ambiguous, :unchanged] do
+      @tag change: change
+      test "research checks the original after the first model call (#{change})", c do
+        thread = put_thread(c, c.today)
+        row = original!(c, thread)
+        matter = candidate(c, thread)
+        owner = SystemsRuntime.Proc.self()
+
+        env = %{
+          github_file: fn _ ->
+            SystemsRuntime.Proc.send(owner, :external_read)
+            []
+          end,
+          memory: fn _ ->
+            SystemsRuntime.Proc.send(owner, :local_read)
+            []
+          end
+        }
+
+        ports = fn _ ->
+          %{
+            decide: :skip,
+            sources: %{research_env: fn _ -> env end},
+            llm: fn input, _ ->
+              if input["research"] do
+                {:ok, %{"id" => thread.id, "decision" => "briefing", "role" => "reference"}}
+              else
+                case c.change do
+                  :unchanged ->
+                    :ok
+
+                  :junk ->
+                    Comma.Repo.update!(
+                      Ecto.Changeset.change(row, facts: %{"trust" => "untrusted"})
+                    )
+
+                  :edited ->
+                    Comma.Repo.update!(
+                      Ecto.Changeset.change(row, excerpt: "Updated", changed_at: c.now)
+                    )
+
+                  :deleted ->
+                    Comma.Repo.delete!(row)
+
+                  :ambiguous ->
+                    Comma.Repo.insert!(
+                      %{row | id: nil, item_key: "second"}
+                      |> Ecto.put_meta(state: :built)
+                    )
+                end
+
+                {:ok,
+                 %{
+                   "id" => thread.id,
+                   "decision" => "investigate",
+                   "queries" => [
+                     %{"source" => "github_file", "query" => "acme/api@main:README.md"},
+                     %{"source" => "memory", "query" => "approval"}
+                   ]
+                 }}
+              end
+            end
+          }
+        end
+
+        assert {:ok, _, _} =
+                 CommaWeb.ProactiveCheck.screen_batch_with_fallback(
+                   [matter],
+                   %{},
+                   ports,
+                   %{},
+                   fn -> :none end
+                 )
+
+        assert_received :local_read
+
+        if c.change == :unchanged,
+          do: assert_received(:external_read),
+          else: refute_received(:external_read)
+      end
+    end
+
+    test "a quiet decision advances only the version that was screened", c do
+      thread = put_thread(c, c.today)
+      respond("briefing")
+      assert [job] = poll(c)
+      assert :ok = run_check(job)
+      assert deferred?(c, thread)
+      assert [] = poll(c)
+      assert [] = reminders(c)
+    end
+  end
+
+  defp put_thread(c, date, key \\ "release") do
+    assert {:ok, :ok} =
+             Comma.OpenThreads.upsert_assigned(c.profile.id, %{
+               source_id: c.f.account,
+               toolkit: "slack",
+               thread_key: key,
+               summary: "Approve the release",
+               url: "https://example.com/#{key}",
+               due_on: date,
+               evidence_at: DateTime.add(c.now, -8, :day)
+             })
+
+    Comma.Repo.get_by!(Comma.Data.OpenThread, profile_id: c.profile.id, thread_key: key)
+  end
+
+  defp approval!(c, source_id) do
+    url = "https://example.com/approved"
+
+    Comma.Repo.insert!(%Comma.Data.MemberSourceItem{
+      profile_id: c.profile.id,
+      source_id: source_id,
+      toolkit: "slack",
+      item_key: "confirmation",
+      url: url,
+      app: "Slack",
+      title: "Release approved",
+      excerpt: "Done",
+      relationship: "mentioned",
+      baseline: false,
+      fingerprint: "v1:confirmed",
+      facts: %{"messageTimestamp" => DateTime.to_iso8601(c.now)},
+      attention: %{"outcome" => "quiet", "at" => DateTime.to_unix(c.now, :millisecond)},
+      first_seen_at: c.now,
+      last_seen_at: c.now,
+      changed_at: c.now
+    })
+  end
+
+  defp candidate(c, thread) do
+    CommaWeb.ProactiveCheck.due_matter(
+      %{
+        "id" => thread.id,
+        "source_id" => thread.source_id,
+        "url" => thread.url,
+        "summary" => thread.summary,
+        "kind" => thread.kind,
+        "due_on" => Date.to_iso8601(c.today),
+        "_version" => Comma.OpenThreads.review_version(thread),
+        "_evidence_at_dt" => thread.evidence_at
+      },
+      c.profile,
+      c.today
+    )
+  end
+
+  defp fail_insert(c, ctx, command, prefix) do
+    SalixStore.Repo.query!("""
+    CREATE FUNCTION fail_due_context() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF NEW.conversation_id = '#{c.home}' AND NEW.request_identity LIKE '#{prefix}%' THEN
+        RAISE EXCEPTION 'insert unavailable';
+      END IF;
+      RETURN NEW;
+    END $$
+    """)
+
+    try do
+      SalixStore.Repo.query!(
+        "CREATE TRIGGER fail_due_context BEFORE INSERT ON salix_conversation_messages FOR EACH ROW EXECUTE FUNCTION fail_due_context()"
+      )
+
+      assert {:error, _} =
+               SalixIM.ConversationServer.mail_interaction(
+                 c.group,
+                 c.home,
+                 c.profile.user_id,
+                 ctx.agent_id,
+                 command
+               )
+    after
+      SalixStore.Repo.query!(
+        "DROP TRIGGER IF EXISTS fail_due_context ON salix_conversation_messages"
+      )
+
+      SalixStore.Repo.query!("DROP FUNCTION IF EXISTS fail_due_context()")
+    end
+  end
+
+  defp due_command(c, thread) do
+    {:ok, _, ctx, _} = CommaWeb.HomeMail.context(c.f.user, %{}, c.group)
+
+    review = %{
+      profile_id: c.profile.id,
+      day: Date.to_iso8601(c.today),
+      version: Comma.OpenThreads.review_version(thread)
+    }
+
+    id = "due:" <> review.day <> ":" <> review.version
+
+    command = %{
+      "action" => "present",
+      "automatic" => true,
+      "account_id" => c.f.account,
+      "thread_id" => "release",
+      "message_id" => id,
+      "key" => SalixIM.MailInteraction.key(c.f.account, "release"),
+      "request_id" => id,
+      "subject" => thread.summary,
+      "source_url" => thread.url,
+      "pool" => "ordinary",
+      "present_before_ms" => DateTime.to_unix(c.now, :millisecond) + 60_000,
+      "direct_home" => %{
+        "client_request_prefix" => "proactive-direct:",
+        "context_key_prefix" => "proactive-direct-ctx:",
+        "kind" => "ordinary",
+        "metadata" => %{"proactive_direct" => true},
+        "content" => [%{"type" => "text", "text" => thread.summary}]
+      }
+    }
+
+    {review, ctx, command}
+  end
+
+  defp append_stale_brief(c, ctx, review) do
+    SalixIM.ConversationServer.append_group_conversation_agent_message(
+      c.group,
+      c.home,
+      ctx.agent_id,
+      %{
+        "client_request_id" => "proactive-morning-brief:" <> review.day,
+        "content" => [%{"type" => "text", "text" => "Approve the release"}],
+        "metadata" => %{
+          "proactive_owner" => c.profile.user_id,
+          "proactive_morning_brief" => true,
+          "proactive_brief_date" => review.day,
+          "proactive_thread_versions" => [review.version]
+        }
+      }
+    )
+  end
+
+  defp original!(c, thread) do
+    Comma.Repo.insert!(%Comma.Data.MemberSourceItem{
+      profile_id: c.profile.id,
+      source_id: c.f.account,
+      toolkit: "slack",
+      item_key: "origin",
+      title: thread.summary,
+      url: thread.url,
+      excerpt: "Review",
+      facts: %{},
+      fingerprint: "original",
+      baseline: false,
+      attention: %{
+        "outcome" => "quiet",
+        "at" => DateTime.to_unix(thread.evidence_at, :millisecond)
+      },
+      first_seen_at: thread.evidence_at,
+      last_seen_at: thread.evidence_at,
+      changed_at: thread.evidence_at
+    })
+  end
+
+  defp brief(c, opts \\ []) do
+    CommaWeb.ProactiveMorningBrief.deliver(
+      c.f.workspace,
+      c.profile,
+      %{id: "scheduled", trigger: "schedule"},
+      "en",
+      [use_llm: false] ++ opts
+    )
+  end
+
+  defp assert_short_retry(c, thread) do
+    retry = Comma.Repo.reload!(thread)
+    assert retry.status == "open"
+    assert DateTime.diff(retry.next_recheck_at, c.now, :second) in 3600..3660
+    assert [] = Comma.OpenThreads.due_for_recheck(c.profile, DateTime.add(c.now, 15, :minute))
+
+    assert [^retry] =
+             Comma.OpenThreads.due_for_recheck(c.profile, DateTime.add(c.now, 65, :minute))
+  end
+
+  defp poll(c) do
+    c.f.collect.([])
+    assert c.f.pending.() == []
+
+    Comma.Repo.all(
+      from(j in Oban.Job,
+        where:
+          j.worker == "CommaWeb.ProactiveCheck" and j.state == "available" and
+            fragment("?->>'profile_id' = ?", j.args, ^c.profile.id)
+      )
+    )
+  end
+
+  defp run_check(job) do
+    executing =
+      Comma.Repo.update!(
+        Ecto.Changeset.change(job,
+          state: "executing",
+          attempt: 1,
+          attempted_at: SystemsClock.utc_now()
+        )
+      )
+
+    result = CommaWeb.ProactiveCheck.perform(executing)
+    if result == :ok, do: Comma.Repo.update!(Ecto.Changeset.change(executing, state: "completed"))
+    result
+  end
+
+  defp reminders(c) do
+    {:ok, messages} = SalixIM.Conversations.list_group_conversation_messages(c.group, c.home)
+
+    Enum.filter(
+      messages,
+      &(&1["kind"] == "message" and get_in(&1, ["metadata", "mail_source"]) != nil)
+    )
+  end
+
+  defp deferred?(c, thread) do
+    tomorrow = DateTime.new!(Date.add(c.today, 1), ~T[00:00:00], c.profile.timezone)
+    DateTime.compare(Comma.Repo.reload!(thread).next_recheck_at, tomorrow) == :eq
+  end
+
+  defp respond(decision, on_screen \\ fn -> :ok end) do
+    owner = SystemsRuntime.Proc.self()
+
+    SystemsRuntime.put_env(:comma_web, :due_thread_response, fn
+      %{"openThreads" => rows} when length(rows) in 1..3 ->
+        %{"closes" => []}
+
+      %{"candidates" => [item]} ->
+        on_screen.()
+        SystemsRuntime.Proc.send(owner, {:screened, item})
+
+        %{
+          "id" => item["id"],
+          "decision" => decision,
+          "role" => "act",
+          "link" => "named",
+          "message" => "Approve the release? It was due yesterday.",
+          "reason" => "Still open."
+        }
+
+      _ ->
+        %{}
+    end)
+  end
+
   test "member empty results skip the model and mode changes supersede queued work" do
     {user, workspace, profile, _token, _connection} = member_fixture!()
     member_response([])
@@ -283,13 +1363,18 @@ defmodule CommaWeb.LocalRecommendationFlowProactiveTest do
     source = Enum.find(profile.sources, &(&1["toolkit"] == "slack"))
 
     own =
-      for ts <- ["300", "301"],
+      for ts <- ["1795000300", "1795000301"],
           do: %{
             "text" => "Renewed the patrol token",
             "user" => "UCOMMALOCAL",
-            "ts" => ts,
-            "channel" => %{"id" => "C9", "name" => "alerts"},
-            "permalink" => "https://team.slack.com/archives/C9/p#{ts}"
+            "ts" => ts <> ".000001",
+            "channel" => %{
+              "id" => "C9",
+              "name" => "alerts",
+              "is_channel" => true,
+              "is_private" => false
+            },
+            "permalink" => "https://team.slack.com/archives/C9/p#{ts}000001"
           }
 
     SystemsRuntime.put_env(:comma_web, :member_slack_test, %{

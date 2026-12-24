@@ -39,4 +39,15 @@ test "the search finds a setting by its words, its title first, grouped by categ
   debug_assert(redeem.length() == 1 && redeem[0].0 == SettingsTab::UsageBilling && redeem[0].1 == "Redeem credits", "under its section")
   debug_assert(settings_search(items, "", label).length() == 0 && settings_search(items, "zzz", label).length() == 0, "nothing")
   debug_assert(settings_search_context(items[0], "launch") == "Launch the app in this language", "its words under it")
+  debug_assert(settings_search(items, "\u{3000}\t\n", label).length() == 0, "pure ES whitespace yields empty")
+  let uni = [
+    SettingsItem::{ tab: SettingsTab::General, section: "Café", title: "Über Ω Mode", description: "Unrelated copy", keywords: ["Ωmega-key"] },
+    SettingsItem::{ tab: SettingsTab::General, section: "Café", title: "Roast", description: "Launch\u{00A0}café tools", keywords: [] },
+  ]
+  debug_assert(settings_search(uni, "\u{3000}café\u{3000}", label).length() == 1, "Unicode café matched")
+  debug_assert(settings_search(uni, "cafe", label).length() == 1, "NFKD lets plain cafe match Café")
+  debug_assert(settings_search(uni, "ü", label).length() == 1, "Unicode Ü/ü matched")
+  debug_assert(settings_search(uni, "ω", label).length() == 1, "Unicode Ω/ω matched")
+  debug_assert(settings_search(uni, "Ｌａｕｎｃｈ\u{3000}café", label).length() == 1, "fullwidth + ES whitespace collapsed")
+  debug_assert(settings_search_context(uni[0], "ωmega-key") == "Ωmega-key", "context picks unique matching keyword over unrelated description")
 }

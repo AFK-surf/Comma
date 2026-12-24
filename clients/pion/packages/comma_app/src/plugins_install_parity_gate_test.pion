@@ -279,6 +279,7 @@ test "plugins install: a credential form shown in another's place starts empty; 
 test "plugins install: a credential form in another's place asks for its own credential by name; the same form refused keeps what was typed" {
   // (PluginCredentialsDialog keyed by its form, pluginInstall.tsx:356: a new form is a new dialog, its field named anew)
   let (m, fx, t) = pip_page()
+  m.ui.workspace_id.set("w")
   let first = comma_app_state::PluginInstallFeed::{ ..pip_feed("credentials", label="First key"), workspace: "w", request: 1 }
   let second = comma_app_state::PluginInstallFeed::{ ..first, label: "Second key", request: 2 }
   pip_install(m, Some(first))

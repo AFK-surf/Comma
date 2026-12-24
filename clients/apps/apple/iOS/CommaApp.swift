@@ -32,10 +32,12 @@ struct CommaApp: App {
 
     var body: some Scene {
         WindowGroup {
-            Group {
+            ZStack {
                 switch rootStage {
                 case .loading:
                     LaunchLoading()
+                        .transition(.opacity)
+                        .zIndex(1)
                 case .signedIn:
                     if let store {
                         // Comma opens on the chat. The shell keeps where the member is from then on, so coming back
@@ -187,7 +189,7 @@ struct CommaApp: App {
 /// While Comma opens: the thinking comma alone, in grey, centred on the app's surface.
 private struct LaunchLoading: View {
     var body: some View {
-        CommaLogoAnimation(ink: CommaTheme.textPlaceholder)
+        CommaLogoAnimation(ink: CommaTheme.textPlaceholder, cadence: .continuous())
             .frame(width: 44, height: 44)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(CommaTheme.bgPrimary.ignoresSafeArea())

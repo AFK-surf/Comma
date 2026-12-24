@@ -40,9 +40,18 @@ fn Core::on_lease_changed(self : Core, before : Option[comma_protocol::SessionLe
   self.stop_ahead()
   self.ahead.until_ms = 0L
   self.ahead.idled = false
+  let after_user = match after {
+    Some(_) =>
+      match self.snapshot.phase {
+        comma_protocol::SessionPhase::SignedIn(p, _) => p.user_id
+        _ => ""
+      }
+    None => ""
+  }
+  let same_account = after_user != "" && self.account_key != "" && after_user == self.account_key
   match before {
     Some(_) => {
-      self.close_streams()
+      self.close_streams(same_account~)
       self.interrupt_repo_picker()
     }
     None => ()
@@ -55,13 +64,9 @@ fn Core::on_lease_changed(self : Core, before : Option[comma_protocol::SessionLe
   match after {
     None => ()
     Some(_) => {
-      let user = match self.snapshot.phase {
-        comma_protocol::SessionPhase::SignedIn(p, _) => p.user_id
-        _ => ""
-      }
-      if user != self.account_key {
+      if after_user != self.account_key {
         self.forget_account_state()
-        self.account_key = user
+        self.account_key = after_user
         self.open_account_from_cache()
         self.panel_open_account()
         self.ui_state_reconcile()
@@ -73,11 +78,24 @@ fn Core::on_lease_changed(self : Core, before : Option[comma_protocol::SessionLe
       self.request_workspaces()
       self.request_bootstrap()
       self.reopen_streams()
+      if same_account {
+        self.resume_held_after_probe()
+        // Only interrupted preparation resumes here. Already posted messages settle via the station.
+        for conv in self.stations.outboxes.keys() {
+          if self.chats.get(conv) is Some(c) {
+            for row in self.station_outbox(conv) {
+              if row.tags.length() > 0 && !row.failed && row.seq == 0L {
+                self.station_chat_deliver(c, row.id)
+              }
+            }
+          }
+        }
+      }
     }
   }
 }
 
-fn Core::close_streams(self : Core) -> Unit {
+fn Core::close_streams(self : Core, same_account~ : Bool = false) -> Unit {
   for id in self.chat_streams.keys() {
     self.emit(Effect::CloseStream(id))
   }
@@ -109,11 +127,20 @@ fn Core::close_streams(self : Core) -> Unit {
     None => ()
   }
   self.tasks.stream_id = None
+  self.tasks.stream_opened_at = None
+  self.tasks.stream_swarm = false
+  self.tasks.stream_team = false
+  self.cancel_tasks_reconnect()
   self.tasks.list_req_gen = self.tasks.list_req_gen + 1
+  self.tasks.list_dirty = false
   self.tasks.loading = false
   self.tasks.loading_more = false
   self.cancel_task_list_retry()
-  self.close_live_streams()
+  self.tasks.station_ws_gen = self.tasks.station_ws_gen + 1
+  self.tasks.station_loading = false
+  self.tasks.station_dirty = false
+  self.cancel_station_task_list_retry()
+  self.close_live_streams(same_account~)
   self.ver_chats = self.ver_chats + 1
   self.ver_tasks = self.ver_tasks + 1
 }
@@ -121,6 +148,11 @@ fn Core::close_streams(self : Core) -> Unit {
 fn Core::forget_account_state(self : Core) -> Unit {
   // (the Account instance closes: what was asked in it is no one's any more)
   self.account_open = self.account_open + 1
+  for d in self.direct_sends {
+    if d.ended == "" && self.direct_state(d) == (2, "signed_out") {
+      d.ended = "signed_out"
+    }
+  }
   self.direct_signed_out()
   self.profile = None
   self.profile_writing = false
@@ -128,6 +160,7 @@ fn Core::forget_account_state(self : Core) -> Unit {
   self.locale_choice = None
   self.locale_saves = 0
   self.workspaces = []
+  self.workspaces_dirty = false
   self.reset_desktop_flags()
   self.workspaces_error = None
   self.current_workspace = None
@@ -146,12 +179,10 @@ fn Core::forget_account_state(self : Core) -> Unit {
   self.tasks.summaries = new_summary_cache()
   self.tasks.read_at = 0L
   self.tasks.kept = false
-  self.tasks.station_items = []
-  self.tasks.station_loading = false
-  self.tasks.station_dirty = false
-  self.tasks.station_ws_gen = self.tasks.station_ws_gen + 1
+  self.reset_station_tasks()
   self.tasks.participants.clear()
   self.tasks.bound_workers.clear()
+  self.stop_tasks_stream(reset_backoff=true)
   self.invalidate_task_list_reads()
   self.tasks.next_cursor = None
   self.tasks.loading_more = false
@@ -159,6 +190,19 @@ fn Core::forget_account_state(self : Core) -> Unit {
   self.tasks.paged = false
   self.tasks.first_ids = []
   self.forget_live()
+  let feed_shown = self.feed.shown
+  let feed_attention = self.feed.attention
+  self.feed_cancel_retry()
+  self.feed_abort_reads()
+  let next_feed = new_task_feed()
+  next_feed.shown = feed_shown
+  next_feed.attention = feed_attention
+  next_feed.reads = self.feed.reads
+  next_feed.feed_epoch = self.feed.feed_epoch
+  next_feed.more_seq = self.feed.more_seq
+  next_feed.retry_epoch = self.feed.retry_epoch
+  next_feed.ver = self.feed.ver + 1
+  self.feed = next_feed
   self.rt_reset_for_account_change()
   self.stations_forget()
   self.ver_account = self.ver_account + 1
@@ -256,6 +300,7 @@ pub fn Core::point_to_ask_enabled(self : Core) -> Bool {
 fn Core::on_workspaces(self : Core, v : json::Json, request~ : Int = 0) -> Unit {
   match comma_protocol::decode_page(v, "$", comma_protocol::decode_workspace) {
     Ok(page) => {
+      let prev_group = self.current_group()
       let restored = self.note_lost(v, page.data)
       self.reset_workspaces_retry()
       self.workspaces = page.data
@@ -264,8 +309,16 @@ fn Core::on_workspaces(self : Core, v : json::Json, request~ : Int = 0) -> Unit 
       self.apply_desktop_flags(request, v)
       self.put_kept("workspaces", cacheable_workspaces(v))
       self.pick_default_workspace()
+      self.prune_removed_task_previews()
+      let next_group = self.current_group()
       if restored {
         self.refresh_tasks()
+      } else if next_group == "" {
+        self.stop_tasks_stream(reset_backoff=true)
+      } else if prev_group == "" && next_group != "" && self.tasks.stream_id.is_none() && self.tasks.stream_retry_timer.is_none() {
+        self.refresh_tasks()
+      } else if self.tasks.stream_id.is_some() {
+        self.ensure_tasks_stream(next_group)
       }
       // The account stream can deliver its snapshot before the group of the active workspace is known.
       self.live.locations.version = self.live.locations.version + 1
@@ -273,6 +326,7 @@ fn Core::on_workspaces(self : Core, v : json::Json, request~ : Int = 0) -> Unit 
       // (the Requests pages follow the list: `workspaces.onChange`, task-requests.ts :560-575; the reads that waited
       // for this list go on (`resolveOrRefresh` answered), and only the list's answer wakes them)
       self.requests_workspaces_changed()
+      self.sync_extra_workspace()
       self.requests_resume_waiting()
       // (a workspace left takes its socket through Salix with it)
       self.station_relays_follow()
@@ -352,7 +406,11 @@ fn Core::pick_default_workspace(self : Core) -> Unit {
   }
   match pick {
     Some(id) => self.select_workspace(id)
-    None => self.lc_close_inner(true)
+    None => {
+      self.reset_station_tasks()
+      self.ver_tasks = self.ver_tasks + 1
+      self.lc_close_inner(true)
+    }
   }
 }
 
@@ -421,6 +479,7 @@ fn Core::select_workspace(self : Core, id : String) -> Unit {
     self.reset_asc("")
   }
   self.current_workspace = Some(id)
+  if !same || self.chatx.skills_ws != id { self.select_skills(id) }
   if self.lost_ws.is_some() {
     self.lost_ws = None
     self.keep_lost()
@@ -433,8 +492,10 @@ fn Core::select_workspace(self : Core, id : String) -> Unit {
   self.ver_account = self.ver_account + 1
   if !same {
     self.reset_navigation_reads()
+    self.reset_searches()
     self.work_lease_changed()
     self.requests_workspaces_changed()
+    self.sync_extra_workspace()
     self.ver_settings = self.ver_settings + 1
     match self.live.home.status {
       HomeStatus::Ready(c) => self.close_chat(c)
@@ -473,10 +534,8 @@ fn Core::select_workspace(self : Core, id : String) -> Unit {
     self.tasks.read_at = 0L
     self.tasks.kept = false
     self.invalidate_task_list_reads()
-    self.tasks.station_items = []
-    self.tasks.station_loading = false
-    self.tasks.station_dirty = false
-    self.tasks.station_ws_gen = self.tasks.station_ws_gen + 1
+    self.stop_tasks_stream(reset_backoff=true)
+    self.reset_station_tasks()
     self.tasks.participants.clear()
     self.tasks.bound_workers.clear()
     self.tasks.next_cursor = None
@@ -514,10 +573,29 @@ fn Core::restore_tasks(self : Core, ws : String) -> Unit {
     }
     None => ()
   }
+  match self.workspace(ws) {
+    Some(w) => self.restore_station_tasks_for(ws, w.group_id)
+    None => ()
+  }
+}
+
+fn Core::restore_station_tasks_for(self : Core, ws : String, group_id : String) -> Unit {
+  match self.kept_json("station_tasks:" + ws) {
+    Some(v) =>
+    match comma_protocol::decode_station_tasks(v, "$") {
+      Ok(rows) => {
+        self.bump_extra()
+        self.tasks.station_items = station_tasks_from_rows(group_id, rows)
+        self.ver_tasks = self.ver_tasks + 1
+      }
+      Err(_) => ()
+    }
+    None => ()
+  }
 }
 
 // Reads the current workspace's list again (one read in flight) and keeps its event stream open.
-fn Core::refresh_tasks(self : Core) -> Unit {
+fn Core::refresh_tasks(self : Core, station~ : Bool = true) -> Unit {
   let ws = match self.current_workspace {
     Some(ws) => ws
     None => return
@@ -527,7 +605,9 @@ fn Core::refresh_tasks(self : Core) -> Unit {
     None => return
   }
   self.fetch_task_list()
-  self.refresh_station_tasks()
+  if station {
+    self.refresh_station_tasks()
+  }
   self.ensure_tasks_stream(w.group_id)
 }
 
@@ -541,6 +621,7 @@ fn Core::fetch_task_list(self : Core) -> Unit {
     None => return
   }
   if self.tasks.loading {
+    self.tasks.list_dirty = true
     return
   }
   let gen = self.lease_gen()
@@ -548,6 +629,7 @@ fn Core::fetch_task_list(self : Core) -> Unit {
   match self.api_request("GET", comma_protocol::task_list_path(w.group_id, None), None, Pending::TaskList(gen, ws, req_gen)) {
     Some(_) => {
       self.cancel_task_list_retry(reset_backoff=false)
+      self.tasks.list_dirty = false
       self.tasks.loading = true
       self.ver_tasks = self.ver_tasks + 1
     }
@@ -555,7 +637,75 @@ fn Core::fetch_task_list(self : Core) -> Unit {
   }
 }
 
-fn Core::refresh_station_tasks(self : Core) -> Unit {
+fn station_tasks_from_rows(group_id : String, rows : Array[comma_protocol::StationTaskRow]) -> Array[comma_protocol::TaskConversation] {
+  let out : Array[comma_protocol::TaskConversation] = []
+  for row in rows {
+    if !comma_protocol::is_legacy_stillfail_station_task(row) {
+      out.push(comma_protocol::station_task_to_conversation(group_id, row))
+    }
+  }
+  out
+}
+
+fn filter_station_tasks_json(v : json::Json, rows : Array[comma_protocol::StationTaskRow]) -> json::Json {
+  let out : Array[json::Json] = []
+  match v.get("tasks") {
+    Some(json::Json::Array(arr)) => {
+      let max_rows = if arr.length() < rows.length() { arr.length() } else { rows.length() }
+      for i in 0..<max_rows {
+        if !comma_protocol::is_legacy_stillfail_station_task(rows[i]) {
+          out.push(arr[i])
+        }
+      }
+    }
+    _ => ()
+  }
+  comma_protocol::jobj([("tasks", json::Json::Array(out))])
+}
+
+fn Core::reset_station_tasks(self : Core) -> Unit {
+  self.cancel_station_task_list_retry()
+  self.bump_extra()
+  self.tasks.station_items = []
+  self.tasks.station_loading = false
+  self.tasks.station_dirty = false
+  self.tasks.station_etag = ""
+  self.tasks.station_live = false
+  self.tasks.station_failed = false
+  self.tasks.station_ws_gen = self.tasks.station_ws_gen + 1
+}
+
+fn Core::cancel_station_task_list_retry(self : Core, reset_backoff~ : Bool = true) -> Unit {
+  match self.tasks.station_retry_timer {
+    Some(tid) => self.cancel_timer(tid)
+    None => ()
+  }
+  self.tasks.station_retry_timer = None
+  self.tasks.station_retry_seq = self.tasks.station_retry_seq + 1
+  if reset_backoff {
+    self.tasks.station_retry = 0
+  }
+}
+
+fn Core::schedule_station_task_list_retry(self : Core, ws : String) -> Unit {
+  self.cancel_station_task_list_retry(reset_backoff=false)
+  let idx = if self.tasks.station_retry < RECONNECT_MS.length() { self.tasks.station_retry } else { RECONNECT_MS.length() - 1 }
+  self.tasks.station_retry = self.tasks.station_retry + 1
+  let seq = self.tasks.station_retry_seq
+  self.tasks.station_retry_timer = Some(self.set_timer(Timer::StationTaskListRetry(self.lease_gen(), ws, self.tasks.station_ws_gen, seq), RECONNECT_MS[idx]))
+}
+
+fn Core::on_station_task_list_retry(self : Core, gen : Int, ws : String, ws_gen : Int, seq : Int) -> Unit {
+  if gen != self.lease_gen() || self.current_workspace != Some(ws) || ws_gen != self.tasks.station_ws_gen || seq != self.tasks.station_retry_seq || self.lease().is_none() {
+    return
+  }
+  self.tasks.station_retry_timer = None
+  self.refresh_station_tasks()
+}
+
+let STATION_TASKS_TIMEOUT_MS : Int64 = 5000L
+
+fn Core::refresh_station_tasks(self : Core, changed~ : Bool = false) -> Unit {
   let ws = match self.current_workspace {
     Some(ws) => ws
     None => return
@@ -564,19 +714,44 @@ fn Core::refresh_station_tasks(self : Core) -> Unit {
     Some(w) => w
     None => return
   }
-  if !self.tasks.station_loading {
-    let gen = self.lease_gen()
-    let ws_gen = self.tasks.station_ws_gen
-    match self.api_request("GET", comma_protocol::station_tasks_path(w.group_id), None, Pending::StationTaskList(gen, ws, ws_gen)) {
-      Some(_) => {
-        self.tasks.station_loading = true
-      }
-      None => ()
+  if self.tasks.station_loading {
+    if changed {
+      self.tasks.station_dirty = true
     }
+    return
+  }
+  if !changed && self.tasks.station_retry_timer.is_some() {
+    return
+  }
+  let gen = self.lease_gen()
+  let ws_gen = self.tasks.station_ws_gen
+  let had_etag = self.tasks.station_etag != ""
+  let headers = if had_etag { [("if-none-match", self.tasks.station_etag)] } else { [] }
+  match self.api_request_within("GET", comma_protocol::station_tasks_path(w.group_id), None, Pending::StationTaskList(gen, ws, ws_gen, had_etag), STATION_TASKS_TIMEOUT_MS, extra=headers) {
+    Some(_) => {
+      self.cancel_station_task_list_retry(reset_backoff=false)
+      self.tasks.station_dirty = false
+      self.tasks.station_loading = true
+    }
+    None => ()
   }
 }
 
-fn Core::on_station_task_list(self : Core, ws : String, ws_gen : Int, v : json::Json) -> Unit {
+fn Core::on_station_task_list_http(self : Core, gen : Int, ws : String, ws_gen : Int, had_etag : Bool, r : HttpResult, timed_out : Bool) -> Unit {
+  if gen != self.lease_gen() {
+    return
+  }
+  match r {
+    HttpResult::Answered(304, _, _) => self.on_station_task_list_not_modified(ws, ws_gen, had_etag)
+    HttpResult::Answered(status, headers, _) if status >= 200 && status < 300 => {
+      let etag = comma_protocol::header_value(headers, "etag").unwrap_or("").trim()
+      self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_station_task_list(ws, ws_gen, v, etag) }, fn(e : comma_protocol::ApiError) { self.on_station_task_list_error(ws, ws_gen, e) })
+    }
+    _ => self.on_product(gen, r, timed_out, fn(_v : json::Json) { () }, fn(e : comma_protocol::ApiError) { self.on_station_task_list_error(ws, ws_gen, e) })
+  }
+}
+
+fn Core::on_station_task_list(self : Core, ws : String, ws_gen : Int, v : json::Json, etag : String) -> Unit {
   if ws_gen != self.tasks.station_ws_gen || self.current_workspace != Some(ws) {
     return
   }
@@ -590,16 +765,20 @@ fn Core::on_station_task_list(self : Core, ws : String, ws_gen : Int, v : json::
   }
   match comma_protocol::decode_station_tasks(v, "$") {
     Ok(rows) => {
-      let out : Array[comma_protocol::TaskConversation] = []
-      for row in rows {
-        if !comma_protocol::is_legacy_stillfail_station_task(row) {
-          out.push(comma_protocol::station_task_to_conversation(group_id, row))
-        }
-      }
-      self.tasks.station_items = out
+      self.tasks.station_items = station_tasks_from_rows(group_id, rows)
+      self.bump_extra()
+      self.tasks.station_etag = etag
+      self.tasks.station_live = true
+      self.tasks.station_failed = false
+      self.cancel_station_task_list_retry()
+      self.put_kept("station_tasks:" + ws, filter_station_tasks_json(v, rows))
       self.ver_tasks = self.ver_tasks + 1
+      self.recheck_active_preview(only_on_change=true)
     }
-    Err(_) => ()
+    Err(err) => {
+      self.on_station_task_list_error(ws, ws_gen, comma_protocol::ApiError::{ code: "bad_response", message: err.to_string(), status: Some(200) })
+      return
+    }
   }
   if self.tasks.station_dirty {
     self.tasks.station_dirty = false
@@ -607,14 +786,43 @@ fn Core::on_station_task_list(self : Core, ws : String, ws_gen : Int, v : json::
   }
 }
 
-fn Core::on_station_task_list_error(self : Core, ws : String, ws_gen : Int) -> Unit {
+fn Core::on_station_task_list_not_modified(self : Core, ws : String, ws_gen : Int, had_etag : Bool) -> Unit {
+  if ws_gen != self.tasks.station_ws_gen || self.current_workspace != Some(ws) {
+    return
+  }
+  if !had_etag {
+    self.on_station_task_list_error(ws, ws_gen, comma_protocol::ApiError::{ code: "bad_response", message: "unexpected 304 without If-None-Match", status: Some(304) })
+    return
+  }
+  self.tasks.station_loading = false
+  self.tasks.station_live = true
+  self.tasks.station_failed = false
+  self.cancel_station_task_list_retry()
+  self.ver_tasks = self.ver_tasks + 1
+  if self.tasks.station_dirty {
+    self.tasks.station_dirty = false
+    self.refresh_station_tasks()
+  }
+}
+
+fn Core::on_station_task_list_error(self : Core, ws : String, ws_gen : Int, e : comma_protocol::ApiError) -> Unit {
   if ws_gen != self.tasks.station_ws_gen || self.current_workspace != Some(ws) {
     return
   }
   self.tasks.station_loading = false
-  if self.tasks.station_dirty {
+  self.tasks.station_failed = true
+  self.ver_tasks = self.ver_tasks + 1
+  let auth_err = e.status == Some(401) || list_error_code(e) == "session_product_lease_unavailable"
+  if auth_err {
+    self.tasks.station_dirty = false
+    self.cancel_station_task_list_retry()
+    return
+  }
+  if self.tasks.station_dirty && self.lease().is_some() {
     self.tasks.station_dirty = false
     self.refresh_station_tasks()
+  } else if self.lease().is_some() && (!self.tasks.station_live || task_list_retryable(e)) {
+    self.schedule_station_task_list_retry(ws)
   }
 }
 
@@ -660,6 +868,7 @@ fn Core::on_task_list(self : Core, ws : String, req_gen : Int, v : json::Json) -
       self.refresh_task_summaries()
       self.tasks.error = None
       self.tasks.read_at = self.now
+      self.invalidate_mention_tasks()
       self.tasks.kept = true
       self.cancel_task_list_retry()
       // (the stream's backoff (`retry`) is the stream's own: a list read answered does not reset it, or the stream's
@@ -669,6 +878,13 @@ fn Core::on_task_list(self : Core, ws : String, req_gen : Int, v : json::Json) -
     Err(e) => self.tasks.error = Some("bad_response: " + e.to_string())
   }
   self.ver_tasks = self.ver_tasks + 1
+  self.recheck_active_preview(only_on_change=true)
+  if self.tasks.list_dirty {
+    self.tasks.list_dirty = false
+    if self.lease().is_some() {
+      self.fetch_task_list()
+    }
+  }
 }
 
 // Whether the page read at `cursor` is still the list's next one: the list moved on meanwhile (another workspace, or
@@ -740,6 +956,7 @@ fn task_list_retryable(e : comma_protocol::ApiError) -> Bool {
 fn Core::invalidate_task_list_reads(self : Core) -> Unit {
   self.tasks.list_req_gen = self.tasks.list_req_gen + 1
   self.tasks.loading = false
+  self.tasks.list_dirty = false
   self.tasks.error = None
   self.cancel_task_list_retry()
   // (the list's loading and error are read by version: the workspace switched or lost moves it)
@@ -782,21 +999,109 @@ fn Core::on_task_list_error(self : Core, ws : String, req_gen : Int, e : comma_p
   self.stop_ahead()
   self.tasks.error = Some(task_list_error_code(e))
   self.ver_tasks = self.ver_tasks + 1
-  if self.lease().is_some() && task_list_retryable(e) {
+  if self.tasks.list_dirty && self.lease().is_some() {
+    self.tasks.list_dirty = false
+    self.fetch_task_list()
+  } else if self.lease().is_some() && task_list_retryable(e) {
     self.schedule_task_list_retry(ws)
   }
 }
 
-fn Core::ensure_tasks_stream(self : Core, group : String) -> Unit {
-  if self.tasks.stream_id.is_some() && self.tasks.stream_group == group {
+fn Core::workspace_stream_caps(self : Core, group : String) -> (Bool, Bool) {
+  let mut kind = ""
+  match self.current_ws() {
+    Some(w) if w.group_id == group =>
+      kind = match self.ws_meta.get(w.id) { Some((k, _, _)) => k; None => "" }
+    _ => {
+      for w in self.workspaces {
+        if w.group_id == group {
+          kind = match self.ws_meta.get(w.id) { Some((k, _, _)) => k; None => "" }
+          break
+        }
+      }
+    }
+  }
+  let g = comma_workspace::workspace_grants(kind)
+  (g.cft_swarm_requests, g.org_settings)
+}
+
+fn Core::has_current_workspaces_read(self : Core) -> Bool {
+  let gen = self.lease_gen()
+  for k in self.pending.keys() {
+    match self.pending.get(k) {
+      Some(Pending::Workspaces(g)) if g == gen => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+fn Core::refresh_workspaces_for_org(self : Core) -> Unit {
+  if self.lease().is_none() {
     return
   }
+  if self.has_current_workspaces_read() {
+    self.workspaces_dirty = true
+    return
+  }
+  self.workspaces_dirty = false
+  self.request_workspaces()
+}
+
+fn Core::drain_workspaces_dirty(self : Core) -> Unit {
+  if self.workspaces_dirty && self.lease().is_some() && !self.has_current_workspaces_read() {
+    self.workspaces_dirty = false
+    self.request_workspaces()
+  }
+}
+
+fn Core::stop_tasks_stream(self : Core, reset_backoff~ : Bool = true) -> Unit {
+  self.cancel_tasks_reconnect()
   match self.tasks.stream_id {
     Some(id) => self.emit(Effect::CloseStream(id))
     None => ()
   }
-  self.tasks.stream_id = self.open_stream(comma_protocol::conversation_list_events_path(group))
+  self.tasks.stream_id = None
+  self.tasks.stream_group = ""
+  self.tasks.stream_opened_at = None
+  self.tasks.stream_swarm = false
+  self.tasks.stream_team = false
+  self.tasks.stream_reader = comma_protocol::SseReader::new()
+  if reset_backoff {
+    self.tasks.retry = 0
+    self.tasks.version = ""
+    self.tasks.down = false
+    self.tasks.list_dirty = false
+  }
+}
+
+fn Core::ensure_tasks_stream(self : Core, group : String) -> Unit {
+  if group == "" {
+    self.stop_tasks_stream(reset_backoff=true)
+    return
+  }
+  let (swarm, team) = self.workspace_stream_caps(group)
+  if self.tasks.stream_id.is_some() && self.tasks.stream_group == group && self.tasks.stream_swarm == swarm && self.tasks.stream_team == team {
+    return
+  }
+  if self.tasks.stream_id.is_none() && self.tasks.stream_retry_timer.is_some() && self.tasks.stream_group == group {
+    return
+  }
+  if self.tasks.stream_group != "" && self.tasks.stream_group != group {
+    self.tasks.retry = 0
+    self.tasks.version = ""
+    self.tasks.down = false
+  }
+  self.cancel_tasks_reconnect()
+  match self.tasks.stream_id {
+    Some(id) => self.emit(Effect::CloseStream(id))
+    None => ()
+  }
+  self.tasks.stream_id = self.open_stream(comma_protocol::conversation_list_events_path(group, swarm~, team~))
   self.tasks.stream_group = group
+  self.tasks.stream_swarm = swarm
+  self.tasks.stream_team = team
+  self.tasks.stream_opened_at = None
   self.tasks.participants.clear()
   self.tasks.bound_workers.clear()
   self.tasks.stream_reader = comma_protocol::SseReader::new()
@@ -810,37 +1115,81 @@ fn Core::on_tasks_stream_chunk(self : Core, bytes : Bytes) -> Unit {
       self.took_participant_statuses(e.value)
       continue
     }
+    if e.value.get_str("type") == Some("team_org_invalidated") {
+      if self.tasks.stream_group == "" || e.value.get_str("group_id") != Some(self.tasks.stream_group) || !self.tasks.stream_team {
+        self.tasks_stream_ended(true)
+        return
+      }
+      self.refresh_workspaces_for_org()
+      continue
+    }
     match comma_protocol::decode_list_event(e.value, "$") {
-      Ok(comma_protocol::ConversationListEvent::Invalidated(_, version)) => self.tasks_changed(version)
-      // (a resync loses the hints sent while the stream was down: the requests are read again too, tasks.ts :914-921)
-      Ok(comma_protocol::ConversationListEvent::ResyncRequired(_, version)) => {
+      Ok(comma_protocol::ConversationListEvent::Invalidated(group, version)) => {
+        if group != self.tasks.stream_group {
+          self.tasks_stream_ended(true)
+          return
+        }
         self.tasks_changed(version)
+      }
+      // (a resync loses hints sent while down: requests, and in a team workspace members and org profile, re-read too; tasks.ts:973-979)
+      Ok(comma_protocol::ConversationListEvent::ResyncRequired(group, version)) => {
+        if group != self.tasks.stream_group {
+          self.tasks_stream_ended(true)
+          return
+        }
+        self.tasks_changed(version, force=true)
+        self.requests_changed()
+        match self.current_ws() {
+          Some(w) if self.tasks.stream_team => {
+            self.team_colleagues_changed(w.id)
+            self.refresh_workspaces_for_org()
+          }
+          _ => ()
+        }
+      }
+      // (a request came or was withdrawn, a member joined or left: `onTaskRequestsChanged`, `onTeamColleaguesChanged`, core.ts:366-369)
+      Ok(comma_protocol::ConversationListEvent::TaskRequestsInvalidated(group)) => {
+        if group != self.tasks.stream_group {
+          self.tasks_stream_ended(true)
+          return
+        }
         self.requests_changed()
       }
-      // (a request came or was withdrawn, a member joined or left: `onTaskRequestsChanged`, `onTeamColleaguesChanged`)
-      Ok(comma_protocol::ConversationListEvent::TaskRequestsInvalidated(_)) => self.requests_changed()
-      Ok(comma_protocol::ConversationListEvent::TeamColleaguesInvalidated(_)) => self.requests_changed()
-      // (only where the workspace has Swarm requests, tasks.ts :880-887)
-      Ok(comma_protocol::ConversationListEvent::SwarmRequestsInvalidated) =>
+      Ok(comma_protocol::ConversationListEvent::TeamColleaguesInvalidated(group)) => {
+        if group != self.tasks.stream_group {
+          self.tasks_stream_ended(true)
+          return
+        }
         match self.current_ws() {
-          Some(w) =>
-            if swarm_kind(match self.ws_meta.get(w.id) { Some((k, _, _)) => k; None => "" }) {
-              self.requests_changed()
-            }
+          Some(w) => self.team_colleagues_changed(w.id)
           None => ()
         }
-      Ok(comma_protocol::ConversationListEvent::StationTasksInvalidated(_)) =>
-        if self.tasks.station_loading {
-          self.tasks.station_dirty = true
-        } else {
-          self.refresh_station_tasks()
+        self.requests_changed()
+      }
+      // (only where the workspace subscribed to Swarm requests, tasks.ts:936-945)
+      Ok(comma_protocol::ConversationListEvent::SwarmRequestsInvalidated) => {
+        if !self.tasks.stream_swarm {
+          self.tasks_stream_ended(true)
+          return
         }
-      Err(_) => ()
+        self.requests_changed()
+      }
+      Ok(comma_protocol::ConversationListEvent::StationTasksInvalidated(group)) => {
+        if group != self.tasks.stream_group {
+          self.tasks_stream_ended(true)
+          return
+        }
+        self.refresh_station_tasks(changed=true)
+      }
+      Err(_) => {
+        self.tasks_stream_ended(true)
+        return
+      }
     }
   }
   match r {
     Ok(_) => ()
-    Err(_) => self.tasks_stream_failed()
+    Err(_) => self.tasks_stream_ended(true)
   }
 }
 
@@ -902,35 +1251,59 @@ fn Core::took_line_status(self : Core, v : json::Json) -> Unit {
   }
 }
 
-fn Core::tasks_changed(self : Core, version : String) -> Unit {
-  if version == self.tasks.version {
+fn Core::tasks_changed(self : Core, version : String, force~ : Bool = false) -> Unit {
+  if !force && version == self.tasks.version {
     return
   }
   self.tasks.version = version
-  self.refresh_tasks()
+  self.refresh_tasks(station=force)
 }
 
-fn Core::tasks_stream_failed(self : Core) -> Unit {
-  self.stop_ahead()
-  self.tasks.down = true
+fn Core::cancel_tasks_reconnect(self : Core) -> Unit {
+  match self.tasks.stream_retry_timer {
+    Some(tid) => self.cancel_timer(tid)
+    None => ()
+  }
+  self.tasks.stream_retry_timer = None
+}
+
+fn Core::tasks_stream_ended(self : Core, failed : Bool) -> Unit {
+  self.cancel_tasks_reconnect()
+  if failed {
+    self.stop_ahead()
+    self.tasks.version = ""
+    self.tasks.down = true
+  }
   match self.tasks.stream_id {
     Some(id) => self.emit(Effect::CloseStream(id))
     None => ()
   }
   self.tasks.stream_id = None
-  let idx = if self.tasks.retry < RECONNECT_MS.length() { self.tasks.retry } else { RECONNECT_MS.length() - 1 }
-  self.tasks.retry = self.tasks.retry + 1
-  let _ = self.set_timer(Timer::TasksReconnect(self.tasks.stream_group, self.tasks.retry), RECONNECT_MS[idx])
+  match self.tasks.stream_opened_at {
+    Some(t) if self.now - t >= STREAM_STEADY_MS => self.tasks.retry = 0
+    _ => ()
+  }
+  self.tasks.stream_opened_at = None
+  if self.lease().is_some() && self.tasks.stream_group != "" {
+    let idx = if self.tasks.retry < RECONNECT_MS.length() { self.tasks.retry } else { RECONNECT_MS.length() - 1 }
+    let delay = RECONNECT_MS[idx]
+    self.tasks.retry = self.tasks.retry + 1
+    self.tasks.stream_retry_timer = Some(self.set_timer(Timer::TasksReconnect(self.tasks.stream_group, self.tasks.retry), delay))
+  }
+}
+
+fn Core::tasks_stream_failed(self : Core) -> Unit {
+  self.tasks_stream_ended(true)
 }
 
 fn Core::on_tasks_reconnect(self : Core, group : String, retry : Int) -> Unit {
-  if retry != self.tasks.retry || self.tasks.stream_id.is_some() || self.lease().is_none() {
+  if retry != self.tasks.retry || self.tasks.stream_id.is_some() || self.lease().is_none() || self.tasks.stream_group != group {
     return
   }
+  self.tasks.stream_retry_timer = None
   // A reconnect intentionally refreshes the first page immediately (cancelling any queued list-retry timer
   // without resetting its backoff until the read succeeds) so changes missed while the stream was down show.
   self.tasks.stream_group = ""
-  ignore(group)
   self.refresh_tasks()
 }
 

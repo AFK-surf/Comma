@@ -263,17 +263,65 @@ defmodule CommaWeb.ProactiveOtpFastPathTest do
     assert is_nil(ProactiveOtpFastPath.verification_code_payload(ambiguous, "482910"))
   end
 
-  test "Proactive.inline_source_link appends localized inline link only for valid absent http(s) URLs" do
+  test "encoded source targets cannot open protocol markers or hide verification chips" do
+    body = "Your verification code is 482910."
+    item = fresh_mail(%{"title" => body})
+
+    for {path, encoded} <- [
+          {"[[comma-protocol]]", "%5B%5Bcomma-protocol%5D%5D"},
+          {"```comma:meta", "%60%60%60comma:meta"}
+        ] do
+      url = "https://s/" <> path
+      linked = CommaWeb.Proactive.inline_source_link(body, url, "en", "482910")
+      assert linked == "#{body} [Original email](https://s/#{encoded})"
+      assert %{"code" => "482910"} = ProactiveOtpFastPath.verification_code_payload(item, linked)
+      assert CommaWeb.Proactive.inline_source_link(linked, url, "en") == linked
+
+      assert CommaWeb.Proactive.inline_source_link(linked, "https://s/" <> encoded, "en") ==
+               linked
+    end
+  end
+
+  test "code detection ignores the link target even when it contains the same token" do
+    url = "https://mail.example.com/4756CF"
+    body = "Your Nexitally verification code is 4756CF."
+    item = fresh_mail(%{"excerpt" => body})
+    text = CommaWeb.Proactive.inline_source_link(body, url, "en")
+
+    assert text == "#{body} [Original email](#{url})"
+    assert SalixIM.ConversationMessage.contains_verification_code?(text, "4756CF")
+    assert %{"code" => "4756CF"} = ProactiveOtpFastPath.verification_code_payload(item, text)
+
+    link_only = CommaWeb.Proactive.inline_source_link("Use the login link.", url, "en")
+    assert link_only == "Use the login link. [Original email](#{url})"
+    refute SalixIM.ConversationMessage.contains_verification_code?(link_only, "4756CF")
+    assert is_nil(ProactiveOtpFastPath.verification_code_payload(item, link_only))
+  end
+
+  test "the email link leaves segmented and repeated codes copyable" do
+    url = "https://s"
+
+    for {code, written} <- [
+          {"CODE1234", "CODE-1234"},
+          {"123CODE", "123 CODE"},
+          {"A123BC", "A123 BC"}
+        ] do
+      body = "#{written} / #{written} verification code"
+      item = fresh_mail(%{"title" => "Verification code: #{code}"})
+      linked = CommaWeb.Proactive.inline_source_link(body, url, "en", code)
+      assert linked == body <> " [Original email](#{url})"
+      assert %{"code" => ^code} = ProactiveOtpFastPath.verification_code_payload(item, linked)
+    end
+  end
+
+  test "the original email label follows the locale and never replaces the code" do
     url = "https://mail.example.com/inbox/msg-1"
 
     assert CommaWeb.Proactive.inline_source_link("Acme Cloud 验证码：482910。", url, "zh-CN") ==
-             "Acme Cloud 验证码：482910。 [原邮件](https://mail.example.com/inbox/msg-1)"
-
-    assert CommaWeb.Proactive.inline_source_link("Your code is 482910.", url, "en-US") ==
-             "Your code is 482910. [Original email](https://mail.example.com/inbox/msg-1)"
+             "Acme Cloud 验证码：482910。 [原邮件](#{url})"
 
     assert CommaWeb.Proactive.inline_source_link("Your code is 482910.", url, nil) ==
-             "Your code is 482910. [Original email](https://mail.example.com/inbox/msg-1)"
+             "Your code is 482910. [Original email](#{url})"
 
     # Already present in body -> no duplicate
     existing = "Your code is 482910. [Original email](#{url})"

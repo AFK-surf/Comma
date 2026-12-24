@@ -1647,6 +1647,7 @@ pub fn conversation_pane(parent : view::View, f : Frame, id : String, stepper~ :
   let sw = signals::signal(false)
   let _ = parent.box(fn(page : view::View) -> Unit {
     let _ = page.fill().ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
+    provide_outgoing_composer(page)
     task_run_dialog(page, f, fn() { id }, sw)
     task_turn_switch.provide(page, view::Live::Is(Some(fn() {
       m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReadTaskRunChoices)))

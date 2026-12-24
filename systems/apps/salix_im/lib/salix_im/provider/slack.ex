@@ -18,6 +18,7 @@ defmodule SalixIM.Provider.Slack do
   alias SalixIM.Provider.Slack.{API, ConversationIngress, MessageRead, PersonalMessages}
   alias SalixIM.Provider.Slack.QuestionCard, as: SlackQuestionCard
   alias SalixIM.Provider.Slack.MessageRenderer, as: SlackMessageRenderer
+  alias SalixIM.Provider.Slack.View, as: SlackView
   alias SalixStore.SlackRouterThreadParticipations
 
   import SalixIM.Provider.Util
@@ -245,20 +246,24 @@ defmodule SalixIM.Provider.Slack do
     channel = str(params["channel"])
     message_ts = str(params["ts"])
     text = str(params["text"])
+    has_view? = has_view?(params)
     block_policy = Keyword.fetch!(opts, :block_policy)
     request_opts = Keyword.delete(opts, :block_policy)
 
     with true <-
-           channel != "" and text != "" and (action == :post or message_ts != ""),
+           channel != "" and (String.trim(text) != "" or has_view?) and
+             (action == :post or message_ts != ""),
          {:ok, rendered} <-
            render_slack_message(
              text,
              params["render_mode"],
              params["blocks"],
-             block_policy
+             block_policy,
+             view: params["view"],
+             state: params["state"]
            ),
          {:ok, question} <- question(connect, action, params),
-         {:ok, rendered} <- with_question(rendered, question),
+         {:ok, rendered} <- with_question(rendered, question, view?: has_view?),
          {:ok, token} <- slack_token(tenant, connect),
          method = if(action == :post, do: "chat.postMessage", else: "chat.update"),
          tool_post_reconcile? =
@@ -305,7 +310,11 @@ defmodule SalixIM.Provider.Slack do
       result
     else
       false ->
-        required = if action == :post, do: "channel and text", else: "channel, ts, and text"
+        required =
+          if action == :post,
+            do: "channel and text (or view)",
+            else: "channel, ts, and text (or view)"
+
         {:error, required <> " are required"}
 
       other ->
@@ -329,16 +338,26 @@ defmodule SalixIM.Provider.Slack do
 
   # A question adds the runtime's own interactive blocks under the message's
   # blocks, after they passed the block policy.
-  defp with_question(rendered, nil), do: {:ok, rendered}
+  defp with_question(rendered, nil, _opts), do: {:ok, rendered}
 
-  defp with_question(rendered, question) do
+  defp with_question(rendered, question, opts) do
+    question_blocks = SlackQuestionCard.blocks(question)
+
     blocks =
       case rendered.blocks do
-        blocks when is_list(blocks) -> blocks
-        _none -> [%{"type" => "markdown", "text" => rendered.text}]
+        blocks when is_list(blocks) ->
+          if Keyword.get(opts, :view?, false) and
+               length(blocks) + length(question_blocks) > 50 do
+            SlackView.cap_blocks(blocks, 50 - length(question_blocks))
+          else
+            blocks
+          end
+
+        _none ->
+          [%{"type" => "markdown", "text" => rendered.text}]
       end
 
-    blocks = blocks ++ SlackQuestionCard.blocks(question)
+    blocks = blocks ++ question_blocks
 
     case SlackMessageRenderer.validate_block_limit(blocks) do
       :ok -> {:ok, %{rendered | blocks: blocks}}
@@ -609,17 +628,20 @@ defmodule SalixIM.Provider.Slack do
     text = normalize_slack_text(params["text"])
     user_id = str(params["user_id"])
     recipient = normalize_slack_user_query(params["recipient"])
+    has_view? = has_view?(params)
 
     result =
-      if user_id == "" or recipient == "" or String.trim(text) == "" do
-        {:error, "user_id, recipient and text are required"}
+      if user_id == "" or recipient == "" or (not has_view? and String.trim(text) == "") do
+        {:error, "user_id, recipient, and text (or view) are required"}
       else
         with {:ok, rendered} <-
                render_slack_message(
                  text,
                  params["render_mode"],
                  params["blocks"],
-                 :tool_noninteractive
+                 :tool_noninteractive,
+                 view: params["view"],
+                 state: params["state"]
                ),
              {:ok, token} <- slack_token(tenant, connect),
              {:ok, user} <- slack_request(token, "users.info", %{"user" => user_id}),
@@ -2084,29 +2106,27 @@ defmodule SalixIM.Provider.Slack do
     |> Enum.reject(&(&1 == ""))
   end
 
-  defp render_slack_message(text, render_mode, raw_blocks, :tool_noninteractive) do
-    with :ok <- reject_model_owned_slack_layout(render_mode, raw_blocks),
-         input = %Input{markdown: text} do
-      case MessageRenderer.render(SlackMessageRenderer, input) do
-        {:error, :text_required} ->
-          {:error, "text is required"}
+  defp has_view?(params), do: is_map(params) and not is_nil(params["view"])
 
-        {:error, :markdown_too_long} ->
-          {:error, "text exceeds Slack's 12,000-character limit"}
+  defp render_slack_message(text, render_mode, raw_blocks, block_policy, opts \\ [])
 
-        {:error, :table_too_large} ->
-          {:error, "Slack tables exceed the 10,000-character aggregate limit"}
+  defp render_slack_message(text, render_mode, raw_blocks, :tool_noninteractive, opts) do
+    with :ok <- reject_model_owned_slack_layout(render_mode, raw_blocks) do
+      case Keyword.get(opts, :view) do
+        nil ->
+          render_slack_markdown(text)
 
-        {:error, :too_many_blocks} ->
-          {:error, "Slack messages cannot contain more than 50 blocks"}
-
-        other ->
-          other
+        view ->
+          with {:ok, rendered} <- SlackView.render(view, Keyword.get(opts, :state)),
+               :ok <- check_blocks_for_policy(rendered.blocks, :tool_noninteractive),
+               {:ok, summary} <- SlackView.resolve_summary(text, rendered.text) do
+            {:ok, %{rendered | text: summary}}
+          end
       end
     end
   end
 
-  defp render_slack_message(text, render_mode, raw_blocks, block_policy)
+  defp render_slack_message(text, render_mode, raw_blocks, block_policy, _opts)
        when block_policy in [:trusted_product, :product_noninteractive] do
     text = String.trim(text)
 
@@ -2137,6 +2157,25 @@ defmodule SalixIM.Provider.Slack do
       end
     rescue
       e in RuntimeError -> {:error, e.message}
+    end
+  end
+
+  defp render_slack_markdown(text) do
+    case MessageRenderer.render(SlackMessageRenderer, %Input{markdown: text}) do
+      {:error, :text_required} ->
+        {:error, "text is required"}
+
+      {:error, :markdown_too_long} ->
+        {:error, "text exceeds Slack's 12,000-character limit"}
+
+      {:error, :table_too_large} ->
+        {:error, "Slack tables exceed the 10,000-character aggregate limit"}
+
+      {:error, :too_many_blocks} ->
+        {:error, "Slack messages cannot contain more than 50 blocks"}
+
+      other ->
+        other
     end
   end
 
@@ -2212,6 +2251,16 @@ defmodule SalixIM.Provider.Slack do
 
   @product_noninteractive_block_types @noninteractive_block_types ++
                                         ~w(card container data_visualization)
+
+  defp check_blocks_for_policy(blocks, block_policy) do
+    validate_blocks_for_policy!(blocks, block_policy)
+    :ok
+  rescue
+    e in RuntimeError -> {:error, e.message}
+  end
+
+  defp validate_blocks_for_policy!(blocks, :tool_noninteractive),
+    do: validate_noninteractive_blocks!(blocks, @noninteractive_block_types)
 
   defp validate_blocks_for_policy!(blocks, :product_noninteractive),
     do: validate_noninteractive_blocks!(blocks, @product_noninteractive_block_types)

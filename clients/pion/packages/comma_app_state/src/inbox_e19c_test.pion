@@ -188,3 +188,24 @@ test "the rail's Inbox dot: a waiting request or a listed unread Task, never a T
   let _ = m.dispatch(AppAction::Settings(SettingsAction::Loaded(SettingsFeed::{ ..settings_feed_empty, collabs: Some([invite]), incoming_requests: Some([waiting]) })))
   debug_assert(m.inbox_tab_unread(), "a request waits for the owner")
 }
+
+test "the unread count: a Task that comes to need review counts, a station's does not (it is never in the Inbox)" {
+  let t = fn(id : String, state : TaskState) { TaskItem::{ id, title: id, state, assignee: "", priority: 0, updated_ms: 1L, report: "" } }
+  let m = AppModel::new(tasks=[])
+  let _ = m.dispatch(AppAction::MarkAllRead)
+  let _ = m.dispatch(AppAction::TasksLoaded([t("t-1", TaskState::InProgress), t("station:mac-mini-1:42", TaskState::InProgress)]))
+  let _ = m.dispatch(AppAction::TasksLoaded([t("t-1", TaskState::NeedsReview), t("station:mac-mini-1:42", TaskState::NeedsReview)]))
+  debug_assert(m.inbox_unread.get() == ["t-1"] && m.inbox_badge_count() == 1, "unread: " + m.inbox_unread.get().join(","))
+  debug_assert(m.tasks.get().length() == 2 && m.salix_tasks().length() == 1, "the Tasks page's list keeps both")
+}
+
+test "the Inbox before its own list is read never holds a station's Task" {
+  let t = fn(id : String, at : Int64) { TaskItem::{ id, title: id, state: TaskState::InProgress, assignee: "", priority: 0, updated_ms: at, report: "" } }
+  let ids = fn(xs : Array[TaskItem]) -> String {
+    let out : Array[String] = []
+    for x in xs { out.push(x.id) }
+    out.join(",")
+  }
+  let m = AppModel::new(tasks=[t("station:mac-mini-1:42", 3L), t("t-new", 2L), t("t-old", 1L)])
+  debug_assert(ids(m.inbox_tasks()) == "t-new,t-old", "the Inbox: " + ids(m.inbox_tasks()))
+}

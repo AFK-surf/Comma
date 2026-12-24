@@ -157,13 +157,24 @@ fn Core::consume_station_uploads(self : Core, keys : Array[String]) -> Unit {
 fn Core::post_station_files(self : Core, c : ChatState, station : String, crid : String, text : String, attachments : Array[HeldAttachment]) -> Bool {
   let keys : Array[String] = []
   for f in attachments { keys.push(f.upload_key) }
+  // Called at Send and again once all receipts arrive. Even an empty tag list is final.
+  let snapshots = self.chatx.station_file_tags
+  let snapshot = match snapshots.get(crid) {
+    Some(saved) => saved
+    None => (station_chat_ws(self, c.group_id), self.skills_for_chat(c, text))
+  }
+  if Some(snapshot.0) != self.current_workspace { return false }
   match self.station_receipts(c.conversation_id, station, keys) {
     Some(files) => {
       self.live.held_files.remove(crid)
-      self.station_chat_add(c, crid, text, files~)
+      snapshots.remove(crid)
+      self.station_chat_add(c, crid, text, files~, snapshot~)
       self.consume_station_uploads(keys)
       true
     }
-    None => false
+    None => {
+      snapshots.set(crid, snapshot)
+      false
+    }
   }
 }

@@ -1,0 +1,182 @@
+// P-431 (upstream #8653, `2c9369cad3`): composer is hidden and failed-send Retry/reattach actions are withheld while
+// `chat_error` is `"cannot-open"` (404/403), while keeping the status banner, Discard, `unauthorized` (401) composer,
+// and healthy/transient-error conversations untouched.
+
+import "comma_app_state"
+import "comma_i18n"
+import "ui"
+import "view"
+
+fn cu_has_composer(t : ui::Tester, placeholder~ : String = msg("chat_composer_placeholder")) -> Bool {
+  t.query(view::Role::TextField, label=placeholder) is Some(_)
+}
+
+test "chat unavailable UI: cannot-open hides composer and keeps banner; unauthorized and transient errors keep composer" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("conv_B")))
+  let ts = thread_scroll()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    followed_thread_node(root, fn() { m.thread_messages("conv_B") }, m, "conv_B", ts, sender=true, tails=false)
+    let _ = composer_zone(root, fn(_s : String) { () }, model=m, thread="conv_B")
+  }, w=720.0, h=480.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(200.0)
+  debug_assert(cu_has_composer(t), "normal conversation shows composer")
+
+  m.chat_error_said("conv_B", "cannot-open")
+  t.run_for(200.0)
+  debug_assert(!cu_has_composer(t), "cannot-open hides composer")
+  debug_assert(shows(t, msg("chat_cannot_open")), "cannot-open keeps banner")
+
+  m.chat_error_said("conv_B", "unauthorized")
+  t.run_for(200.0)
+  debug_assert(cu_has_composer(t), "unauthorized keeps composer visible")
+  debug_assert(shows(t, msg("chat_unauthorized")), "unauthorized keeps banner")
+
+  m.chat_error_said("conv_B", "")
+  t.run_for(200.0)
+  debug_assert(cu_has_composer(t), "no/transient error keeps composer visible")
+  t.dispose()
+}
+
+test "chat unavailable UI: switching conv_A -> unavailable conv_B -> conv_A restores composer and draft" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("conv_A")))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("conv_A", "keep draft A"))))
+  let t = page(m)
+  t.run_for(300.0)
+  debug_assert(cu_has_composer(t), "conv_A starts with composer")
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.run_for(100.0)
+  debug_assert(t.field_words() == "keep draft A", "conv_A starts with draft: \{t.field_words()}")
+
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("conv_B"))))
+  m.chat_error_said("conv_B", "cannot-open")
+  t.run_for(300.0)
+  debug_assert(!cu_has_composer(t) && shows(t, msg("chat_cannot_open")), "conv_B hides composer and shows banner")
+
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("conv_A"))))
+  m.chat_error_said("conv_A", "")
+  t.run_for(300.0)
+  debug_assert(cu_has_composer(t), "conv_A restores composer")
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.run_for(100.0)
+  debug_assert(t.field_words() == "keep draft A", "conv_A restores draft: \{t.field_words()}")
+  t.dispose()
+}
+
+test "chat unavailable UI: send_failed_node hides Retry when cannot-open and keeps Discard" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("conv_B")))
+  more_fed(m, comma_app_state::MoreFeed::Change("send:m-fail", "failed:http_500"))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    send_failed_node(root, m, "conv_B", "m-fail")
+  }, w=720.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Button, label=msg("common_retry")) is Some(_), "normal shows Retry")
+  debug_assert(t.query(view::Role::Button, label=msg("common_discard")) is Some(_), "normal shows Discard")
+
+  m.chat_error_said("conv_B", "cannot-open")
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Button, label=msg("common_retry")) is None, "cannot-open hides Retry")
+  debug_assert(t.query(view::Role::Button, label=msg("common_discard")) is Some(_), "cannot-open keeps Discard")
+  t.dispose()
+}
+
+test "chat unavailable UI: router thread pane hides composer when parent conversation is cannot-open" {
+  let m = rtu_model()
+  let t = page(m)
+  t.run_shown(400.0)
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Open("u-q4", comma_app_state::ThreadIntent::ThreadReply, "")))
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Pane(Some(rtu_pane("u-q4")))))
+  t.run_shown(700.0)
+  debug_assert(cu_has_composer(t, placeholder=msg("router_thread_reply_placeholder")), "reply thread composer visible")
+
+  // Unrelated task error does not hide Home's reply thread composer.
+  m.chat_error_said("t-other", "cannot-open")
+  t.run_for(200.0)
+  debug_assert(cu_has_composer(t, placeholder=msg("router_thread_reply_placeholder")), "unrelated error keeps reply composer")
+
+  // Parent conversation error hides the reply thread composer.
+  m.chat_error_said("c-1", "cannot-open")
+  t.run_for(200.0)
+  debug_assert(!cu_has_composer(t, placeholder=msg("router_thread_reply_placeholder")), "parent conv error hides reply composer")
+
+  m.chat_error_said("home", "cannot-open")
+  t.run_for(200.0)
+  debug_assert(!cu_has_composer(t, placeholder=msg("router_thread_reply_placeholder")), "home error hides reply composer")
+
+  m.chat_error_said("home", "")
+  t.run_for(200.0)
+  debug_assert(cu_has_composer(t, placeholder=msg("router_thread_reply_placeholder")), "recovered parent restores reply composer")
+  t.dispose()
+}
+
+test "chat unavailable UI: send_failed_node hides reattach and Retry when cannot-open with missing attachments" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("conv_B")))
+  more_fed(m, comma_app_state::MoreFeed::Change("send:m-miss", "failed:chat_upload_failed"))
+  more_fed(m, comma_app_state::MoreFeed::SendMissing([("m-miss", [("att-0", "spec.pdf")])]))
+  let reattach_label = msg("chat_reattach_file", args=[("name", "spec.pdf")])
+  let t = ui::Tester::tree(fn(root : view::View) {
+    send_failed_node(root, m, "conv_B", "m-miss")
+  }, w=720.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Button, label=reattach_label) is Some(_), "normal shows reattach")
+  debug_assert(t.query(view::Role::Button, label=msg("common_retry")) is Some(_), "normal shows Retry")
+
+  m.chat_error_said("conv_B", "cannot-open")
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Button, label=reattach_label) is None, "cannot-open hides reattach")
+  debug_assert(t.query(view::Role::Button, label=msg("common_retry")) is None, "cannot-open hides Retry")
+  debug_assert(t.query(view::Role::Button, label=msg("common_discard")) is Some(_), "cannot-open keeps Discard")
+  t.dispose()
+}
+
+test "chat unavailable UI: Home composer hides and recovers without losing task-mention token" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home)
+  let wire = "Fix [Ship v2](comma:task/t-1) now"
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("home", wire))))
+  let field = ui::Field::new()
+  let sent : Array[String] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = composer_zone(root, fn(s : String) { sent.push(s) }, model=m, thread="home", field=field)
+  }, w=720.0, h=240.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(200.0)
+  debug_assert(cu_has_composer(t), "Home composer visible initially")
+
+  m.chat_error_said("home", "cannot-open")
+  t.run_for(200.0)
+  debug_assert(!cu_has_composer(t), "Home composer hidden when cannot-open")
+
+  m.chat_error_said("home", "")
+  t.run_for(200.0)
+  debug_assert(cu_has_composer(t), "Home composer restored after recovery")
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.frame()
+  t.key(ui::key_enter)
+  t.run_for(200.0)
+  debug_assert(sent == [wire], "token preserved verbatim across hide/restore: \{sent.join("|")}")
+  t.dispose()
+}
+
+test "chat unavailable UI: concurrent chat_errors hide floating Home and sidebar Task while keeping healthy main route visible" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("conv_A")))
+  m.chat_errors_said("", "", [("home", "cannot-open"), ("side_1", "cannot-open")])
+  let t_main = ui::Tester::tree(fn(root : view::View) {
+    let _ = composer_zone(root, fn(_s : String) { () }, model=m, thread="conv_A")
+  }, w=720.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  t_main.run_for(100.0)
+  debug_assert(cu_has_composer(t_main), "healthy main route stays visible")
+  t_main.dispose()
+
+  let t_home = ui::Tester::tree(fn(root : view::View) {
+    let _ = composer_zone(root, fn(_s : String) { () }, model=m, thread="home")
+  }, w=720.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  t_home.run_for(100.0)
+  debug_assert(!cu_has_composer(t_home), "unavailable floating Home hidden")
+  t_home.dispose()
+
+  let t_side = ui::Tester::tree(fn(root : view::View) {
+    let _ = composer_zone(root, fn(_s : String) { () }, model=m, thread="side_1")
+  }, w=720.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  t_side.run_for(100.0)
+  debug_assert(!cu_has_composer(t_side), "unavailable sidebar Task hidden")
+  t_side.dispose()
+}

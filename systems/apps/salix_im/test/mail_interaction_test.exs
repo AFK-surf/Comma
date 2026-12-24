@@ -6,6 +6,74 @@ defmodule SalixIM.MailInteractionTest do
   @owner "user-1"
   @minute 60 * 1000
 
+  test "only verified Home answers survive settlement as bounded negative receipts" do
+    now = 20 * 86_400_000
+    assert MailInteraction.card_feedback(%{}, @owner, now) == []
+
+    settle = fn conv, n, at, opts ->
+      thread = "thread-#{n}"
+      key = MailInteraction.key("internal", thread)
+      active = present(conv, thread, "normal", at)
+      entry = MailInteraction.raw_entry(active, key)
+
+      command = %{
+        "action" => "handled",
+        "generation" => entry["generation"],
+        "key" => key,
+        "request_id" => "card-dismiss:#{n}",
+        "scope" => %{"key" => "github_repo:acme/tools", "label" => "acme/tools"},
+        "resolution" => %{"kind" => "card_dismissed", "dismissed" => true},
+        "verified_card" => true
+      }
+
+      pending = MailInteraction.reserve(active, @owner, command, at, "t", opts)
+      refute Enum.any?(MailInteraction.card_feedback(pending, @owner, at), &(&1["key"] == key))
+
+      replay = MailInteraction.reserve(pending, @owner, command, at + 1, "t")
+      final = MailInteraction.raw_entry(replay, key) |> Map.delete("pending")
+      MailInteraction.commit(replay, key, final, "t", at + 1)
+    end
+
+    forged = settle.(%{}, 0, now, [])
+    assert MailInteraction.card_feedback(forged, @owner, now) == []
+
+    assert {:error, :invalid_proactive_interaction} =
+             MailInteraction.record_interaction_receipt(
+               forged,
+               @owner,
+               %{"message_id" => "q1", "key" => "k", "action" => "skipped"},
+               now
+             )
+
+    full =
+      Enum.reduce(34..1//-1, forged, fn n, acc ->
+        settle.(acc, n, now, verified_card: true)
+      end)
+
+    rows = MailInteraction.card_feedback(full, @owner, now)
+    keys = Enum.map(1..34, &MailInteraction.key("internal", "thread-#{&1}")) |> Enum.sort()
+    assert Enum.map(rows, & &1["key"]) == Enum.take(keys, 32)
+
+    assert Enum.all?(
+             rows,
+             &(&1["at"] == now and &1["action"] == "dismissed" and
+                 &1["scope"] == "github_repo:acme/tools")
+           )
+
+    assert MailInteraction.card_feedback(full, "another-owner", now) == []
+    assert MailInteraction.card_feedback(full, @owner, now + 14 * 86_400_000 + 1) == []
+    assert MailInteraction.interaction_receipts(full, @owner, now) == []
+
+    newer = settle.(full, 35, now + 2, verified_card: true)
+    assert [latest | rest] = MailInteraction.card_feedback(newer, @owner, now + 2)
+    assert latest["key"] == MailInteraction.key("internal", "thread-35")
+    assert rest == Enum.take(rows, 31)
+    expired = settle.(newer, 36, now + 15 * 86_400_000, verified_card: true)
+
+    assert [%{"action" => "dismissed"}] =
+             get_in(expired, ["metadata", "proactive", @owner, "card_feedback"])
+  end
+
   # A reserve request carries an assessment that earns it: the owner must
   # act on a cost due within the hour.
   defp present(conversation, thread, urgency, now, pool \\ nil) do

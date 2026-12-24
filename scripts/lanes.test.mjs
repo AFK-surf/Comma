@@ -159,6 +159,7 @@ test("Workflow Checks runs each assigned script suite once", async (t) => {
     "../scripts/generate-model-catalog.test.mjs", // profiles.yml
     "../scripts/publish-runtime-bundles.test.mjs", // systems-docker.yml
     "../scripts/prompt-ab-compare.test.mjs", // standalone prompt-ab-compare.mjs
+    "../scripts/prompt-ab-run.test.mjs", // standalone prompt-ab-run.mjs
   ];
   const files = readdirSync(join(root, "scripts")).filter((name) => name.endsWith(".test.mjs"));
   assert.deepEqual([...inputs("node "), ...elsewhere].sort(), files.map((name) => `../scripts/${name}`).sort());

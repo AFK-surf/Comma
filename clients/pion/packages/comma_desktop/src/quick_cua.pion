@@ -298,6 +298,21 @@ pub fn install_quick_cua(
     }
     let ui_ = comma_app_state::QuickCuaUi::{
       stop: fn() { h.stop_active() },
+      action: fn(id) {
+        if h.wid != _wid { return }
+        for a in ov().actions {
+          if a.id == id {
+            h.stop_active()
+            if id == "open_debug_settings" {
+              window_to_front()
+              h.bridge.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Debug))
+            } else if id == "switch_live_control" && desktop_os() == DesktopOs::MacOS {
+              h.bridge.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::quick_cua_engine_pref, "live_control"))))
+            }
+            return
+          }
+        }
+      },
       control: fn(action, value) {
         if h.skydive is Some(sh) { sh.control(action, value) }
       },

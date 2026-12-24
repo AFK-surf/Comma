@@ -14,12 +14,11 @@
 # Build the official proxy v2.25.4 from its pinned release commit with a patched
 # Go toolchain. This release contains the reviewed upstream dependency updates
 # for gRPC 1.83.2 and golang.org/x/crypto 0.55.0. A build module raises
-# golang.org/x/net to 0.62.0 for CVE-2026-78669 and CVE-2026-78661; v2.26.0
-# still pins 0.59.0.
-FROM golang:1.26.11-trixie AS cloud-sql-proxy-builder
+# golang.org/x/net to 0.64.0 for CVE-2026-97044.
+FROM golang:1.26.12-trixie AS cloud-sql-proxy-builder
 
 ARG CLOUD_SQL_PROXY_VERSION=7905bdd628cd80cfb15714a7197f5bbd4a49d844
-ARG CLOUD_SQL_PROXY_X_NET_VERSION=v0.62.0
+ARG CLOUD_SQL_PROXY_X_NET_VERSION=v0.64.0
 WORKDIR /src/cloud-sql-proxy
 RUN go mod init cloud-sql-proxy-build \
     && go get \
@@ -29,7 +28,7 @@ RUN go mod init cloud-sql-proxy-build \
       github.com/GoogleCloudPlatform/cloud-sql-proxy/v2
 
 # ---- Subscription worker builder ------------------------------------------
-FROM golang:1.26.11-trixie AS subscription-worker-builder
+FROM golang:1.26.12-trixie AS subscription-worker-builder
 WORKDIR /src
 COPY systems/account-proxy/go.mod systems/account-proxy/go.sum systems/account-proxy/bootstrap.sh ./
 COPY systems/account-proxy/patches ./patches
@@ -67,7 +66,7 @@ RUN cargo build --release --locked --bin salix_vmm_worker \
 # One process per Salix node for outbound SSH over Tailcat
 # (SalixAgent.Tailcat.Gateway). Only the gateway command ships; the test peer
 # stays out of the image.
-FROM golang:1.27.4-trixie AS tailcat-gateway-builder
+FROM golang:1.27.5-trixie AS tailcat-gateway-builder
 WORKDIR /src
 COPY systems/tailcat-gateway/go.mod systems/tailcat-gateway/go.sum ./
 RUN go mod download
@@ -78,7 +77,7 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /tailcat_gateway ./cmd/
 # ---- Tailnet gateway builder -----------------------------------------------
 # One process per Salix node for the tailnet nodes of the Agent Groups that
 # node owns (SalixAgent.Tailnet.Gateway).
-FROM golang:1.27.4-trixie AS tailnet-gateway-builder
+FROM golang:1.27.5-trixie AS tailnet-gateway-builder
 WORKDIR /src
 COPY systems/tailnet-gateway/go.mod systems/tailnet-gateway/go.sum ./
 RUN go mod download

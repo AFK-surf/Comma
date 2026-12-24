@@ -199,7 +199,6 @@ fn main() -> Int {
         "32-task-together-members" => "tap " + comma_app::msg("people_members") + "\nwait 600"
         "32-task-file-menu" => "move 1700 272\nwait 300\ntap " + comma_app::msg("task_panel_file_menu", args=[("name", "launch-plan.md")]) + "\nwait 600"
         "34-e19c-windowbar-hover" => "move 1384 22\nwait 300"
-        "34-e19c-recent-menu" => "tap " + comma_app::msg("nav_recent_tasks") + "\nwait 600"
         "36-primitives-tooltip" => "move 1410 22\nwait 500"
         "36-primitives-hovercard" => "move 120 112\nwait 500"
         "36-primitives-plain-button" => "move 265 112\nwait 300"
@@ -783,9 +782,9 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
     40 => {
       let _ = m.dispatch(comma_app_state::AppAction::OpenPalette)
       let _ = m.dispatch(comma_app_state::AppAction::PaletteType("brief"))
-      let hit = comma_app_state::TaskHit::{ id: "t-smoke", title: "冒烟任务", title_marks: [], excerpt: "…the smoke brief is ready for review", excerpt_marks: comma_app_state::find_text_highlights("…the smoke brief is ready for review", "brief"), message: "m2", updated_ms: comma_app_state::fixture_now_ms }
-      let file = comma_app_state::TaskFileHit::{ task: "t-q4", task_title: "整理 Q4 季度报告", message: "m1", index: 0, name: "q4-brief.xlsx", image: false, mime: "", size: 2048L, created_ms: comma_app_state::fixture_now_ms }
-      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(Some(comma_app_state::PaletteFound::{ query: "brief", status: "ready", hits: [hit], files: [file] })))))
+      let hit = comma_app_state::TaskHit::{ id: "t-smoke", group: "", title: "冒烟任务", title_marks: [], excerpt: "…the smoke brief is ready for review", excerpt_marks: comma_app_state::find_text_highlights("…the smoke brief is ready for review", "brief"), message: "m2", updated_ms: comma_app_state::fixture_now_ms }
+      let file = comma_app_state::TaskFileHit::{ task: "t-q4", group: "", task_title: "整理 Q4 季度报告", message: "m1", index: 0, name: "q4-brief.xlsx", image: false, mime: "", size: 2048L, created_ms: comma_app_state::fixture_now_ms }
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(Some(comma_app_state::PaletteFound::{ query: "brief", group: "", status: "ready", hits: [hit], files: [file] })))))
     }
     16 => {
       let _ = m.dispatch(comma_app_state::AppAction::CardPick("q-ship", "staged"))
@@ -1127,15 +1126,6 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
     }
     131 => {
       let _ = m.dispatch(comma_app_state::AppAction::ToggleRightSidebar)
-    }
-    132 => {
-      let many : Array[comma_app_state::TaskItem] = [
-        comma_app_state::TaskItem::{ id: "t-long", title: "A very long recent task title that truncates cleanly on one line inside the Recent tasks menu without overflowing", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" },
-      ]
-      for i in 1..<13 {
-        many.push(comma_app_state::TaskItem::{ id: "t-rec-\{i}", title: "Workspace review task #\{i}", state: comma_app_state::TaskState::Done, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - i.to_int64() * 60000L, report: "" })
-      }
-      let _ = m.dispatch(comma_app_state::AppAction::TasksLoaded(many))
     }
     190 => {
       // (OpenAI's key refused on its connect page: said under the key, the key kept)
@@ -3039,12 +3029,11 @@ fn shot_pages() -> Array[(String, Double, Double, Int)] {
     ("33-composer-mention-person", 1440.0, 900.0, 115),
     ("33-quick-chat", 560.0, 54.0, 116),
     // (Wave E-19C: Inbox collaboration invitation detail + Loop/requester badges + resized divider, light/dark window
-    // bar hover + right sidebar filled toggle, long-title Recent tasks menu ellipsis + scroll, narrow-window left rail)
+    // bar hover + right sidebar filled toggle, narrow-window left rail)
     ("34-e19c-inbox-collab", 1440.0, 900.0, 130),
     // (the same invitation in a narrow window: its preview's bars follow the narrower column)
     ("34-e19c-inbox-collab-narrow", 1024.0, 700.0, 130),
     ("34-e19c-windowbar-hover", 1440.0, 900.0, 131),
-    ("34-e19c-recent-menu", 1440.0, 900.0, 132),
     ("34-e19c-collapsed-rail", 450.0, 700.0, 133),
     // (Home as the Decision Desk with Router Chat floating (Wave E-20A, React #6671): the day's briefing beside To
     // decide at a wide and a narrow window, the floating Router open compact and expanded over it, the deck's cards
@@ -3757,7 +3746,7 @@ fn wave42_dock_shot_page(root : view::View, w : Double, h : Double) -> Unit {
   let _ = m.dispatch(comma_app_state::AppAction::ChatLoaded("home", chat))
   m.home_conversation_said("c-home")
   let prop = fn(id : String, names : Array[String], colors : Array[String], status : String) -> comma_app_state::LabelProposalRow {
-    comma_app_state::LabelProposalRow::{ id, op: "create", names, task_title: "", summary: "", status, application_status: "", application_error: "", colors, label_id: "", color: "", label_ids: [], task_id: "", conversation: "c-home", created_ms: now - 59000L }
+    comma_app_state::LabelProposalRow::{ id, op: "create", names, descriptions: [], description: "", task_title: "", summary: "", status, application_status: "", application_error: "", colors, label_id: "", color: "", label_ids: [], task_id: "", conversation: "c-home", created_ms: now - 59000L }
   }
   let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
     ..comma_app_state::settings_feed_empty,

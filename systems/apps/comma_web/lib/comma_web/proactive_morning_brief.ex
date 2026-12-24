@@ -287,17 +287,12 @@ defmodule CommaWeb.ProactiveMorningBrief do
       when is_map(workspace) do
     now = Keyword.get_lazy(opts, :now, &SystemsClock.utc_now/0)
     now_ms = DateTime.to_unix(now, :millisecond)
-    automatic_fn = Keyword.get(opts, :automatic_fn, &Proactive.automatic?/2)
 
-    with %RecommendationProfile{} = fresh_profile <- Repo.get(RecommendationProfile, profile.id),
-         true <- workspace["owner_user_id"] == fresh_profile.user_id,
-         group when is_binary(group) and group != "" <- workspace["default_group_id"],
-         {:ok, true} <- automatic_fn.(group, fresh_profile.user_id),
-         {:ok, %{"status" => "active"} = user} <- Accounts.get_user(fresh_profile.user_id),
-         {:ok, fresh_ws, ctx, home} <- HomeMail.context(user, %{}, group),
-         true <- fresh_ws["owner_user_id"] == fresh_profile.user_id,
-         true <- ProactiveNotebook.private?(fresh_ws, fresh_profile.user_id),
-         {:ok, conversation} <- Conversations.get_group_conversation_record(group, home) do
+    with {:ok,
+          %{user: user, ctx: ctx, home: home, profile: fresh_profile, conversation: conversation} =
+            context} <-
+           review_context(workspace, profile, opts) do
+      group = ctx.group_id
       timezone = normalize_timezone(fresh_profile.timezone)
 
       history =
@@ -352,29 +347,28 @@ defmodule CommaWeb.ProactiveMorningBrief do
 
             true ->
               sections =
-                gather_sections(fresh_profile, conversation, now, now_ms, local_now, timezone)
+                gather_sections(
+                  fresh_profile,
+                  conversation,
+                  now,
+                  now_ms,
+                  local_now,
+                  timezone,
+                  :brief,
+                  opts[:coverage_retry]
+                )
 
               if empty_sections?(sections) do
                 {:ok, :empty}
               else
-                zh? = zh_locale?(locale)
-
                 case review_and_choose_brief(
-                       user,
-                       ctx,
-                       home,
+                       context,
                        pg_scope,
-                       fresh_ws,
-                       fresh_profile,
                        sections,
                        history,
                        local_now,
-                       local_date_iso,
-                       timezone,
                        locale,
-                       zh?,
                        now,
-                       now_ms,
                        opts
                      ) do
                   {:ok, :empty} ->
@@ -404,6 +398,27 @@ defmodule CommaWeb.ProactiveMorningBrief do
                         locale,
                         opts
                       )
+                      |> case do
+                        {:error, {:brief_coverage_changed, versions}} = error ->
+                          if opts[:coverage_retry] do
+                            error
+                          else
+                            deliver(
+                              workspace,
+                              profile,
+                              run,
+                              locale,
+                              Keyword.merge(opts,
+                                use_llm: false,
+                                coverage_retry: versions,
+                                local_date: local_date_iso
+                              )
+                            )
+                          end
+
+                        result ->
+                          result
+                      end
                     end
 
                   other ->
@@ -417,6 +432,186 @@ defmodule CommaWeb.ProactiveMorningBrief do
       end
     else
       other -> classify_precondition_error(other)
+    end
+  end
+
+  defp review_context(workspace, profile, opts) do
+    automatic_fn = Keyword.get(opts, :automatic_fn, &Proactive.automatic?/2)
+
+    with %RecommendationProfile{} = fresh_profile <- Repo.get(RecommendationProfile, profile.id),
+         true <- workspace["owner_user_id"] == fresh_profile.user_id,
+         group when is_binary(group) and group != "" <- workspace["default_group_id"],
+         {:ok, true} <- automatic_fn.(group, fresh_profile.user_id),
+         {:ok, %{"status" => "active"} = user} <- Accounts.get_user(fresh_profile.user_id),
+         {:ok, fresh_ws, ctx, home} <- HomeMail.context(user, %{}, group),
+         true <- fresh_ws["id"] == fresh_profile.workspace_id,
+         true <- fresh_ws["owner_user_id"] == fresh_profile.user_id,
+         true <- ProactiveNotebook.private?(fresh_ws, fresh_profile.user_id),
+         {:ok, conversation} <- Conversations.get_group_conversation_record(group, home) do
+      {:ok,
+       %{
+         user: user,
+         workspace: fresh_ws,
+         ctx: ctx,
+         home: home,
+         profile: fresh_profile,
+         conversation: conversation
+       }}
+    end
+  end
+
+  @doc """
+  Review one batch of due threads without posting a brief or scheduling a job.
+  Return only unchanged, still eligible threads from the reviewed snapshot.
+  """
+  def review_due_threads(workspace, %RecommendationProfile{} = profile, locale, opts \\ []) do
+    now = Keyword.get_lazy(opts, :now, &SystemsClock.utc_now/0)
+    now_ms = DateTime.to_unix(now, :millisecond)
+
+    with {:ok, %{profile: current, conversation: conv} = context} <-
+           review_context(workspace, profile, opts),
+         nil <- MailInteraction.quiet_window(conv, current.user_id, now_ms),
+         zone = normalize_timezone(current.timezone),
+         local_now = shift_to_zone(now, zone),
+         day = DateTime.to_date(local_now),
+         :ok <- replay_check_coverage(context, Date.to_iso8601(day), now),
+         :ok <- replay_due_coverage(context, Date.to_iso8601(day), opts),
+         [_ | _] = due <- OpenThreads.due_for_recheck(current, now),
+         sections = gather_sections(current, conv, now, now_ms, local_now, zone, {:due, due}),
+         limit = opts[:screen_limit] || @max_review_open_threads,
+         sections = Map.update!(sections, :review_open_threads, &Enum.take(&1, limit)),
+         [_ | _] <- sections.review_open_threads,
+         {:ok, %{} = review} <-
+           review_ledger(context, sections, local_now, locale, now, :due, opts) do
+      cond do
+        is_nil(opts[:screen_limit]) ->
+          {:ok, strip_internal_keys(review.unchanged_threads)}
+
+        not review.reviewed? ->
+          OpenThreads.retry_review(
+            current.id,
+            Enum.map(sections.review_open_threads, & &1["_version"]),
+            Date.to_iso8601(day)
+          )
+
+          {:error, review.error}
+
+        true ->
+          {:ok,
+           %{
+             threads: review.unchanged_threads,
+             today: day,
+             profile: review.profile,
+             conversation: review.conversation
+           }}
+      end
+    else
+      [] -> {:ok, []}
+      other -> classify_precondition_error(other)
+    end
+  end
+
+  # A Home commit can survive a crash before Comma records the cooldown.
+  defp replay_check_coverage(
+         %{profile: profile, conversation: conv, ctx: ctx, home: home},
+         day,
+         now
+       ) do
+    owner = profile.user_id
+
+    pending =
+      for {_, entry} <- MailInteraction.entries(conv),
+          entry["owner_id"] == owner and entry["automatic"] == true,
+          %{
+            "command" =>
+              %{"action" => "present", "direct_home" => %{}, "request_id" => id} = command
+          } <- [entry["pending"]],
+          "due:" <> <<^day::binary-size(10), ":", version::binary>> <- [id],
+          do: {version, command}
+
+    versions = delivered_versions(conv, owner, day)
+    scope = ConversationPGStore.new(ctx.group_id, home)
+
+    pending
+    |> Enum.take(@max_review_open_threads)
+    |> Enum.reduce_while({:ok, versions}, fn {version, command}, {:ok, acc} ->
+      identity = "client_request:proactive-direct:" <> command["request_id"]
+
+      case ConversationPGStore.message_by_request_identity(scope, identity) do
+        {:ok, %{"metadata" => %{"proactive_owner" => ^owner}}} ->
+          case ConversationServer.mail_interaction(
+                 ctx.group_id,
+                 home,
+                 owner,
+                 ctx.agent_id,
+                 command
+               ) do
+            {:ok, _} -> {:cont, {:ok, [version | acc]}}
+            error -> {:halt, error}
+          end
+
+        {:error, :not_found} ->
+          {:cont, {:ok, acc}}
+
+        {:error, _} = error ->
+          {:halt, error}
+
+        _ ->
+          {:halt, {:error, :delivery_state_unknown}}
+      end
+    end)
+    |> case do
+      {:ok, []} -> :ok
+      {:ok, covered} -> OpenThreads.defer_reviewed(profile.id, covered, day, now)
+      error -> error
+    end
+  end
+
+  defp delivered_versions(conv, owner, day) do
+    for {_, entry} <- MailInteraction.entries(conv),
+        entry["owner_id"] == owner and entry["automatic"] == true,
+        is_nil(entry["pending"]) and entry["state"] != "failed",
+        "due:" <> <<^day::binary-size(10), ":", version::binary>> <- [entry["message_id"]],
+        do: version
+  end
+
+  defp replay_due_coverage(context, day, opts) do
+    scope = ConversationPGStore.new(context.ctx.group_id, context.home)
+    identity = "client_request:proactive-morning-brief:" <> day
+    owner = context.profile.user_id
+
+    case ConversationPGStore.message_by_request_identity(scope, identity) do
+      {:ok,
+       %{
+         "metadata" =>
+           %{
+             "proactive_morning_brief" => true,
+             "proactive_owner" => ^owner,
+             "proactive_brief_date" => ^day
+           } = meta
+       }} ->
+        apply_brief_coverage(context.profile, meta, opts)
+
+      {:error, :not_found} ->
+        :ok
+
+      {:error, _} = error ->
+        error
+
+      _ ->
+        :skip
+    end
+  end
+
+  @doc false
+  def while_due(workspace, profile, review, fun) do
+    with {:ok, %{} = context} <- review_context(workspace, profile, []),
+         :ok <- replay_due_coverage(context, review.day, []),
+         true <- OpenThreads.still_due?(profile, review) do
+      fun.()
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :withdrawn}
     end
   end
 
@@ -498,6 +693,8 @@ defmodule CommaWeb.ProactiveMorningBrief do
                          Keyword.put(opts, :check_quiet_window?, false)
                        ) do
                     :ok ->
+                      apply_brief_coverage(profile, meta, opts)
+
                       case ensure_router_context(
                              pg_scope,
                              group,
@@ -548,16 +745,32 @@ defmodule CommaWeb.ProactiveMorningBrief do
 
   @doc false
   def gather_sections(profile, conversation, now, now_ms, local_now, timezone) do
+    gather_sections(profile, conversation, now, now_ms, local_now, timezone, :brief)
+  end
+
+  defp gather_sections(
+         profile,
+         conversation,
+         now,
+         now_ms,
+         local_now,
+         timezone,
+         scope,
+         covered \\ nil
+       ) do
     enabled_ids = MapSet.new(MemberSourceItems.enabled_source_ids(profile))
 
     projected =
-      project_brief_sections(profile, conversation, enabled_ids, now, now_ms, local_now, timezone)
+      project_ledger(profile, conversation, enabled_ids, now, now_ms, local_now, timezone,
+        scope: scope,
+        covered: covered
+      )
 
     recent_activity = gather_recent_activity(profile, conversation, enabled_ids, now, now_ms)
     Map.put(projected, :recent_activity, recent_activity)
   end
 
-  defp project_brief_sections(
+  defp project_ledger(
          profile,
          conversation,
          enabled_ids,
@@ -565,80 +778,64 @@ defmodule CommaWeb.ProactiveMorningBrief do
          now_ms,
          local_now,
          timezone,
-         opts \\ []
+         opts
        ) do
     since_ms = now_ms - @lookback_ms
     local_today = DateTime.to_date(local_now)
     exclude_thread_ids = Keyword.get(opts, :exclude_thread_ids, MapSet.new())
 
+    day = Date.to_iso8601(local_today)
+
     pending_decisions =
-      gather_pending_decisions(profile, conversation, enabled_ids, since_ms)
+      gather_pending_decisions(profile, conversation, enabled_ids, since_ms, day)
 
     meetings =
       gather_today_meetings(profile, enabled_ids, now_ms, local_now, local_today, timezone)
 
     seen_after_meetings = canonical_url_set(pending_decisions ++ meetings)
 
-    all_threads = OpenThreads.list(profile.id, now)
-
-    resolved_thread_evidence =
-      Enum.reduce(all_threads, %{}, fn
-        %OpenThread{
-          status: "resolved",
-          source_id: sid,
-          url: url,
-          evidence_at: %DateTime{} = ev_at
-        },
-        acc
-        when is_binary(sid) and is_binary(url) ->
-          if MapSet.member?(enabled_ids, sid) do
-            key = {sid, canonical_dedupe_url(url)}
-
-            Map.update(acc, key, ev_at, fn prev ->
-              if DateTime.compare(ev_at, prev) == :gt, do: ev_at, else: prev
-            end)
-          else
-            acc
-          end
-
-        _, acc ->
-          acc
-      end)
-
-    review_open_threads =
+    review = fn threads, due_only? ->
       gather_open_threads(
-        all_threads,
+        threads,
         profile,
         conversation,
         enabled_ids,
         now,
         since_ms,
         local_today,
-        seen_after_meetings
+        seen_after_meetings,
+        due_only?
       )
       |> Enum.reject(&MapSet.member?(exclude_thread_ids, &1["id"]))
+    end
 
-    open_threads =
-      review_open_threads
-      |> Enum.take(@max_open_threads)
-      |> strip_internal_keys()
+    case opts[:scope] do
+      :brief ->
+        delivered =
+          delivered_versions(conversation, profile.user_id, day) ++ List.wrap(opts[:covered])
 
-    brief_only_items =
-      gather_brief_only_items(
-        profile,
-        conversation,
-        enabled_ids,
-        since_ms,
-        resolved_thread_evidence
-      )
+        all = OpenThreads.list(profile.id, now)
 
-    %{
-      pending_decisions: pending_decisions,
-      meetings: meetings,
-      open_threads: open_threads,
-      review_open_threads: review_open_threads,
-      brief_only_items: brief_only_items
-    }
+        reviewed =
+          all
+          |> Enum.reject(&(delivered != [] and OpenThreads.review_version(&1) in delivered))
+          |> review.(false)
+
+        %{
+          pending_decisions: pending_decisions,
+          meetings: meetings,
+          open_threads: reviewed |> Enum.take(@max_open_threads) |> strip_internal_keys(),
+          review_open_threads: reviewed,
+          brief_only_items:
+            gather_brief_only_items(profile, conversation, enabled_ids, since_ms, all)
+        }
+
+      {:due, due} ->
+        %{review_open_threads: review.(due, true)}
+
+      :due ->
+        %{review_open_threads: review.(OpenThreads.due_for_recheck(profile, now), true)}
+    end
   end
 
   defp canonical_url_set(items) do
@@ -658,7 +855,7 @@ defmodule CommaWeb.ProactiveMorningBrief do
 
   defp empty_sections?(_), do: false
 
-  defp gather_pending_decisions(profile, conversation, enabled_ids, since_ms) do
+  defp gather_pending_decisions(profile, conversation, enabled_ids, since_ms, day) do
     dismissed_tr_keys =
       MailInteraction.tr_dismissed_canonical_keys(conversation, profile.user_id, since_ms)
 
@@ -672,6 +869,7 @@ defmodule CommaWeb.ProactiveMorningBrief do
         entry["owner_id"] == profile.user_id and
           entry["automatic"] == true and
           entry["state"] == "active" and
+          not String.starts_with?(entry["message_id"] || "", "due:" <> day <> ":") and
           is_binary(account_id) and
           MapSet.member?(enabled_ids, account_id) and
           not non_decision_matter?(entry["pool"], entry["assessment"]) and
@@ -780,7 +978,8 @@ defmodule CommaWeb.ProactiveMorningBrief do
          now,
          since_ms,
          local_today,
-         seen_urls
+         seen_urls,
+         due_only?
        ) do
     recent_cutoff = DateTime.add(now, -@thread_recent_days * 86_400, :second)
     due_horizon = Date.add(local_today, 1)
@@ -823,7 +1022,8 @@ defmodule CommaWeb.ProactiveMorningBrief do
           do: -DateTime.to_unix(t.evidence_at, :second),
           else: 0
 
-      {due_bucket, due_sort, ev_desc}
+      order = if due_only?, do: OpenThreads.review_order(t, profile.timezone)
+      {order, due_bucket, due_sort, ev_desc}
     end)
     |> Enum.take(@max_review_open_threads)
     |> Enum.map(fn %OpenThread{} = t ->
@@ -838,6 +1038,7 @@ defmodule CommaWeb.ProactiveMorningBrief do
         "evidence_at" => t.evidence_at && DateTime.to_iso8601(t.evidence_at),
         "_evidence_at_dt" => t.evidence_at,
         "_changed_at_dt" => t.changed_at,
+        "_version" => OpenThreads.review_version(t),
         "_uncorrected" => is_nil(t.corrected_at)
       }
       |> Enum.reject(fn {_k, v} -> is_nil(v) or v == "" end)
@@ -980,13 +1181,18 @@ defmodule CommaWeb.ProactiveMorningBrief do
     end
   end
 
-  defp gather_brief_only_items(
-         profile,
-         conversation,
-         enabled_ids,
-         since_ms,
-         resolved_thread_evidence
-       ) do
+  defp gather_brief_only_items(profile, conversation, enabled_ids, since_ms, threads) do
+    resolved_thread_evidence =
+      for %OpenThread{status: "resolved", source_id: sid, url: url, evidence_at: %DateTime{} = at} <-
+            threads,
+          is_binary(sid) and is_binary(url) and MapSet.member?(enabled_ids, sid),
+          reduce: %{} do
+        acc ->
+          Map.update(acc, {sid, canonical_dedupe_url(url)}, at, fn prev ->
+            if DateTime.compare(at, prev) == :gt, do: at, else: prev
+          end)
+      end
+
     dismissed_tr_keys =
       MailInteraction.tr_dismissed_canonical_keys(conversation, profile.user_id, since_ms)
 
@@ -1274,24 +1480,10 @@ defmodule CommaWeb.ProactiveMorningBrief do
     end
   end
 
-  defp review_and_choose_brief(
-         user,
-         ctx,
-         home,
-         pg_scope,
-         workspace,
-         profile,
-         sections,
-         history,
-         local_now,
-         local_date_iso,
-         timezone,
-         locale,
-         zh?,
-         now,
-         now_ms,
-         opts
-       ) do
+  defp review_ledger(context, sections, local_now, locale, now, scope, opts) do
+    %{workspace: workspace, ctx: ctx, home: home, profile: profile} = context
+    timezone = local_now.time_zone
+    now_ms = DateTime.to_unix(now, :millisecond)
     use_llm? = Keyword.get(opts, :use_llm, true) == true
 
     billing_blocked? =
@@ -1300,7 +1492,7 @@ defmodule CommaWeb.ProactiveMorningBrief do
 
     llm_result =
       if use_llm? and not billing_blocked? do
-        messages = brief_polish_messages(sections, locale, profile.timezone, now)
+        messages = ledger_messages(scope, sections, locale, profile.timezone, now)
 
         case Keyword.get(opts, :llm_fn) do
           fun when is_function(fun, 2) ->
@@ -1325,46 +1517,47 @@ defmodule CommaWeb.ProactiveMorningBrief do
         {:ok, :skipped}
       end
 
-    {llm_msg, raw_closes} =
+    {llm_msg, raw_closes, reviewed?} =
       case llm_result do
-        {:ok, %{"message" => msg} = resp} when is_binary(msg) ->
-          {String.trim(msg), List.wrap(resp["closes"])}
+        {:ok, %{"closes" => items}} when scope == :due and is_list(items) ->
+          if Enum.all?(items, &complete_close?/1), do: {nil, items, true}, else: {nil, [], false}
+
+        {:ok, %{"message" => msg, "closes" => closes}} when is_binary(msg) and is_list(closes) ->
+          {String.trim(msg), closes, true}
+
+        {:ok, %{"message" => msg}} when scope == :brief and is_binary(msg) ->
+          {String.trim(msg), [], false}
 
         _ ->
-          {nil, []}
+          {nil, [], false}
       end
 
-    review_threads = Map.get(sections, :review_open_threads, sections.open_threads)
-    recent_activity = Map.get(sections, :recent_activity, [])
+    review_threads = sections.review_open_threads
 
     {validated_closures, closure_source_ids} =
-      validate_closes(raw_closes, review_threads, recent_activity, now)
+      validate_closes(raw_closes, review_threads, sections.recent_activity, now)
 
     with {:ok, resolved_ids} when is_list(resolved_ids) <-
            apply_verified_closures(
-             user,
-             ctx,
-             home,
-             profile,
+             context,
              validated_closures,
              closure_source_ids,
-             local_date_iso,
-             timezone,
+             local_now,
              now,
              opts
            ),
-         {:ok, %{} = fresh_conv} <- fetch_fresh_conversation(ctx.group_id, home, opts) do
-      resolved_set = MapSet.new(resolved_ids)
-
-      # Re-read all four brief sections through the single shared projection
-      # after closures (and any concurrent Home/DB mutations during `llm_fn`)
-      # so prose, allowed URLs, router_context, and used_source_ids derive from
-      # one unified final exposed set.
+         :ok <- check_review_access(scope, context, review_threads, opts),
+         {:ok, %{} = fresh_conv} <- fetch_fresh_conversation(ctx.group_id, home, opts),
+         true <-
+           scope == :brief or
+             (MailInteraction.enabled?(fresh_conv, profile.user_id) and
+                is_nil(MailInteraction.quiet_window(fresh_conv, profile.user_id, now_ms))) do
+      # Recheck the same projection after closures and concurrent Home or DB changes.
       fresh_profile = Repo.get(RecommendationProfile, profile.id) || profile
       fresh_enabled_ids = MapSet.new(MemberSourceItems.enabled_source_ids(fresh_profile))
 
       post_sections =
-        project_brief_sections(
+        project_ledger(
           fresh_profile,
           fresh_conv,
           fresh_enabled_ids,
@@ -1372,17 +1565,54 @@ defmodule CommaWeb.ProactiveMorningBrief do
           now_ms,
           local_now,
           timezone,
-          exclude_thread_ids: resolved_set
+          scope: scope,
+          covered: opts[:coverage_retry],
+          exclude_thread_ids: MapSet.new(resolved_ids)
         )
-        |> Map.take([:pending_decisions, :meetings, :open_threads, :brief_only_items])
 
-      before_visible_sections =
-        Map.take(sections, [:pending_decisions, :meetings, :open_threads, :brief_only_items])
+      reviewed = MapSet.new(review_threads)
+      unchanged = Enum.filter(post_sections.review_open_threads, &MapSet.member?(reviewed, &1))
 
-      sections_unchanged? = before_visible_sections == post_sections
+      {:ok,
+       %{
+         profile: fresh_profile,
+         conversation: fresh_conv,
+         enabled: fresh_enabled_ids,
+         sections: post_sections,
+         unchanged_threads: unchanged,
+         message: if(raw_closes == [], do: llm_msg),
+         reviewed?: reviewed?,
+         error:
+           case llm_result do
+             {:error, reason} -> reason
+             _ -> :incomplete_thread_review
+           end
+       }}
+    end
+  end
 
-      has_extra_review_context? =
-        length(review_threads) > length(sections.open_threads) or recent_activity != []
+  defp check_review_access(:brief, _context, _threads, _opts), do: :ok
+
+  defp check_review_access(:due, context, threads, opts) do
+    sources = MapSet.new(threads, & &1["source_id"])
+    still_deliverable?(context.user, context.ctx.group_id, context.profile, sources, opts)
+  end
+
+  defp review_and_choose_brief(context, pg_scope, sections, history, local_now, locale, now, opts) do
+    now_ms = DateTime.to_unix(now, :millisecond)
+    local_date_iso = Date.to_iso8601(DateTime.to_date(local_now))
+    zh? = zh_locale?(locale)
+
+    with {:ok, %{} = review} <-
+           review_ledger(context, sections, local_now, locale, now, :brief, opts) do
+      {projected_threads, post_sections} = Map.pop!(review.sections, :review_open_threads)
+      fresh_enabled_ids = review.enabled
+      llm_msg = review.message
+
+      polish_usable? =
+        sections.recent_activity == [] and
+          length(sections.review_open_threads) == length(sections.open_threads) and
+          Map.drop(sections, [:review_open_threads, :recent_activity]) == post_sections
 
       if empty_sections?(post_sections) do
         prior_source_ids = collect_used_source_ids(sections)
@@ -1396,19 +1626,20 @@ defmodule CommaWeb.ProactiveMorningBrief do
         allowed_urls = collect_allowed_urls(post_sections)
         used_source_ids = collect_used_source_ids(post_sections)
 
-        case render_deterministic(post_sections, local_date_iso, zh?) do
+        case render_with_coverage(post_sections, local_date_iso, zh?) do
           :empty ->
             {:ok, :empty}
 
-          {:ok, deterministic_text} ->
-            base_text =
-              if raw_closes == [] and not has_extra_review_context? and sections_unchanged? and
+          {:ok, deterministic_text, shown_ids} ->
+            {base_text, shown_ids} =
+              if polish_usable? and
                    is_binary(llm_msg) and
                    verify_brief_text(llm_msg, allowed_urls) == :ok and
                    substantive_polish?(llm_msg, allowed_urls) do
-                llm_msg
+                links = for [_, _, url] <- Regex.scan(@markdown_link_re, llm_msg), do: url
+                {llm_msg, for(t <- post_sections.open_threads, t["url"] in links, do: t["id"])}
               else
-                deterministic_text
+                {deterministic_text, shown_ids}
               end
 
             {final_text, reflection, reflection_source_ids} =
@@ -1416,8 +1647,8 @@ defmodule CommaWeb.ProactiveMorningBrief do
                 base_text,
                 allowed_urls,
                 pg_scope,
-                fresh_conv,
-                fresh_profile,
+                review.conversation,
+                review.profile,
                 fresh_enabled_ids,
                 history,
                 local_now,
@@ -1425,6 +1656,16 @@ defmodule CommaWeb.ProactiveMorningBrief do
                 zh?,
                 opts
               )
+
+            reviewed = if review.reviewed?, do: review.unchanged_threads, else: []
+
+            versions =
+              for t <- projected_threads,
+                  is_binary(t["due_on"]) and t["due_on"] <= local_date_iso,
+                  t["id"] in shown_ids or t in reviewed,
+                  do: t["_version"]
+
+            post_sections = Map.put(post_sections, :covered_versions, versions)
 
             {:ok, base_text, final_text, post_sections, allowed_urls, used_source_ids, reflection,
              reflection_source_ids}
@@ -1620,6 +1861,11 @@ defmodule CommaWeb.ProactiveMorningBrief do
     end
   end
 
+  defp complete_close?(%{"id" => id, "evidence_url" => url}),
+    do: Enum.all?([id, url], &(is_binary(&1) and String.trim(&1) != ""))
+
+  defp complete_close?(_), do: false
+
   defp validate_closes([], _review_threads, _recent_activity, _now), do: {[], MapSet.new()}
 
   defp validate_closes(raw_closes, review_threads, recent_activity, %DateTime{} = now) do
@@ -1678,32 +1924,11 @@ defmodule CommaWeb.ProactiveMorningBrief do
 
   defp self_reference_url?(_thread_url, _activity_url), do: false
 
-  defp apply_verified_closures(
-         _user,
-         _ctx,
-         _home,
-         _profile,
-         [],
-         _source_ids,
-         _local_date_iso,
-         _timezone,
-         _now,
-         _opts
-       ),
-       do: {:ok, []}
+  defp apply_verified_closures(_context, [], _source_ids, _local_now, _now, _opts), do: {:ok, []}
 
-  defp apply_verified_closures(
-         user,
-         ctx,
-         home,
-         profile,
-         closures,
-         source_ids,
-         local_date_iso,
-         timezone,
-         now,
-         opts
-       ) do
+  defp apply_verified_closures(context, closures, source_ids, local_now, now, opts) do
+    %{user: user, ctx: ctx, home: home, profile: profile} = context
+
     case still_deliverable?(user, ctx.group_id, profile, source_ids, opts) do
       :ok ->
         verified_closures = reverify_home_closures(ctx, home, profile, closures)
@@ -1718,6 +1943,9 @@ defmodule CommaWeb.ProactiveMorningBrief do
         end
 
       {:quiet_window, qw} ->
+        local_date_iso = Date.to_iso8601(DateTime.to_date(local_now))
+        timezone = local_now.time_zone
+
         wrap_brief_defer_outcome(
           quiet_window_brief_outcome(qw, local_date_iso, timezone),
           %{
@@ -1860,6 +2088,7 @@ defmodule CommaWeb.ProactiveMorningBrief do
             "proactive_morning_brief" => true,
             "proactive_owner" => profile.user_id,
             "proactive_brief_date" => local_date_iso,
+            "proactive_thread_versions" => sections.covered_versions,
             "proactive_used_source_ids" => used_list,
             "proactive_router_context" => bounded_ctx
           }
@@ -1873,6 +2102,20 @@ defmodule CommaWeb.ProactiveMorningBrief do
             end
           end)
 
+        repair = fn ->
+          repair_committed_delivery(
+            user,
+            pg_scope,
+            ctx.group_id,
+            home,
+            profile,
+            local_date_iso,
+            req_identity,
+            ctx_request_id,
+            opts
+          )
+        end
+
         case ConversationServer.append_group_conversation_agent_message(
                ctx.group_id,
                home,
@@ -1884,7 +2127,9 @@ defmodule CommaWeb.ProactiveMorningBrief do
                  "metadata" => metadata
                }
              ) do
-          {:ok, home_msg} ->
+          {:ok, %{"inserted" => true, "seq" => seq} = home_msg} when is_integer(seq) ->
+            apply_brief_coverage(profile, metadata, opts)
+
             case ensure_router_context(
                    pg_scope,
                    ctx.group_id,
@@ -1900,31 +2145,14 @@ defmodule CommaWeb.ProactiveMorningBrief do
               {:error, reason} -> {:error, {:router_context_failed, reason}}
             end
 
+          {:ok, _existing} ->
+            repair.()
+
           {:error, :idempotency_conflict} ->
-            repair_committed_delivery(
-              user,
-              pg_scope,
-              ctx.group_id,
-              home,
-              profile,
-              local_date_iso,
-              req_identity,
-              ctx_request_id,
-              opts
-            )
+            repair.()
 
           {:error, {:conflict, _}} ->
-            repair_committed_delivery(
-              user,
-              pg_scope,
-              ctx.group_id,
-              home,
-              profile,
-              local_date_iso,
-              req_identity,
-              ctx_request_id,
-              opts
-            )
+            repair.()
 
           {:error, reason} ->
             {:error, reason}
@@ -1948,6 +2176,18 @@ defmodule CommaWeb.ProactiveMorningBrief do
 
       {:error, reason} ->
         {:error, reason}
+    end
+  end
+
+  defp apply_brief_coverage(profile, metadata, opts) do
+    case metadata do
+      %{"proactive_thread_versions" => [_ | _] = versions, "proactive_brief_date" => day}
+      when length(versions) <= @max_review_open_threads ->
+        now = Keyword.get_lazy(opts, :now, &SystemsClock.utc_now/0)
+        OpenThreads.defer_reviewed(profile.id, versions, day, now)
+
+      _ ->
+        :ok
     end
   end
 
@@ -2158,6 +2398,10 @@ defmodule CommaWeb.ProactiveMorningBrief do
 
   @doc false
   def render_deterministic(sections, local_date_iso, zh?) do
+    with {:ok, text, _ids} <- render_with_coverage(sections, local_date_iso, zh?), do: {:ok, text}
+  end
+
+  defp render_with_coverage(sections, local_date_iso, zh?) do
     header =
       if zh?,
         do: "**今日晨报（#{local_date_iso}）**",
@@ -2177,35 +2421,26 @@ defmodule CommaWeb.ProactiveMorningBrief do
         do: "直接告诉我先推进哪一项，我可以直接帮你起草或跟进。",
         else: "Tell me which item to tackle first and I can draft or follow up."
 
-    blocks =
-      Enum.map(section_blocks, fn {heading, lines} -> Enum.join([heading | lines], "\n") end)
+    complete = Enum.map(section_blocks, fn {heading, lines} -> {heading, lines, []} end)
+    no_footer = format_balanced(header, complete)
+    full = no_footer <> "\n\n" <> footer
 
-    full = Enum.join([header | blocks] ++ [footer], "\n\n")
-
-    rendered =
+    {rendered, retained} =
       cond do
-        section_blocks == [] ->
-          ""
-
         String.length(full) <= @max_text_chars ->
-          full
+          {full, complete}
+
+        String.length(no_footer) <= @max_text_chars ->
+          {no_footer, complete}
 
         true ->
-          no_footer = Enum.join([header | blocks], "\n\n")
-
-          if String.length(no_footer) <= @max_text_chars do
-            no_footer
-          else
-            render_balanced_sections(header, section_blocks, @max_text_chars)
-          end
+          initial = Enum.map(section_blocks, fn {heading, lines} -> {heading, [], lines} end)
+          balanced = do_balance_pass(header, initial, @max_text_chars)
+          {format_balanced(header, balanced), balanced}
       end
 
-    if Regex.match?(~r/^- /m, rendered), do: {:ok, rendered}, else: :empty
-  end
-
-  defp render_balanced_sections(header, section_blocks, max_chars) do
-    initial = Enum.map(section_blocks, fn {heading, lines} -> {heading, [], lines} end)
-    format_balanced(header, do_balance_pass(header, initial, max_chars))
+    ids = for {_, kept, _} <- retained, {id, _text} <- kept, do: id
+    if Regex.match?(~r/^- /m, rendered), do: {:ok, rendered, ids}, else: :empty
   end
 
   defp do_balance_pass(header, state, max_chars) do
@@ -2252,7 +2487,10 @@ defmodule CommaWeb.ProactiveMorningBrief do
   defp format_balanced(header, state) do
     blocks =
       for {heading, kept, _rem} <- state, kept != [] do
-        Enum.join([heading | kept], "\n")
+        Enum.map_join([heading | kept], "\n", fn
+          {_id, text} -> text
+          text -> text
+        end)
       end
 
     case blocks do
@@ -2307,7 +2545,7 @@ defmodule CommaWeb.ProactiveMorningBrief do
         due_part = if is_binary(t["due_on"]), do: " [#{t["due_on"]}]", else: ""
         who_part = if is_binary(t["counterpart"]), do: "（#{t["counterpart"]}）", else: ""
         body = format_link(t["summary"], t["url"])
-        "- #{body}#{who_part}#{due_part}"
+        {t["id"], "- #{body}#{who_part}#{due_part}"}
       end)
 
     {heading, lines}
@@ -2374,30 +2612,46 @@ defmodule CommaWeb.ProactiveMorningBrief do
     md_ok? and bare_ok?
   end
 
-  defp brief_polish_messages(sections, locale, timezone, now) do
-    lang = if zh_locale?(locale), do: "Simplified Chinese", else: "English"
-    review_threads = Map.get(sections, :review_open_threads, sections.open_threads)
-    recent_activity = Map.get(sections, :recent_activity, [])
+  @closure_check ~S|First, check whether any entry in `openThreads` is clearly completed, answered, merged, or closed by a newer concrete item in `recentActivity`. Only close an open thread when `recentActivity` provides direct, grounded proof at or after the thread's `evidence_at`; include each closure in `"closes"` with its exact `id`, short grounded `reason`, and exact `evidence_url` copied verbatim from `recentActivity`. Do NOT close speculative or unverified threads.|
+  @closure_schema ~S|"closes": [{"id": "<open_thread_id>", "reason": "<short grounded reason>", "evidence_url": "<exact url from recentActivity>"}]|
 
-    system = """
-    Output language: #{lang}. Write the entire brief in #{lang}.
-    You are reviewing the owner's full daily ledger (`pendingDecisions`, `meetingsToday`, `openThreads`, `rolledIntoBrief`) alongside recent local cross-source activity (`recentActivity`).
-    First, check whether any entry in `openThreads` is clearly completed, answered, merged, or closed by a newer concrete item in `recentActivity`. Only close an open thread when `recentActivity` provides direct, grounded proof at or after the thread's `evidence_at`; include each closure in `"closes"` with its exact `id`, short grounded `reason`, and exact `evidence_url` copied verbatim from `recentActivity`. Do NOT close speculative or unverified threads.
-    Then synthesize the remaining non-empty sections (omitting any thread you listed in `"closes"`) into ONE concise, crisp Home message (strictly <= #{@max_text_chars} characters). Keep at most #{@max_open_threads} top remaining open threads in the message. If closing threads leaves all four sections empty, return `"message": ""`.
-    Keep every fact grounded in the input, use ONLY exact URLs from the remaining sections as Markdown links [short label](url), never invent URLs or commitments, and never output raw Slack IDs.
-    Return ONLY JSON: {"message": "<markdown text>", "closes": [{"id": "<open_thread_id>", "reason": "<short grounded reason>", "evidence_url": "<exact url from recentActivity>"}]}.
-    """
-
+  defp ledger_messages(scope, sections, locale, timezone, now) do
     payload = %{
-      "outputLanguage" => if(zh_locale?(locale), do: "zh-CN", else: "en"),
       "currentTime" => DateTime.to_iso8601(now),
       "timezone" => timezone || "Etc/UTC",
-      "pendingDecisions" => strip_source_ids(sections.pending_decisions),
-      "meetingsToday" => strip_source_ids(sections.meetings),
-      "openThreads" => review_threads |> strip_internal_keys() |> strip_source_ids(),
-      "rolledIntoBrief" => strip_source_ids(sections.brief_only_items),
-      "recentActivity" => recent_activity |> strip_internal_keys() |> strip_source_ids()
+      "openThreads" =>
+        sections.review_open_threads |> strip_internal_keys() |> strip_source_ids(),
+      "recentActivity" => sections.recent_activity |> strip_internal_keys() |> strip_source_ids()
     }
+
+    {system, payload} =
+      case scope do
+        :due ->
+          {"""
+           #{@closure_check}
+           Return ONLY JSON: {#{@closure_schema}}. Use an empty list if none qualify.
+           """, payload}
+
+        :brief ->
+          lang = if zh_locale?(locale), do: "Simplified Chinese", else: "English"
+
+          system = """
+          Output language: #{lang}. Write the entire brief in #{lang}.
+          You are reviewing the owner's full daily ledger (`pendingDecisions`, `meetingsToday`, `openThreads`, `rolledIntoBrief`) alongside recent local cross-source activity (`recentActivity`).
+          #{@closure_check}
+          Then synthesize the remaining non-empty sections (omitting any thread you listed in `"closes"`) into ONE concise, crisp Home message (strictly <= #{@max_text_chars} characters). Keep at most #{@max_open_threads} top remaining open threads in the message. If closing threads leaves all four sections empty, return `"message": ""`.
+          Keep every fact grounded in the input, use ONLY exact URLs from the remaining sections as Markdown links [short label](url), never invent URLs or commitments, and never output raw Slack IDs.
+          Return ONLY JSON: {"message": "<markdown text>", #{@closure_schema}}.
+          """
+
+          {system,
+           Map.merge(payload, %{
+             "outputLanguage" => if(zh_locale?(locale), do: "zh-CN", else: "en"),
+             "pendingDecisions" => strip_source_ids(sections.pending_decisions),
+             "meetingsToday" => strip_source_ids(sections.meetings),
+             "rolledIntoBrief" => strip_source_ids(sections.brief_only_items)
+           })}
+      end
 
     [
       %{role: "system", content: system},

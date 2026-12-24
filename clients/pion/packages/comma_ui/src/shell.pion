@@ -608,11 +608,44 @@ let tail_inset : Double = 8.0
 
 let tail_hang : Double = 7.0
 
+// Bounded cache of subdivided tail outlines keyed by `(mine, pixel_scale)` so alpha fade-ins never re-run SVG path
+// tessellation on every frame.
+let bubble_tail_cache : Array[(Bool, Double, Array[(Array[Double], Bool)])] = []
+
+fn bubble_tail_outlines(mine : Bool, scale : Double) -> Array[(Array[Double], Bool)] {
+  let key_s = if scale > 0.0 { scale } else { 1.0 }
+  for entry in bubble_tail_cache {
+    if entry.0 == mine && entry.1 == key_s {
+      return entry.2
+    }
+  }
+  let (vw, vh, d) = comma_icons::chat_message_tail
+  let sx = tail_w / vw
+  let sy = tail_h / vh
+  let outlines : Array[(Array[Double], Bool)] = []
+  for sub in pixels::svg_path(d, sy * key_s) {
+    let (pts, closed) = sub
+    let out : Array[Double] = []
+    let mut j = 0
+    while j + 1 < pts.length() {
+      let x = pts[j] * sx
+      out.push(if mine { x } else { tail_w - x })
+      out.push(pts[j + 1] * sy)
+      j += 2
+    }
+    outlines.push((out, closed))
+  }
+  if bubble_tail_cache.length() >= 16 {
+    bubble_tail_cache.clear()
+  }
+  bubble_tail_cache.push((mine, key_s, outlines))
+  outlines
+}
+
 ///|
 /// The tail of a chat bubble `side`'s, laid on `bubble` (its ground `ground`): under its foot at the bubble's outer
 /// corner, the person's own on the right, someone else's mirrored on the left.
 pub fn bubble_tail_node(bubble : view::View, side : BubbleSide, ground : () -> Int64) -> view::View {
-  let (vw, vh, d) = comma_icons::chat_message_tail
   let mine = side == BubbleSide::Mine
   bubble.box(fn(t : view::View) -> Unit {
     let at = Some(tail_inset)
@@ -621,23 +654,17 @@ pub fn bubble_tail_node(bubble : view::View, side : BubbleSide, ground : () -> I
     .width(view::Live::Is(Some(tail_w)))
     .height(view::Live::Is(Some(tail_h)))
     .points(view::Live::Is(false))
+    .alpha(view::Live::By(fn() {
+      let c = ground()
+      if c == 0L { 0.0 } else { (c & 0xFFL).to_double() / 255.0 }
+    }))
     .shapes(view::Live::By(fn() {
-      let sx = tail_w / vw
-      let sy = tail_h / vh
-      let outlines : Array[(Array[Double], Bool)] = []
-      for sub in pixels::svg_path(d, sy * t.pixel_scale()) {
-        let (pts, closed) = sub
-        let out : Array[Double] = []
-        let mut j = 0
-        while j + 1 < pts.length() {
-          let x = pts[j] * sx
-          out.push(if mine { x } else { tail_w - x })
-          out.push(pts[j + 1] * sy)
-          j += 2
-        }
-        outlines.push((out, closed))
+      let c = ground()
+      if c == 0L {
+        return []
       }
-      [paint::shape_of(outlines, fill=ground())]
+      let opaque = (c & 0xFFFFFF00L) | 0xFFL
+      [paint::shape_of(bubble_tail_outlines(mine, t.pixel_scale()), fill=opaque)]
     }))
   })
 }

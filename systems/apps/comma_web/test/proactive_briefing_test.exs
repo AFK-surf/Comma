@@ -20,6 +20,52 @@ defmodule CommaWeb.ProactiveBriefingTest do
   alias Salix.Control.OAuthBindings
   alias SalixIM.{ConversationQuestion, Conversations}
 
+  test "an unknown Slack excerpt keeps the latest reversal without establishing participation" do
+    url = "https://acme.slack.com/archives/C01234567/p1795000000000001"
+
+    item = %{
+      "id" => "p1",
+      "toolkit" => "slack",
+      "title" => "Release",
+      "relationship" => "posted_where_your_work_is",
+      "url" => url,
+      "excerpt" => "https://github.com/acme/client/blob/main/check.ex"
+    }
+
+    texts =
+      [String.pad_trailing("Release cleared", 300, ".")] ++
+        List.duplicate(String.duplicate("x", 300), 5) ++ ["Blocked again"]
+
+    messages =
+      for {text, i} <- Enum.with_index(texts, 1),
+          do: %{"user" => "U1", "ts" => "1795000000.00000#{i}", "text" => text}
+
+    {_, findings} =
+      ProactiveBriefing.screening_plan(item, 5000, fn _ ->
+        {:ok, %{"ok" => true, "messages" => messages}}
+      end)
+
+    assert [%{"matches" => [%{"speaker" => "unknown", "snippet" => excerpt}]}] = findings
+    assert excerpt =~ "Release cleared"
+    assert excerpt =~ "Blocked again"
+
+    update = "The release is blocked again. [Thread](#{url})"
+
+    answer = %{
+      "id" => "p1",
+      "decision" => "signal",
+      "link" => "portrait",
+      "role" => "reference",
+      "reason" => "The thread reversed the earlier clearance.",
+      "message" => update,
+      "cost" => "",
+      "code" => false
+    }
+
+    assert {:ok, {:handoff, _, ^update}} =
+             ProactiveCheck.decide(answer, item, ~U[2026-12-22 02:40:15Z], [], research: findings)
+  end
+
   defmodule BriefTestLLM do
     def complete_stream(messages, _tools, _on_delta, _opts) do
       if pid = SystemsRuntime.get_env(:comma_web, :brief_test_llm_pid) do
@@ -458,6 +504,941 @@ defmodule CommaWeb.ProactiveBriefingTest do
       }
 
       assert nil == ProactiveBriefing.ground_reply_draft(spoofed, %{"body" => "Looks good"})
+    end
+  end
+
+  describe "verification before handoff" do
+    alias SalixAnalytics.SlackMirror
+    alias SalixStore.SlackMirrorBackfillLedger
+    alias SystemsRuntime.Test
+
+    @files ~w(acme/api@main:mix.lock acme/ui@main:mix.lock)
+    @release %{
+      "id" => "release",
+      "sourceId" => "github",
+      "toolkit" => "github",
+      "app" => "GitHub",
+      "url" => "https://github.com/acme/api/issues/42",
+      "relationship" => "assigned_to_you",
+      "title" => "Release dependency check",
+      "excerpt" =>
+        "https://github.com/acme/api/blob/main/mix.lock https://github.com/acme/ui/blob/main/mix.lock",
+      "linked" => []
+    }
+    @proposal %{
+      "id" => "release",
+      "decision" => "interrupt",
+      "role" => "act",
+      "link" => "assigned",
+      "cost" => "Release blocked",
+      "reversible" => false,
+      "message" => "Compare both lockfiles yourself."
+    }
+    @ready "The API pins 1.2 while the UI pins 1.3. Upgrade the API before release."
+
+    defp screen(matter, read, final, opts \\ []) do
+      parent = self()
+      now = Keyword.get(opts, :now) || SystemsClock.utc_now()
+
+      ports = %{
+        clock: %{
+          at: now,
+          now_ms: DateTime.to_unix(now, :millisecond),
+          monotonic_ms: fn -> 100 end
+        },
+        decide: :skip,
+        sources: %{
+          research_env: fn _ ->
+            %{
+              github_issue: fn _ -> [%{"state" => "open"}] end,
+              github_file: fn query ->
+                send(parent, {:read, query})
+                read.(query)
+              end
+            }
+          end
+        },
+        llm: fn input, options ->
+          messages = RecommendationRenderer.attention_messages(input, "en", "UTC", now, options)
+          send(parent, {:screen, messages})
+
+          if input["research"],
+            do: {:ok, final.(input["research"])},
+            else: {:ok, Keyword.get(opts, :first, @proposal)}
+        end
+      }
+
+      ports = Map.update!(ports, :sources, &Map.merge(&1, Keyword.get(opts, :sources, %{})))
+
+      CommaWeb.ProactiveCheck.Pipeline.run(
+        [matter],
+        %{locale: "en"},
+        Map.merge(ports, Map.new(Keyword.take(opts, [:research_deadline_ms])))
+      )
+    end
+
+    defp release_workspace do
+      if SystemsRuntime.Proc.whereis(SalixStore.S3.Fake),
+        do: SalixStore.S3.Fake.reset(),
+        else: start_supervised!(SalixStore.S3.Fake)
+
+      {:ok, user} =
+        Accounts.create_user(%{
+          "email" => "verify-#{SystemsRuntime.Proc.unique_integer([:positive])}@example.com"
+        })
+
+      workspace = create_ready_workspace!(user, %{"name" => "Verify"})
+      {:ok, profile} = Recommendations.ensure_runtime_profile(workspace["id"], user["id"])
+
+      {user, workspace, profile}
+    end
+
+    defp deliver(read, final) do
+      {user, workspace, profile} = release_workspace()
+
+      profile =
+        Repo.update!(
+          Ecto.Changeset.change(profile,
+            timezone: "UTC",
+            relevance_mode: "member",
+            sources: [%{"connectionId" => "github", "toolkit" => "github", "enabled" => true}]
+          )
+        )
+
+      {outcome, result, messages} =
+        deliver_release(user, workspace, profile, @release, read, final)
+
+      {outcome, result.screened, messages}
+    end
+
+    defp deliver_release(user, workspace, profile, item, read, final, mode \\ :verification) do
+      {:ok, workspace, ctx, home} = HomeMail.context(user, %{}, workspace["default_group_id"])
+      now = SystemsClock.utc_now()
+      group = ctx.group_id
+      source_id = item["sourceId"]
+      source = %{"toolkit" => item["toolkit"], "app" => item["app"], "items" => []}
+      item = Map.put(item, "item_key", source_id <> ":" <> item["url"])
+
+      for items <- [[], [item]] do
+        {:ok, _} =
+          MemberSourceItems.record(
+            profile.id,
+            %{collected: %{source_id => %{source | "items" => items}}},
+            [source_id],
+            if(items == [], do: DateTime.add(now, -5, :second), else: now)
+          )
+      end
+
+      rec =
+        Repo.one!(
+          from(i in MemberSourceItem,
+            where: i.profile_id == ^profile.id and i.url == ^item["url"]
+          )
+        )
+
+      matter = Map.merge(item, %{"record" => rec, "arrivedAt" => now})
+
+      with_evidence =
+        if mode == :verification,
+          do: & &1,
+          else: &ProactiveCheck.Delivery.with_evidence(workspace, ctx, profile, &1)
+
+      result =
+        screen(matter, read, final,
+          first: if(mode == :verification, do: @proposal, else: final.([])),
+          sources: %{
+            with_evidence: with_evidence,
+            screening_plan: &ProactiveBriefing.screening_plan(&1, workspace, profile, &2),
+            run_research: &ProactiveBriefing.run_research/3
+          }
+        )
+
+      {:ok, conv} = Conversations.get_group_conversation_record(group, home)
+      {:ok, _, snap} = ProactiveDirectHome.snapshot_history(group, home)
+      parent = self()
+
+      assert {:ok, outcome} =
+               ProactiveCheck.route_screened(
+                 workspace,
+                 ctx,
+                 home,
+                 profile,
+                 conv,
+                 result.screened,
+                 DateTime.to_unix(now, :millisecond),
+                 1,
+                 snapshot_tail_seq: snap,
+                 owner_ctx: %CommaWeb.ProactiveOwnerContext{},
+                 gather_fn: fn _, _ ->
+                   send(parent, :late_read)
+                   %{}
+                 end,
+                 brief_fn: fn _, _, _ ->
+                   send(parent, :late_brief)
+                   {:error, :unexpected}
+                 end
+               )
+
+      {:ok, messages} = Conversations.list_group_conversation_messages(group, home)
+      refute_received :late_read
+      refute_received :late_brief
+      for query <- @files, mode == :verification, do: assert_received({:read, ^query})
+      refute_received {:read, _}
+      {outcome, result, messages}
+    end
+
+    test "two file reads precede the final decision and only the verified reminder reaches Home" do
+      read = fn query ->
+        version = if query == hd(@files), do: "1.2", else: "1.3"
+        [%{"text" => "lib " <> version <> String.duplicate(" ", 2800)}]
+      end
+
+      final = fn findings ->
+        versions =
+          for %{"source" => "github_file", "matches" => [file]} <- findings,
+              do: String.trim(file["text"])
+
+        assert versions == ["lib 1.2", "lib 1.3"]
+        %{@proposal | "message" => @ready}
+      end
+
+      assert {:routed, _, messages} = deliver(read, final)
+
+      assert [msg] =
+               Enum.filter(messages, &(get_in(&1, ["metadata", "proactive_direct"]) == true))
+
+      assert Enum.any?(
+               msg["content"],
+               &(&1["type"] == "text" and String.contains?(&1["text"], @ready))
+             )
+
+      context =
+        Enum.find(
+          messages,
+          &(get_in(&1, ["metadata", "event_type"]) == "proactive_direct_notified")
+        )
+
+      payload =
+        Jason.decode!(context["agent_input"][:content] || context["agent_input"]["content"])
+
+      assert Enum.map(payload["research"], &get_in(&1, ["matches", Access.at(0), "snippet"])) == [
+               "lib 1.2",
+               "lib 1.3"
+             ]
+
+      assert_received {:screen, [system, prefix, %{runtime_trailing: true}]}
+      assert_received {:screen, [^system, ^prefix, %{runtime_trailing: true}]}
+      refute_received {:screen, _}
+    end
+
+    test "confirmed resolution and no new decision both end without a handoff" do
+      for decision <- ~w(resolved briefing) do
+        {outcome, screened, messages} =
+          deliver(fn _ -> [%{"text" => "lib 1.3"}] end, fn _ ->
+            %{"id" => "release", "role" => "reference", "decision" => decision}
+          end)
+
+        assert [{_, {:ok, {:settle, ^decision, _}}}] = screened
+        assert outcome == :quiet
+        refute Enum.any?(messages, &(get_in(&1, ["metadata", "proactive_direct"]) == true))
+      end
+    end
+
+    @read_failures [
+      {{:oauth_provider_http, 401}, :denied},
+      {{:oauth_provider_http, 403}, :denied},
+      {{:oauth_provider_http, 404}, :unavailable},
+      {:timeout, :timeout},
+      {:no_grant, :no_grant}
+    ]
+
+    test "failed reads cannot resolve a blocker even if the model claims success" do
+      for {reason, status} <- @read_failures do
+        result =
+          screen(@release, fn _ -> {:error, reason} end, fn _ ->
+            %{"id" => "release", "decision" => "resolved"}
+          end)
+
+        assert [{_, {:ok, {:handoff, item, message}}}] = result.screened
+        assert message =~ "acme/api"
+        assert message =~ "acme/ui"
+        assert message =~ "could not verify"
+
+        expected = Atom.to_string(status)
+        assert Enum.map(item["research"], & &1["status"]) == [expected, expected]
+      end
+    end
+
+    test "a cross-repository statement can follow one read of each file" do
+      queries = Enum.map(@files, &query("github_file", &1))
+
+      result =
+        screen(
+          @release,
+          fn query -> [%{"text" => if(query == hd(@files), do: "lib 1.2", else: "lib 1.3")}] end,
+          fn _ -> %{@proposal | "message" => @ready} end,
+          first: investigate(queries ++ [hd(queries)]),
+          sources: %{screening_plan: fn _, _ -> flunk("already investigated") end}
+        )
+
+      assert [{_, {:ok, {:handoff, _, @ready}}}] = result.screened
+      for query <- @files, do: assert_received({:read, ^query})
+      refute_received {:read, _}
+    end
+
+    test "one failed file keeps the release blocker open without a draft" do
+      [api, ui] = @files
+
+      for {reason, status} <- @read_failures do
+        read = fn
+          ^api -> [%{"text" => "lib 1.2"}]
+          ^ui -> {:error, reason}
+        end
+
+        result =
+          screen(@release, read, fn _ ->
+            %{"id" => "release", "decision" => "resolved", "replyDraft" => %{"body" => "Ready"}}
+          end)
+
+        assert [{_, {:ok, {:handoff, item, _}}}] = result.screened
+        assert [%{pool: "reserve", query_outcomes: outcomes}] = result.meta
+        assert outcomes[{"github_file", api}] == :ok
+        assert outcomes[{"github_file", ui}] == status
+        refute item["replyDraft"]
+      end
+    end
+
+    test "a partial 403 asks only about the missing repository and drops the proposed draft" do
+      read = fn query ->
+        if query == hd(@files),
+          do: [%{"text" => "lib 1.2"}],
+          else: {:error, {:oauth_provider_http, 403}}
+      end
+
+      {:routed, screened, messages} =
+        deliver(read, fn _ ->
+          Map.merge(@proposal, %{"message" => @ready, "replyDraft" => %{"body" => "All clear"}})
+        end)
+
+      assert [{_, {:ok, {:handoff, item, message}}}] = screened
+
+      assert [msg] =
+               Enum.filter(messages, &(get_in(&1, ["metadata", "proactive_direct"]) == true))
+
+      assert Enum.any?(
+               msg["content"],
+               &(&1["type"] == "text" and String.contains?(&1["text"], message))
+             )
+
+      assert message =~ "acme/ui"
+      refute message =~ "acme/api"
+      refute message =~ "1.3"
+      refute item["replyDraft"]
+    end
+
+    test "an expired budget skips reads and cannot turn a speculative check into an alert" do
+      result =
+        screen(@release, fn _ -> [] end, fn _ -> @proposal end,
+          first: %{@proposal | "decision" => "ask", "reversible" => true},
+          research_deadline_ms: 100
+        )
+
+      assert [{_, {:ok, :unclear}}] = result.screened
+      refute_received {:read, _}
+    end
+
+    defp investigate(queries),
+      do: %{"id" => "release", "decision" => "investigate", "queries" => queries}
+
+    defp query(source, target), do: %{"source" => source, "query" => target}
+
+    for {source, status} <- [{"github_issue", :denied}, {"slack_search", :no_grant}] do
+      test "a late #{source} failure survives two full excerpts and blocks resolution" do
+        large = fn _ -> [%{"snippet" => String.duplicate("x", 2170)}] end
+
+        env = %{
+          memory: large,
+          pool: large,
+          github_issue: fn _ -> {:error, {:oauth_provider_http, 403}} end,
+          slack_search: fn _ ->
+            {:slack_search_result, [], %{outcome: "no_grant", duration_ms: 0}}
+          end,
+          slack_search_telemetry: true
+        }
+
+        queries = [
+          query("memory", "plan"),
+          query("pool", "plan"),
+          query(unquote(source), "acme/api#42")
+        ]
+
+        result =
+          screen(@release, nil, fn _ -> %{"id" => "release", "decision" => "resolved"} end,
+            first: investigate(queries),
+            sources: %{research_env: fn _ -> env end}
+          )
+
+        assert [{_, {:ok, :unclear}}] = result.screened
+        assert hd(result.meta).query_outcomes[{unquote(source), "acme/api#42"}] == unquote(status)
+      end
+    end
+
+    for {source, key} <- [{"memory", :memory_docs_status}, {"pool", :pool_docs_status}] do
+      test "a failed #{source} snapshot cannot resolve a matter but a valid empty one can" do
+        for {status, expected} <- [
+              {{:ok, 0}, :ok},
+              {:ok, :ok},
+              {{:error, :offline}, :unavailable},
+              {:skipped, :unavailable}
+            ] do
+          snap = %{memory_docs: [], pool_docs: [], station_docs: [], slack_grant: nil}
+
+          env =
+            CommaWeb.ProactiveResearch.from_runtime(
+              %{},
+              %{},
+              %{sources: []},
+              nil,
+              Map.put(snap, unquote(key), status)
+            )
+
+          result =
+            screen(@release, nil, fn _ -> %{"id" => "release", "decision" => "resolved"} end,
+              first: investigate([query(unquote(source), "plan")]),
+              sources: %{research_env: fn _ -> env end}
+            )
+
+          assert hd(result.meta).query_outcomes[{unquote(source), "plan"}] == expected
+
+          if expected == :ok do
+            assert [{_, {:ok, {:settle, "resolved", _}}}] = result.screened
+          else
+            assert [{_, {:ok, :unclear}}] = result.screened
+          end
+        end
+      end
+    end
+
+    test "a next page in Slack preserves the read excerpt and prevents resolution" do
+      matter = %{
+        @release
+        | "toolkit" => "slack",
+          "url" => "https://acme.slack.com/archives/C12345678/p1795000000000100"
+      }
+
+      for page <- [
+            %{"has_more" => true},
+            %{"response_metadata" => %{"next_cursor" => "next"}},
+            %{"next_cursor" => "next"}
+          ] do
+        response =
+          Map.merge(page, %{
+            "ok" => true,
+            "messages" => [%{"text" => "First page", "ts" => "1.0"}]
+          })
+
+        plan = fn item, timeout ->
+          ProactiveBriefing.screening_plan(item, timeout, fn _ -> {:ok, response} end)
+        end
+
+        result =
+          screen(
+            matter,
+            fn _ -> [%{"text" => "1.2"}] end,
+            fn _ -> %{"id" => "release", "decision" => "resolved"} end,
+            sources: %{screening_plan: plan}
+          )
+
+        assert hd(result.meta).query_outcomes[{"slack_thread", String.downcase(matter["url"])}] ==
+                 :partial
+
+        assert [%{"status" => "partial", "matches" => [summary]} | _] = hd(result.meta).findings
+        assert summary["snippet"] =~ "First page"
+        refute summary["title"] =~ "Full thread"
+        refute match?([{_, {:ok, {:settle, "resolved", _}}}], result.screened)
+      end
+    end
+
+    for {count, status} <- [{51, "open"}, {50, "resolved"}, {2, "resolved"}],
+        mode <- [:verification, :root, :reply] do
+      test "Slack #{mode} with #{count} mirrored messages leaves the thread #{status}" do
+        {user, workspace, profile} = release_workspace()
+
+        CommaWeb.LocalRecommendationFlowSupport.connect_live_sources!(
+          user,
+          workspace,
+          profile,
+          "slack-#{profile.id}",
+          "github-#{profile.id}"
+        )
+
+        profile = Repo.reload!(profile)
+        source = Enum.find(profile.sources, &(&1["appId"] == "slack"))
+        mirror_replies(workspace["salix_tenant_id"], unquote(count))
+
+        # A handoff rechecks links without the mirror.
+        Test.put_env(:comma_web, :recommendation_oauth_http_options,
+          plug: fn conn -> Req.Test.json(conn, %{"ok" => true, "messages" => []}) end
+        )
+
+        permalink =
+          if unquote(mode) == :reply,
+            do: "p1795000000000101?thread_ts=1795000000.000100",
+            else: "p1795000000000100"
+
+        item = %{
+          @release
+          | "sourceId" => source["connectionId"],
+            "toolkit" => "slack",
+            "app" => "Slack",
+            "url" => "https://acme.slack.com/archives/C12345678/" <> permalink
+        }
+
+        assert {:ok, _} =
+                 Comma.OpenThreads.upsert_assigned(profile.id, %{
+                   "thread_key" => "release",
+                   "url" => item["url"],
+                   "summary" => item["title"],
+                   "source_id" => item["sourceId"],
+                   "toolkit" => "slack"
+                 })
+
+        read = fn _ -> [%{"text" => "1.2"}] end
+        final = fn _ -> %{"id" => "release", "decision" => "resolved"} end
+
+        {_, result, _} =
+          deliver_release(user, workspace, profile, item, read, final, unquote(mode))
+
+        [{screened, decision}] = result.screened
+        [thread] = Comma.OpenThreads.list(profile.id)
+        meta = hd(result.meta)
+        key = {"slack_thread", String.downcase(item["url"])}
+        resolved? = match?({:ok, {:settle, "resolved", _}}, decision)
+
+        assert {resolved?, thread.status} == {unquote(status == "resolved"), unquote(status)}
+
+        if unquote(mode) == :verification do
+          assert meta.query_outcomes[key] == unquote(if count > 50, do: :partial, else: :ok)
+          assert [%{"source" => "slack_thread", "matches" => [summary]} | _] = meta.findings
+          assert summary["snippet"] =~ "Release cleared"
+          refute summary["snippet"] =~ "Blocked again"
+          refute summary["title"] =~ "Full thread"
+        else
+          assert meta.rounds == 1
+          assert meta.query_outcomes[key] == unquote(if count > 50, do: :partial)
+          [linked] = screened["linked"]
+          flag = if unquote(mode) == :root, do: "thread_truncated", else: "truncated"
+          assert Map.get(linked, flag, false) == unquote(count > 50)
+        end
+      end
+    end
+
+    test "the mirror cursor continues after the last reply on the first page" do
+      mirror_replies("tnt_cursor", 51)
+      params = %{"channel" => "C12345678", "ts" => "1795000000.000100", "limit" => 50}
+
+      fetch = fn params ->
+        url = CommaWeb.SlackWebAPI.url("conversations.replies", params)
+        CommaWeb.SlackLocalMirror.fetch_url("tnt_cursor", "TWORKSPACE", url)
+      end
+
+      assert {:ok,
+              %{
+                "messages" => messages,
+                "has_more" => true,
+                "response_metadata" => %{"next_cursor" => cursor}
+              }} =
+               fetch.(params)
+
+      assert length(messages) == 50
+
+      assert cursor == "1795000000.000149"
+
+      assert {:ok, %{"has_more" => false, "messages" => [%{"text" => "Blocked again"}]}} =
+               fetch.(Map.put(params, "cursor", cursor))
+    end
+
+    defp mirror_replies(tenant, count) do
+      scope = %{
+        "tenant_id" => tenant,
+        "workspace_id" => "TWORKSPACE",
+        "channel_id" => "C12345678"
+      }
+
+      assert {:ok, _} = SlackMirrorBackfillLedger.claim_channel(scope, 60_000)
+      assert :ok = SlackMirrorBackfillLedger.mark_exhausted(scope)
+
+      CommaWeb.SlackLocalMirror.register_directory_channels("TWORKSPACE", "UMEMBER", [
+        %{
+          "id" => scope["channel_id"],
+          "name" => "release",
+          "is_channel" => true,
+          "is_private" => false
+        }
+      ])
+
+      last_on_page = min(count, 50)
+
+      rows =
+        for n <- 1..count do
+          text =
+            case n do
+              ^last_on_page -> "Release cleared"
+              51 -> "Blocked again"
+              _ -> "Check #{n}"
+            end
+
+          Map.merge(scope, %{
+            "message_ts" => "1795000000.000#{99 + n}",
+            "message_ts_us" => 1_795_000_000_000_099 + n,
+            "thread_ts" => "1795000000.000100",
+            "text" => text,
+            "payload" => "",
+            "version" => n,
+            "deleted" => false,
+            "actor_kind" => "user",
+            "actor_id" => "U1",
+            "actor_label" => "",
+            "subtype" => "",
+            "ingest_at" => "2026-12-01T00:00:00.000Z"
+          })
+        end
+
+      url =
+        SalixIM.TestSupport.BanditServer.serve_plug!(fn conn, _ ->
+          params = Plug.Conn.fetch_query_params(conn).query_params
+
+          body =
+            if params["param_root_ts"] == "1795000000.000100" do
+              cursor = String.to_integer(params["param_cursor_us"])
+
+              rows
+              |> Enum.filter(&(&1["message_ts_us"] > cursor))
+              |> Enum.take(String.to_integer(params["param_limit"]))
+              |> Enum.map_join("\n", &Jason.encode!/1)
+            else
+              ""
+            end
+
+          Plug.Conn.send_resp(conn, 200, body)
+        end)
+
+      Test.put_env(:salix_analytics, :clickhouse, base_url: url)
+      Test.put_env(:salix_im, :slack_message_mirror_mod, SlackMirror)
+      Test.put_env(:salix_im, :slack_message_mirror_reader_mod, SlackMirror.Reader)
+    end
+
+    test "a final irreversible blocker survives denied reads after a reversible proposal" do
+      result =
+        screen(@release, fn _ -> {:error, {:oauth_provider_http, 403}} end, fn _ -> @proposal end,
+          first: %{@proposal | "reversible" => true}
+        )
+
+      assert [{_, {:ok, {:handoff, _, message}}}] = result.screened
+      assert [%{pool: "reserve"}] = result.meta
+      assert message =~ "read access"
+    end
+
+    defp file_check(issue) do
+      %{
+        research_env: fn _ ->
+          %{
+            github_issue: issue,
+            github_file: fn q ->
+              [%{"text" => if(q == hd(@files), do: "lib 1.2", else: "lib 1.3")}]
+            end
+          }
+        end,
+        screening_plan: &ProactiveBriefing.screening_plan(&1, %{}, %{sources: []}, &2)
+      }
+    end
+
+    test "a denied issue blocks resolution even when both files are available" do
+      proposal = %{@proposal | "reversible" => true}
+      sources = file_check(fn _ -> {:error, {:oauth_provider_http, 403}} end)
+      resolved = fn _ -> %{"id" => "release", "decision" => "resolved"} end
+      result = screen(@release, nil, resolved, first: proposal, sources: sources)
+      assert [{_, {:ok, :unclear}}] = result.screened
+
+      urgent = screen(@release, nil, fn _ -> @proposal end, sources: sources)
+      assert [{_, {:ok, {:handoff, _, help}}}] = urgent.screened
+      assert help =~ "read access"
+
+      ready = %{proposal | "message" => @ready}
+      result = screen(@release, nil, fn _ -> ready end, first: proposal, sources: sources)
+      assert [{_, {:ok, {:handoff, _, @ready}}}] = result.screened
+    end
+
+    @revised "Upgrade the API from 1.2 to match the UI at 1.3 before release."
+
+    test "a Slack brief offers a draft only after complete file and issue reads" do
+      matter = %{
+        @release
+        | "toolkit" => "slack",
+          "app" => "Slack",
+          "sourceId" => "slack",
+          "url" => "https://acme.slack.com/archives/C12345678/p1795000000000100",
+          "excerpt" => @release["excerpt"] <> " " <> @release["url"]
+      }
+
+      queries = ProactiveBriefing.verification_queries(matter)
+      ready = %{@proposal | "reversible" => true, "message" => @ready}
+      open = [%{"state" => "open"}]
+
+      failures = for {reason, status} <- @read_failures, do: {{:error, reason}, status, nil}
+
+      for {response, status, follow_up} <-
+            failures ++
+              [
+                {{:partial, open}, :partial, nil},
+                {open, :ok, "no_grant"},
+                {open, :ok, nil}
+              ] do
+        result =
+          screen(matter, nil, fn _ -> ready end,
+            first: investigate(queries),
+            sources: file_check(fn _ -> response end)
+          )
+
+        assert [{_, {:ok, {:handoff, item, @ready}}}] = result.screened
+        assert [%{pool: "ordinary", query_outcomes: outcomes}] = result.meta
+        for file <- @files, do: assert(outcomes[{"github_file", file}] == :ok)
+        assert outcomes[{"github_issue", "acme/api#42"}] == status
+
+        evidence = %{
+          "research" => item["research"],
+          "linked" => [%{"url" => "https://github.com/acme/api/issues/43"}]
+        }
+
+        fresh = %{
+          "source" => "github_issue",
+          "query" => "acme/api#43",
+          "status" => follow_up,
+          "matches" => if(follow_up, do: [], else: open)
+        }
+
+        expected = status == :ok and is_nil(follow_up)
+
+        {message, enriched} =
+          ProactiveBriefing.enrich(%{}, %{}, %{sources: []}, item, @ready, evidence,
+            gather_fn: fn _, _ -> %{research: [fresh]} end,
+            brief_fn: fn input, _, _ ->
+              assert input["replyEligible"] == expected
+
+              {:ok,
+               %{"message" => @revised, "replyDraft" => %{"body" => "I will upgrade the API."}}}
+            end
+          )
+
+        assert message == if(follow_up, do: @ready, else: @revised)
+        assert enriched["reply_draft"] != nil == expected
+        actions = List.wrap(get_in(enriched, ["execution", "suggested_actions"]))
+        assert Enum.any?(actions, &(&1["kind"] == "reply_slack")) == expected
+
+        built =
+          ProactiveDirectHome.build(%{
+            home: "conv_home",
+            item: item,
+            message: message,
+            evidence: enriched,
+            profile: %{locale: "en"},
+            read_recipe: %{},
+            channel: nil,
+            continues: nil,
+            snapshot_tail_seq: 10,
+            locale: "en"
+          })
+
+        question = ConversationQuestion.question_block(built["content"])
+        labels = Enum.map(List.wrap(question["choices"]), & &1["label"])
+        assert "Send draft reply on Slack" in labels == expected
+      end
+    end
+
+    test "memory cannot displace either file from a bounded round" do
+      env = %{
+        memory: fn _ -> [%{"snippet" => String.duplicate("x", 1980)}] end,
+        github_file: fn _ -> [%{"text" => String.duplicate("a", 3200)}] end
+      }
+
+      entries =
+        CommaWeb.ProactiveResearch.run(
+          [query("memory", "x") | Enum.map(@files, &query("github_file", &1))],
+          env
+        )
+
+      assert byte_size(Jason.encode!(entries)) <= 4500
+      assert [_, %{"matches" => [a]}, %{"matches" => [b]}] = entries
+      assert byte_size(a["text"]) > 1000 and byte_size(b["text"]) > 1000
+    end
+
+    test "a memory round leaves the linked files to verify and matching versions can both need upgrades" do
+      message = "acme/api and acme/ui both pin 1.2. Upgrade both?"
+
+      result =
+        screen(
+          @release,
+          fn _ -> [%{"text" => "1.2"}] end,
+          fn findings ->
+            if length(findings) == 1,
+              do: @proposal,
+              else: %{@proposal | "message" => message}
+          end,
+          first: investigate([query("memory", "policy")]),
+          sources: %{
+            research_env: fn _ ->
+              %{memory: fn _ -> [] end, github_file: fn _ -> [%{"text" => "1.2"}] end}
+            end
+          }
+        )
+
+      assert [{_, {:ok, {:handoff, _, ^message}}}] = result.screened
+      assert Enum.map(hd(result.meta).queries, & &1["query"]) == ["policy" | @files]
+    end
+
+    test "the same version in both repositories is valid evidence" do
+      message = "acme/api and acme/ui both pin 1.2. Upgrade both?"
+
+      result =
+        screen(@release, fn _ -> [%{"text" => "1.2"}] end, fn _ ->
+          %{@proposal | "message" => message}
+        end)
+
+      assert [{_, {:ok, {:handoff, _, ^message}}}] = result.screened
+    end
+
+    test "a failed comparison cannot turn a reserve obligation into an unrelated matter" do
+      result =
+        screen(@release, fn _ -> {:error, {:oauth_provider_http, 403}} end, fn _ ->
+          %{@proposal | "link" => "none"}
+        end)
+
+      assert [{_, {:ok, {:handoff, _, message}}}] = result.screened
+      assert message =~ "acme/api"
+    end
+
+    test "a code remains a code after an unavailable investigation" do
+      result =
+        screen(
+          @release,
+          fn _ -> {:error, :timeout} end,
+          fn _ ->
+            Map.merge(@proposal, %{"message" => "Your code is 848221", "code" => true})
+          end,
+          first: investigate([query("github_file", hd(@files))])
+        )
+
+      assert [{_, {:ok, {:handoff, _, "Your code is 848221"}}}] = result.screened
+      assert [%{pool: "code"}] = result.meta
+    end
+
+    test "ordinary proposals fit the original trailing byte budget in one round" do
+      now = ~U[2026-12-24 08:00:00Z]
+
+      for {source, bytes} <- [{"github", 1555}, {"gmail", 1540}, {"slack", 1566}] do
+        matter = %{
+          "id" => "one",
+          "title" => "Deployment",
+          "toolkit" => source,
+          "sourceId" => "src",
+          "url" => "https://example.com/t",
+          "relationship" => "assigned_to_you",
+          "excerpt" => "Please confirm",
+          "arrivedAt" => now
+        }
+
+        plan = &ProactiveBriefing.screening_plan(&1, %{}, %{sources: []}, &2)
+
+        result =
+          screen(matter, nil, fn _ -> flunk("unexpected round") end,
+            now: now,
+            first: %{@proposal | "id" => "one"},
+            sources: %{screening_plan: plan}
+          )
+
+        assert [%{rounds: 1, queries: []}] = result.meta
+        assert_received {:screen, [_, _, trailing]}
+        assert byte_size(trailing.content) == bytes
+        refute_received {:screen, _}
+      end
+    end
+
+    test "replay plans the linked issue alongside the same two file reads" do
+      kase = %{
+        "now" => "2026-12-24T08:00:00Z",
+        "pending_since" => "2026-12-24T07:00:00Z",
+        "scenarios" => [%{"name" => "verified", "inject" => [@release]}]
+      }
+
+      judge = fn messages ->
+        input = Jason.decode!(List.last(messages).content)
+        [item] = input["candidates"]
+        {:ok, Jason.encode!(%{@proposal | "id" => item["id"]})}
+      end
+
+      [report] = CommaWeb.ProactiveReplay.run(kase, judge)
+
+      assert Enum.map(report["judgment"]["research"]["queries"], & &1["query"]) ==
+               @files ++ ["acme/api#42"]
+    end
+
+    test "memory-only or empty research does not disable delivery context" do
+      parent = self()
+
+      for prior <- [[], [%{"source" => "memory", "query" => "other", "matches" => []}]] do
+        item = @release |> Map.merge(@proposal) |> Map.put("research", prior)
+
+        ProactiveBriefing.enrich(
+          %{},
+          %{},
+          %{sources: []},
+          item,
+          "original",
+          %{"research" => prior},
+          gather_fn: fn _, _ ->
+            send(parent, :gathered)
+            %{}
+          end,
+          brief_fn: fn _, _, _ -> {:error, :skip} end
+        )
+
+        assert_received :gathered
+      end
+    end
+
+    test "ambiguous branch paths and oversized URLs need explicit file queries" do
+      for path <- ["feature/ready/mix.lock", "main/mix.lock?" <> String.duplicate("x", 3000)] do
+        assert [] ==
+                 ProactiveBriefing.file_queries(%{
+                   @release
+                   | "excerpt" => "https://github.com/acme/ui/blob/" <> path
+                 })
+      end
+    end
+
+    test "Slack screening reports a missing grant" do
+      item = %{
+        @release
+        | "toolkit" => "slack",
+          "url" => "https://acme.slack.com/archives/C12345678/p1795000000000100"
+      }
+
+      {_, thread} = ProactiveBriefing.screening_plan(item, %{}, %{sources: []}, 5000)
+      assert [%{"status" => "no_grant"}] = thread
+    end
+
+    test "an untrusted group member blocks both automatic and requested repository reads" do
+      matter = Map.put(@release, "members", [%{"facts" => %{"trust" => "untrusted"}}])
+      queries = Enum.map(@files, &%{"source" => "github_file", "query" => &1})
+
+      for first <- [
+            @proposal,
+            %{"id" => "release", "decision" => "investigate", "queries" => queries}
+          ] do
+        result = screen(matter, fn _ -> [] end, fn _ -> @proposal end, first: first)
+        assert [%{queries: []}] = result.meta
+        refute_received {:read, _}
+      end
     end
   end
 
@@ -1083,6 +2064,32 @@ defmodule CommaWeb.ProactiveBriefingTest do
 
       assert_received {:replies_called,
                        %{"channel" => "C0BEVT4QPC7", "ts" => "1795000000.000100"}}
+
+      {_, findings} =
+        ProactiveBriefing.screening_plan(
+          Map.put(item, "excerpt", "https://github.com/acme/api/blob/main/mix.lock"),
+          workspace,
+          profile,
+          5000
+        )
+
+      assert_received {:replies_called, _}
+
+      built =
+        ProactiveDirectHome.build(%{
+          home: "home",
+          item: item,
+          message: msg,
+          evidence: %{"research" => findings},
+          profile: profile,
+          read_recipe: %{},
+          channel: "ops",
+          continues: nil,
+          snapshot_tail_seq: 1,
+          locale: "en"
+        })
+
+      assert Jason.encode!(built["router_context"]["research"]) =~ "All checks passed"
 
       # Mismatched sourceId skips Slack thread read cleanly.
       {msg2, _ev2} =

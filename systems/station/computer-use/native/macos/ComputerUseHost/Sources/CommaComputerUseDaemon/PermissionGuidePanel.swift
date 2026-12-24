@@ -59,9 +59,20 @@ final class PermissionGuideController: ObservableObject {
     @Published var guidanceSteps: [(pane: PermissionPane, granted: Bool)] = []
     @Published var actionFeedback: PermissionGuideFeedback?
     @Published private(set) var localeIdentifier: String?
+    /// Where System Settings is from the panel, as the panel's arrow points.
+    @Published fileprivate(set) var settingsDirection = PermissionGuideDirection.up
+    /// The app may control only the apps that the user chose. The panel's height changes with it.
+    var chosenAppsOnly = false {
+        didSet {
+            guard chosenAppsOnly != oldValue else { return }
+            objectWillChange.send()
+            panel?.placeAgain()
+        }
+    }
+    let variant: PermissionGuideVariant
 
     private let tracker = SystemSettingsWindowTracker()
-    private var panel: FloatingGuidePanel?
+    private(set) var panel: FloatingGuidePanel?
     private var feedbackTask: Task<Void, Never>?
     private var previousFrontmostPID: pid_t?
     private var previousFrontmostBundleID: String?
@@ -76,8 +87,20 @@ final class PermissionGuideController: ObservableObject {
     var revealAppInFinder: (URL) -> Void = { url in
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
+    var openSettings: (PermissionPane) -> Void = { SystemSettingsNavigator.open(pane: $0) }
+    var requestScreenRecording: () -> Void = {
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = CGRequestScreenCaptureAccess()
+        }
+    }
+    /// Lets System Settings come forward first: the system's dialog has an ordinary window level, and opened before
+    /// that it stays hidden behind System Settings.
+    var waitForSettings: @Sendable () async -> Void = { try? await Task.sleep(for: .milliseconds(1500)) }
+    private(set) var screenRecordingRequest: Task<Void, Never>?
+    var onPanelClosed: (() -> Void)?
 
-    init(targetAppURL: URL? = nil, localeIdentifier: String? = nil) {
+    init(targetAppURL: URL? = nil, localeIdentifier: String? = nil, variant: PermissionGuideVariant = .current) {
+        self.variant = variant
         self.targetAppURL = targetAppURL
         self.localeIdentifier = localeIdentifier
         updateFrontmostAppState()
@@ -119,7 +142,17 @@ final class PermissionGuideController: ObservableObject {
             targetAppURL = appURL.standardizedFileURL
         }
         actionFeedback = nil
-        SystemSettingsNavigator.open(pane: pane)
+        openSettings(pane)
+        screenRecordingRequest?.cancel()
+        screenRecordingRequest = nil
+        if variant == .steps, pane == .screenRecording {
+            // Puts the app in the list with its switch off, so nobody has to find it in the file picker.
+            screenRecordingRequest = Task { @MainActor [weak self, waitForSettings] in
+                await waitForSettings()
+                guard let self, !Task.isCancelled else { return }
+                requestScreenRecording()
+            }
+        }
         Self.activeController = self
         showPanel()
         tracker.startTracking()
@@ -141,6 +174,8 @@ final class PermissionGuideController: ObservableObject {
 
     func closePanel(returnToPreviousApp: Bool = false) {
         tracker.stopTracking()
+        screenRecordingRequest?.cancel()
+        screenRecordingRequest = nil
         feedbackTask?.cancel()
         feedbackTask = nil
         actionFeedback = nil
@@ -154,6 +189,12 @@ final class PermissionGuideController: ObservableObject {
         if returnToPreviousApp {
             reactivatePreviousFrontmostApplication()
         }
+        onPanelClosed?()
+    }
+
+    /// Whether the guide can go to another page of System Settings now.
+    var canChangePage: Bool {
+        variant == .addToList || !tracker.hasDialog
     }
 
     func keepSettingsVisible() {
@@ -164,9 +205,14 @@ final class PermissionGuideController: ObservableObject {
     func revealAndCopyTargetApp() {
         guard let url = resolvedAppURL else { return }
         copyPathToPasteboard(url.path)
+        feedbackTask?.cancel()
+        if variant == .steps {
+            // The feedback is the next step, so it stays; Finder would cover System Settings.
+            actionFeedback = .copiedAndRevealed
+            return
+        }
         revealAppInFinder(url)
         actionFeedback = .copiedAndRevealed
-        feedbackTask?.cancel()
         feedbackTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 2_500_000_000)
             guard let self, !Task.isCancelled else { return }
@@ -237,6 +283,7 @@ final class FloatingGuidePanel: NSPanel {
     private weak var guideController: PermissionGuideController?
     private let hostingView: NSHostingView<AnyView>
     private let sizingView: NSHostingView<AnyView>
+    private var settingsFrame: CGRect?
     private let initialPanelWidth: CGFloat = 460
     private let sidebarWidth: CGFloat = 230
     private let screenInset: CGFloat = 12
@@ -289,7 +336,13 @@ final class FloatingGuidePanel: NSPanel {
         orderFrontRegardless()
     }
 
+    /// For a new height at the same place of System Settings.
+    func placeAgain() {
+        if let settingsFrame { snap(to: settingsFrame) }
+    }
+
     func snap(to settingsFrame: CGRect) {
+        self.settingsFrame = settingsFrame
         let target = targetFrame(for: settingsFrame)
         setFrame(target, display: true)
         orderFrontRegardless()
@@ -299,6 +352,13 @@ final class FloatingGuidePanel: NSPanel {
         let screenFrame = NSScreen.screens
             .first(where: { $0.frame.intersects(settingsFrame) })?
             .visibleFrame ?? settingsFrame
+        if let guideController, guideController.variant == .steps {
+            let placement = PermissionGuidePlacement.beside(settingsFrame, in: screenFrame, height: measuredPanelHeight)
+            if guideController.settingsDirection != placement.settingsDirection {
+                guideController.settingsDirection = placement.settingsDirection
+            }
+            return placement.frame
+        }
 
         let contentMinX = settingsFrame.minX + sidebarWidth
         let availableContentWidth = max(360, settingsFrame.width - sidebarWidth)
@@ -360,8 +420,14 @@ struct PermissionGuidePanelView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            headerRow
-            addAppBar
+            if let steps {
+                header(title: steps.title, subtitle: nil)
+                stepList(steps.steps)
+                copyPathBar(steps)
+            } else {
+                header(title: copy.title, subtitle: copy.subtitle)
+                addAppBar
+            }
         }
         .padding(cardPadding)
         .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -369,15 +435,86 @@ struct PermissionGuidePanelView: View {
         .modifier(PermissionGuideSurfaceModifier(cornerRadius: outerRadius, colorScheme: colorScheme))
     }
 
-    private var headerRow: some View {
+    private var steps: PermissionGuideSteps? {
+        guard controller.variant == .steps, let pane = controller.currentPane else { return nil }
+        return PermissionGuideSteps.make(
+            pane: pane,
+            appDisplayName: controller.appDisplayName,
+            localeIdentifier: controller.localeIdentifier,
+            chosenAppsOnly: controller.chosenAppsOnly
+        )
+    }
+
+    private func stepList(_ steps: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(Array(steps.enumerated()), id: \.offset) { index, step in
+                HStack(alignment: .firstTextBaseline, spacing: 14) {
+                    Text("\(index + 1)")
+                        .font(.system(size: 13.5, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(arrowAccentColor)
+                        .frame(width: 24)
+                    Text(step)
+                        .font(.system(size: 13.5, weight: .regular))
+                        .foregroundStyle(primaryTextColor)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .padding(.leading, 11)
+        .padding(.trailing, 6)
+    }
+
+    private func copyPathBar(_ steps: PermissionGuideSteps) -> some View {
+        let copied = controller.actionFeedback == .copiedAndRevealed
+        return Button {
+            controller.revealAndCopyTargetApp()
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(iconMutedColor)
+                    .frame(width: 18, height: 18)
+                Text(copied ? steps.copiedHint : steps.copyAction)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(primaryTextColor)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 14)
+            .frame(maxWidth: .infinity, minHeight: 40, maxHeight: 40, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: innerRadius, style: .continuous)
+                    .fill(barFillColor)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: innerRadius, style: .continuous)
+                    .strokeBorder(barBorderColor, lineWidth: 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: innerRadius, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .modifier(PointingHandHoverModifier(isHovered: $isBarHovered))
+    }
+
+    private func arrowOffset(_ distance: CGFloat) -> CGSize {
+        switch controller.settingsDirection {
+        case .up: CGSize(width: 0, height: distance)
+        case .left: CGSize(width: distance, height: 0)
+        case .right: CGSize(width: -distance, height: 0)
+        }
+    }
+
+    private func header(title: String, subtitle: String?) -> some View {
         HStack(alignment: .top, spacing: 14) {
-            Image(systemName: "arrow.up")
+            Image(systemName: controller.settingsDirection.symbolName)
                 .font(.system(size: 20, weight: .bold))
                 .foregroundStyle(arrowAccentColor)
                 .frame(width: 24, height: 24, alignment: .center)
                 .padding(.leading, 11)
                 .padding(.top, 2)
-                .offset(y: reduceMotion ? 0 : (arrowFloatUp ? -2.5 : 1.0))
+                .offset(arrowOffset(reduceMotion ? 0 : (arrowFloatUp ? -2.5 : 1.0)))
                 .animation(
                     reduceMotion ? nil : .easeInOut(duration: 0.7).repeatForever(autoreverses: true),
                     value: arrowFloatUp
@@ -389,14 +526,16 @@ struct PermissionGuidePanelView: View {
                 }
 
             VStack(alignment: .leading, spacing: 3) {
-                Text(copy.title)
+                Text(title)
                     .font(.system(size: 15.5, weight: .semibold))
                     .foregroundStyle(primaryTextColor)
                     .fixedSize(horizontal: false, vertical: true)
-                Text(copy.subtitle)
-                    .font(.system(size: 13.5, weight: .regular))
-                    .foregroundStyle(secondaryTextColor)
-                    .fixedSize(horizontal: false, vertical: true)
+                if let subtitle {
+                    Text(subtitle)
+                        .font(.system(size: 13.5, weight: .regular))
+                        .foregroundStyle(secondaryTextColor)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             Spacer(minLength: 8)

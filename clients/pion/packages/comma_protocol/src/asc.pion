@@ -2,6 +2,15 @@
 import "json"
 
 pub let asc_views : Array[String] = ["xcode-cloud", "testflight", "app-info", "iap", "app-clips", "app-review", "aso", "sales-reports"]
+pub let asc_markets : Array[String] = ["us", "cn", "jp", "gb", "de", "fr", "kr", "ca", "au"]
+pub fn asc_utf16_len(s : String) -> Int {
+  let b = s.to_bytes(); let mut n = 0
+  for i in 0..<b.length() {
+    let c = b[i].to_int() & 0xFF
+    if c < 0x80 || (c >= 0xC0 && c < 0xF0) { n += 1 } else if c >= 0xF0 && c < 0xF8 { n += 2 }
+  }
+  n
+}
 
 #derive(Eq)
 pub struct AscApp {
@@ -126,11 +135,17 @@ pub fn decode_asc_connect(v : json::Json) -> Result[AscConnectResult, DecodeErro
 }
 
 pub fn asc_path(ws : String, op : String, app : String, locale : String, fresh : Bool) -> String {
+  asc_path_country(ws, op, app, locale, fresh, "us")
+}
+
+pub fn asc_path_country(ws : String, op : String, app : String, locale : String, fresh : Bool, country : String) -> String {
   let path = plugin_path(ws, "app-store-connect") + "/" + op
   if app == "" { return path }
+  let lc = ascii_lower(country)
+  let market = if asc_markets.contains(lc) { lc } else { "us" }
   path + "?app_id=" + enc(app) + match op {
     "summary" => "&locale=" + enc(if locale == "" { "en" } else { locale }) + (if fresh { "&refresh=1" } else { "" })
-    "aso" => "&country=us"
+    "aso" => "&country=" + enc(market)
     "sales-reports" => "&days=30"
     "app-review" => "&platform=IOS"
     _ => ""
@@ -160,9 +175,11 @@ pub struct AscSnapshot {
   stale : Bool
   view : String
   read_at : Option[Int64]
+  aso_country : String
+  aso_pending_country : String
 }
 
 pub fn asc_empty(ws : String) -> AscSnapshot {
   AscSnapshot::{ detail: None, xc_details: [], action_done: "", action_seq: 0, workspace: ws, status: None, summary: None, problem: None, task: None, reading: false,
-    acting: "", failed_action: "", stale: false, view: "", read_at: None }
+    acting: "", failed_action: "", stale: false, view: "", read_at: None, aso_country: "us", aso_pending_country: "" }
 }

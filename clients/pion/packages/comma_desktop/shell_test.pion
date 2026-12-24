@@ -329,7 +329,11 @@ test "desktop shell: the tray's menu is the old app's rows in its order, with no
     }))
     desk.saved_download("/home/lin/Downloads", "plan.pdf")
     sh.attach(desk~)
-    bridge.act(comma_app_state::AppAction::TasksLoaded([comma_app_state::TaskItem::{ id: "t-1", title: "R&D notes", state: comma_app_state::TaskState::InProgress, assignee: "", priority: 0, updated_ms: 1L, report: "" }]))
+    bridge.act(comma_app_state::AppAction::TasksLoaded([
+      comma_app_state::TaskItem::{ id: "t-1", title: "R&D notes", state: comma_app_state::TaskState::InProgress, assignee: "", priority: 0, updated_ms: 1L, report: "" },
+      // (a station's: on the Tasks page, never in the tray, electron-main.module.ts:1640)
+      comma_app_state::TaskItem::{ id: "station:mac-mini-1:42", title: "Station build", state: comma_app_state::TaskState::InProgress, assignee: "", priority: 0, updated_ms: 2L, report: "" },
+    ]))
     sh.say_menus()
     said.push(sh.menus_said)
   })

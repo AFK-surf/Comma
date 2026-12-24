@@ -1,0 +1,281 @@
+// Link preview cache lifecycle (link-previews.ts, P-462): background revalidation on hover without skeleton flash,
+// in-flight dedupe, revocation to LinkMissing on 403/404, 1-minute 404 cache vs 0-TTL other failures, 5-minute TTL
+// expiry for ready previews, and workspace/sign-out/account-forget clearing with stale-reply fencing.
+
+import "comma_protocol"
+
+fn lpc_host() -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_lp", "sess_lp", "u1", "lin@example.com")
+  h.start()
+  let _ = h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"sess_lp\",\"user\":{\"id\":\"u1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"One\",\"status\":\"ready\"},{\"id\":\"ws_2\",\"group_id\":\"g_2\",\"name\":\"Two\",\"status\":\"ready\"}]}")
+  h
+}
+
+fn lpc_count(h : FakeHost, prefix : String) -> Int {
+  let mut n = 0
+  for r in h.sent {
+    if r.req.method == "GET" && r.req.path.starts_with(prefix) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn lpc_mail_json(href : String, title : String) -> String {
+  "{\"kind\":\"gmail_message\",\"href\":\"" + href + "\",\"title\":\"" + title + "\",\"excerpt\":\"Hi there\",\"sender\":\"lin@example.com\"}"
+}
+
+test "P-462: hover revalidates fresh preview without flashing skeleton, dedupes in flight, and revokes on 403" {
+  let h = lpc_host()
+  let href = "https://mail.google.com/mail/u/0/#inbox/p462"
+  let p1 = "/v1/comma/workspaces/ws_1/recommendations/link-preview"
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::ReadLink(href, "", false)))
+  debug_assert(h.core.link_tab(href, "") == Some(LinkTabState::LinkReading), "first read shows loading")
+  debug_assert(lpc_count(h, p1) == 1, "one request sent")
+  debug_assert(h.respond("GET", p1, 200, lpc_mail_json(href, "First")), "first 200")
+  match h.core.link_tab(href, "") {
+    Some(LinkTabState::LinkReady(comma_protocol::LinkTabPreview::MailTab(m))) => debug_assert(m.title == "First", "cached title")
+    _ => debug_assert(false, "expected LinkReady")
+  }
+
+  // Within 5-minute TTL: re-hover keeps cached preview visible while revalidating in background; second hover dedupes.
+  h.advance(60000L)
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::ReadLink(href, "", false)))
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::ReadLink(href, "", false)))
+  debug_assert(lpc_count(h, p1) == 2, "revalidation sent once and deduped while in flight")
+  match h.core.link_tab(href, "") {
+    Some(LinkTabState::LinkReady(comma_protocol::LinkTabPreview::MailTab(m))) => debug_assert(m.title == "First", "fresh preview stays visible during revalidation")
+    _ => debug_assert(false, "expected no skeleton flash")
+  }
+
+  // Revalidation returns 403: stale preview is revoked to LinkMissing immediately.
+  debug_assert(h.respond("GET", p1, 403, "{\"error\":\"forbidden\"}"), "revalidation 403")
+  debug_assert(h.core.link_tab(href, "") == Some(LinkTabState::LinkMissing), "403 revokes cached preview")
+
+  // Non-404 failures have 0 TTL: next hover retries immediately and transitions back to loading.
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::ReadLink(href, "", false)))
+  debug_assert(lpc_count(h, p1) == 3, "403 is not cached")
+  debug_assert(h.core.link_tab(href, "") == Some(LinkTabState::LinkReading), "retrying after 403")
+  debug_assert(h.respond("GET", p1, 404, "{\"error\":\"not_found\"}"), "404 answer")
+  debug_assert(h.core.link_tab(href, "") == Some(LinkTabState::LinkMissing), "404 is LinkMissing")
+
+  // 404 is cached for 1 minute unless forced; after 1 minute it retries automatically.
+  h.advance(30000L)
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::ReadLink(href, "", false)))
+  debug_assert(lpc_count(h, p1) == 3, "404 suppressed within 1 minute")
+  h.advance(30000L)
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::ReadLink(href, "", false)))
+  debug_assert(lpc_count(h, p1) == 4, "404 expires after 1 minute")
+  debug_assert(h.respond("GET", p1, 404, "{\"error\":\"not_found\"}"), "second 404")
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::ReadLink(href, "", true)))
+  debug_assert(lpc_count(h, p1) == 5, "forced refresh bypasses 404 cache")
+}
+
+test "P-462: ready preview stays visible while open past 5m TTL, expires on StopLink, and 404 revokes stale preview" {
+  let h = lpc_host()
+  let href = "https://mail.google.com/mail/u/0/#inbox/ttl"
+  let p1 = "/v1/comma/workspaces/ws_1/recommendations/link-preview"
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::ReadLink(href, "", false)))
+  debug_assert(h.respond("GET", p1, 200, lpc_mail_json(href, "TTL")), "200")
+  h.advance(299999L)
+  debug_assert(h.core.link_tab(href, "") is Some(LinkTabState::LinkReady(_)), "still fresh before 5 min")
+  h.advance(1L)
+  debug_assert(h.core.link_tab(href, "") is Some(LinkTabState::LinkReady(_)), "open panel keeps showing preview past 5 min TTL")
+  // Re-reading after expiry transitions to LinkReading (no stale preview flashed on reopen/re-read).
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::ReadLink(href, "", false)))
+  debug_assert(lpc_count(h, p1) == 2, "expired preview re-reads")
+  debug_assert(h.core.link_tab(href, "") == Some(LinkTabState::LinkReading), "expired preview does not show stale content while re-reading")
+  debug_assert(h.respond("GET", p1, 200, lpc_mail_json(href, "Refreshed")), "refreshed 200")
+  match h.core.link_tab(href, "") {
+    Some(LinkTabState::LinkReady(comma_protocol::LinkTabPreview::MailTab(m))) => debug_assert(m.title == "Refreshed", "refreshed title")
+    _ => debug_assert(false, "expected refreshed LinkReady")
+  }
+  // Closing before TTL keeps cached entry; closing at/after TTL drops it from cache.
+  h.advance(1000L)
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::StopLink(href, "")))
+  debug_assert(h.core.link_tab(href, "") is Some(LinkTabState::LinkReady(_)), "fresh preview retained after close")
+  h.advance(299000L)
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::StopLink(href, "")))
+  debug_assert(h.core.link_tab(href, "") is None, "expired preview evicted on StopLink")
+  // Revalidation returning 404 also revokes a fresh preview.
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::ReadLink(href, "", false)))
+  debug_assert(h.respond("GET", p1, 200, lpc_mail_json(href, "Again")), "re-read 200")
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::ReadLink(href, "", false)))
+  debug_assert(h.respond("GET", p1, 404, "{\"error\":\"not_found\"}"), "revoking 404")
+  debug_assert(h.core.link_tab(href, "") == Some(LinkTabState::LinkMissing), "404 revokes fresh preview")
+}
+
+test "P-462: StopLink cancels in-flight read, out-of-order tickets fence stale replies, LRU skips live links, and lease changes restart or close reads" {
+  let h = lpc_host()
+  let p1 = "/v1/comma/workspaces/ws_1/recommendations/link-preview"
+  let href = "https://mail.google.com/mail/u/0/#inbox/ooo"
+
+  // Out-of-order replies on same key: ticket 1 answered after ticket 2 was issued and answered.
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::ReadLink(href, "", false)))
+  let t1 = match h.find("GET", p1) { Some(r) => r.id; None => { debug_assert(false, "t1"); -1 } }
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::StopLink(href, "")))
+  debug_assert(h.core.link_tab(href, "") is None, "StopLink drops uncached LinkReading")
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::ReadLink(href, "", false)))
+  let mut t2 = -1
+  for r in h.waiting() {
+    if r.req.method == "GET" && r.req.path.starts_with(p1) && r.id != t1 {
+      t2 = r.id
+    }
+  }
+  debug_assert(t2 >= 0 && t1 != t2, "distinct request ids")
+  h.answer_id(t1, 200, [], lpc_mail_json(href, "StaleT1").to_bytes())
+  debug_assert(h.core.link_tab(href, "") == Some(LinkTabState::LinkReading), "stale t1 dropped while t2 in flight")
+  h.answer_id(t2, 200, [], lpc_mail_json(href, "FreshT2").to_bytes())
+  match h.core.link_tab(href, "") {
+    Some(LinkTabState::LinkReady(comma_protocol::LinkTabPreview::MailTab(m))) => debug_assert(m.title == "FreshT2", "t2 wins")
+    _ => debug_assert(false, "expected FreshT2")
+  }
+
+  // LRU 64 eviction skips actively displayed links (`links_live`).
+  let live_href = "https://mail.google.com/mail/u/0/#inbox/live0"
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::ReadLink(live_href, "", false)))
+  debug_assert(h.respond("GET", p1, 200, lpc_mail_json(live_href, "Live0")), "live0 200")
+  let mut closed_first = ""
+  for i in 1..=64 {
+    let u = "https://mail.google.com/mail/u/0/#inbox/bulk" + i.to_string()
+    if i == 1 {
+      closed_first = u
+    }
+    h.cmd(CoreCmd::TaskWork(TaskWorkCmd::ReadLink(u, "", false)))
+    debug_assert(h.respond("GET", p1, 200, lpc_mail_json(u, "Bulk" + i.to_string())), "bulk 200")
+    h.cmd(CoreCmd::TaskWork(TaskWorkCmd::StopLink(u, "")))
+  }
+  debug_assert(h.core.link_tab(live_href, "") is Some(LinkTabState::LinkReady(_)), "live link survives 65th entry eviction")
+  debug_assert(h.core.link_tab(closed_first, "") is None, "oldest non-live link evicted")
+
+  // Same-account same-workspace lease rotation restarts all active `links_live` reads (`href` and `live_href`).
+  debug_assert(h.core.work.links_live.length() == 2, "two live links remain before lease rotation")
+  let before_rot = lpc_count(h, p1)
+  h.seed_credential("tok_lp_2", "sess_lp_2", "u1", "lin@example.com")
+  h.core.out.clear()
+  h.core.publish_signed_in(comma_protocol::SessionProjection::{
+    expires_at: 2000000000L,
+    session_id: "sess_lp_2",
+    user_id: "u1",
+    email: "lin@example.com",
+    name: Some("Lin"),
+    guest: false,
+    credential: None,
+  })
+  let rot_fx = h.core.out.copy()
+  h.core.out.clear()
+  for e in rot_fx {
+    h.run(e)
+  }
+  h.pump()
+  debug_assert(lpc_count(h, p1) == before_rot + 2, "lease rotation restarts both live link reads: " + (lpc_count(h, p1) - before_rot).to_string())
+  debug_assert(h.core.link_tab(live_href, "") is Some(LinkTabState::LinkReady(_)), "fresh preview stays visible during lease rotation")
+  let mut answered_rot = 0
+  for r in h.waiting() {
+    if r.req.method == "GET" && r.req.path.starts_with(p1) {
+      let target = if r.req.path.contains("live0") { live_href } else { href }
+      h.answer_id(r.id, 200, [], lpc_mail_json(target, "Rotated").to_bytes())
+      answered_rot = answered_rot + 1
+    }
+  }
+  debug_assert(answered_rot == 2, "both rotated live reads answered")
+
+  // Losing lease while a cold read is in flight closes LinkReading to LinkMissing (no hang).
+  let cold_href = "https://mail.google.com/mail/u/0/#inbox/cold"
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::ReadLink(cold_href, "", false)))
+  debug_assert(h.core.link_tab(cold_href, "") == Some(LinkTabState::LinkReading), "cold read started")
+  h.core.out.clear()
+  h.core.publish_problem(comma_protocol::ProblemCode::SessionProbeUnavailable, comma_protocol::ProblemOperation::Reconcile)
+  let lose_fx = h.core.out.copy()
+  h.core.out.clear()
+  for e in lose_fx {
+    h.run(e)
+  }
+  debug_assert(h.core.link_tab(cold_href, "") == Some(LinkTabState::LinkMissing), "cold read closed when lease lost")
+}
+
+test "P-462: workspace switch, SignOut, and forget_account_state clear cache and fence late replies" {
+  let h = lpc_host()
+  let href = "https://mail.google.com/mail/u/0/#inbox/fence"
+  let p1 = "/v1/comma/workspaces/ws_1/recommendations/link-preview"
+  let p2 = "/v1/comma/workspaces/ws_2/recommendations/link-preview"
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::ReadLink(href, "", false)))
+  debug_assert(h.respond("GET", p1, 200, lpc_mail_json(href, "WS1")), "ws1 ready")
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::ReadLink(href, "", false)))
+  let late_ws1 = match h.find("GET", p1) { Some(r) => r.id; None => { debug_assert(false, "in-flight ws1"); -1 } }
+
+  // Switch ws_1 -> ws_2: cache and in-flight cleared; late ws_1 reply cannot populate ws_2.
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(h.core.link_tab(href, "") is None, "cleared on workspace switch")
+  h.answer_id(late_ws1, 200, [], lpc_mail_json(href, "StaleWS1").to_bytes())
+  debug_assert(h.core.link_tab(href, "") is None, "late ws1 reply dropped on ws2")
+
+  // Switch ws_1 -> ws_2 -> ws_1 while a ws_1 request is in flight: late old reply still dropped.
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::ReadLink(href, "", false)))
+  let old_ws1 = match h.find("GET", p1) { Some(r) => r.id; None => { debug_assert(false, "old ws1"); -1 } }
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  h.answer_id(old_ws1, 200, [], lpc_mail_json(href, "OldWS1").to_bytes())
+  debug_assert(h.core.link_tab(href, "") is None, "old ws1 reply dropped after bounce")
+
+  // forget_account_state clears cache and fences late reply.
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::ReadLink(href, "", false)))
+  debug_assert(h.respond("GET", p2, 200, lpc_mail_json(href, "WS2")), "ws2 ready")
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::ReadLink(href, "", false)))
+  let late_acct = match h.find("GET", p2) { Some(r) => r.id; None => { debug_assert(false, "in-flight acct"); -1 } }
+  h.core.forget_account_state()
+  debug_assert(h.core.link_tab(href, "") is None, "cleared on forget_account_state")
+  h.answer_id(late_acct, 200, [], lpc_mail_json(href, "StaleAcct").to_bytes())
+  debug_assert(h.core.link_tab(href, "") is None, "late reply dropped after forget_account_state")
+
+  // SignOut clears cache and fences late reply.
+  let h2 = lpc_host()
+  h2.cmd(CoreCmd::TaskWork(TaskWorkCmd::ReadLink(href, "", false)))
+  debug_assert(h2.respond("GET", p1, 200, lpc_mail_json(href, "BeforeSignOut")), "ready before sign out")
+  h2.cmd(CoreCmd::TaskWork(TaskWorkCmd::ReadLink(href, "", false)))
+  let late_signout = match h2.find("GET", p1) { Some(r) => r.id; None => { debug_assert(false, "in-flight sign out"); -1 } }
+  h2.cmd(CoreCmd::SignOut)
+  debug_assert(h2.core.link_tab(href, "") is None, "cleared on SignOut")
+  h2.answer_id(late_signout, 200, [], lpc_mail_json(href, "Resurrected").to_bytes())
+  debug_assert(h2.core.link_tab(href, "") is None, "late reply does not resurrect after SignOut")
+}
+
+fn lpc_sign_in(h : FakeHost, user : String, email : String, bearer : String) -> Unit {
+  h.cmd(CoreCmd::RequestEmailCode(email))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_" + user + "\"}"), "login")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_" + user + "\",\"token\":\"" + bearer + "\",\"user\":{\"id\":\"" + user + "\",\"email\":\"" + email + "\",\"name\":\"Lin\"}}"), "verify")
+  let _ = h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"" + user + "\",\"email\":\"" + email + "\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"One\",\"status\":\"ready\"}]}")
+  let _ = h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"One\"}}")
+}
+
+test "P-462: direct SwitchAccount A -> B issues zero link GETs for A and clears cache" {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  lpc_sign_in(h, "u_1", "lin@example.com", "tok_u1")
+  h.cmd(CoreCmd::Extra(ExtraCmd::AddAccount))
+  lpc_sign_in(h, "u_2", "kai@example.com", "tok_u2")
+  let p1 = "/v1/comma/workspaces/ws_1/recommendations/link-preview"
+  let href_tab = "https://mail.google.com/mail/u/0/#inbox/sw_tab"
+  let href_hover = "https://mail.google.com/mail/u/0/#inbox/sw_hover"
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::ReadLink(href_tab, "", false)))
+  h.cmd(CoreCmd::TaskWork(TaskWorkCmd::ReadLink(href_hover, "", false)))
+  let mut answered = 0
+  for r in h.waiting() {
+    if r.req.method == "GET" && r.req.path.starts_with(p1) {
+      let target = if r.req.path.contains("sw_hover") { href_hover } else { href_tab }
+      h.answer_id(r.id, 200, [], lpc_mail_json(target, "U2Secret").to_bytes())
+      answered = answered + 1
+    }
+  }
+  debug_assert(answered == 2, "both U2 links loaded")
+  let before = lpc_count(h, p1)
+  h.cmd(CoreCmd::Extra(ExtraCmd::SwitchAccount("u_1")))
+  debug_assert(lpc_count(h, p1) == before, "direct SwitchAccount issues zero link-preview GETs for departing account")
+  debug_assert(h.core.link_tab(href_tab, "") is None && h.core.link_tab(href_hover, "") is None, "U2 previews cleared on switch to U1")
+}

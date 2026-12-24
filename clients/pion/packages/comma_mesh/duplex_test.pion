@@ -72,34 +72,35 @@ fn d_frame() -> String {
 
 test "mesh duplex: writes go in order one at a time while the answer is read, and the writing side finishes only when asked" {
   let x = Exchange::new(1L, d_view(), Bytes::new(0), duplex=true)
-  debug_assert(d_slots(x.begin()) == "open", "the stream first")
-  debug_assert(d_slots(x.write("a".to_bytes())) == "", "a write before the stream opened waits")
+  let open = x.begin()
+  if !(d_slots(open) == "open" && open[0].bytes.unwrap_or(Bytes::new(0)).to_string() == d_frame() && open[0].args.get("finish") is Some(json::Json::Bool(false))) { panic("the stream first, with the request and no end") }
+  if !(d_slots(x.write("a".to_bytes())) == "") { panic("a write before the stream opened waits") }
   let first = x.on(ExSlot::Open, d_id(7L))
-  debug_assert(d_slots(first) == "read write", "the answer read, the request and what waited written as one")
-  debug_assert(d_wrote(first) == d_frame() + "a", "the request frame, then the early write")
-  debug_assert(d_slots(x.write("b".to_bytes())) == "" && d_slots(x.write("c".to_bytes())) == "", "one write under way at a time")
-  debug_assert(d_slots(x.on(ExSlot::Read, d_head(200, "x1"))) == "read", "the head and a piece, read on")
+  if !(d_slots(first) == "read write") { panic("the answer read, what waited written") }
+  if !(d_wrote(first) == "a") { panic("the early write alone") }
+  if !(d_slots(x.write("b".to_bytes())) == "" && d_slots(x.write("c".to_bytes())) == "") { panic("one write under way at a time") }
+  if !(d_slots(x.on(ExSlot::Read, d_head(200, "x1"))) == "read") { panic("the head and a piece, read on") }
   match x.take() {
-    (Some((200, _)), pieces) => debug_assert(pieces.length() == 1 && pieces[0].to_string() == "x1", "the frame's own bytes")
+    (Some((200, _)), pieces) => if !(pieces.length() == 1 && pieces[0].to_string() == "x1") { panic("the frame's own bytes") }
     _ => abort("its head")
   }
   let next = x.on(ExSlot::Write, d_ok())
-  debug_assert(d_slots(next) == "write" && d_wrote(next) == "bc", "what came meanwhile goes as one, in order")
-  debug_assert(d_slots(x.on(ExSlot::Read, d_read("x2"))) == "read", "reads go on between writes")
-  debug_assert(d_slots(x.close_write()) == "", "the finish waits for the write under way")
-  debug_assert(d_slots(x.write("late".to_bytes())) == "", "nothing is taken once the writing side closed")
-  debug_assert(d_slots(x.on(ExSlot::Write, d_ok())) == "finish", "all of it went: the writing side finishes")
-  debug_assert(x.write_over(), "the writing side is over")
-  debug_assert(d_slots(x.on(ExSlot::Finish, d_ok())) == "", "finished")
-  debug_assert(x.result is None, "the answer is still read after the writing side finished")
-  debug_assert(d_slots(x.on(ExSlot::Read, d_read("x3"))) == "read", "read on")
-  debug_assert(d_slots(x.on(ExSlot::Read, d_end())) == "", "ended by the station, finished: nothing to reset")
+  if !(d_slots(next) == "write" && d_wrote(next) == "bc") { panic("what came meanwhile goes as one, in order") }
+  if !(d_slots(x.on(ExSlot::Read, d_read("x2"))) == "read") { panic("reads go on between writes") }
+  if !(d_slots(x.close_write()) == "") { panic("the finish waits for the write under way") }
+  if !(d_slots(x.write("late".to_bytes())) == "") { panic("nothing is taken once the writing side closed") }
+  if !(d_slots(x.on(ExSlot::Write, d_ok())) == "finish") { panic("all of it went: the writing side finishes") }
+  if !(x.write_over()) { panic("the writing side is over") }
+  if !(d_slots(x.on(ExSlot::Finish, d_ok())) == "") { panic("finished") }
+  if !(x.result is None) { panic("the answer is still read after the writing side finished") }
+  if !(d_slots(x.on(ExSlot::Read, d_read("x3"))) == "read") { panic("read on") }
+  if !(d_slots(x.on(ExSlot::Read, d_end())) == "") { panic("ended by the station, finished: nothing to reset") }
   match x.take() {
-    (None, pieces) => debug_assert(pieces.length() == 2 && pieces[0].to_string() == "x2" && pieces[1].to_string() == "x3", "each piece, in order")
+    (None, pieces) => if !(pieces.length() == 2 && pieces[0].to_string() == "x2" && pieces[1].to_string() == "x3") { panic("each piece, in order") }
     _ => abort("the head once")
   }
   match x.result {
-    Some(Ok(r)) => debug_assert(r.status == 200, "ended cleanly")
+    Some(Ok(r)) => if !(r.status == 200) { panic("ended cleanly") }
     _ => abort("ended")
   }
 }
@@ -109,9 +110,9 @@ test "mesh duplex: the reading side closed early resets the stream, and nothing 
   let _ = x.begin()
   let _ = x.on(ExSlot::Open, d_id(7L))
   let _ = x.on(ExSlot::Read, d_head(200, ""))
-  debug_assert(d_slots(x.fail(MeshError::new("cancelled", ""))) == "reset", "given up: the stream reset, both sides")
-  debug_assert(d_slots(x.write("a".to_bytes())) == "" && d_slots(x.close_write()) == "", "a done stream writes nothing")
-  debug_assert(d_slots(x.on(ExSlot::Write, d_ok())) == "", "a late answer asks nothing")
+  if !(d_slots(x.fail(MeshError::new("cancelled", ""))) == "reset") { panic("given up: the stream reset, both sides") }
+  if !(d_slots(x.write("a".to_bytes())) == "" && d_slots(x.close_write()) == "") { panic("a done stream writes nothing") }
+  if !(d_slots(x.on(ExSlot::Write, d_ok())) == "") { panic("a late answer asks nothing") }
 }
 
 test "mesh duplex: the peer gone fails it, and a write the station refused ends only the writing side" {
@@ -119,23 +120,23 @@ test "mesh duplex: the peer gone fails it, and a write the station refused ends 
   let _ = x.begin()
   let _ = x.on(ExSlot::Open, d_id(7L))
   let _ = x.on(ExSlot::Read, d_head(200, ""))
-  debug_assert(d_slots(x.on(ExSlot::Read, d_failed("connection lost"))) == "reset", "the read failed: done, the stream reset")
+  if !(d_slots(x.on(ExSlot::Read, d_failed("connection lost"))) == "reset") { panic("the read failed: done, the stream reset") }
   match x.result {
-    Some(Err(e)) => debug_assert(e.code == "disconnected" && e.message == "connection lost", "the peer's going, said")
+    Some(Err(e)) => if !(e.code == "disconnected" && e.message == "connection lost") { panic("the peer's going, said") }
     _ => abort("a failure")
   }
-  debug_assert(d_slots(x.write("a".to_bytes())) == "", "nothing written once it failed")
+  if !(d_slots(x.write("a".to_bytes())) == "") { panic("nothing written once it failed") }
   let y = Exchange::new(1L, d_view(), Bytes::new(0), duplex=true)
   let _ = y.begin()
   let _ = y.on(ExSlot::Open, d_id(8L))
-  debug_assert(d_slots(y.write("a".to_bytes())) == "", "waits for the request's write")
-  debug_assert(d_slots(y.on(ExSlot::Write, d_failed("stopped by peer"))) == "", "a refused write asks nothing more")
-  debug_assert(y.write_over() && y.result is None, "the writing side is over; the answer is read on")
-  debug_assert(d_slots(y.write("b".to_bytes())) == "" && d_slots(y.close_write()) == "", "nothing more goes")
+  if !(d_slots(y.write("a".to_bytes())) == "write") { panic("goes at once") }
+  if !(d_slots(y.on(ExSlot::Write, d_failed("stopped by peer"))) == "") { panic("a refused write asks nothing more") }
+  if !(y.write_over() && y.result is None) { panic("the writing side is over; the answer is read on") }
+  if !(d_slots(y.write("b".to_bytes())) == "" && d_slots(y.close_write()) == "") { panic("nothing more goes") }
   let _ = y.on(ExSlot::Read, d_head(200, "z"))
-  debug_assert(d_slots(y.on(ExSlot::Read, d_end())) == "reset", "the station ended it, not finished here: reset")
+  if !(d_slots(y.on(ExSlot::Read, d_end())) == "reset") { panic("the station ended it, not finished here: reset") }
   match y.result {
-    Some(Ok(r)) => debug_assert(r.status == 200, "its answer decides")
+    Some(Ok(r)) => if !(r.status == 200) { panic("its answer decides") }
     _ => abort("answered")
   }
 }
@@ -145,30 +146,28 @@ test "mesh duplex: a station that ends its answer first ends both sides; writes 
   let _ = x.begin()
   let _ = x.on(ExSlot::Open, d_id(7L))
   let _ = x.on(ExSlot::Read, d_head(403, ""))
-  debug_assert(d_slots(x.on(ExSlot::Read, d_end())) == "reset", "its answer over while writing: reset")
-  debug_assert(d_slots(x.on(ExSlot::Write, d_ok())) == "" && d_slots(x.write("a".to_bytes())) == "", "done: nothing more written")
+  if !(d_slots(x.on(ExSlot::Read, d_end())) == "reset") { panic("its answer over while writing: reset") }
+  if !(d_slots(x.on(ExSlot::Write, d_ok())) == "" && d_slots(x.write("a".to_bytes())) == "") { panic("done: nothing more written") }
   let y = Exchange::new(1L, d_view(), Bytes::new(0), duplex=true)
   let _ = y.begin()
   let _ = y.write("a".to_bytes())
   let _ = y.write("b".to_bytes())
   let _ = y.close_write()
-  debug_assert(d_slots(y.on(ExSlot::Open, d_failed("connection closed"))) == "", "no stream: nothing to reset")
+  if !(d_slots(y.on(ExSlot::Open, d_failed("connection closed"))) == "") { panic("no stream: nothing to reset") }
   let (unsent, closed) = y.unsent()
-  debug_assert(unsent.length() == 2 && unsent[0].to_string() == "a" && unsent[1].to_string() == "b" && closed, "what goes again on a new connection")
+  if !(unsent.length() == 2 && unsent[0].to_string() == "a" && unsent[1].to_string() == "b" && closed) { panic("what goes again on a new connection") }
   let z = Exchange::new(1L, d_view(), Bytes::new(0), duplex=true)
   let _ = z.begin()
   let _ = z.close_write()
   let opened = z.on(ExSlot::Open, d_id(9L))
-  debug_assert(d_slots(opened) == "read write" && d_wrote(opened) == d_frame(), "the request alone")
-  debug_assert(d_slots(z.on(ExSlot::Write, d_ok())) == "finish", "closed before it opened: finished once the request went")
+  if !(d_slots(opened) == "read finish") { panic("closed before it opened: finished as it opens") }
 }
 
 test "mesh duplex: a plain exchange is as before, and a plain one takes no writes" {
   let x = Exchange::new(1L, MeshRequest::{ method: "POST", path: "/a", headers: [] }, "body".to_bytes())
   let _ = x.begin()
-  debug_assert(d_slots(x.write("more".to_bytes())) == "" && d_slots(x.close_write()) == "", "a plain exchange takes no writes")
-  debug_assert(d_slots(x.on(ExSlot::Open, d_id(7L))) == "write read", "its body at once")
-  debug_assert(d_slots(x.on(ExSlot::Write, d_ok())) == "finish", "and finished at once")
+  if !(d_slots(x.write("more".to_bytes())) == "" && d_slots(x.close_write()) == "") { panic("a plain exchange takes no writes") }
+  if !(d_slots(x.on(ExSlot::Open, d_id(7L))) == "read") { panic("its body went with the stream") }
 }
 
 fn d_len(asks : Array[ExAsk]) -> Int {
@@ -186,23 +185,22 @@ fn d_len(asks : Array[ExAsk]) -> Int {
 test "mesh duplex: what came meanwhile goes in writes of at most 1 MiB, each joined once; each write done is said by what it carried of what was given" {
   let x = Exchange::new(1L, d_view(), Bytes::new(0), duplex=true)
   let _ = x.begin()
-  let frame = d_frame().length()
-  let first = x.on(ExSlot::Open, d_id(7L))
-  debug_assert(d_len(first) == frame, "the request alone")
+  let _ = x.on(ExSlot::Open, d_id(7L))
+  if !(d_len(x.write(Bytes::new(1))) == 1) { panic("the first goes at once") }
   for _i in 0..<3 {
     let _ = x.write(Bytes::new(EX_MAX_WRITE / 2))
   }
-  debug_assert(x.take_wrote() == 0, "nothing written yet")
+  if !(x.take_wrote() == 0) { panic("nothing written yet") }
   let second = x.on(ExSlot::Write, d_ok())
-  debug_assert(x.take_wrote() == 0, "the request's own frame carries nothing given")
-  debug_assert(d_len(second) == EX_MAX_WRITE, "two halves joined: 1 MiB, no more")
+  if !(x.take_wrote() == 1) { panic("the first said") }
+  if !(d_len(second) == EX_MAX_WRITE) { panic("two halves joined: 1 MiB, no more") }
   let third = x.on(ExSlot::Write, d_ok())
-  debug_assert(x.take_wrote() == EX_MAX_WRITE && d_len(third) == EX_MAX_WRITE / 2, "the rest after it; 1 MiB said written")
+  if !(x.take_wrote() == EX_MAX_WRITE && d_len(third) == EX_MAX_WRITE / 2) { panic("the rest after it; 1 MiB said written") }
   let _ = x.write(Bytes::new(EX_MAX_WRITE * 2))
   let _ = x.on(ExSlot::Write, d_ok())
-  debug_assert(x.take_wrote() == EX_MAX_WRITE / 2, "the half said")
+  if !(x.take_wrote() == EX_MAX_WRITE / 2) { panic("the half said") }
   let _ = x.on(ExSlot::Write, d_ok())
-  debug_assert(x.take_wrote() == EX_MAX_WRITE * 2, "a piece larger than a write goes whole, alone")
+  if !(x.take_wrote() == EX_MAX_WRITE * 2) { panic("a piece larger than a write goes whole, alone") }
 }
 
 test "mesh duplex: a paced stream reads no further once its window waits to be taken up, and reads on as it is" {
@@ -210,12 +208,12 @@ test "mesh duplex: a paced stream reads no further once its window waits to be t
   x.pace(4)
   let _ = x.begin()
   let _ = x.on(ExSlot::Open, d_id(7L))
-  debug_assert(d_slots(x.on(ExSlot::Read, d_head(200, "ab"))) == "read", "under the window: read on")
-  debug_assert(d_slots(x.on(ExSlot::Read, d_read("cd"))) == "", "4 bytes not taken up: held")
-  debug_assert(d_slots(x.ack_read(1)) == "read", "one taken up: read on")
-  debug_assert(d_slots(x.ack_read(1)) == "", "one read under way at a time")
+  if !(d_slots(x.on(ExSlot::Read, d_head(200, "ab"))) == "read") { panic("under the window: read on") }
+  if !(d_slots(x.on(ExSlot::Read, d_read("cd"))) == "") { panic("4 bytes not taken up: held") }
+  if !(d_slots(x.ack_read(1)) == "read") { panic("one taken up: read on") }
+  if !(d_slots(x.ack_read(1)) == "") { panic("one read under way at a time") }
   let (_, pieces) = x.take()
-  debug_assert(pieces.length() == 2, "its pieces said as they came")
+  if !(pieces.length() == 2) { panic("its pieces said as they came") }
 }
 
 test "mesh duplex: a paced stream's refusal is read whole: only an answer of 200 counts against its window" {
@@ -223,6 +221,6 @@ test "mesh duplex: a paced stream's refusal is read whole: only an answer of 200
   x.pace(2)
   let _ = x.begin()
   let _ = x.on(ExSlot::Open, d_id(7L))
-  debug_assert(d_slots(x.on(ExSlot::Read, d_head(409, "abc"))) == "read", "a refusal's words: read on")
-  debug_assert(d_slots(x.on(ExSlot::Read, d_read("defgh"))) == "read", "however much of them")
+  if !(d_slots(x.on(ExSlot::Read, d_head(409, "abc"))) == "read") { panic("a refusal's words: read on") }
+  if !(d_slots(x.on(ExSlot::Read, d_read("defgh"))) == "read") { panic("however much of them") }
 }

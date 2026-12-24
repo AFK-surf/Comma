@@ -175,7 +175,7 @@ defmodule SalixIM.AgentDeliveryPayload do
       source_actor_type = provider_source_actor_type(metadata, source_message_id)
 
       provider_context_keys =
-        ~w(connect_id workspace_id channel_id channel_type thread_ts message_ts event_ts user_id event_type event_id app_authored meeting_id summary_request_id chat_id chat_type conversation_id message_thread_id message_id reply_to_message_id source_message_ids root_message_id trigger_message_id tenant_key sender_open_id sender_union_id sender_user_id sender_app_id sender_type from_user_id from_username from_member_role from_is_bot wechat_id api_key_id api_key_name sender_name sender_id triage_contains_app) ++
+        ~w(connect_id workspace_id channel_id channel_type thread_ts message_ts event_ts user_id event_type event_id app_authored bot_mentioned meeting_id summary_request_id chat_id chat_type conversation_id message_thread_id message_id reply_to_message_id source_message_ids root_message_id trigger_message_id tenant_key sender_open_id sender_union_id sender_user_id sender_app_id sender_type from_user_id from_username from_member_role from_is_bot wechat_id api_key_id api_key_name sender_name sender_id triage_contains_app) ++
           if(provider == "voice",
             do:
               ~w(api_key_principal voice_carrier voice_caller_kind voice_cua_mode voice_cua_device_id voice_local_device_id voice_text_only voice_active_app),

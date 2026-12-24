@@ -33,18 +33,22 @@ struct RsWay {
   acks : Array[(Int, Int)]
   // Active account/workspace scope (None when signed out).
   workspace : signals::Signal[Option[String]]
+  // Network-recovery pulse counter (`core.connection_back()`).
+  online : signals::Signal[Int]
   // Asks of the station about its devices ("<device> <method> <path> <body>") and where each is told.
   station_asks : Array[(String, (Result[json::Json, (String, String)]) -> Unit)]
 }
 
 fn rs_way() -> RsWay {
-  RsWay::{ asks: [], writes: [], closes: [], next: 0, bytes: fn(_b : Bytes) { () }, ended: fn(_c : String, _w : String) { () }, listed: json::Json::Null, debugs: [], dbytes: fn(_b : Bytes) { () }, dended: fn(_c : String, _w : String) { () }, dmoved: fn(_n : Int64) { () }, finishes: [], acks: [], workspace: signals::signal(Some("ws_1")), station_asks: [] }
+  RsWay::{ asks: [], writes: [], closes: [], next: 0, bytes: fn(_b : Bytes) { () }, ended: fn(_c : String, _w : String) { () }, listed: json::Json::Null, debugs: [], dbytes: fn(_b : Bytes) { () }, dended: fn(_c : String, _w : String) { () }, dmoved: fn(_n : Int64) { () }, finishes: [], acks: [], workspace: signals::signal(Some("ws_1")), online: signals::signal(0), station_asks: [] }
 }
 
 fn RsWay::way(self : RsWay) -> ScreenWay {
   ScreenWay::{
     audio_source: fn(d) { Some(d) },
     workspace: fn() { self.workspace.get() },
+    online: fn() { self.online.get() },
+    online_hold: fn() { fn() { () } },
     open: fn(_device : String, _task : String, _screen : String, ask : String, bytes : (Bytes) -> Unit, ended : (String, String) -> Unit) {
       self.asks.push(ask)
       self.bytes = bytes
@@ -268,6 +272,116 @@ test "remote screen: a view that went after it showed opens again by itself; a r
   (w.ended)("unreachable", "The mesh did not reach that computer.")
   t.draw()
   debug_assert((port.now)("dev_1") == comma_app::ScreenNow::ScreenFailed("unreachable"), "after its five waits it fails")
+  t.dispose()
+}
+
+test "remote screen: before first frame, unreached errors retry at 0.5/1/2/4/8s then 30s; retry resets; other errors wait 30s" {
+  let w = rs_way()
+  let shown = signals::signal(true)
+  let (port, t) = rs_start(w, shown)
+  t.draw()
+  let waits : Array[Double] = [500.0, 1000.0, 2000.0, 4000.0, 8000.0, 30000.0, 30000.0]
+  let codes : Array[String] = ["sandbox_unreachable", "timeout", "unreachable", "network", "sandbox_has_no_screen", "timeout", "unreachable"]
+  for i in 0..<waits.length() {
+    let before = w.asks.length()
+    (w.ended)(codes[i], "")
+    t.draw()
+    debug_assert((port.now)("dev_1") == comma_app::ScreenNow::ScreenFailed(codes[i]), "keeps failed state while waiting: \{i}")
+    rs_wait(t, waits[i] - 50.0)
+    debug_assert(w.asks.length() == before, "not retried early: \{i}")
+    rs_wait(t, 100.0)
+    debug_assert(w.asks.length() == before + 1, "retried on time: \{i}")
+  }
+  // Manual retry resets the fast backoff back to 500 ms.
+  (port.retry)("dev_1")
+  let after_retry = w.asks.length()
+  (w.ended)("sandbox_unreachable", "")
+  t.draw()
+  rs_wait(t, 450.0)
+  debug_assert(w.asks.length() == after_retry, "reset wait not early")
+  rs_wait(t, 100.0)
+  debug_assert(w.asks.length() == after_retry + 1, "reset back to 500 ms")
+  // Non-not-reached retriable error waits 30 s.
+  let before_other = w.asks.length()
+  (w.ended)("bad_response", "")
+  t.draw()
+  rs_wait(t, 29000.0)
+  debug_assert(w.asks.length() == before_other, "other error waits 30 s")
+  rs_wait(t, 1500.0)
+  debug_assert(w.asks.length() == before_other + 1, "other error retries at 30 s")
+  debug_assert((port.now)("dev_1") == comma_app::ScreenNow::ScreenFailed("bad_response"), "quiet retry keeps failed state until a frame arrives")
+  // Once shown, disconnects use again_later (5 tries), then keep retrying quietly every 30 s.
+  (port.retry)("dev_1")
+  let _ = rs_live(w, t, port)
+  let shown_base = w.asks.length()
+  for i in 0..<5 {
+    (w.ended)("unreachable", "")
+    rs_wait(t, 8500.0)
+    debug_assert(w.asks.length() == shown_base + 1 + i, "shown retry: \{i}")
+  }
+  (w.ended)("unreachable", "")
+  t.draw()
+  debug_assert((port.now)("dev_1") == comma_app::ScreenNow::ScreenFailed("unreachable"), "shown enters failed after 5 fast retries")
+  rs_wait(t, 29000.0)
+  debug_assert(w.asks.length() == shown_base + 5, "shown waits 30 s before quiet retry")
+  rs_wait(t, 1500.0)
+  debug_assert(w.asks.length() == shown_base + 6, "shown retries again at 30 s")
+  // Exhausting post-frame retries stays at 30 s (no second fast round).
+  (w.ended)("unreachable", "")
+  t.draw()
+  rs_wait(t, 29000.0)
+  debug_assert(w.asks.length() == shown_base + 6, "no second fast round after post-frame exhaustion")
+  rs_wait(t, 1500.0)
+  debug_assert(w.asks.length() == shown_base + 7, "stays on 30 s interval")
+  // Manual retry after shown resets to a single fast round [0.5..8 s] then 30 s.
+  (port.retry)("dev_1")
+  let manual_base = w.asks.length()
+  let manual_waits : Array[Double] = [500.0, 1000.0, 2000.0, 4000.0, 8000.0, 30000.0]
+  for i in 0..<manual_waits.length() {
+    let b = w.asks.length()
+    (w.ended)("unreachable", "")
+    t.draw()
+    rs_wait(t, manual_waits[i] - 50.0)
+    debug_assert(w.asks.length() == b, "manual retry single round not early: \{i}")
+    rs_wait(t, 100.0)
+    debug_assert(w.asks.length() == b + 1, "manual retry single round on time: \{i}")
+  }
+  debug_assert(w.asks.length() == manual_base + manual_waits.length(), "manual retry ran one fast round then 30 s")
+  // Network recovery (`online`) retries immediately and resets fast backoff back to 500 ms.
+  (w.ended)("sandbox_unreachable", "")
+  t.draw()
+  let before_online = w.asks.length()
+  w.online.set(1)
+  t.draw()
+  debug_assert(w.asks.length() == before_online + 1, "online retries immediately")
+  (w.ended)("sandbox_unreachable", "")
+  t.draw()
+  rs_wait(t, 450.0)
+  debug_assert(w.asks.length() == before_online + 1, "online reset backoff not early")
+  rs_wait(t, 100.0)
+  debug_assert(w.asks.length() == before_online + 2, "online reset backoff to 500 ms")
+  // Non-retriable refusal ignores `online`.
+  (w.ended)("forbidden", "")
+  t.draw()
+  let before_refused_online = w.asks.length()
+  w.online.set(2)
+  t.draw()
+  debug_assert(w.asks.length() == before_refused_online, "non-retriable failure ignores online")
+  t.dispose()
+}
+
+test "remote screen: closing before first frame cancels pending retry timer" {
+  let w = rs_way()
+  let shown = signals::signal(true)
+  let (_port, t) = rs_start(w, shown)
+  t.draw()
+  let before = w.asks.length()
+  (w.ended)("timeout", "")
+  t.draw()
+  shown.set(false)
+  t.draw()
+  rs_wait(t, 35000.0)
+  debug_assert(w.asks.length() == before, "closed cancels retry timer")
   t.dispose()
 }
 
@@ -1358,8 +1472,9 @@ test "screen shutdown: the bound view asks once, delivers the station result onc
     debug_assert(results == [status == 200] && h.core.station_duplex(jobs[i]) is None, "one callback, job forgotten")
   }
   close("one")
-  debug_assert(results == [true, false] && jobs.length() == 2 && hooks.length() == 0, "no call, no shutdown; pump released")
+  debug_assert(results == [true, false] && jobs.length() == 2 && hooks.length() == 1, "no call, no shutdown; online listener held during retry wait")
   t.dispose()
+  debug_assert(hooks.length() == 0, "pump released on unmount")
 }
 
 test "remote screen: the station asked about its devices, its answers read as the app reads them, bad ones and refusals said, one given up told nothing" {
@@ -2545,4 +2660,128 @@ test "P-403 unnamed app sidebar keeps pinned apps across unmount/remount by (wor
   t.draw()
   debug_assert(w.asks.length() == 12 && !w.asks[11].contains("\"apps\""), "sign-out cleared Safari pin: " + w.asks[11])
   t.dispose()
+}
+
+test "remote screen: core_screen_way keeps online listener during 30s wait and releases it on unmount" {
+  let (h, _sigs, _b) = bh_rig()
+  h.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, bh_probe("s_1", "u_1", "lin@example.com")), "session")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, bh_page([bh_ws("ws_1", "Lin", "standard")])), "workspaces")
+  for r in h.waiting() {
+    if r.req.method == "GET" && r.req.path.starts_with("/v1/comma/groups/g_ws_1/conversations") && !r.req.path.contains("/events") {
+      h.answer_id(r.id, 200, [], "{\"data\":[]}".to_bytes())
+    }
+  }
+  // Make sure the tasks event stream is accepted so a subsequent failure -> 200 bumps core.connection_back().
+  debug_assert(h.stream_accept("/v1/comma/groups/g_ws_1/conversations/events", 200, ""), "tasks stream initially accepted")
+  let hooks : Array[() -> Unit] = []
+  let way = core_screen_way(h.core, fn(c : comma_core::CoreCmd) { h.cmd(c) }, each_frame=fn(f : () -> Unit) {
+    hooks.push(f)
+    11
+  }, stop_frames=fn(_i : Int) { hooks.clear() })
+  let shown = signals::signal(true)
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let port = remote_screen_port(way, codecs=fn() { ["h264"] })
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(stage : view::View) {
+      let _ = stage.width(view::Live::Is(Some(400.0))).height(view::Live::Is(Some(300.0)))
+      stage.show(fn() { shown.get() }, fn(v : view::View) {
+        let _ = v.fill()
+        let _ = (port.mount)(v, "dev_1", "", "display", [])
+      })
+    })
+  }, w=400.0, h=300.0, h264=true)
+  t.draw()
+  debug_assert(hooks.length() == 1, "frame hook registered while view mounted")
+  // Fail the first view with a non-not-reached retriable error so it enters the 30 s wait (`views` becomes empty).
+  rs_core_view(h, "dev_1")
+  let sid1 = h.mesh_duplexes[0].0
+  h.mesh_head(sid1, 502, [])
+  h.mesh_done(sid1, comma_core::MeshResult::MeshFailed("bad_response", "upstream error"))
+  hooks[0]()
+  t.draw()
+  debug_assert((port.now)("dev_1") == comma_app::ScreenNow::ScreenFailed("bad_response"), "entered failed 30s wait")
+  debug_assert(hooks.length() == 1, "online listener keeps hook alive during 30s wait")
+  // Trigger a real core.connection_back() transition: tasks stream fails, reconnect refreshes tasks, then re-accepts 200.
+  let before_back = h.core.connection_back()
+  debug_assert(h.stream_end("/v1/comma/groups/g_ws_1/conversations/events", Some("network")), "tasks stream failed")
+  h.advance(1000L)
+  for r in h.waiting() {
+    if r.req.method == "GET" && r.req.path.starts_with("/v1/comma/groups/g_ws_1/conversations") && !r.req.path.contains("/events") {
+      h.answer_id(r.id, 200, [], "{\"data\":[]}".to_bytes())
+    }
+  }
+  debug_assert(h.stream_accept("/v1/comma/groups/g_ws_1/conversations/events", 200, ""), "tasks stream re-accepted")
+  debug_assert(h.core.connection_back() == before_back + 1, "real core.connection_back() incremented")
+  // Pump once: ScreenView wakes immediately and opens a new view without waiting 30 s.
+  hooks[0]()
+  t.draw()
+  // Verify a second device read was dispatched immediately (before 30 s timer).
+  let mut dev_reads = 0
+  for r in h.sent {
+    if r.req.method == "GET" && r.req.path == "/v1/comma/workspaces/ws_1/devices/dev_1" {
+      dev_reads += 1
+    }
+  }
+  debug_assert(dev_reads == 2, "real connection_back retried immediately: \{dev_reads}")
+  // Unmounting releases the online listener and drops the frame hook cleanly.
+  shown.set(false)
+  t.draw()
+  debug_assert(hooks.length() == 0, "hook released after unmount")
+  t.dispose()
+}
+
+test "remote screen: repeated decoder failures enter 30s/online recovery after fast retries; decoder_unsupported never retries" {
+  let w = rs_way()
+  let shown = signals::signal(true)
+  let (port, t) = rs_start(w, shown)
+  let mut id = rs_live(w, t, port)
+  // Trigger decoder_failed (3 consecutive breaks) through 5 post-frame fast retries (config only so live does not reset tries).
+  let base = w.asks.length()
+  for i in 0..<5 {
+    for _j in 0..<3 {
+      t.stream_broken(id)
+      t.draw()
+    }
+    rs_wait(t, 8500.0)
+    debug_assert(w.asks.length() == base + 1 + i, "decoder fast retry: \{i}")
+    (w.bytes)(rs_json(comma_mesh::SCREEN_CONFIG, "{\"codec\":\"h264\",\"width\":1600,\"height\":1000,\"description\":\"" + comma_protocol::base64_encode("avcc".to_bytes()) + "\"}"))
+    t.draw()
+    id = t.stream_ids()[t.stream_ids().length() - 1]
+  }
+  // Sixth decoder failure exhausts fast retries and enters 30 s quiet retry (no second fast round).
+  for _j in 0..<3 {
+    t.stream_broken(id)
+    t.draw()
+  }
+  debug_assert((port.now)("dev_1") == comma_app::ScreenNow::ScreenFailed("The screen's pictures could not be decoded."), "decoder failure surfaced")
+  rs_wait(t, 29000.0)
+  debug_assert(w.asks.length() == base + 5, "decoder failure waits 30 s")
+  rs_wait(t, 1500.0)
+  debug_assert(w.asks.length() == base + 6, "decoder failure retries at 30 s")
+  // Fail once more (without drawing a frame so fast retries remain spent) and wake early via `online`.
+  (w.bytes)(rs_json(comma_mesh::SCREEN_CONFIG, "{\"codec\":\"h264\",\"width\":1600,\"height\":1000,\"description\":\"" + comma_protocol::base64_encode("avcc".to_bytes()) + "\"}"))
+  t.draw()
+  id = t.stream_ids()[t.stream_ids().length() - 1]
+  for _j in 0..<3 {
+    t.stream_broken(id)
+    t.draw()
+  }
+  let before_online = w.asks.length()
+  w.online.set(1)
+  t.draw()
+  debug_assert(w.asks.length() == before_online + 1, "online wakes decoder failure wait immediately")
+  t.dispose()
+  // decoder_unsupported terminates immediately with no retry timer and ignores online recovery.
+  let wu = rs_way()
+  let shown_u = signals::signal(true)
+  let (port_u, tu) = rs_start(wu, shown_u, codecs=[])
+  tu.draw()
+  debug_assert((port_u.now)("dev_1") == comma_app::ScreenNow::ScreenFailed(comma_app::screen_decoder_unsupported), "decoder_unsupported fails immediately")
+  rs_wait(tu, 35000.0)
+  wu.online.set(1)
+  tu.draw()
+  debug_assert(wu.asks.length() == 0, "decoder_unsupported never opens or retries")
+  tu.dispose()
 }

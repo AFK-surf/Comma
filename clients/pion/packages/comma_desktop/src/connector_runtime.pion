@@ -356,6 +356,7 @@ pub struct WorkspaceSlot {
   pub mut next_retry_ms : Int64
   pub mut dropped_device_once : Bool
   pub mut proxy : Option[String]
+  pub mut written_at_s : Int64
   // Replaced credentials kept until expiry or shutdown (`connector-runtime/index.ts:749,799-800`)
   pub retiring : Array[(String, Int64)]
 }
@@ -576,6 +577,7 @@ pub fn WorkspaceConnectorRuntime::admit_workspace(
     next_retry_ms: 0L,
     dropped_device_once: false,
     proxy: None,
+    written_at_s: 0L,
     retiring: [],
   })
   Ok(evicted)
@@ -720,6 +722,7 @@ pub fn WorkspaceConnectorRuntime::apply_token(
   }
   slot.token = Some(tok)
   slot.proxy = proxy
+  slot.written_at_s = now_ms / 1000L
   slot.renew_at_ms = compute_renew_at_ms(now_ms, tok.expires_at)
   slot.retry_index = 0
   slot.next_retry_ms = 0L

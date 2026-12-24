@@ -8,13 +8,13 @@ import "signals"
 import "ui"
 import "view"
 
-fn qcu_tester(o : comma_app_state::QuickCuaOverlay, copy_text~ : (String) -> Unit = fn(_s : String) { () }) -> ui::Tester {
+fn qcu_tester(o : comma_app_state::QuickCuaOverlay, action~ : (String) -> Unit = fn(_id : String) { () }, copy_text~ : (String) -> Unit = fn(_s : String) { () }) -> ui::Tester {
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(false))
   ui::set_pointing(None)
   let s = signals::signal(o)
   let (w, h) = quick_cua_size()
-  let actions = comma_app_state::QuickCuaUi::{ ..comma_app_state::quick_cua_ui_noop(), copy_text }
+  let actions = comma_app_state::QuickCuaUi::{ ..comma_app_state::quick_cua_ui_noop(), action, copy_text }
   let t = ui::Tester::tree(fn(root : view::View) {
     let _ = root.over(view::Live::Is(true))
     quick_cua_node(root, fn() { s.get() }, actions)
@@ -283,5 +283,21 @@ test "Skydive failed steps copy the corresponding follow-up" {
   t.click(view::Role::Button, label="Unconfirmed")
   t.click(view::Role::Button, label="Failed")
   debug_assert(copied == ["B", "A"], "copy by step")
+  t.dispose()
+}
+
+test "Skydive recovery buttons dispatch their own actions without copying" {
+  let events : Array[String] = []
+  let t = qcu_tester(comma_app_state::QuickCuaOverlay::{
+    ..comma_app_state::quick_cua_closed, phase: .CuaRunning,
+    steps: [comma_app_state::QuickCuaStep::{ text: "", said: "quick_control_computer_skydive_signed_out_macos", state: .CuaFailed, task_id: "", workspace_id: "" }],
+    actions: [
+      comma_app_state::QuickCuaAction::{ id: "open_debug_settings", label: "quick_control_computer_open_debug_settings", primary: true },
+      comma_app_state::QuickCuaAction::{ id: "switch_live_control", label: "quick_control_computer_switch_live_control", primary: false },
+    ],
+  }, action=fn(id) { events.push(id) }, copy_text=fn(_) { events.push("copy") })
+  t.click(view::Role::Button, label=msg("quick_control_computer_open_debug_settings"))
+  t.click(view::Role::Button, label=msg("quick_control_computer_switch_live_control"))
+  debug_assert(events == ["open_debug_settings", "switch_live_control"], "dispatch by button")
   t.dispose()
 }

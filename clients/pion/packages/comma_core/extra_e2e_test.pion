@@ -203,12 +203,12 @@ test "settings e2e: Briefing and Model & API save what was chosen; preferences a
   debug_assert(wx_body(h, "PUT", "/v1/comma/workspaces/ws_1/reply-style") == "{\"reply_style\":\"chat\"}", "reply style body")
   h.cmd(wx(ExtraCmd::SetPref("fontSize", "large")))
   let kept = h.store.get(PREFS_KEY).unwrap_or("")
-  debug_assert(kept == "[[\"fontSize\",\"large\"]]", "kept on the device: \{kept}")
+  debug_assert(kept.contains("[\"fontSize\",\"large\"]"), "kept on the device: \{kept}")
   h.cmd(CoreCmd::SignOut)
   let _ = h.respond("POST", "/v1/comma/auth/logout", 200, "{\"signed_out\":true}")
   let v = h.core.extra()
   debug_assert(v.briefing == None && v.models == None, "nothing of the account kept")
-  debug_assert(v.prefs.length() == 1, "the device's preferences stay")
+  debug_assert(v.prefs.length() == 2 && h.core.device_pref("fontSize") == Some("large"), "the device's preferences stay")
 }
 
 test "settings e2e: the email changes step by step, each under the challenge the step before answered" {

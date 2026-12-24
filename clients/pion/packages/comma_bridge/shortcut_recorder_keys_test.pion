@@ -71,3 +71,110 @@ test "Shortcut recorder: the recorder takes Backspace; with a modifier it clears
   debug_assert(open_comma_keys(m) == "" && !still_recording(m), "Backspace alone cleared it")
   t.dispose()
 }
+
+test "Shortcut recorder: Q->1 records and triggers via handle_window_key, Escape cancels recording first, auto-repeat filtered, real G G G commits, Space mapped, ShortcutError does not capture (P-432)" {
+  let r = signed_in()
+  let m = r.b.model
+  let at : Array[view::View] = []
+  let t = recorder_window(r, at)
+  let root = at[0]
+  let key_q = 1000 + 113
+  let key_1 = 1000 + 49
+  let key_g = 1000 + 103
+  let key_space = 1000 + 32
+  let key_k = 1000 + 107
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::KeyboardShortcuts))
+  t.run_shown(200.0)
+  // Escape cancels recording without closing Settings; second Escape is left to Settings
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::Recording("app:new-task"))))
+  debug_assert(!escape_left_to_settings(m, ui::key_escape, 0), "recording takes Escape before Settings")
+  debug_assert(handle_window_key(root, r.b, ui::key_escape, 0), "Escape consumed by recorder")
+  debug_assert(signals::untracked(fn() { m.settings_dialog.get() }) == comma_app_state::SettingsDialog::NoDialog && signals::untracked(fn() { m.settings.get() }) == Some(comma_app_state::SettingsTab::KeyboardShortcuts), "Escape cancelled recording, kept Settings open")
+  debug_assert(escape_left_to_settings(m, ui::key_escape, 0) && !handle_window_key(root, r.b, ui::key_escape, 0), "next Escape left to Settings overlay")
+  // ShortcutError does not capture window keys (signed_in() runs on Linux, where GoSearch is Ctrl+K)
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::Recording("app:new-task"))))
+  debug_assert(handle_window_key(root, r.b, key_k, ui::mod_ctrl), "Ctrl+K hits conflict")
+  debug_assert(signals::untracked(fn() { m.settings_dialog.get() }) == comma_app_state::SettingsDialog::ShortcutError("app:new-task", "conflict"), "ShortcutError entered")
+  debug_assert(!handle_window_key(root, r.b, key_q, 0), "ShortcutError does not capture plain Q")
+  debug_assert(signals::untracked(fn() { m.settings_dialog.get() }) == comma_app_state::SettingsDialog::ShortcutError("app:new-task", "conflict"), "still ShortcutError")
+  // Space mapped in recorder_press_of clears pending app sequence and records global chord
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::Recording("app:new-task"))))
+  t.key(key_q, mods=0)
+  t.key_release(key_q, mods=0)
+  debug_assert(signals::untracked(fn() { m.shortcut_seq() }) == ("app:new-task", ["KeyQ"]), "Q started sequence")
+  t.key(key_space, mods=0)
+  t.key_release(key_space, mods=0)
+  debug_assert(signals::untracked(fn() { m.shortcut_seq() }) == ("", []), "Space cleared pending app sequence")
+  record_open_comma(r)
+  t.key(key_space, mods=ui::mod_ctrl + ui::mod_alt)
+  t.key_release(key_space, mods=ui::mod_ctrl + ui::mod_alt)
+  debug_assert(open_comma_keys(m) == "Ctrl+Alt+Space", "Ctrl+Alt+Space recorded globally: " + open_comma_keys(m))
+  // OS auto-repeat ignored (no key_release); blur clears held map
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::Recording("app:new-task"))))
+  t.key(key_q, mods=0)
+  t.key(key_q, mods=0)
+  debug_assert(signals::untracked(fn() { m.shortcut_seq() }) == ("app:new-task", ["KeyQ"]), "OS auto-repeat ignored")
+  t.set_window_state(0, true, false)
+  t.run_for(50.0)
+  t.set_window_state(0, true, true)
+  t.run_for(50.0)
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::Recording("app:new-task"))))
+  t.key(key_q, mods=0)
+  debug_assert(signals::untracked(fn() { m.shortcut_seq() }) == ("app:new-task", ["KeyQ"]), "blur cleared held key map")
+  t.key_release(key_q, mods=0)
+  // Real triple-tap G G G (with key_release between taps) commits immediately
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::Recording("app:new-task"))))
+  for _ in 0..<3 {
+    t.key(key_g, mods=0)
+    t.key_release(key_g, mods=0)
+  }
+  debug_assert(signals::untracked(fn() { m.settings_dialog.get() }) == comma_app_state::SettingsDialog::NoDialog && comma_app_state::binding_in(m.shortcut_table(), comma_app_state::Shortcut::NewTask) == comma_app_state::Binding::Sequence("KeyG", "KeyG", "KeyG"), "real G G G sequence committed")
+  // Record Q -> 1 via handle_window_key, close Settings, then trigger NewTask via handle_window_key
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::Recording("app:new-task"))))
+  t.key(key_q, mods=0)
+  t.key_release(key_q, mods=0)
+  t.key(key_1, mods=0)
+  t.key_release(key_1, mods=0)
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::CommitShortcutSequence("app:new-task")))
+  debug_assert(comma_app_state::binding_in(m.shortcut_table(), comma_app_state::Shortcut::NewTask) == comma_app_state::Binding::Sequence("KeyQ", "Digit1", ""), "Q->1 saved")
+  r.b.act(comma_app_state::AppAction::CloseSettings)
+  t.run_shown(150.0)
+  debug_assert(signals::untracked(fn() { m.new_task.get() }) is None, "New task starts closed")
+  debug_assert(handle_window_key(root, r.b, key_q, 0), "plain Q starts recorded sequence")
+  debug_assert(handle_window_key(root, r.b, key_1, 0), "plain Digit1 completes recorded sequence")
+  debug_assert(signals::untracked(fn() { m.new_task.get() }) is Some(_), "Q->1 triggered NewTask through window key handler")
+  t.dispose()
+}
+
+test "Shortcut execution: OS auto-repeat does not trigger G G G sequence; real triple-tap after release does (P-432)" {
+  let r = signed_in()
+  let m = r.b.model
+  let at : Array[view::View] = []
+  let t = recorder_window(r, at)
+  let key_g = 1000 + 103
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::KeyboardShortcuts))
+  t.run_shown(200.0)
+  // Bind NewTask to G G G via real taps while recording
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::Recording("app:new-task"))))
+  for _ in 0..<3 {
+    t.key(key_g, mods=0)
+    t.key_release(key_g, mods=0)
+  }
+  debug_assert(comma_app_state::binding_in(m.shortcut_table(), comma_app_state::Shortcut::NewTask) == comma_app_state::Binding::Sequence("KeyG", "KeyG", "KeyG"), "G G G bound")
+  r.b.act(comma_app_state::AppAction::CloseSettings)
+  t.run_shown(150.0)
+  // Holding G down (3 keydowns with no key_release) must not advance the sequence past the first press
+  t.key(key_g, mods=0)
+  t.key(key_g, mods=0)
+  t.key(key_g, mods=0)
+  debug_assert(signals::untracked(fn() { m.new_task.get() }) is None, "auto-repeat G did not trigger NewTask")
+  // Release and wait past the sequence timeout, then 3 real taps trigger NewTask
+  t.key_release(key_g, mods=0)
+  t.run_for(1100.0)
+  for _ in 0..<3 {
+    t.key(key_g, mods=0)
+    t.key_release(key_g, mods=0)
+  }
+  debug_assert(signals::untracked(fn() { m.new_task.get() }) is Some(_), "real G G G triggered NewTask after release")
+  t.dispose()
+}

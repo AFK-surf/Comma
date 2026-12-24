@@ -132,7 +132,7 @@ test "drops: >10 MB binaries and 12 local paths attach cleanly; >512 MiB refuses
   for _i in 0..<4 {
     t.frame(ms=40.0)
   }
-  let streamed = signals::untracked(fn() { b.model.pasted_for("home").items.length() })
+  let streamed = thread_attach_count(b.model, "home") - names.length()
   let mut zero_cached = true
   let mut kept_found = 0
   for it in signals::untracked(fn() { b.model.pasted_for("home").items }) {
@@ -546,7 +546,7 @@ test "P1-301 review: picked and page-dropped files share a unified 50-item quota
   }
   b.attach("home", fs, false)
   let total1 = signals::untracked(fn() { b.model.attachments_for("home").length() + b.model.pasted_for("home").items.length() })
-  debug_assert(total1 == 50, "combined draft exceeded 50: " + total1.to_string())
+  debug_assert(total1 == 51 && thread_attach_count(b.model, "home") == 50, "50 admitted plus a refusal: " + total1.to_string())
 
   // Reverse direction: 1 dropped + 50 picked -> still capped at 50 total
   let b2 = signed_in()
@@ -556,7 +556,8 @@ test "P1-301 review: picked and page-dropped files share a unified 50-item quota
     picked50.push(("pick-" + i.to_string() + ".txt", bytes_of(1)))
   }
   b2.picked_for("home", comma_app_state::PickFor::PickAttach, picked50)
-  let total2 = signals::untracked(fn() { b2.model.attachments_for("home").length() + b2.model.pasted_for("home").items.length() })
+  let total2 = thread_attach_count(b2.model, "home")
+  debug_assert(b2.model.pasted_for("home").items.length() == 2, "original drop plus one rejected pick")
   debug_assert(total2 == 50, "reverse combined draft exceeded 50: " + total2.to_string())
 }
 
@@ -609,7 +610,7 @@ test "P1-301 R2: desktop zero-copy by_path picker streams >10 MiB files without 
     hostapi::Picked::{ name: "huge.iso", bytes: Bytes::new(0), held: 0, size: (ATTACH_STREAM_MAX + 1L).to_double(), src: "/Users/lin/huge.iso" },
   ])
   let after_huge = signals::untracked(fn() { b.model.pasted_for("home").items.length() })
-  debug_assert(after_huge == 1 && b.more.buffered_bytes() == 0L, "over-512 MiB by_path pick refused without buffering")
+  debug_assert(after_huge == 2 && thread_attach_count(b.model, "home") == 1 && b.more.buffered_bytes() == 0L, "over-512 MiB by_path pick refused without buffering")
 
   // Verify New Task picker routes to new_task_thread with zero-copy path
   take_picked_attachments(b, comma_app_state::new_task_thread, [
@@ -1404,8 +1405,13 @@ fn r13_attachment_quota(n : Int) -> (Int, String) {
   frames(t, 2)
   t.type_text("batch to send")
   take_files_for(b, "r_1", fs, fn(_any : Bool, _refused : Array[Refusal]) { () })
-  let offered = on_message(b, "r_1").length() + files_host_pending_count("r_1")
+  let offered = thread_attach_count(b.model, "r_1") + files_host_pending_count("r_1")
   debug_assert(offered <= 50, "admitted " + offered.to_string() + " files for one message")
+  if n == 50 {
+    let rejected = b.attachments().of("r_1").items
+    debug_assert(rejected.length() == 1 && rejected[0].name == "ordinary-49.txt", "last file rejected")
+    b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RemoveAttachment(rejected[0].key))))
+  }
   t.key(ui::key_enter)
   w.answer()
   frames(t, 6)
@@ -1757,4 +1763,81 @@ test "picker forwards only validated Mac app items to the native opener" {
   b.effect(comma_app_state::Effect::OpenMacAppItem(comma_app_state::MacAppItemCard::{ ..item, app: "contacts", item_id: "file:///tmp/bad" }))
   native.open_url = prior
   debug_assert(opened == ["maps://?q=Cafe"], "one native map only")
+}
+
+test "P-491 rejected picker sibling holds Enter and Send until removed" {
+  let ws = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+  let (host, b, settle) = r12_host_app_disk(Map::new(), ws)
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router")
+  settle()
+  let field = ui::Field::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let _ = comma_app::compact_composer(root, field, fn(s : String) {
+      b.act(comma_app_state::AppAction::SendTo("r_1", s))
+    }, model=b.model, thread="r_1")
+  }, w=720.0, h=360.0)
+  t.frame(ms=16.0)
+  host.files.set("/fixture/spec.pdf", 5L)
+  take_picked_attachments(b, "r_1", [
+    hostapi::Picked::{ name: "spec.pdf", src: "/fixture/spec.pdf", size: 5.0, held: 0, bytes: Bytes::new(0) },
+    hostapi::Picked::{ name: "big.iso", src: "/fixture/big.iso", size: (ATTACH_STREAM_MAX + 1L).to_double(), held: 0, bytes: Bytes::new(0) },
+  ])
+  let up = "/v1/comma/groups/g_1/uploads"
+  debug_assert(host.respond("POST", up, 201, "{\"upload_id\":\"doc\",\"part_size\":5242880}"), "path init")
+  debug_assert(host.respond("PUT", up + "/doc/parts/1", 200, "{\"etag\":\"part\"}"), "document part")
+  debug_assert(host.respond("POST", up + "/doc/complete", 201, "{\"path\":\"/uploads/spec.pdf\",\"name\":\"spec.pdf\",\"size\":5}"), "completed")
+  settle()
+  let endpoint = "/v1/comma/groups/g_1/conversations/r_1/messages"
+  field.focus()
+  frames(t, 2)
+  t.type_text("review")
+  t.key(ui::key_enter)
+  frames(t, 2)
+  debug_assert(host.find("POST", endpoint) is None && signals::untracked(fn() { field.text() }) == "review", "Enter must keep the draft without sending a subset")
+  t.click(view::Role::Button, label=comma_app::msg("ui_ai_send_message"))
+  frames(t, 2)
+  let rows = b.attachments().of("r_1").items
+  debug_assert(host.find("POST", endpoint) is None && rows.length() == 2, "Send blocked, both rows retained")
+  debug_assert(rows[1].name == "big.iso" && rows[1].status is comma_app_state::AttachmentStatus::AttachFailed(reason) && reason != "", "specific failure")
+  let remove = comma_app::msg("ui_ai_remove_attachment", args=[("name", "big.iso")])
+  let (x, y, w, h) = t.get(view::Role::Button, label=remove).rect
+  t.move_to(x + w / 2.0, y + h / 2.0)
+  t.run_for(200.0)
+  t.click(view::Role::Button, label=remove)
+  t.run_for(200.0)
+  debug_assert(b.attachments().of("r_1").items == [rows[0]] && b.model.pasted_for("r_1").items == [rows[0]], "removal releases both model and bridge")
+  field.focus()
+  frames(t, 2)
+  t.key(ui::key_enter)
+  let req = match host.find("POST", endpoint) { Some(p) => p.req.body.unwrap_or(""); None => panic("missing message") }
+  let parsed = comma_protocol::decode_user_message(r15_json_str(req, "text", true))
+  debug_assert(parsed.files.length() == 1 && parsed.files[0].path == "/uploads/spec.pdf" && parsed.body == "review", "only the accepted attachment")
+  debug_assert(host.respond("POST", endpoint, 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"kind\":\"user_chat\",\"status\":\"active\",\"accepted_message_id\":\"m_a\"}"), "accepted")
+  settle()
+  debug_assert(host.find("POST", endpoint) is None && field.text() == "", "only one submission")
+  t.dispose()
+}
+
+test "P-491 last slot, repeated names and isolation" {
+  let b = signed_in()
+  let files : Array[hostapi::Picked] = []
+  for i in 0..<51 {
+    let name = "doc" + i.to_string() + ".pdf"
+    files.push(hostapi::Picked::{ name, src: "/fixture/" + name, size: 1.0, held: 0, bytes: Bytes::new(0) })
+    if i == 48 {
+      take_picked_attachments(b, "home", files)
+      files.clear()
+    }
+  }
+  take_picked_attachments(b, "home", files)
+  let rows = b.attachments().of("home").items
+  debug_assert(rows.length() == 51 && rows[49].name == "doc49.pdf" && rows[50].status is comma_app_state::AttachmentStatus::AttachFailed(_), "last slot admits one, retains one refusal")
+  take_files_for(b, "other", [("empty", Bytes::new(0)), ("empty", Bytes::new(0))], fn(_, _) { () })
+  let bad = b.attachments().of("other").items
+  debug_assert(bad.length() == 2 && bad[0].key != bad[1].key, "each refused item owns its row")
+  b.remove_attachment(bad[0].key)
+  debug_assert(b.attachments().of("other").items == [bad[1]] && b.attachments().of("home").items == rows, "remove only one in its own draft")
+  b.sign_out()
+  debug_assert(b.attachments().by.length() == 0, "logout clears all drafts")
 }

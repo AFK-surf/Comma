@@ -203,36 +203,65 @@ pub fn Core::chat_thread_summary(self : Core, conv : String, root_id : String) -
   }
 }
 
+// Owned by the chat, so replacing a session or removing a chat drops its history.
+// The caller gets a separate array: a later delta must never mutate a previous view.
+struct StreamHistory {
+  version : Int
+  revision : Int
+  incarnation : Int
+  folded : Bool
+  rows : Array[ChatRow]
+}
+
+fn Core::history_rows(self : Core, c : ChatState, fold_replies : Bool) -> Array[ChatRow] {
+  let version = self.chat_cards_version()
+  match c.stream_history {
+    Some(h) if h.version == version && h.revision == c.activity_data_rev &&
+      h.incarnation == c.incarnation && h.folded == fold_replies => return h.rows.copy()
+    _ => ()
+  }
+  let rows : Array[ChatRow] = []
+  // (the messages read around one it did not hold come first, those it holds left out (useReplyHistory.ts
+  // `historyPrefix`))
+  for m in c.context {
+    if !comma_protocol::hidden_runtime_message(m) && !holds_message(c.messages, m.message_id) {
+      rows.push(ChatRow::Message(m))
+    }
+  }
+  for m in c.messages {
+    // (the runtime's notes for a Task's Router or Worker are never shown to a person: #6515)
+    if !comma_protocol::hidden_runtime_message(m) {
+      rows.push(ChatRow::Message(m))
+    }
+  }
+  for s in c.sends {
+    // (folded: a thread reply and a card's answer are the thread's and the card's, no bubble of the chat's:
+    // `visibleMainPending`)
+    if fold_replies && (c.reply_for.contains(s.client_request_id) || s.client_request_id.starts_with("question-answer:")) {
+      continue
+    }
+    match s.status {
+      // Accepted sends stay shown until the canonical message arrives (same turn, no jump).
+      _ => rows.push(ChatRow::Outgoing(s))
+    }
+  }
+  self.projected_rows += rows.length()
+  c.stream_history = Some(StreamHistory::{ version, revision: c.activity_data_rev, incarnation: c.incarnation, folded: fold_replies, rows })
+  rows.copy()
+}
+
+// The history rows projected (cache-hit copies too) and the reads of Home's view so far. Only tests read them.
+pub fn Core::chat_projection_counts(self : Core) -> (Int, Int) {
+  (self.projected_rows, self.home_reads)
+}
+
 pub fn Core::chat_view(self : Core, conv : String) -> Option[ChatView] {
   match self.chats.get(conv) {
     None => None
     Some(c) => {
-      let rows : Array[ChatRow] = []
-      // (the messages read around one it did not hold come first, those it holds left out (useReplyHistory.ts
-      // `historyPrefix`))
-      for m in c.context {
-        if !comma_protocol::hidden_runtime_message(m) && !holds_message(c.messages, m.message_id) {
-          rows.push(ChatRow::Message(m))
-        }
-      }
-      for m in c.messages {
-        // (the runtime's notes for a Task's Router or Worker are never shown to a person: #6515)
-        if !comma_protocol::hidden_runtime_message(m) {
-          rows.push(ChatRow::Message(m))
-        }
-      }
+      if self.home_conversation() == Some(conv) { self.home_reads += 1 }
       let fold_replies = should_fold_thread_replies(c)
-      for s in c.sends {
-        // (folded: a thread reply and a card's answer are the thread's and the card's, no bubble of the chat's:
-        // `visibleMainPending`)
-        if fold_replies && (c.reply_for.contains(s.client_request_id) || s.client_request_id.starts_with("question-answer:")) {
-          continue
-        }
-        match s.status {
-          // Accepted sends stay shown until the canonical message arrives (same turn, no jump).
-          _ => rows.push(ChatRow::Outgoing(s))
-        }
-      }
+      let rows = self.history_rows(c, fold_replies)
       match c.presentation.active {
         Some(d) =>
           if !fold_replies || c.presentation.active_thread_root is None {
@@ -354,7 +383,12 @@ pub fn Core::version_account(self : Core) -> Int {
 }
 
 pub fn Core::version_chats(self : Core) -> Int {
-  self.ver_chats
+  self.ver_chats + self.ver_drafts
+}
+
+// Pair with cards_version, which already covers all structural chat changes.
+pub fn Core::draft_tick(self : Core, conv : String) -> Int {
+  match self.chats.get(conv) { Some(c) => c.draft_tick; None => 0 }
 }
 
 pub fn Core::version_tasks(self : Core) -> Int {

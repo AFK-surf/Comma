@@ -28,6 +28,7 @@ defmodule CommaWeb.ProactiveOwnerContext do
   @max_standing_memory_bytes 2_048
   @max_desktop_focus_items 8
   @max_desktop_focus_bytes 1_200
+  @desktop_focus_explicit_statuses ~w(accepted_task draft_steered dismissed)
   @desktop_focus_accepted_window_ms 72 * 3_600_000
   @desktop_focus_dismissed_window_ms 24 * 3_600_000
   @desktop_focus_title_max_bytes 120
@@ -78,6 +79,7 @@ defmodule CommaWeb.ProactiveOwnerContext do
             identity: %{},
             known: [],
             active_home_keys: MapSet.new(),
+            card_feedback: %{},
             statements: [],
             standing_memory: [],
             desktop_focus: [],
@@ -100,6 +102,7 @@ defmodule CommaWeb.ProactiveOwnerContext do
           identity: map(),
           known: [map()],
           active_home_keys: MapSet.t(),
+          card_feedback: map(),
           statements: [map()],
           standing_memory: [map()],
           desktop_focus: [map()],
@@ -126,6 +129,18 @@ defmodule CommaWeb.ProactiveOwnerContext do
     known = ProactiveCheck.matters(conversation, profile.user_id, at)
     active_home_keys = active_home_notify_keys(conversation, profile.user_id)
     statements = MemberPortrait.statements(workspace)
+
+    card_feedback =
+      if personal? do
+        conversation
+        |> SalixIM.MailInteraction.card_feedback(
+          profile.user_id,
+          DateTime.to_unix(at, :millisecond)
+        )
+        |> Map.new(&{&1["key"], Map.take(&1, ~w(action at observation url_digest))})
+      else
+        %{}
+      end
 
     {desktop_focus, desktop_focus_status} =
       load_desktop_focus(workspace, profile.user_id, conversation, profile, at, opts)
@@ -184,6 +199,7 @@ defmodule CommaWeb.ProactiveOwnerContext do
       identity: identity,
       known: known,
       active_home_keys: active_home_keys,
+      card_feedback: card_feedback,
       statements: statements,
       standing_memory: standing_memory,
       desktop_focus: desktop_focus,
@@ -210,6 +226,7 @@ defmodule CommaWeb.ProactiveOwnerContext do
       desktop_focus: owner_ctx.desktop_focus,
       known: owner_ctx.known,
       active_home_keys: owner_ctx.active_home_keys,
+      card_feedback: owner_ctx.card_feedback,
       notebook: owner_ctx.notebook,
       identity: owner_ctx.identity,
       worker_anchors: owner_ctx.worker_anchors,
@@ -778,10 +795,7 @@ defmodule CommaWeb.ProactiveOwnerContext do
         end
       end)
       |> Enum.sort_by(fn {sort_ts_ms, key, _item} -> {-sort_ts_ms, key} end)
-      |> Enum.map(&elem(&1, 2))
-      |> filter_desktop_focus_statuses(statuses_filter)
-      |> Enum.take(max_items)
-      |> bound_json_bytes(max_bytes)
+      |> select_desktop_focus_entries(statuses_filter, max_items, max_bytes)
     else
       []
     end
@@ -892,10 +906,114 @@ defmodule CommaWeb.ProactiveOwnerContext do
   defp empty_statuses_filter?({:only, allowed}), do: MapSet.size(allowed) == 0
   defp empty_statuses_filter?(_), do: false
 
-  defp filter_desktop_focus_statuses(items, :all), do: items
+  defp select_desktop_focus_entries(sorted_tuples, :all, max_items, max_bytes) do
+    fittable = Enum.filter(sorted_tuples, &tuples_fit_json_bytes?([&1], max_bytes))
 
-  defp filter_desktop_focus_statuses(items, {:only, allowed}),
-    do: Enum.filter(items, &MapSet.member?(allowed, &1["status"]))
+    {explicit, passive} =
+      Enum.split_with(fittable, fn {_ts, _key, item} ->
+        item["status"] in @desktop_focus_explicit_statuses
+      end)
+
+    if explicit == [] or passive == [] do
+      fittable
+      |> Enum.map(&elem(&1, 2))
+      |> Enum.take(max_items)
+      |> bound_json_bytes(max_bytes)
+    else
+      explicit_cap = max(div(max_items, 2), 1)
+      explicit_byte_reserve = div(max_bytes * 2, 3)
+
+      # Step 1: guarantee newest fittable explicit feedback; when max_items >= 2,
+      # also lock the newest passive draft that can coexist with it within max_bytes.
+      [e_first | rest_explicit] = explicit
+
+      {selected_base, rest_passive} =
+        if max_items >= 2 do
+          case take_first_fitting(passive, [e_first], max_bytes) do
+            {p_first, remaining_passive} -> {[p_first, e_first], remaining_passive}
+            :none -> {[e_first], passive}
+          end
+        else
+          {[e_first], passive}
+        end
+
+      # Step 2 (Pass 1): fill additional explicit feedback up to explicit_cap and
+      # explicit_byte_reserve (on the explicit subset) while staying within total max_bytes.
+      {selected_after_explicit, _selected_explicit, remaining_explicit} =
+        Enum.reduce(rest_explicit, {selected_base, [e_first], []}, fn tuple,
+                                                                      {sel, sel_exp, rem_exp} ->
+          if length(sel_exp) < explicit_cap and
+               length(sel) < max_items and
+               tuples_fit_json_bytes?([tuple | sel_exp], explicit_byte_reserve) and
+               tuples_fit_json_bytes?([tuple | sel], max_bytes) do
+            {[tuple | sel], [tuple | sel_exp], rem_exp}
+          else
+            {sel, sel_exp, [tuple | rem_exp]}
+          end
+        end)
+
+      # Step 3 (Pass 2): fill remaining capacity with newest fittable passive drafts.
+      {selected_after_passive, remaining_passive} =
+        Enum.reduce(rest_passive, {selected_after_explicit, []}, fn tuple, {sel, rem_pas} ->
+          if length(sel) < max_items and tuples_fit_json_bytes?([tuple | sel], max_bytes) do
+            {[tuple | sel], rem_pas}
+          else
+            {sel, [tuple | rem_pas]}
+          end
+        end)
+
+      # Step 4 (Pass 3): backfill any remaining slots/bytes in recency order across unselected entries.
+      selected =
+        if length(selected_after_passive) < max_items do
+          (Enum.reverse(remaining_explicit) ++ Enum.reverse(remaining_passive))
+          |> Enum.sort_by(fn {sort_ts_ms, key, _item} -> {-sort_ts_ms, key} end)
+          |> Enum.reduce_while(selected_after_passive, fn tuple, acc ->
+            cond do
+              length(acc) >= max_items ->
+                {:halt, acc}
+
+              tuples_fit_json_bytes?([tuple | acc], max_bytes) ->
+                {:cont, [tuple | acc]}
+
+              true ->
+                {:cont, acc}
+            end
+          end)
+        else
+          selected_after_passive
+        end
+
+      selected
+      |> Enum.sort_by(fn {sort_ts_ms, key, _item} -> {-sort_ts_ms, key} end)
+      |> Enum.map(&elem(&1, 2))
+    end
+  end
+
+  defp select_desktop_focus_entries(sorted_tuples, {:only, allowed}, max_items, max_bytes) do
+    sorted_tuples
+    |> Enum.map(&elem(&1, 2))
+    |> Enum.filter(&MapSet.member?(allowed, &1["status"]))
+    |> Enum.take(max_items)
+    |> bound_json_bytes(max_bytes)
+  end
+
+  defp take_first_fitting(entries, existing, max_bytes) do
+    take_first_fitting(entries, existing, max_bytes, [])
+  end
+
+  defp take_first_fitting([], _existing, _max_bytes, _skipped_rev), do: :none
+
+  defp take_first_fitting([tuple | rest], existing, max_bytes, skipped_rev) do
+    if tuples_fit_json_bytes?([tuple | existing], max_bytes) do
+      {tuple, Enum.reverse(skipped_rev, rest)}
+    else
+      take_first_fitting(rest, existing, max_bytes, [tuple | skipped_rev])
+    end
+  end
+
+  defp tuples_fit_json_bytes?(tuples, max_bytes) do
+    byte_size(Jason.encode!(Enum.map(tuples, &elem(&1, 2)))) <= max_bytes
+  end
 
   defp positive_int_opt(opts, key, default) do
     case Keyword.get(opts, key) do

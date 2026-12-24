@@ -1,0 +1,764 @@
+import "http"
+import "json"
+
+pub let MAX_HEAD_BYTES : Int = 8192
+pub let HOST_CACHE_MS : Int64 = 10000L
+pub let CPU_WINDOW_MAX_MS : Int64 = 60000L
+pub let CPU_SAMPLE_INTERVAL_MS : Int64 = 5000L
+pub let CPU_RESAMPLE_DELAY_MS : Int64 = 100L
+pub let CPU_RESAMPLE_MAX_MS : Int64 = 2000L
+
+pub struct HostCache {
+  pub at_ms : Int64
+  pub body : String
+}
+
+pub enum CpuSampleOutcome {
+  Ready(Int, CpuTicks)
+  Retry(CpuTicks)
+  Exhausted(CpuTicks)
+}
+
+pub struct HttpReply {
+  pub status : Int
+  pub status_text : String
+  pub content_type : String
+  pub body : String
+}
+
+pub enum RouteKind {
+  Health
+  Host
+  Memory
+  Footprint
+  Direct(HttpReply)
+}
+
+pub struct CpuTicks {
+  pub busy : Int64
+  pub total : Int64
+  pub at_ms : Int64
+}
+
+pub struct HostSample {
+  pub hostname : String
+  pub os : String
+  pub arch : String
+  pub cpus : Int
+  pub cpu_model : String
+  pub load_pct100 : Int64
+  pub cpu_busy_pct100 : Option[Int]
+  pub uptime_sec : Int64
+  pub mem_total_bytes : Int64
+  pub mem_used_bytes : Int64
+  pub swap_used_bytes : Option[Int64]
+  pub disk_path : String
+  pub disk_total_bytes : Int64
+  pub disk_free_bytes : Int64
+  pub rss_bytes : Int64
+  pub checked_at_ms : Int64
+}
+
+pub struct SkillShareInfo {
+  pub id : String
+  pub role : String
+  pub host : String
+  pub allow : Option[Array[String]]
+  pub conflicts : Array[String]
+}
+
+pub struct MemorySkillInput {
+  pub name : String
+  pub text : String
+  pub share : Option[SkillShareInfo]
+}
+
+pub struct SharedSkillMeta {
+  pub name : String
+  pub id : String
+  pub allow : Option[Array[String]]
+}
+
+struct ParsedAuth {
+  ok : Bool
+  auth_ok : Bool
+  method : String
+  path : String
+}
+
+/// Returns the byte offset of the first `\r\n\r\n`, or -1 when absent.
+pub fn head_end_crlf(raw : String) -> Int {
+  raw.index_of("\r\n\r\n")
+}
+
+fn reply_status_text(status : Int) -> String {
+  if status == 403 {
+    "Forbidden"
+  } else if status == 431 {
+    "Request Header Fields Too Large"
+  } else {
+    http::status_text_for(status)
+  }
+}
+
+pub fn error_json(msg : String) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("{\"error\":")
+  json::write_json_string(sb, msg)
+  sb.write_string("}")
+  sb.to_string()
+}
+
+pub fn json_reply(status : Int, body : String) -> HttpReply {
+  HttpReply::{
+    status: status,
+    status_text: reply_status_text(status),
+    content_type: "application/json; charset=utf-8",
+    body: body,
+  }
+}
+
+pub fn health_reply() -> HttpReply {
+  HttpReply::{
+    status: 200,
+    status_text: "OK",
+    content_type: "text/plain; charset=utf-8",
+    body: "",
+  }
+}
+
+pub fn bad_request_reply(msg : String) -> HttpReply {
+  json_reply(400, error_json(msg))
+}
+
+pub fn header_too_large_reply() -> HttpReply {
+  json_reply(431, error_json("request header too large"))
+}
+
+pub fn format_reply(r : HttpReply) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("HTTP/1.1 ")
+  sb.write_string(r.status.to_string())
+  sb.write_string(" ")
+  sb.write_string(r.status_text)
+  sb.write_string("\r\nContent-Type: ")
+  sb.write_string(r.content_type)
+  sb.write_string("\r\nCache-Control: no-store\r\ncomma-station-idempotent: 1\r\nstillfail-idempotent: 1\r\nConnection: close\r\nContent-Length: ")
+  sb.write_string(r.body.length().to_string())
+  sb.write_string("\r\n\r\n")
+  sb.write_string(r.body)
+  sb.to_string()
+}
+
+fn is_local_host_and_origin(host : String, origin : String, port : String) -> Bool {
+  for local in ["127.0.0.1", "localhost", "[::1]"] {
+    if host == local || (port != "" && host == local + ":" + port) {
+      return origin == "" || origin == "http://" + host
+    }
+  }
+  false
+}
+
+fn parse_and_check_auth(raw : String, port : String) -> ParsedAuth {
+  let he = head_end_crlf(raw)
+  if he < 0 {
+    return ParsedAuth::{ ok: false, auth_ok: false, method: "", path: "" }
+  }
+  let head = raw.slice(0, he)
+  let lines = head.split("\r\n")
+  if lines.length() == 0 {
+    return ParsedAuth::{ ok: false, auth_ok: false, method: "", path: "" }
+  }
+  let req_line = lines[0]
+  if req_line.contains("\n") || req_line.contains("\r") {
+    return ParsedAuth::{ ok: false, auth_ok: false, method: "", path: "" }
+  }
+  let req_parts = req_line.split(" ")
+  if req_parts.length() != 3 || req_parts[0].length() == 0 || req_parts[1].length() == 0 {
+    return ParsedAuth::{ ok: false, auth_ok: false, method: "", path: "" }
+  }
+  if req_parts[2] != "HTTP/1.0" && req_parts[2] != "HTTP/1.1" {
+    return ParsedAuth::{ ok: false, auth_ok: false, method: "", path: "" }
+  }
+  let mut host = ""
+  let mut origin = ""
+  let mut has_host = false
+  let mut has_origin = false
+  let mut auth_ok = true
+  let mut i = 1
+  while i < lines.length() {
+    let line = lines[i]
+    if line.contains("\n") || line.contains("\r") {
+      return ParsedAuth::{ ok: false, auth_ok: false, method: "", path: "" }
+    }
+    let colon = line.index_of(":")
+    if colon <= 0 {
+      return ParsedAuth::{ ok: false, auth_ok: false, method: "", path: "" }
+    }
+    let raw_name = line.slice(0, colon)
+    if raw_name.trim() != raw_name || raw_name.contains(" ") || raw_name.contains("\t") {
+      return ParsedAuth::{ ok: false, auth_ok: false, method: "", path: "" }
+    }
+    let name = http::ascii_lower(raw_name)
+    let value = http::ascii_lower(line.slice(colon + 1, line.length()).trim())
+    if name == "host" {
+      if has_host || value == "" {
+        auth_ok = false
+      } else {
+        has_host = true
+        host = value
+      }
+    }
+    if name == "origin" {
+      if has_origin || value == "" {
+        auth_ok = false
+      } else {
+        has_origin = true
+        origin = value
+      }
+    }
+    i = i + 1
+  }
+  let req = match http::parse_request(raw) {
+    Err(_) => return ParsedAuth::{ ok: false, auth_ok: false, method: "", path: "" }
+    Ok(r) => r
+  }
+  let allowed = auth_ok && has_host && is_local_host_and_origin(host, origin, port)
+  ParsedAuth::{ ok: true, auth_ok: allowed, method: req.method, path: req.path }
+}
+
+pub fn check_health_request(raw : String, port : String) -> Bool {
+  let parsed = parse_and_check_auth(raw, port)
+  parsed.ok && parsed.auth_ok && parsed.method == "GET" && parsed.path == "/healthz"
+}
+
+pub fn route_request(raw : String, port : String) -> RouteKind {
+  let parsed = parse_and_check_auth(raw, port)
+  if !parsed.ok {
+    return RouteKind::Direct(bad_request_reply("malformed request"))
+  }
+  if !parsed.auth_ok {
+    return RouteKind::Direct(json_reply(403, error_json("forbidden")))
+  }
+  if parsed.method == "GET" && parsed.path == "/healthz" {
+    return RouteKind::Health
+  }
+  if parsed.method == "GET" && parsed.path == "/host" {
+    return RouteKind::Host
+  }
+  if parsed.method == "GET" && parsed.path == "/memory" {
+    return RouteKind::Memory
+  }
+  if parsed.method == "GET" && parsed.path == "/footprint" {
+    return RouteKind::Footprint
+  }
+  RouteKind::Direct(json_reply(404, error_json("no route " + parsed.method + " " + parsed.path)))
+}
+
+/// Exact retired JSON payload from systems/station/src/api/routes/usage.ts.
+pub fn footprint_json() -> String {
+  "{\"checkedAt\":null,\"tookMs\":null,\"scanning\":false,\"manage\":false,\"disk\":{\"totalBytes\":0,\"freeBytes\":0},\"parts\":[],\"elsewhere\":[],\"chats\":[],\"unseen\":{\"count\":0,\"bytes\":0},\"memory\":{\"totalBytes\":0,\"usedBytes\":0,\"stationBytes\":0},\"processes\":[]}"
+}
+
+pub fn host_cache_fresh(cache : Option[HostCache], now_ms : Int64) -> Bool {
+  match cache {
+    Option::Some(c) => now_ms >= c.at_ms && now_ms - c.at_ms < HOST_CACHE_MS
+    Option::None => false
+  }
+}
+
+pub fn select_cpu_baseline(
+  prev : Option[CpuTicks],
+  last : Option[CpuTicks],
+  now : CpuTicks,
+) -> Option[CpuTicks] {
+  match last {
+    Option::Some(t) =>
+    if now.at_ms >= t.at_ms && now.at_ms - t.at_ms < CPU_WINDOW_MAX_MS && now.total > t.total {
+      return Option::Some(t)
+    }
+    Option::None => ()
+  }
+  match prev {
+    Option::Some(t) =>
+    if now.at_ms >= t.at_ms && now.at_ms - t.at_ms < CPU_WINDOW_MAX_MS && now.total > t.total {
+      return Option::Some(t)
+    }
+    Option::None => ()
+  }
+  last
+}
+
+pub fn resolve_cpu_sample(
+  prev : Option[CpuTicks],
+  now : CpuTicks,
+  elapsed_ms : Int64,
+) -> CpuSampleOutcome {
+  match compute_cpu_busy_pct100(prev, now) {
+    Option::Some(pct) => CpuSampleOutcome::Ready(pct, now)
+    Option::None =>
+    if elapsed_ms >= CPU_RESAMPLE_MAX_MS {
+      CpuSampleOutcome::Exhausted(now)
+    } else {
+      CpuSampleOutcome::Retry(now)
+    }
+  }
+}
+
+pub fn compute_cpu_busy_pct100(prev : Option[CpuTicks], now : CpuTicks) -> Option[Int] {
+  let p = match prev {
+    Option::Some(v) => v
+    Option::None => return Option::None
+  }
+  if now.at_ms < p.at_ms || now.at_ms - p.at_ms >= CPU_WINDOW_MAX_MS {
+    return Option::None
+  }
+  if now.total <= p.total {
+    return Option::None
+  }
+  let mut dt = now.total - p.total
+  let mut db = if now.busy > p.busy { now.busy - p.busy } else { 0L }
+  if db > dt {
+    db = dt
+  }
+  while dt > 1000000000000000L {
+    db = db / 1024L
+    dt = dt / 1024L
+  }
+  if dt <= 0L {
+    return Option::None
+  }
+  let pct = ((db * 100L + dt / 2L) / dt).to_int()
+  if pct < 0 {
+    Option::Some(0)
+  } else if pct > 100 {
+    Option::Some(100)
+  } else {
+    Option::Some(pct)
+  }
+}
+
+fn format_hundredths(v : Int64) -> String {
+  if v < 0L {
+    return "-" + format_hundredths(-v)
+  }
+  let whole = v / 100L
+  let frac = v % 100L
+  if frac == 0L {
+    whole.to_string()
+  } else if frac % 10L == 0L {
+    whole.to_string() + "." + (frac / 10L).to_string()
+  } else if frac < 10L {
+    whole.to_string() + ".0" + frac.to_string()
+  } else {
+    whole.to_string() + "." + frac.to_string()
+  }
+}
+
+fn write_opt_i64(sb : StringBuilder, v : Option[Int64]) -> Unit {
+  match v {
+    Option::Some(n) => sb.write_string(n.to_string())
+    Option::None => sb.write_string("null")
+  }
+}
+
+pub fn host_json(sample : HostSample) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("{\"hostname\":")
+  json::write_json_string(sb, sample.hostname)
+  sb.write_string(",\"os\":")
+  json::write_json_string(sb, sample.os)
+  sb.write_string(",\"arch\":")
+  json::write_json_string(sb, sample.arch)
+  sb.write_string(",\"cpus\":")
+  sb.write_string(sample.cpus.to_string())
+  sb.write_string(",\"cpuModel\":")
+  json::write_json_string(sb, sample.cpu_model)
+  sb.write_string(",\"load\":")
+  sb.write_string(format_hundredths(sample.load_pct100))
+  sb.write_string(",\"cpuBusy\":")
+  match sample.cpu_busy_pct100 {
+    Option::Some(pct) => sb.write_string(format_hundredths(pct.to_int64()))
+    Option::None => sb.write_string("null")
+  }
+  sb.write_string(",\"uptimeSec\":")
+  sb.write_string(sample.uptime_sec.to_string())
+  sb.write_string(",\"memory\":{\"totalBytes\":")
+  sb.write_string(sample.mem_total_bytes.to_string())
+  sb.write_string(",\"usedBytes\":")
+  sb.write_string(sample.mem_used_bytes.to_string())
+  sb.write_string(",\"swapUsedBytes\":")
+  write_opt_i64(sb, sample.swap_used_bytes)
+  sb.write_string("},\"disk\":{\"path\":")
+  json::write_json_string(sb, sample.disk_path)
+  sb.write_string(",\"totalBytes\":")
+  sb.write_string(sample.disk_total_bytes.to_string())
+  sb.write_string(",\"freeBytes\":")
+  sb.write_string(sample.disk_free_bytes.to_string())
+  sb.write_string("},\"emberRssBytes\":")
+  sb.write_string(sample.rss_bytes.to_string())
+  sb.write_string(",\"checkedAt\":")
+  sb.write_string(sample.checked_at_ms.to_string())
+  sb.write_string("}")
+  sb.to_string()
+}
+
+fn contains_nul(s : String) -> Bool {
+  let b = s.to_bytes()
+  let mut i = 0
+  while i < b.length() {
+    if b[i].to_int() == 0 {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+/// Validates and splits config.json `agentHome` into safe relative path segments.
+pub fn resolve_agent_home_parts(raw_config : String) -> Result[Array[String], String] {
+  if raw_config.trim() == "" {
+    return Ok(["agent"])
+  }
+  let doc = match json::parse(raw_config) {
+    Ok(v) => v
+    Err(_) => return Ok(["agent"])
+  }
+  let home_val = match json::obj_get(doc, "agentHome") {
+    Option::Some(v) => v
+    Option::None => return Ok(["agent"])
+  }
+  let home = match json::as_str(home_val) {
+    Option::Some(s) => s
+    Option::None => return Ok(["agent"])
+  }
+  if contains_nul(home) {
+    return Err("agentHome contains NUL byte")
+  }
+  if home.starts_with("/") || home.starts_with("\\") || home.contains(":") {
+    return Err("agentHome must be relative to the data directory")
+  }
+  let parts : Array[String] = []
+  let normalized = home.replace("\\", "/")
+  for seg in normalized.split("/") {
+    if seg == "" || seg == "." {
+      continue
+    }
+    if seg == ".." {
+      return Err("agentHome must not traverse parent directories")
+    }
+    parts.push(seg)
+  }
+  Ok(parts)
+}
+
+pub fn parse_shared_skills_meta(raw_config : String) -> Array[SharedSkillMeta] {
+  let out : Array[SharedSkillMeta] = []
+  if raw_config.trim() == "" {
+    return out
+  }
+  let doc = match json::parse(raw_config) {
+    Ok(v) => v
+    Err(_) => return out
+  }
+  let shared = match json::obj_get(doc, "sharedSkills") {
+    Option::Some(json::JsonValue::JObj(fields)) => fields
+    _ => return out
+  }
+  for f in shared {
+    match f.value {
+      json::JsonValue::JStr(id) => out.push(SharedSkillMeta::{ name: f.key, id: id, allow: Option::None })
+      json::JsonValue::JObj(_) => {
+        let id = match json::obj_get(f.value, "id") {
+          Option::Some(v) =>
+          match json::as_str(v) {
+            Option::Some(s) => s
+            Option::None => continue
+          }
+          Option::None => continue
+        }
+        let allow = match json::obj_get(f.value, "allow") {
+          Option::Some(v) =>
+          match json::as_arr(v) {
+            Option::Some(items) => {
+              let emails : Array[String] = []
+              for item in items {
+                match json::as_str(item) {
+                  Option::Some(s) => emails.push(s)
+                  Option::None => ()
+                }
+              }
+              Option::Some(emails)
+            }
+            Option::None => Option::None
+          }
+          Option::None => Option::None
+        }
+        out.push(SharedSkillMeta::{ name: f.key, id: id, allow: allow })
+      }
+      _ => ()
+    }
+  }
+  out
+}
+
+pub fn parse_cloud_station(raw_cloud : String) -> String {
+  if raw_cloud.trim() == "" {
+    return ""
+  }
+  let doc = match json::parse(raw_cloud) {
+    Ok(v) => v
+    Err(_) => return ""
+  }
+  match json::obj_get(doc, "station") {
+    Option::Some(v) =>
+    match json::as_str(v) {
+      Option::Some(s) => s
+      Option::None => ""
+    }
+    Option::None => ""
+  }
+}
+
+pub fn is_conflict_file(name : String) -> Bool {
+  name.starts_with("SKILL.conflict-") && name.ends_with(".md")
+}
+
+/// Strict RFC 3629 UTF-8 validator matching Node TextDecoder({ fatal: true }).
+pub fn is_valid_utf8(b : Bytes) -> Bool {
+  let n = b.length()
+  let mut i = 0
+  while i < n {
+    let c = b[i].to_int()
+    if c < 0x80 {
+      i = i + 1
+      continue
+    }
+    let (len, lo, hi) = if c >= 0xC2 && c <= 0xDF {
+      (2, 0x80, 0xBF)
+    } else if c == 0xE0 {
+      (3, 0xA0, 0xBF)
+    } else if c >= 0xE1 && c <= 0xEC {
+      (3, 0x80, 0xBF)
+    } else if c == 0xED {
+      (3, 0x80, 0x9F)
+    } else if c >= 0xEE && c <= 0xEF {
+      (3, 0x80, 0xBF)
+    } else if c == 0xF0 {
+      (4, 0x90, 0xBF)
+    } else if c >= 0xF1 && c <= 0xF3 {
+      (4, 0x80, 0xBF)
+    } else if c == 0xF4 {
+      (4, 0x80, 0x8F)
+    } else {
+      (0, 0, 0)
+    }
+    if len == 0 || i + len > n {
+      return false
+    }
+    let c1 = b[i + 1].to_int()
+    if c1 < lo || c1 > hi {
+      return false
+    }
+    let mut k = 2
+    while k < len {
+      let ck = b[i + k].to_int()
+      if ck < 0x80 || ck > 0xBF {
+        return false
+      }
+      k = k + 1
+    }
+    i = i + len
+  }
+  true
+}
+
+pub fn join_display_path(base : String, parts : Array[String], leaf : String, is_win : Bool) -> String {
+  let sep = if is_win { "\\" } else { "/" }
+  let mut out = base
+  for part in parts {
+    if out != "" && !out.ends_with("/") && !out.ends_with("\\") {
+      out = out + sep
+    }
+    out = out + part
+  }
+  if leaf != "" {
+    if out != "" && !out.ends_with("/") && !out.ends_with("\\") {
+      out = out + sep
+    }
+    out = out + leaf
+  }
+  out
+}
+
+fn is_builtin_skill(name : String) -> Bool {
+  name == "comma-jobs" || name == "comma-show" || name == "comma-viz" || name == "comma-feedback"
+}
+
+fn strip_outer_quotes(s : String) -> String {
+  let mut lo = 0
+  let mut hi = s.length()
+  while lo < hi && s.code_unit_at(lo) == 34 {
+    lo = lo + 1
+  }
+  while hi > lo && s.code_unit_at(hi - 1) == 34 {
+    hi = hi - 1
+  }
+  s.slice(lo, hi)
+}
+
+fn front_description(text : String) -> String {
+  let body = if text.starts_with("---\n") {
+    text.slice(4, text.length())
+  } else if text.starts_with("---\r\n") {
+    text.slice(5, text.length())
+  } else {
+    return ""
+  }
+  let end = body.index_of("\n---")
+  if end < 0 {
+    return ""
+  }
+  for raw_line in body.slice(0, end).split("\n") {
+    let line = if raw_line.ends_with("\r") {
+      raw_line.slice(0, raw_line.length() - 1)
+    } else {
+      raw_line
+    }
+    if line.starts_with("description:") {
+      return strip_outer_quotes(line.slice(12, line.length()).trim())
+    }
+  }
+  ""
+}
+
+fn bytes_lt(a : String, b : String) -> Bool {
+  let ba = a.to_bytes()
+  let bb = b.to_bytes()
+  let min_len = if ba.length() < bb.length() { ba.length() } else { bb.length() }
+  let mut i = 0
+  while i < min_len {
+    let ca = ba[i].to_int()
+    let cb = bb[i].to_int()
+    if ca != cb {
+      return ca < cb
+    }
+    i = i + 1
+  }
+  ba.length() < bb.length()
+}
+
+struct PreparedSkill {
+  name : String
+  description : String
+  project : Bool
+  builtin : Bool
+  text : String
+  share : Option[SkillShareInfo]
+}
+
+fn skill_comes_before(a : PreparedSkill, b : PreparedSkill) -> Bool {
+  let ab = if a.builtin { 1 } else { 0 }
+  let bb = if b.builtin { 1 } else { 0 }
+  if ab != bb {
+    return ab < bb
+  }
+  let ap = if a.project { 0 } else { 1 }
+  let bp = if b.project { 0 } else { 1 }
+  if ap != bp {
+    return ap < bp
+  }
+  bytes_lt(a.name, b.name)
+}
+
+fn write_string_array(sb : StringBuilder, items : Array[String]) -> Unit {
+  sb.write_string("[")
+  let mut first = true
+  for item in items {
+    if !first {
+      sb.write_string(",")
+    }
+    first = false
+    json::write_json_string(sb, item)
+  }
+  sb.write_string("]")
+}
+
+fn write_share(sb : StringBuilder, share : Option[SkillShareInfo]) -> Unit {
+  match share {
+    Option::None => sb.write_string("null")
+    Option::Some(sh) => {
+      sb.write_string("{\"id\":")
+      json::write_json_string(sb, sh.id)
+      sb.write_string(",\"role\":")
+      json::write_json_string(sb, sh.role)
+      sb.write_string(",\"host\":")
+      json::write_json_string(sb, sh.host)
+      sb.write_string(",\"allow\":")
+      match sh.allow {
+        Option::None => sb.write_string("null")
+        Option::Some(emails) => write_string_array(sb, emails)
+      }
+      sb.write_string(",\"conflicts\":")
+      write_string_array(sb, sh.conflicts)
+      sb.write_string("}")
+    }
+  }
+}
+
+pub fn memory_json(global_path : String, global_text : String, skills : Array[MemorySkillInput]) -> String {
+  let prepared : Array[PreparedSkill] = []
+  for s in skills {
+    let description = front_description(s.text)
+    let builtin = is_builtin_skill(s.name)
+    let item = PreparedSkill::{
+      name: s.name,
+      description: description,
+      project: description.starts_with("项目记忆："),
+      builtin: builtin,
+      text: s.text,
+      share: if builtin { Option::None } else { s.share },
+    }
+    prepared.push(item)
+  }
+  // Insertion sort preserves deterministic order with minimal code.
+  let mut i = 1
+  while i < prepared.length() {
+    let cur = prepared[i]
+    let mut j = i
+    while j > 0 && skill_comes_before(cur, prepared[j - 1]) {
+      prepared[j] = prepared[j - 1]
+      j = j - 1
+    }
+    prepared[j] = cur
+    i = i + 1
+  }
+  let sb = StringBuilder::new()
+  sb.write_string("{\"global\":{\"path\":")
+  json::write_json_string(sb, global_path)
+  sb.write_string(",\"text\":")
+  json::write_json_string(sb, global_text)
+  sb.write_string("},\"skills\":[")
+  let mut first = true
+  for s in prepared {
+    if !first {
+      sb.write_string(",")
+    }
+    first = false
+    sb.write_string("{\"name\":")
+    json::write_json_string(sb, s.name)
+    sb.write_string(",\"description\":")
+    json::write_json_string(sb, s.description)
+    sb.write_string(",\"project\":")
+    sb.write_string(if s.project { "true" } else { "false" })
+    sb.write_string(",\"builtin\":")
+    sb.write_string(if s.builtin { "true" } else { "false" })
+    sb.write_string(",\"text\":")
+    json::write_json_string(sb, s.text)
+    sb.write_string(",\"share\":")
+    write_share(sb, s.share)
+    sb.write_string("}")
+  }
+  sb.write_string("]}")
+  sb.to_string()
+}

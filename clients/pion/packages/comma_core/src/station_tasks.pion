@@ -1,0 +1,131 @@
+// The Tasks stations host, as the device keeps their index and as the archived list shows them (`station-tasks.ts`,
+// `tasks-archive.ts`).
+import "comma_protocol"
+import "json"
+
+/// What a taken change makes of its Task's row in the index, in the station's own words (`keepStatus`, `keepLabels`,
+/// `keepRun`); empty: refused, or nothing the index says.
+fn station_answer_fields(change : StationTaskChange, r : Result[json::Json, (String, String)]) -> Array[(String, json::Json)] {
+  let v = match r { Ok(v) => v; Err(_) => return [] }
+  match change {
+    StationTaskChange::Ended(_, asked) => [("status", comma_protocol::jstr(v.get_str("status").unwrap_or(asked)))]
+    StationTaskChange::Accepted(_, _) => [("status", comma_protocol::jstr(v.get_str("status").unwrap_or("done")))]
+    StationTaskChange::Archived(_, archived) => [("status", comma_protocol::jstr(if archived { "archived" } else { "in_progress" }))]
+    StationTaskChange::Labelled(_, asked) => [("labels", choice_strings(station_labels_said(v, asked)))]
+    StationTaskChange::RanOn => []
+    StationTaskChange::RunSet(runtime, model) => {
+      let out = [("model", if model != "" { comma_protocol::jstr(model) } else { json::Json::Null })]
+      match runtime {
+        Some(rt) => out.push(("runtime", comma_protocol::jstr(rt)))
+        None => ()
+      }
+      out
+    }
+  }
+}
+
+/// Changes fields of one Task's row in the index as kept, until the next read replaces it all (`account.ts:540`
+/// `patchStationTask`): found by its station and thread, whichever workspace is shown; one not kept stays so.
+fn Core::keep_station_row(self : Core, at : StationTaskAt, fields : Array[(String, json::Json)]) -> Unit {
+  if fields.length() == 0 {
+    return
+  }
+  let key = "station_tasks:" + at.ws
+  let index = match self.kept_json(key) { Some(v) => v; None => return }
+  match index.get("tasks") {
+    Some(json::Json::Array(rows)) => {
+      for i, row in rows {
+        if row.get_str("station_id") == Some(at.station) && row.get_str("thread") == Some(at.thread) {
+          rows[i] = comma_protocol::station_row_with(row, fields)
+          self.put_kept(key, index)
+          return
+        }
+      }
+    }
+    _ => ()
+  }
+}
+
+// (`t` with what a taken change's `fields` say of it)
+fn station_task_with(t : comma_protocol::TaskConversation, fields : Array[(String, json::Json)]) -> comma_protocol::TaskConversation {
+  let said = comma_protocol::jobj(fields)
+  let status = match said.get_str("status") { Some(s) => comma_protocol::station_task_status(s, None); None => t.status }
+  let host = match t.station_host {
+    Some(h) => {
+      let runtime = match said.get_str("runtime") { Some(rt) => Some(rt); None => h.runtime }
+      let model = if said.get("model") is None { h.model } else { said.get_str("model") }
+      Some(comma_protocol::StationTaskHost::{ ..h, runtime, model })
+    }
+    None => None
+  }
+  comma_protocol::TaskConversation::{ ..t, status, labels: station_labels_said(said, t.labels), station_host: host }
+}
+
+/// A taken change kept and shown at once (`station-tasks.ts:197` `#patch`), where its workspace is the one shown.
+/// (A field a newer change under way writes is settled by that one's own answer.)
+fn Core::take_station_change(self : Core, at : StationTaskAt, fields : Array[(String, json::Json)]) -> Unit {
+  if fields.length() == 0 {
+    return
+  }
+  self.keep_station_row(at, fields)
+  let writes = self.task_edits.station_writes
+  let shown : Array[(String, json::Json)] = []
+  for f in fields {
+    let busy = match f.0 {
+      "status" => writes.contains(station_write_key(at, StationField::Status))
+      "labels" => writes.contains(station_write_key(at, StationField::Labels))
+      _ => false
+    }
+    if !busy { shown.push(f) }
+  }
+  self.patch_station_task(at, fn(t) { station_task_with(t, shown) })
+}
+
+// The archived list as made at `extra`'s version `ver`.
+struct ArchivedShown {
+  ver : Int
+  rows : Option[Array[comma_protocol::ArchivedTask]]
+}
+
+// (`extra` is read on every sync, while the list changes only with its version. None until a first page was read: the
+// stations' are not listed alone either, `tasks-archive.ts:734`)
+fn Core::archived_with_stations(self : Core) -> Option[Array[comma_protocol::ArchivedTask]] {
+  let x = self.extra
+  match x.archived_shown {
+    Some(s) if s.ver == x.ver => return s.rows
+    _ => ()
+  }
+  let rows = match x.archived {
+    Some(page) => Some(archived_among(page, self.tasks.station_items))
+    None => None
+  }
+  x.archived_shown = Some(ArchivedShown::{ ver: x.ver, rows })
+  rows
+}
+
+// tasks-archive.ts among: only Salix pages. Its rows keep their order and win ties.
+fn archived_among(page : Array[comma_protocol::ArchivedTask], items : Array[comma_protocol::TaskConversation]) -> Array[comma_protocol::ArchivedTask] {
+  let hosted : Array[comma_protocol::TaskConversation] = []
+  for t in items {
+    if t.status == "archived" { hosted.push(t) }
+  }
+  if hosted.length() == 0 { return page }
+  sort_by_updated(hosted)
+  let out : Array[comma_protocol::ArchivedTask] = []
+  let mut i = 0
+  let add = fn(t : comma_protocol::TaskConversation) -> Unit {
+    out.push(comma_protocol::ArchivedTask::{ id: t.id, group_id: t.group_id, title: t.title, archived_at: None, archived_from_status: None, updated_at: t.updated_at.unwrap_or(1.0) })
+  }
+  for row in page {
+    while i < hosted.length() && hosted[i].updated_at.unwrap_or(1.0) > row.updated_at {
+      add(hosted[i])
+      i = i + 1
+    }
+    out.push(row)
+  }
+  while i < hosted.length() {
+    add(hosted[i])
+    i = i + 1
+  }
+  out
+}

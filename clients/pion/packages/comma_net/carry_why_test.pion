@@ -1,5 +1,5 @@
 // What the mesh's thread says of a socket through Salix that failed (mesh_link.pion `carry_why`): never its URL or its
-// single-use ticket, however the library's words hold them.
+// single-use ticket, however the mesh's words hold them.
 
 test "a failed socket through Salix is said without its URL or ticket" {
   let url = "wss://salix.example.com/v1/comma/station-relay"

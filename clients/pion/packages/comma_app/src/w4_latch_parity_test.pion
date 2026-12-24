@@ -1,0 +1,691 @@
+// Regression tests for Wave P-W4-LATCH:
+// - P-411: Exit-latch retention across 150ms dialog close fade and immediate refresh on reopen with new data
+//   (workspace invitation, lost workspace, app reset failure, plugin credentials / oauth_code / scan).
+// - P-426: Meeting recording RecSaved View meeting / Check summary jump button (via pending sync and direct task id).
+// - P-415 (#8623): Upcoming meeting reminder sending_bot spinner + shiny label + disabled non-duplicate dispatch,
+//   and call_bar elapsed timer tabular digits.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn w4_page(m : comma_app_state::AppModel) -> ui::Tester {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(600.0)
+  t
+}
+
+fn w4_shows_any(t : ui::Tester, w : String) -> Bool {
+  for d in t.drawn() {
+    if d.words == w && d.alpha > 0.0 {
+      return true
+    }
+  }
+  false
+}
+
+fn w4_drawn_alpha(t : ui::Tester, w : String) -> Double {
+  let mut best = 0.0
+  for d in t.drawn() {
+    if d.words == w && d.alpha > best {
+      best = d.alpha
+    }
+  }
+  best
+}
+
+fn w4_words_dump(t : ui::Tester) -> String {
+  let out : Array[String] = []
+  for d in t.drawn() {
+    if d.words != "" {
+      out.push("\{d.words} (\{d.alpha})")
+    }
+  }
+  out.join(", ")
+}
+
+fn w4_more(m : comma_app_state::AppModel, a : comma_app_state::MoreAct) -> Unit {
+  m.act(comma_app_state::AppAction::More(a))
+}
+
+fn w4_effects(m : comma_app_state::AppModel) -> Array[comma_app_state::Effect] {
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  fx
+}
+
+fn w4_plugin_feed(kind : String, name : String, label~ : String = "API key", value~ : String = "", url~ : String = "", step~ : String = "", request~ : Int = 1, attempt~ : String = "a1") -> comma_app_state::PluginInstallFeed {
+  comma_app_state::PluginInstallFeed::{
+    workspace: "ws-1",
+    request,
+    plugin_id: "p-" + name,
+    name,
+    installed: false,
+    kind,
+    label,
+    help_url: "https://help.example/" + name,
+    value,
+    attempt,
+    pending: false,
+    refused: "",
+    said: "",
+    url,
+    step,
+    reconnect: false,
+  }
+}
+
+test "w4 P-411: invitation dialog latches body and inviter during 150ms exit and refreshes on reopen" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let inv_a = comma_app_state::TeamInvitationRow::{ binding_id: "b-a", binding_version: 1L, org_name: "Alpha Corp", invited_by: "Alice", comma_email: "lin@example.com", invited_by_email: "alice@example.com" }
+  let inv_b = comma_app_state::TeamInvitationRow::{ binding_id: "b-b", binding_version: 1L, org_name: "Beta Labs", invited_by: "Bob", comma_email: "kai@example.com", invited_by_email: "bob@example.com" }
+  w4_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Invitations([inv_a, inv_b], [])))
+  let reviewing : signals::Signal[Option[comma_app_state::TeamInvitationRow]] = signals::signal(Some(inv_a))
+  let open = signals::signal(true)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    invitation_dialog(Frame::{ layer, model: m }, reviewing, open)
+  }, w=1200.0, h=800.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(400.0)
+  let body_a = msg("workspace_invitation_body", args=[("orgName", "Alpha Corp"), ("email", "lin@example.com")])
+  let inviter_a = msg("workspace_invitation_invited_by", args=[("inviter", "Alice (alice@example.com)")])
+  debug_assert(w4_shows_any(t, body_a) && w4_shows_any(t, inviter_a), "initial invitation A rendered")
+  // Trigger real close path (shell.pion:467 removes accepted/declined invitation -> cause { open=false; reviewing=None })
+  w4_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Invitations([inv_b], [])))
+  t.run_for(50.0)
+  debug_assert(w4_shows_any(t, body_a), "invitation A body stays latched at 50ms exit: \{w4_words_dump(t)}")
+  debug_assert(w4_shows_any(t, inviter_a), "invitation A inviter stays latched at 50ms exit: \{w4_words_dump(t)}")
+  t.run_for(50.0)
+  debug_assert(w4_shows_any(t, body_a) && w4_shows_any(t, inviter_a), "invitation A stays latched at 100ms exit")
+  // Reopen with B immediately updates to B
+  comma_ui::cause(fn() {
+    reviewing.set(Some(inv_b))
+    open.set(true)
+  })
+  t.run_for(400.0)
+  let body_b = msg("workspace_invitation_body", args=[("orgName", "Beta Labs"), ("email", "kai@example.com")])
+  let inviter_b = msg("workspace_invitation_invited_by", args=[("inviter", "Bob (bob@example.com)")])
+  debug_assert(w4_shows_any(t, body_b) && w4_shows_any(t, inviter_b), "reopened invitation immediately shows B")
+  debug_assert(!w4_shows_any(t, body_a) && !w4_shows_any(t, inviter_a), "stale invitation A is gone")
+  t.dispose()
+}
+
+test "w4 P-411: lost workspace dialog latches description and button during 150ms exit and refreshes on reopen" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = w4_page(m)
+  let team_a = comma_app_state::WorkspaceChoice::{ id: "ws-a", name: "Acme", org_name: "Acme Alpha", own: false }
+  let team_b = comma_app_state::WorkspaceChoice::{ id: "ws-b", name: "North", org_name: "North Beta", own: false }
+  let own = comma_app_state::WorkspaceChoice::{ id: "ws-own", name: "Lin", org_name: "", own: true }
+  w4_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Lost(comma_app_state::LostWorkspace::Lost(team_a, Some(own), false))))
+  t.run_for(400.0)
+  let body_a = msg("workspace_lost_body", args=[("orgName", "Acme Alpha")])
+  let act_label = msg("workspace_lost_switch_personal")
+  debug_assert(w4_shows_any(t, body_a) && w4_shows_any(t, act_label), "lost workspace A shown")
+  w4_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Lost(comma_app_state::LostWorkspace::Clear)))
+  t.run_for(50.0)
+  debug_assert(w4_shows_any(t, body_a) && w4_shows_any(t, act_label), "lost workspace A stays latched at 50ms exit")
+  t.run_for(50.0)
+  debug_assert(w4_shows_any(t, body_a) && w4_shows_any(t, act_label), "lost workspace A stays latched at 100ms exit")
+  w4_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Lost(comma_app_state::LostWorkspace::Lost(team_b, Some(own), false))))
+  t.run_for(400.0)
+  let body_b = msg("workspace_lost_body", args=[("orgName", "North Beta")])
+  debug_assert(w4_shows_any(t, body_b) && !w4_shows_any(t, body_a), "reopened lost workspace shows B without stale A")
+  t.dispose()
+}
+
+test "w4 P-411: app reset dialog latches failure description during cancel exit fade" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = w4_page(m)
+  w4_more(m, comma_app_state::MoreAct::Reset(comma_app_state::ResetEvent::Ask))
+  w4_more(m, comma_app_state::MoreAct::Reset(comma_app_state::ResetEvent::Confirm))
+  t.run_for(400.0)
+  let failed_desc = msg("settings_reset_unavailable")
+  let default_desc = msg("settings_reset_description")
+  debug_assert(w4_shows_any(t, failed_desc), "reset unavailable failure shown")
+  t.click(view::Role::Button, label=msg("settings_profile_cancel"))
+  t.run_for(50.0)
+  debug_assert(w4_shows_any(t, failed_desc) && !w4_shows_any(t, default_desc), "reset failure stays latched at 50ms exit")
+  t.run_for(50.0)
+  debug_assert(w4_shows_any(t, failed_desc) && !w4_shows_any(t, default_desc), "reset failure stays latched at 100ms exit")
+  // Reopen fresh confirmation must immediately show default description
+  t.run_for(300.0)
+  w4_more(m, comma_app_state::MoreAct::Reset(comma_app_state::ResetEvent::Ask))
+  t.run_for(400.0)
+  debug_assert(w4_shows_any(t, default_desc) && !w4_shows_any(t, failed_desc), "reopened reset confirmation shows default description")
+  t.dispose()
+}
+
+test "w4 P-411: plugin credentials, oauth_code and scan dialogs latch during 150ms exit and update on reopen" {
+  let (m, _fx, t) = pip_page()
+  m.ui.workspace_id.set("ws-1")
+  // 1) Credentials dialog
+  w4_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginInstall(Some(w4_plugin_feed("credentials", "Linear", request=1)))))
+  t.run_for(400.0)
+  let cred_a = msg("plugins_credentials_title", args=[("name", "Linear")])
+  let cred_empty = msg("plugins_credentials_title", args=[("name", "")])
+  debug_assert(w4_shows_any(t, cred_a), "credentials A shown")
+  w4_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginInstall(None)))
+  t.run_for(50.0)
+  debug_assert(w4_shows_any(t, cred_a) && !w4_shows_any(t, cred_empty), "credentials A title latched at 50ms exit")
+  t.run_for(50.0)
+  debug_assert(w4_shows_any(t, cred_a) && !w4_shows_any(t, cred_empty), "credentials A title latched at 100ms exit")
+  // Reopen with B mid-exit
+  w4_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginInstall(Some(w4_plugin_feed("credentials", "Notion", request=2)))))
+  t.run_for(400.0)
+  let cred_b = msg("plugins_credentials_title", args=[("name", "Notion")])
+  debug_assert(w4_shows_any(t, cred_b) && !w4_shows_any(t, cred_a), "credentials reopened with B updates immediately")
+  w4_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginInstall(None)))
+  t.run_for(300.0)
+
+  // 2) OAuth code dialog
+  w4_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginInstall(Some(w4_plugin_feed("oauth_code", "Google Colab", label="Auth code", request=3, attempt="a1")))))
+  t.run_for(400.0)
+  let oauth_a = msg("plugins_oauth_code_title", args=[("name", "Google Colab")])
+  let oauth_empty = msg("plugins_oauth_code_title", args=[("name", "")])
+  debug_assert(w4_shows_any(t, oauth_a), "oauth A shown")
+  w4_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginInstall(None)))
+  t.run_for(50.0)
+  debug_assert(w4_shows_any(t, oauth_a) && !w4_shows_any(t, oauth_empty), "oauth A latched at 50ms exit")
+  t.run_for(50.0)
+  debug_assert(w4_shows_any(t, oauth_a) && !w4_shows_any(t, oauth_empty), "oauth A latched at 100ms exit")
+  w4_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginInstall(None)))
+  t.run_for(300.0)
+
+  // 3) Scan dialog (title + QR code image kept during exit fade)
+  let qr_url_a = "https://open.feishu.example/scan/alpha"
+  let qr_url_b = "https://open.feishu.example/scan/beta"
+  w4_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginInstall(Some(w4_plugin_feed("scan", "Feishu", url=qr_url_a, request=4)))))
+  t.run_for(400.0)
+  let scan_a = msg("plugins_scan_title", args=[("name", "Feishu")])
+  let scan_empty = msg("plugins_scan_title", args=[("name", "")])
+  let qr_label_a = msg("plugins_scan_code", args=[("name", "Feishu")])
+  debug_assert(w4_shows_any(t, scan_a) && t.query(view::Role::Image, label=qr_label_a) is Some(_), "scan A title and QR shown")
+  let qr_rects_before = t.drawn_rects().length()
+  let qr_alpha_open = w4_drawn_alpha(t, scan_a)
+  w4_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginInstall(None)))
+  t.run_for(50.0)
+  debug_assert(w4_shows_any(t, scan_a) && !w4_shows_any(t, scan_empty), "scan A title latched at 50ms exit")
+  debug_assert(t.drawn_rects().length() == qr_rects_before && qr_alpha_open > 0.0, "scan A QR rects retained at 50ms exit: \{t.drawn_rects().length()} vs \{qr_rects_before}")
+  t.run_for(50.0)
+  debug_assert(w4_shows_any(t, scan_a) && !w4_shows_any(t, scan_empty), "scan A title latched at 100ms exit")
+  debug_assert(t.drawn_rects().length() == qr_rects_before, "scan A QR rects retained at 100ms exit: \{t.drawn_rects().length()} vs \{qr_rects_before}")
+  // Reopen with B updates immediately
+  w4_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginInstall(Some(w4_plugin_feed("scan", "Lark", url=qr_url_b, request=5)))))
+  t.run_for(400.0)
+  let scan_b = msg("plugins_scan_title", args=[("name", "Lark")])
+  debug_assert(w4_shows_any(t, scan_b) && !w4_shows_any(t, scan_a), "scan reopened with B shows Lark immediately")
+  t.dispose()
+}
+
+test "w4 P-426: RecSaved prefers explicit task:<ws>:<tid>, guards workspace ownership, and rejects bare filename heuristics" {
+  // Case 1: same local path with old pending sync A and new explicit receipt B -> deterministically jumps to B
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.ui.workspace_id.set("ws-1")
+  w4_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingLocalPath("/tmp/rec-426.wav")))
+  w4_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingPendingSyncs([
+    comma_app_state::MeetingPendingSync::{
+      id: "sync-old-a",
+      title: "Old Sync",
+      file_name: "rec-426.wav",
+      local_path: "/tmp/rec-426.wav",
+      cloud_path: "",
+      workspace_id: "ws-1",
+      workspace_name: "",
+      workspace_kind: "personal",
+      status: "error",
+      archive: "error",
+      error: "archive_failed",
+      uploaded_parts: 1,
+      total_parts: 1,
+      task_id: "t-old-a",
+    },
+  ])))
+  let t = w4_page(m)
+  let fx = w4_effects(m)
+  w4_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting"])))
+  w4_more(m, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Record(1000L)))
+  w4_more(m, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(5000L)))
+  w4_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingLocalPath("/tmp/rec-426.wav")))
+  w4_more(m, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Uploaded("task:ws-1:t-new-b")))
+  t.run_for(300.0)
+  let jump_summary = msg("recording_check_summary")
+  debug_assert(t.query(view::Role::Button, label=jump_summary) is Some(_), "RecSaved shows Check summary for explicit receipt B")
+  t.click(view::Role::Button, label=msg("file_download_show_in_folder"))
+  t.run_for(100.0)
+  let mut revealed = ""
+  for e in fx {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::RevealPath(p)) => revealed = p
+      _ => ()
+    }
+  }
+  debug_assert(revealed == "/tmp/rec-426.wav", "Show in folder uses strictly meeting_local_path: \{revealed}")
+  t.click(view::Role::Button, label=jump_summary)
+  t.run_for(300.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(m.tasks_view.get(), None, Some("t-new-b")), "explicit receipt B beats stale pending sync A")
+  debug_assert(m.more.meeting.get() == comma_app_state::MeetingRecorder::NotRecording, "clicking Check summary acknowledges saved notice")
+  t.dispose()
+
+  // Case 2: switching active workspace after save hides jump and never navigates/dismisses into wrong workspace
+  let m2 = comma_app_state::AppModel::new(tasks=[])
+  m2.ui.workspace_id.set("ws-1")
+  m2.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingSmartSummary", "false"))))
+  let t2 = w4_page(m2)
+  w4_more(m2, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting"])))
+  w4_more(m2, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Record(1000L)))
+  w4_more(m2, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(5000L)))
+  w4_more(m2, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Uploaded("task:ws-1:t-direct")))
+  t2.run_for(300.0)
+  let jump_view = msg("recording_view_meeting")
+  debug_assert(t2.query(view::Role::Button, label=jump_view) is Some(_), "matching workspace shows View meeting when smart summary off")
+  debug_assert(t2.query(view::Role::Button, label=msg("file_download_show_in_folder")) is None, "explicit task ref without meeting_local_path hides Show in folder")
+  // Switch workspace to ws-2: jump button must no longer navigate or dismiss the ws-1 card
+  m2.ui.workspace_id.set("ws-2")
+  t2.run_for(200.0)
+  debug_assert(t2.query(view::Role::Button, label=jump_view) is None, "cross-workspace saved card hides jump button")
+  debug_assert(m2.more.meeting.get() == comma_app_state::MeetingRecorder::Saved("task:ws-1:t-direct"), "cross-workspace saved card is kept, never silently dismissed")
+  // Switching back to ws-1 restores jump and navigates cleanly
+  m2.ui.workspace_id.set("ws-1")
+  t2.run_for(200.0)
+  t2.click(view::Role::Button, label=jump_view)
+  t2.run_for(300.0)
+  debug_assert(m2.route.get() == comma_app_state::Route::Tasks(m2.tasks_view.get(), None, Some("t-direct")), "restored workspace navigates to t-direct")
+  debug_assert(m2.more.meeting.get() == comma_app_state::MeetingRecorder::NotRecording, "restored workspace acknowledges")
+  t2.dispose()
+
+  // Case 3: bare filename take.caf (without meeting_local_path) is never misclassified as task_id
+  let m3 = comma_app_state::AppModel::new(tasks=[])
+  m3.ui.workspace_id.set("ws-1")
+  let t3 = w4_page(m3)
+  w4_more(m3, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting"])))
+  w4_more(m3, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Record(1000L)))
+  w4_more(m3, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(5000L)))
+  w4_more(m3, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Uploaded("take.caf")))
+  t3.run_for(300.0)
+  debug_assert(t3.query(view::Role::Button, label=msg("recording_check_summary")) is None, "bare filename take.caf omits Check summary")
+  debug_assert(t3.query(view::Role::Button, label=msg("recording_view_meeting")) is None, "bare filename take.caf omits View meeting")
+  debug_assert(t3.query(view::Role::Button, label=msg("file_download_show_in_folder")) is None, "bare filename without meeting_local_path omits Show in folder")
+  debug_assert(t3.query(view::Role::Button, label=msg("ui_meeting_recorder_dismiss")) is Some(_), "bare filename keeps Dismiss")
+  t3.dispose()
+
+  // Case 4: local-path fallback accepts unique matching pending sync in current workspace, rejects cross-ws and ambiguous
+  let m4 = comma_app_state::AppModel::new(tasks=[])
+  m4.ui.workspace_id.set("ws-personal")
+  w4_more(m4, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingLocalPath("/tmp/fb-426.wav")))
+  let mk_sync = fn(id : String, ws : String, tid : String) {
+    comma_app_state::MeetingPendingSync::{ id, title: "Sync", file_name: "fb-426.wav", local_path: "/tmp/fb-426.wav", cloud_path: "", workspace_id: ws, workspace_name: "", workspace_kind: "personal", status: "error", archive: "error", error: "archive_failed", uploaded_parts: 1, total_parts: 1, task_id: tid }
+  }
+  w4_more(m4, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingPendingSyncs([mk_sync("s1", "ws-personal", "t-fb-426")])))
+  let t4 = w4_page(m4)
+  w4_more(m4, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting"])))
+  w4_more(m4, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Record(1000L)))
+  w4_more(m4, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(5000L)))
+  w4_more(m4, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingLocalPath("/tmp/fb-426.wav")))
+  w4_more(m4, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Uploaded("/tmp/fb-426.wav")))
+  t4.run_for(300.0)
+  debug_assert(t4.query(view::Role::Button, label=msg("recording_check_summary")) is Some(_), "unique matching pending sync in active workspace shows jump")
+  // Duplicate conflicting pending syncs for same path -> omit jump
+  w4_more(m4, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingPendingSyncs([mk_sync("s1", "ws-personal", "t-fb-1"), mk_sync("s2", "ws-personal", "t-fb-2")])))
+  t4.run_for(200.0)
+  debug_assert(t4.query(view::Role::Button, label=msg("recording_check_summary")) is None, "ambiguous duplicate pending syncs suppress jump")
+  // Cross-workspace single pending sync -> omit jump
+  w4_more(m4, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingPendingSyncs([mk_sync("s3", "ws-other", "t-other")])))
+  t4.run_for(200.0)
+  debug_assert(t4.query(view::Role::Button, label=msg("recording_check_summary")) is None, "cross-workspace pending sync suppresses jump")
+  // Invalid tid pending sync (e.g. "t/bad") -> omit jump and keep card + Reveal
+  w4_more(m4, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingPendingSyncs([mk_sync("s4", "ws-personal", "t/bad")])))
+  t4.run_for(200.0)
+  debug_assert(t4.query(view::Role::Button, label=msg("recording_check_summary")) is None, "invalid tid pending sync suppresses jump")
+  debug_assert(t4.query(view::Role::Button, label=msg("recording_view_meeting")) is None, "invalid tid pending sync omits View meeting")
+  debug_assert(t4.query(view::Role::Button, label=msg("file_download_show_in_folder")) is Some(_), "invalid tid pending sync keeps Show in folder")
+  debug_assert(m4.more.meeting.get() == comma_app_state::MeetingRecorder::Saved("/tmp/fb-426.wav"), "invalid tid pending sync keeps saved card")
+  t4.dispose()
+
+  // Case 5: empty ws receipt "task::t-empty-ws" hides jump button and keeps card + Reveal
+  let m5 = comma_app_state::AppModel::new(tasks=[])
+  m5.ui.workspace_id.set("ws-1")
+  let t5 = w4_page(m5)
+  w4_more(m5, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting"])))
+  w4_more(m5, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Record(1000L)))
+  w4_more(m5, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(5000L)))
+  w4_more(m5, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingLocalPath("/tmp/empty-ws-426.wav")))
+  w4_more(m5, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Uploaded("task::t-empty-ws")))
+  t5.run_for(300.0)
+  debug_assert(t5.query(view::Role::Button, label=msg("recording_check_summary")) is None, "empty ws receipt suppresses Check summary")
+  debug_assert(t5.query(view::Role::Button, label=msg("recording_view_meeting")) is None, "empty ws receipt suppresses View meeting")
+  debug_assert(t5.query(view::Role::Button, label=msg("file_download_show_in_folder")) is Some(_), "empty ws receipt keeps Show in folder")
+  debug_assert(m5.more.meeting.get() == comma_app_state::MeetingRecorder::Saved("task::t-empty-ws"), "empty ws receipt keeps saved card")
+  t5.dispose()
+}
+
+test "w4 P-411: connect_line show dialog resets copied when value updates or workspace switches, and latches during exit" {
+  let (m, _fx, t) = pip_page()
+  m.ui.workspace_id.set("ws-1")
+  let f1 = w4_plugin_feed("show", "Relay", label="Command", value="curl -s https://a.example/install.sh", request=10)
+  w4_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginInstall(Some(f1))))
+  t.run_for(400.0)
+  let copy_lbl = msg("common_copy")
+  let copied_lbl = msg("common_copied")
+  t.click(view::Role::Button, label=copy_lbl)
+  t.run_for(100.0)
+  debug_assert(t.query(view::Role::Button, label=copied_lbl) is Some(_), "Copy turns into Copied")
+  // Command value updates in-place (same workspace & request) -> copied resets to Copy
+  let f2 = w4_plugin_feed("show", "Relay", label="Command", value="curl -s https://b.example/install.sh", request=10)
+  w4_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginInstall(Some(f2))))
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Button, label=copy_lbl) is Some(_) && t.query(view::Role::Button, label=copied_lbl) is None, "updated connect command resets Copied back to Copy")
+  // Copy again, then close -> stays latched at 50ms exit
+  t.click(view::Role::Button, label=copy_lbl)
+  t.run_for(100.0)
+  debug_assert(t.query(view::Role::Button, label=copied_lbl) is Some(_), "Copied again before close")
+  w4_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginInstall(None)))
+  t.run_for(50.0)
+  debug_assert(w4_shows_any(t, "curl -s https://b.example/install.sh"), "connect command stays latched at 50ms exit")
+  // Wait past exit fade and reopen -> copied is cleared
+  t.run_for(300.0)
+  w4_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginInstall(Some(f2))))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Button, label=copy_lbl) is Some(_) && t.query(view::Role::Button, label=copied_lbl) is None, "reopened connect dialog after exit starts uncopied")
+  // Account switch immediately hides stale connect command and removes Copy button until a new request arrives
+  t.click(view::Role::Button, label=copy_lbl)
+  t.run_for(100.0)
+  debug_assert(t.query(view::Role::Button, label=copied_lbl) is Some(_), "Copied before account switch")
+  comma_ui::cause(fn() {
+    m.account.set(comma_app_state::Account::{ name: "Kai", email: "kai@example.com", workspace: "Kai WS" })
+  })
+  t.run_for(20.0)
+  debug_assert(!w4_shows_any(t, "curl -s https://b.example/install.sh"), "account switch hides stale connect command immediately")
+  debug_assert(t.query(view::Role::Button, label=copy_lbl) is None && t.query(view::Role::Button, label=copied_lbl) is None, "account switch removes Copy/Copied button so stale command cannot be copied")
+  t.run_for(200.0)
+  debug_assert(!w4_shows_any(t, "curl -s https://b.example/install.sh"), "stale connect command stays muted while unchanged feed remains")
+  // New request in the new scope unmutes and displays cleanly starting at Copy
+  let f3 = comma_app_state::PluginInstallFeed::{ ..w4_plugin_feed("show", "Relay", label="Command", value="curl -s https://c.example/install.sh", request=11), workspace: "ws-1" }
+  w4_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginInstall(Some(f3))))
+  t.run_for(300.0)
+  debug_assert(w4_shows_any(t, "curl -s https://c.example/install.sh"), "new request after account switch opens fresh command")
+  debug_assert(t.query(view::Role::Button, label=copy_lbl) is Some(_) && t.query(view::Role::Button, label=copied_lbl) is None, "new request starts uncopied")
+  t.dispose()
+}
+
+test "w4 P-411: business dialogs show 14px spinner while pending and plugin rapid reopen preserves fresh input" {
+  // 1) Invitation dialog spins only the clicked button (Decline vs Accept), and clears spinner on exiting busy
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let has_spinner_in = fn(tt : ui::Tester, rect : (Double, Double, Double, Double)) -> Bool {
+    let mut found = false
+    for d in tt.drawn() {
+      if d.tint != 0L && d.x >= rect.0 && d.x + d.w <= rect.0 + rect.2 && d.y >= rect.1 && d.y + d.h <= rect.1 + rect.3 && (d.w - comma_ui::tw(3.5)).abs() < 0.5 {
+        found = true
+      }
+    }
+    found
+  }
+  let mi = comma_app_state::AppModel::new(tasks=[])
+  let inv = comma_app_state::TeamInvitationRow::{ binding_id: "b-spin", binding_version: 1L, org_name: "Alpha", invited_by: "Alice", comma_email: "lin@example.com", invited_by_email: "alice@example.com" }
+  let inv2 = comma_app_state::TeamInvitationRow::{ binding_id: "b-spin-2", binding_version: 1L, org_name: "Beta", invited_by: "Bob", comma_email: "lin@example.com", invited_by_email: "bob@example.com" }
+  w4_more(mi, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Invitations([inv, inv2], [])))
+  let reviewing_i : signals::Signal[Option[comma_app_state::TeamInvitationRow]] = signals::signal(Some(inv))
+  let ti = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    invitation_dialog(Frame::{ layer, model: mi }, reviewing_i, signals::signal(true))
+  }, w=1200.0, h=800.0, theme=comma_ui::ui_theme, platform=0)
+  ti.run_for(400.0)
+  let dec_lbl = msg("workspace_invitation_decline")
+  let acc_lbl = msg("workspace_invitation_accept")
+  // Click Decline -> Decline spins & both disabled; Accept does NOT spin
+  ti.click(view::Role::Button, label=dec_lbl)
+  ti.run_for(200.0)
+  let dec_b = ti.get(view::Role::Button, label=dec_lbl)
+  let acc_b = ti.get(view::Role::Button, label=acc_lbl)
+  debug_assert(dec_b.disabled && acc_b.disabled, "both invitation buttons disabled while Decline is busy")
+  debug_assert(has_spinner_in(ti, dec_b.rect), "invitation Decline renders 14px spinner when clicked")
+  debug_assert(!has_spinner_in(ti, acc_b.rect), "invitation Accept does NOT spin when Decline was clicked")
+  // Switch reviewing to another already-busy invitation -> previous deciding choice cleared
+  mi.more.busy.set(["invite:b-spin", "invite:b-spin-2"])
+  reviewing_i.set(Some(inv2))
+  ti.run_for(200.0)
+  debug_assert(!has_spinner_in(ti, ti.get(view::Role::Button, label=dec_lbl).rect) && !has_spinner_in(ti, ti.get(view::Role::Button, label=acc_lbl).rect), "changing reviewing clears previous button spinner")
+  // Switch back to inv and exit busy -> spinner cleared, buttons enabled
+  reviewing_i.set(Some(inv))
+  mi.more.busy.set([])
+  ti.run_for(200.0)
+  debug_assert(!ti.get(view::Role::Button, label=dec_lbl).disabled && !ti.get(view::Role::Button, label=acc_lbl).disabled, "exiting busy re-enables invitation buttons")
+  // Click Accept -> Accept spins & both disabled; Decline does NOT spin
+  ti.click(view::Role::Button, label=acc_lbl)
+  ti.run_for(200.0)
+  let dec_b2 = ti.get(view::Role::Button, label=dec_lbl)
+  let acc_b2 = ti.get(view::Role::Button, label=acc_lbl)
+  debug_assert(dec_b2.disabled && acc_b2.disabled, "both invitation buttons disabled while Accept is busy")
+  debug_assert(has_spinner_in(ti, acc_b2.rect), "invitation Accept renders 14px spinner when clicked")
+  debug_assert(!has_spinner_in(ti, dec_b2.rect), "invitation Decline does NOT spin when Accept was clicked")
+  // Exit busy (failure) -> Accept spinner cleared
+  mi.more.busy.set([])
+  ti.run_for(200.0)
+  debug_assert(!has_spinner_in(ti, ti.get(view::Role::Button, label=acc_lbl).rect) && !ti.get(view::Role::Button, label=dec_lbl).disabled, "failure/exit busy clears Accept spinner")
+  ti.dispose()
+
+  // 2) App reset destructive button shows spinner while Clearing
+  let mr = comma_app_state::AppModel::new(tasks=[])
+  let tr = w4_page(mr)
+  w4_more(mr, comma_app_state::MoreAct::Reset(comma_app_state::ResetEvent::Ask))
+  mr.more.reset.set(comma_app_state::AppReset::Clearing)
+  tr.run_for(400.0)
+  let rb = tr.get(view::Role::Button, label=msg("settings_providers_resetting"))
+  let mut rst_spin = false
+  for d in tr.drawn() {
+    if d.tint != 0L && d.x >= rb.rect.0 && d.x + d.w <= rb.rect.0 + rb.rect.2 && d.y >= rb.rect.1 && d.y + d.h <= rb.rect.1 + rb.rect.3 && (d.w - comma_ui::tw(3.5)).abs() < 0.5 {
+      rst_spin = true
+    }
+  }
+  debug_assert(rst_spin && rb.disabled, "app reset button renders 14px spinner while Clearing")
+  tr.dispose()
+
+  // 3) Lost workspace switch button shows spinner while busy
+  let ml = comma_app_state::AppModel::new(tasks=[])
+  let tl = w4_page(ml)
+  let team = comma_app_state::WorkspaceChoice::{ id: "ws-lost", name: "Acme", org_name: "Acme", own: false }
+  let own = comma_app_state::WorkspaceChoice::{ id: "ws-own", name: "Lin", org_name: "", own: true }
+  w4_more(ml, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Lost(comma_app_state::LostWorkspace::Lost(team, Some(own), true))))
+  tl.run_for(400.0)
+  let lb = tl.get(view::Role::Button, label=msg("workspace_lost_switch_personal"))
+  let mut lost_spin = false
+  for d in tl.drawn() {
+    if d.tint != 0L && d.x >= lb.rect.0 && d.x + d.w <= lb.rect.0 + lb.rect.2 && d.y >= lb.rect.1 && d.y + d.h <= lb.rect.1 + lb.rect.3 && (d.w - comma_ui::tw(3.5)).abs() < 0.5 {
+      lost_spin = true
+    }
+  }
+  debug_assert(lost_spin && lb.disabled, "lost workspace primary button renders 14px spinner while busy")
+  tl.dispose()
+
+  // 4) Plugin credentials & oauth_code show spinner while pending + rapid reopen preserves fresh input
+  let (mp, fxp, tp) = pip_page()
+  mp.ui.workspace_id.set("ws-1")
+  let cred_p = comma_app_state::PluginInstallFeed::{ ..w4_plugin_feed("credentials", "Linear", request=1), pending: true }
+  w4_more(mp, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginInstall(Some(cred_p))))
+  tp.run_for(400.0)
+  let cb = tp.get(view::Role::Button, label=msg("plugins_credentials_connecting"))
+  let mut cred_spin = false
+  for d in tp.drawn() {
+    if d.tint != 0L && d.x >= cb.rect.0 && d.x + d.w <= cb.rect.0 + cb.rect.2 && d.y >= cb.rect.1 && d.y + d.h <= cb.rect.1 + cb.rect.3 && (d.w - comma_ui::tw(3.5)).abs() < 0.5 {
+      cred_spin = true
+    }
+  }
+  debug_assert(cred_spin && cb.disabled, "plugin credentials button renders 14px spinner while pending")
+  // End pending -> close -> rapid reopen at 50ms -> type fresh-b -> wait past 250ms -> submit sends fresh-b
+  w4_more(mp, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginInstall(Some(w4_plugin_feed("credentials", "Linear", request=1)))))
+  tp.run_for(100.0)
+  w4_more(mp, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginInstall(None)))
+  tp.run_for(50.0)
+  w4_more(mp, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginInstall(Some(w4_plugin_feed("credentials", "Notion", request=2)))))
+  tp.run_for(100.0)
+  tp.click(view::Role::TextField, label="API key")
+  tp.type_text("fresh-b")
+  tp.run_for(250.0)
+  tp.click(view::Role::Button, label=msg("plugins_credentials_connect"))
+  tp.run_for(100.0)
+  let mut submitted_b = false
+  for e in fxp {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::SubmitPluginCredentials(_, _, 2, v)) =>
+        if v == "fresh-b" { submitted_b = true }
+      _ => ()
+    }
+  }
+  debug_assert(submitted_b, "rapid reopen preserves fresh-b past previous exit fade")
+  // Workspace switch immediately mutes and hides stale open credentials dialog and clears typed credential on new request
+  w4_more(mp, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginInstall(Some(w4_plugin_feed("credentials", "Notion", request=3)))))
+  tp.run_for(200.0)
+  tp.click(view::Role::TextField, label="API key")
+  tp.type_text("secret-ws1")
+  tp.run_for(100.0)
+  comma_ui::cause(fn() { mp.ui.workspace_id.set("ws-2") })
+  tp.run_for(20.0)
+  debug_assert(!w4_shows_any(tp, msg("plugins_credentials_title", args=[("name", "Notion")])), "workspace switch hides stale credentials dialog immediately")
+  debug_assert(tp.query(view::Role::Button, label=msg("plugins_credentials_connect")) is None, "workspace switch removes stale credentials Connect button")
+  let cred_ws2 = comma_app_state::PluginInstallFeed::{ ..w4_plugin_feed("credentials", "Notion", request=4), workspace: "ws-2" }
+  w4_more(mp, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginInstall(Some(cred_ws2))))
+  tp.run_for(200.0)
+  debug_assert(tp.get(view::Role::Button, label=msg("plugins_credentials_connect")).disabled, "new request in ws-2 starts with empty credential field")
+  // Workspace switch also immediately hides stale scan QR and Copy link
+  w4_more(mp, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginInstall(Some(comma_app_state::PluginInstallFeed::{ ..w4_plugin_feed("scan", "Feishu", url="https://open.feishu.example/scan/ws2", request=5), workspace: "ws-2" }))))
+  tp.run_for(300.0)
+  debug_assert(tp.query(view::Role::Button, label=msg("chat_copy_link")) is Some(_), "scan Copy link shown before workspace switch")
+  comma_ui::cause(fn() { mp.ui.workspace_id.set("ws-3") })
+  tp.run_for(20.0)
+  debug_assert(!w4_shows_any(tp, msg("plugins_scan_title", args=[("name", "Feishu")])), "workspace switch hides stale scan dialog immediately")
+  debug_assert(tp.query(view::Role::Button, label=msg("chat_copy_link")) is None && tp.query(view::Role::Image, label=msg("plugins_scan_code", args=[("name", "Feishu")])) is None, "workspace switch hides stale scan QR and Copy link")
+  // OAuth code dialog shows spinner while pending
+  mp.ui.workspace_id.set("ws-1")
+  let oauth_p = comma_app_state::PluginInstallFeed::{ ..w4_plugin_feed("oauth_code", "Google Colab", label="Auth code", request=4, attempt="a2"), pending: true }
+  w4_more(mp, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginInstall(Some(oauth_p))))
+  tp.run_for(400.0)
+  let ob = tp.get(view::Role::Button, label=msg("plugins_credentials_connecting"))
+  let mut oauth_spin = false
+  for d in tp.drawn() {
+    if d.tint != 0L && d.x >= ob.rect.0 && d.x + d.w <= ob.rect.0 + ob.rect.2 && d.y >= ob.rect.1 && d.y + d.h <= ob.rect.1 + ob.rect.3 && (d.w - comma_ui::tw(3.5)).abs() < 0.5 {
+      oauth_spin = true
+    }
+  }
+  debug_assert(oauth_spin && ob.disabled, "plugin oauth_code button renders 14px spinner while pending")
+  tp.dispose()
+}
+
+test "w4 P-411: workspace-scoped plugin install feed hides late ws-1 responses and url updates in ws-2 and restores on return to ws-1" {
+  let (m, _fx, t) = pip_page()
+  m.ui.workspace_id.set("ws-1")
+  let copy_lbl = msg("common_copy")
+  let copy_link_lbl = msg("chat_copy_link")
+  let qr_lbl = msg("plugins_scan_code", args=[("name", "Feishu")])
+  let scan_title = msg("plugins_scan_title", args=[("name", "Feishu")])
+  let late_cmd = "curl -s https://late.example/ws1.sh"
+  // (a) No feed in ws-1 -> switch to ws-2 -> late ws-1 connect feed & scan feed arrive while in ws-2
+  comma_ui::cause(fn() { m.ui.workspace_id.set("ws-2") })
+  t.run_for(50.0)
+  let late_show = w4_plugin_feed("show", "Relay", label="Command", value=late_cmd, request=20)
+  w4_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginInstall(Some(late_show))))
+  t.run_for(200.0)
+  debug_assert(!w4_shows_any(t, late_cmd) && t.query(view::Role::Button, label=copy_lbl) is None, "(a) late ws-1 connect feed stays hidden in ws-2 with no Copy button")
+  // Return to ws-1 restores the valid ws-1 connect dialog with working Copy
+  comma_ui::cause(fn() { m.ui.workspace_id.set("ws-1") })
+  t.run_for(200.0)
+  debug_assert(w4_shows_any(t, late_cmd) && t.query(view::Role::Button, label=copy_lbl) is Some(_), "(c) returning to ws-1 restores connect command and Copy button")
+  t.click(view::Role::Button, label=copy_lbl)
+  t.run_for(100.0)
+  debug_assert(t.query(view::Role::Button, label=msg("common_copied")) is Some(_), "(c) restored connect Copy button works")
+  // Switch back to ws-2 and receive late ws-1 scan feed, then (b) update its QR URL while still in ws-2
+  comma_ui::cause(fn() { m.ui.workspace_id.set("ws-2") })
+  t.run_for(50.0)
+  let scan_u1 = w4_plugin_feed("scan", "Feishu", url="https://open.feishu.example/scan/ws1-v1", request=21)
+  w4_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginInstall(Some(scan_u1))))
+  t.run_for(200.0)
+  debug_assert(!w4_shows_any(t, scan_title) && t.query(view::Role::Image, label=qr_lbl) is None && t.query(view::Role::Button, label=copy_link_lbl) is None, "(a) late ws-1 scan feed stays hidden in ws-2 with no QR or Copy link")
+  let scan_u2 = w4_plugin_feed("scan", "Feishu", url="https://open.feishu.example/scan/ws1-v2", request=21)
+  w4_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginInstall(Some(scan_u2))))
+  t.run_for(200.0)
+  debug_assert(!w4_shows_any(t, scan_title) && t.query(view::Role::Image, label=qr_lbl) is None && t.query(view::Role::Button, label=copy_link_lbl) is None, "(b) ws-1 scan URL update stays hidden in ws-2")
+  // (c) Return from ws-2 to ws-1 -> valid ws-1 scan dialog reopens with QR and Copy link
+  comma_ui::cause(fn() { m.ui.workspace_id.set("ws-1") })
+  t.run_for(300.0)
+  debug_assert(w4_shows_any(t, scan_title) && t.query(view::Role::Image, label=qr_lbl) is Some(_) && t.query(view::Role::Button, label=copy_link_lbl) is Some(_), "(c) returning to ws-1 restores valid scan dialog, QR, and Copy link")
+  t.dispose()
+}
+
+test "w4 P-415: upcoming meeting sending_bot shows spinner + shiny label and blocks duplicate dispatch; call_bar timer is tabular" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  let fx = w4_effects(m)
+  let now = m.clock.get()
+  let url = "https://meet.google.com/abc-defg-hij"
+  let meeting = comma_app_state::UpcomingMeetingItem::{ id: "m-send", occurrence_key: "m-send:1", title: "Weekly Standup", start_ms: now + 5L * 60000L, end_ms: now + 35L * 60000L, meeting_url: url, meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 3 }
+  let _ = m.dispatch(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [meeting], loading: false, error: false }))
+  w4_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting"])))
+  let t = w4_page(m)
+  t.run_for(400.0)
+  let send_label = msg("upcoming_meeting_send_bot")
+  let sending_label = msg("upcoming_meeting_sending_bot")
+  debug_assert(t.query(view::Role::Button, label=send_label, disabled=false) is Some(_), "idle send bot enabled")
+  // Switch to sending_bot=true
+  let _ = m.dispatch(comma_app_state::AppAction::PersonalMeetingJoiningLoaded([url]))
+  t.run_for(200.0)
+  let sending_node = t.get(view::Role::Button, label=sending_label)
+  debug_assert(sending_node.disabled, "sending bot button disabled")
+  let sb = sending_node.rect
+  let mut spinner_ink = 0L
+  let mut label_ink_a = 0L
+  for d in t.drawn() {
+    if d.words == sending_label {
+      label_ink_a = d.ink
+    }
+    if d.tint != 0L && d.x >= sb.0 && d.x + d.w <= sb.0 + sb.2 && d.y >= sb.1 && d.y + d.h <= sb.1 + sb.3 {
+      spinner_ink = d.tint
+    }
+  }
+  debug_assert(spinner_ink == comma_ui::colors().text_tertiary, "sending bot icon uses text_tertiary spinner: \{spinner_ink}")
+  // Advance shine animation and confirm ink differs from static button_secondary_fg (shining)
+  t.run_for(450.0)
+  let mut label_ink_b = 0L
+  for d in t.drawn() {
+    if d.words == sending_label {
+      label_ink_b = d.ink
+    }
+  }
+  debug_assert(label_ink_a != label_ink_b || label_ink_a == comma_ui::colors().text_quaternary, "sending bot label shines: \{label_ink_a} -> \{label_ink_b}")
+  // Clicking while sending triggers zero JoinPersonalMeeting
+  let before = fx.length()
+  t.tap(sb.0 + sb.2 / 2.0, sb.1 + sb.3 / 2.0)
+  t.run_for(100.0)
+  debug_assert(fx.length() == before, "clicking disabled sending bot dispatches nothing")
+  // Restore to idle
+  let _ = m.dispatch(comma_app_state::AppAction::PersonalMeetingJoiningLoaded([]))
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Button, label=send_label, disabled=false) is Some(_), "restored send bot clickable again")
+  t.dispose()
+}
+
+test "w4 P-415: call_bar elapsed timer uses tabular digits" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::Clock(1000000L))
+  let t = w4_page(m)
+  w4_more(m, comma_app_state::MoreAct::Call(comma_app_state::CallEvent::Dial(1000000L)))
+  w4_more(m, comma_app_state::MoreAct::Call(comma_app_state::CallEvent::Connected(1000000L)))
+  m.act(comma_app_state::AppAction::Clock(1065000L))
+  t.run_for(300.0)
+  let mut found_timer = false
+  for d in t.drawn() {
+    if d.words == "1:05" {
+      found_timer = true
+      debug_assert(d.words_look.tabular == Some(true), "call_bar timer uses tabular digits")
+    }
+  }
+  debug_assert(found_timer, "call_bar timer 1:05 rendered")
+  t.dispose()
+}

@@ -1,0 +1,689 @@
+// End-to-end consumer regression tests for Wave P-W31-SUGGESTIONS-COLLAB (P-468, P-472, P-469, P-463):
+// drives real Core + Bridge + AppModel through FakeHost and asserts user-visible state and HTTP/SSE traffic.
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+
+fn w31_probe(session : String, user : String, email : String) -> String {
+  "{\"expires_at\":2000000000,\"session_id\":\"" + session + "\",\"user\":{\"id\":\"" + user + "\",\"email\":\"" + email + "\"}}"
+}
+
+fn w31_ws(id : String, group : String, name : String, kind~ : String = "standard") -> String {
+  "{\"id\":\"" + id + "\",\"group_id\":\"" + group + "\",\"name\":\"" + name + "\",\"kind\":\"" + kind + "\",\"status\":\"ready\"}"
+}
+
+fn w31_page(rows : Array[String]) -> String {
+  "{\"data\":[" + rows.join(",") + "]}"
+}
+
+fn w31_msg(id : String, seq : Int, actor : String) -> String {
+  "{\"message_id\":\"" + id + "\",\"kind\":\"message\",\"actor_type\":\"" + actor + "\",\"seq\":" + seq.to_string() + ",\"content\":[{\"type\":\"text\",\"text\":\"msg " + id + "\"}]}"
+}
+
+fn w31_detail(group : String, conv : String, status : String, kind : String, msgs : Array[String]) -> String {
+  "{\"group_id\":\"" + group + "\",\"id\":\"" + conv + "\",\"title\":\"Task " + conv + "\",\"status\":\"" + status + "\",\"kind\":\"" + kind + "\",\"message_count\":" + msgs.length().to_string() + ",\"messages\":[" + msgs.join(",") + "]}"
+}
+
+fn w31_rig() -> (comma_core::FakeHost, comma_core::CoreSignals, Bridge) {
+  let h = comma_core::FakeHost::new(comma_core::HostInfo::{
+    channel: comma_protocol::CommaChannel::Staging,
+    client: comma_protocol::ClientIdentity::{ kind: "electron", platform: "macos", version: Some("0.0.0-test") },
+    client_kind: comma_protocol::ClientKind::Electron,
+    seed: 31L,
+    google: false,
+    timezone: None,
+  })
+  let sigs = comma_core::CoreSignals::new(h.core)
+  let b = Bridge::new(BridgePorts::{
+    core: h.core,
+    signals: sigs,
+    dispatch: fn(c : comma_core::CoreCmd) { h.cmd(c) },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::MacOS,
+    traffic_lights: true,
+  })
+  (h, sigs, b)
+}
+
+fn w31_sync(h : comma_core::FakeHost, sigs : comma_core::CoreSignals, b : Bridge) -> Unit {
+  let _ = sigs.apply(h.core)
+  b.sync()
+}
+
+fn w31_set_locale(h : comma_core::FakeHost, sigs : comma_core::CoreSignals, b : Bridge, tag : String) -> Unit {
+  h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::SaveProfileLocale(tag)))
+  let _ = w31_answer_exact(h, "PATCH", comma_protocol::PROFILE_PATH, 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"" + tag + "\"}")
+  w31_sync(h, sigs, b)
+  w31_sync(h, sigs, b)
+}
+
+fn w31_boot(extra_ws : Array[String]) -> (comma_core::FakeHost, comma_core::CoreSignals, Bridge) {
+  let (h, sigs, b) = w31_rig()
+  h.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, w31_probe("s_1", "u_1", "lin@example.com")), "session ok")
+  let ws_rows : Array[String] = [w31_ws("ws_1", "g_1", "Personal")]
+  for w in extra_ws {
+    ws_rows.push(w)
+  }
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, w31_page(ws_rows)), "workspaces ok")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile ok")
+  w31_sync(h, sigs, b)
+  (h, sigs, b)
+}
+
+fn w31_answer_exact(h : comma_core::FakeHost, method : String, path : String, status : Int, body : String) -> Bool {
+  for r in h.waiting() {
+    if r.req.method == method && r.req.path == path {
+      h.answer_id(r.id, status, [], body.to_bytes())
+      return true
+    }
+  }
+  false
+}
+
+fn w31_answer_prefix(h : comma_core::FakeHost, method : String, prefix : String, status : Int, body : String) -> Bool {
+  for r in h.waiting() {
+    if r.req.method == method && r.req.path.starts_with(prefix) {
+      h.answer_id(r.id, status, [], body.to_bytes())
+      return true
+    }
+  }
+  false
+}
+
+fn w31_waiting_count(h : comma_core::FakeHost, method : String, prefix : String) -> Int {
+  let mut n = 0
+  for r in h.waiting() {
+    if r.req.method == method && r.req.path.starts_with(prefix) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn w31_waiting_exact(h : comma_core::FakeHost, method : String, path : String) -> Int {
+  let mut n = 0
+  for r in h.waiting() {
+    if r.req.method == method && r.req.path == path {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn w31_waiting_id(h : comma_core::FakeHost, method : String, path : String) -> Int {
+  for r in h.waiting() {
+    if r.req.method == method && r.req.path == path {
+      return r.id
+    }
+  }
+  -1
+}
+
+fn w31_waiting_paths(h : comma_core::FakeHost) -> String {
+  let out : Array[String] = []
+  for r in h.waiting() {
+    out.push(r.req.method + " " + r.req.path)
+  }
+  out.join(", ")
+}
+
+fn w31_sent_count(h : comma_core::FakeHost, prefix : String) -> Int {
+  let mut n = 0
+  for r in h.sent {
+    if r.req.path.starts_with(prefix) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn w31_sent_exact(h : comma_core::FakeHost, path : String) -> Int {
+  let mut n = 0
+  for r in h.sent {
+    if r.req.path == path {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn w31_sug_ids(b : Bridge, thread : String) -> Array[String] {
+  let out : Array[String] = []
+  for s in b.model.suggestions_of(thread) {
+    out.push(s.id)
+  }
+  out
+}
+
+fn w31_mention_labels(b : Bridge) -> Array[String] {
+  let out : Array[String] = []
+  for row in b.model.more.mentions.get() {
+    if row.kind == comma_app_state::MentionKind::MentionTask {
+      out.push(row.label)
+    }
+  }
+  out
+}
+
+fn w31_answer_task_list(h : comma_core::FakeHost, group : String, rows : Array[String]) -> Bool {
+  let base = comma_protocol::task_list_path(group, None)
+  w31_answer_prefix(h, "GET", base, 200, w31_page(rows))
+}
+
+fn w31_task_row(group : String, id : String, title : String, updated_at : Int) -> String {
+  "{\"group_id\":\"" + group + "\",\"id\":\"" + id + "\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"" + title + "\",\"updated_at\":" + updated_at.to_string() + "}"
+}
+
+fn w31_open_task_with_status(h : comma_core::FakeHost, sigs : comma_core::CoreSignals, b : Bridge, group : String, conv : String, msg_id : String, status : String) -> Unit {
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(conv))))
+  w31_sync(h, sigs, b)
+  let detail_path = comma_protocol::conversation_path(group, conv)
+  debug_assert(w31_answer_exact(h, "GET", detail_path, 200, w31_detail(group, conv, status, "agent_task", [w31_msg("u0", 1, "user"), w31_msg(msg_id, 2, "agent")])), "detail " + conv)
+  w31_sync(h, sigs, b)
+}
+
+fn w31_push_participants(h : comma_core::FakeHost, stream : String, group : String, conv : String, participants : Array[String]) -> Unit {
+  let payload = "{\"type\":\"task_participant_statuses\",\"group_id\":\"" + group + "\",\"conversation_id\":\"" + conv + "\",\"bound_worker\":{\"participant_id\":\"w1\",\"name\":\"Worker\"},\"participants\":[" + participants.join(",") + "]}"
+  debug_assert(h.stream_push(stream, "event: task_participant_statuses\ndata: " + payload + "\n\n"), "pushed participants")
+}
+
+fn w31_part_json(conv : String, pid : String, role : String, state : String, waiting : Bool) -> String {
+  "{\"conversation_id\":\"" + conv + "\",\"participant_id\":\"" + pid + "\",\"name\":\"" + pid + "\",\"actor_role\":\"" + role + "\",\"state\":\"" + state + "\",\"status\":\"working\",\"waiting\":" + (if waiting { "true" } else { "false" }) + ",\"updated_at\":1720000000}"
+}
+
+test "P-468: active non-waiting participant hides suggestions immediately; waiting/idle restores or retries deferred; conv_status change revalidates without clearing other conversations" {
+  let (h, sigs, b) = w31_boot([])
+  let sug1 = "/v1/comma/groups/g_1/conversations/t_1/suggestions"
+  let sug2 = "/v1/comma/groups/g_1/conversations/t_2/suggestions"
+
+  // Seed cached suggestions for a second conversation t_2 to prove t_1's status change does not clear t_2.
+  h.cmd(comma_core::CoreCmd::ShowSuggestions("g_1", "t_2", "m2", "en"))
+  debug_assert(w31_answer_prefix(h, "POST", sug2, 200, "{\"data\":[{\"id\":\"s2\",\"label\":\"Other\",\"prompt\":\"Other\"}],\"status\":\"ready\",\"target_message_id\":\"m2\"}"), "t_2 answered")
+  h.cmd(comma_core::CoreCmd::HideSuggestions("g_1", "t_2"))
+
+  // Open t_1 with status completed and settle suggestions.
+  w31_set_locale(h, sigs, b, "en")
+  w31_open_task_with_status(h, sigs, b, "g_1", "t_1", "m1", "completed")
+  debug_assert(w31_waiting_count(h, "POST", sug1 + "?locale=en&message_id=m1") == 1, "t_1 suggestions asked")
+  debug_assert(w31_answer_exact(h, "POST", sug1 + "?locale=en&message_id=m1", 200, "{\"data\":[{\"id\":\"s1\",\"label\":\"Follow up\",\"prompt\":\"Follow up\"}],\"status\":\"ready\",\"target_message_id\":\"m1\"}"), "t_1 answered")
+  w31_sync(h, sigs, b)
+  debug_assert(w31_sug_ids(b, "t_1") == ["s1"], "t_1 suggestion shown")
+
+  let stream = comma_protocol::task_events_path("g_1", "t_1")
+  debug_assert(h.stream_accept(stream, 200, ""), "task stream accepted")
+
+  // 1) Bound worker w1 is waiting=true while router r1 is active && waiting=false (NO new message, NO draft) ->
+  //    decode_task_line_status picks w1 (waiting=true), so ONLY the participants loop catches r1!
+  w31_push_participants(h, stream, "g_1", "t_1", [
+    w31_part_json("t_1", "w1", "worker", "active", true),
+    w31_part_json("t_1", "r1", "router", "active", false),
+  ])
+  w31_sync(h, sigs, b)
+  debug_assert(h.core.chat_suggestions("g_1", "t_1") == None, "core hides suggestions while non-bound router is active non-waiting")
+  debug_assert(w31_sug_ids(b, "t_1").length() == 0, "AppModel hides suggestions while non-bound router is active non-waiting")
+
+  // 2) Router flips to waiting=true (both waiting) -> restored immediately with 0 extra HTTP requests!
+  let sent_before_wait = w31_sent_count(h, sug1)
+  w31_push_participants(h, stream, "g_1", "t_1", [
+    w31_part_json("t_1", "w1", "worker", "active", true),
+    w31_part_json("t_1", "r1", "router", "active", true),
+  ])
+  w31_sync(h, sigs, b)
+  debug_assert(w31_sug_ids(b, "t_1") == ["s1"], "waiting=true restores cached suggestions")
+  debug_assert(w31_sent_count(h, sug1) == sent_before_wait, "no extra suggestions POST when returning to waiting")
+
+  // 3) Bound worker active non-waiting hides; cleared/idle restores.
+  w31_push_participants(h, stream, "g_1", "t_1", [w31_part_json("t_1", "w1", "worker", "active", false)])
+  w31_sync(h, sigs, b)
+  debug_assert(w31_sug_ids(b, "t_1").length() == 0, "worker active non-waiting hides suggestions")
+  w31_push_participants(h, stream, "g_1", "t_1", [])
+  w31_sync(h, sigs, b)
+  debug_assert(w31_sug_ids(b, "t_1") == ["s1"], "idle restores cached suggestions")
+
+  // 4) Deferred while active non-waiting retries once participant transitions to idle.
+  w31_set_locale(h, sigs, b, "zh-CN")
+  w31_push_participants(h, stream, "g_1", "t_1", [w31_part_json("t_1", "w1", "worker", "active", false)])
+  debug_assert(w31_answer_exact(h, "POST", sug1 + "?locale=zh-CN&message_id=m1", 200, "{\"data\":[],\"status\":\"deferred\"}"), "zh deferred while busy")
+  w31_sync(h, sigs, b)
+  debug_assert(w31_waiting_count(h, "POST", sug1 + "?locale=zh-CN&message_id=m1") == 0, "deferred does not spin while still busy")
+  w31_push_participants(h, stream, "g_1", "t_1", [])
+  w31_sync(h, sigs, b)
+  debug_assert(w31_waiting_count(h, "POST", sug1 + "?locale=zh-CN&message_id=m1") == 1, "deferred retries on idle transition")
+  debug_assert(w31_answer_exact(h, "POST", sug1 + "?locale=zh-CN&message_id=m1", 200, "{\"data\":[{\"id\":\"s1z\",\"label\":\"继续\",\"prompt\":\"继续\"}],\"status\":\"ready\",\"target_message_id\":\"m1\"}"), "zh answered")
+  w31_sync(h, sigs, b)
+  debug_assert(w31_sug_ids(b, "t_1") == ["s1z"], "zh suggestion shown after deferred retry")
+
+  // Switch back to en (cached) so we verify conv_status change triggers conditional revalidation with known_target_message_id.
+  w31_set_locale(h, sigs, b, "en")
+  debug_assert(w31_sug_ids(b, "t_1") == ["s1"], "en cache hit")
+
+  // 5) Only conversation.status changes (completed -> ready_for_review, SAME seq=2, SAME message_id=m1).
+  debug_assert(h.stream_push(stream, "data: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"g_1\",\"kind\":\"agent_task\",\"version\":\"v2\"}\n\n"), "list invalidated")
+  debug_assert(w31_answer_prefix(h, "GET", comma_protocol::conversation_path("g_1", "t_1") + "?", 200, w31_detail("g_1", "t_1", "ready_for_review", "agent_task", [w31_msg("u0", 1, "user"), w31_msg("m1", 2, "agent")])), "detail status updated; waiting=" + w31_waiting_paths(h))
+  w31_sync(h, sigs, b)
+  debug_assert(w31_sug_ids(b, "t_1").length() == 0, "status change hides stale suggestions during revalidation")
+  debug_assert(w31_waiting_count(h, "POST", sug1 + "?locale=en&message_id=m1&known_target_message_id=m1") == 1, "status change triggers conditional revalidation")
+  debug_assert(w31_answer_exact(h, "POST", sug1 + "?locale=en&message_id=m1&known_target_message_id=m1", 200, "{\"data\":[],\"status\":\"unchanged\",\"target_message_id\":\"m1\"}"), "unchanged")
+  w31_sync(h, sigs, b)
+  debug_assert(w31_sug_ids(b, "t_1") == ["s1"], "unchanged restores kept suggestions")
+
+  // 6) Leave and re-Show within 30s when only conv_status changed -> EXACTLY 1 conditional POST and first unchanged restores.
+  let cond_path = sug1 + "?locale=en&message_id=m1&known_target_message_id=m1"
+  let cond_before = w31_sent_exact(h, cond_path)
+  h.cmd(comma_core::CoreCmd::HideSuggestions("g_1", "t_1"))
+  h.advance(10000L)
+  debug_assert(h.stream_push(stream, "data: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"g_1\",\"kind\":\"agent_task\",\"version\":\"v3\"}\n\n"), "list invalidated while away")
+  debug_assert(w31_answer_prefix(h, "GET", comma_protocol::conversation_path("g_1", "t_1") + "?", 200, w31_detail("g_1", "t_1", "completed", "agent_task", [w31_msg("u0", 1, "user"), w31_msg("m1", 2, "agent")])), "detail status updated while away")
+  h.cmd(comma_core::CoreCmd::ShowSuggestions("g_1", "t_1", "m1", "en"))
+  w31_sync(h, sigs, b)
+  debug_assert(w31_waiting_exact(h, "POST", cond_path) == 1, "re-Show issues exactly 1 conditional POST")
+  debug_assert(w31_sent_exact(h, cond_path) == cond_before + 1, "no duplicate conditional POST on re-Show")
+  debug_assert(w31_answer_exact(h, "POST", cond_path, 200, "{\"data\":[],\"status\":\"unchanged\",\"target_message_id\":\"m1\"}"), "first unchanged answered")
+  w31_sync(h, sigs, b)
+  debug_assert(w31_sug_ids(b, "t_1") == ["s1"], "first unchanged immediately restores kept suggestions")
+
+  // Verify t_2's cache was NOT cleared by t_1's status change.
+  let sent_t2_before = w31_sent_count(h, sug2)
+  h.cmd(comma_core::CoreCmd::ShowSuggestions("g_1", "t_2", "m2", "en"))
+  debug_assert(w31_sent_count(h, sug2) == sent_t2_before, "t_2 cache preserved")
+  match h.core.chat_suggestions("g_1", "t_2") {
+    Some(xs) => debug_assert(xs.length() == 1 && xs[0].id == "s2", "t_2 item preserved")
+    None => debug_assert(false, "t_2 cache missing")
+  }
+}
+
+test "P-468: standalone user_chat participant_status active non-waiting hides suggestions; waiting or cleared restores" {
+  let (h, sigs, b) = w31_boot([])
+  let sug_uc = "/v1/comma/groups/g_1/conversations/uc_1/suggestions"
+  h.cmd(comma_core::CoreCmd::OpenChat("g_1", "uc_1"))
+  debug_assert(w31_answer_exact(h, "GET", comma_protocol::conversation_path("g_1", "uc_1"), 200, w31_detail("g_1", "uc_1", "active", "user_chat", [w31_msg("u0", 1, "user"), w31_msg("mu1", 2, "agent")])), "user_chat detail ok")
+  let uc_ev = comma_protocol::conversation_events_path("g_1", "uc_1", None)
+  debug_assert(h.stream_accept(uc_ev, 200, ""), "user_chat stream accepted")
+  h.cmd(comma_core::CoreCmd::ShowSuggestions("g_1", "uc_1", "mu1", "en"))
+  debug_assert(w31_answer_exact(h, "POST", sug_uc + "?locale=en&message_id=mu1", 200, "{\"data\":[{\"id\":\"u1\",\"label\":\"Reply\",\"prompt\":\"Reply\"}],\"status\":\"ready\",\"target_message_id\":\"mu1\"}"), "uc suggestions ready")
+  w31_sync(h, sigs, b)
+  match h.core.chat_suggestions("g_1", "uc_1") {
+    Some(xs) => debug_assert(xs.length() == 1 && xs[0].id == "u1", "uc suggestion shown")
+    None => debug_assert(false, "expected uc suggestion")
+  }
+
+  // Single participant_status (received_statuses == false) active && !waiting hides immediately.
+  debug_assert(h.stream_push(uc_ev, "data: {\"type\":\"participant_status\",\"conversation_id\":\"uc_1\",\"participant_id\":\"uw1\",\"state\":\"active\",\"status\":\"working\",\"waiting\":false,\"updated_at\":1720000000}\n\n"), "push active non-waiting")
+  debug_assert(h.core.chat_suggestions("g_1", "uc_1") == None, "user_chat single participant_status active non-waiting hides suggestions")
+
+  // Flip to waiting=true -> restores with 0 extra POSTs.
+  let uc_sent = w31_sent_count(h, sug_uc)
+  debug_assert(h.stream_push(uc_ev, "data: {\"type\":\"participant_status\",\"conversation_id\":\"uc_1\",\"participant_id\":\"uw1\",\"state\":\"active\",\"status\":\"waiting\",\"waiting\":true,\"updated_at\":1720000001}\n\n"), "push waiting=true")
+  match h.core.chat_suggestions("g_1", "uc_1") {
+    Some(xs) => debug_assert(xs.length() == 1 && xs[0].id == "u1", "waiting=true restores user_chat suggestions")
+    None => debug_assert(false, "expected restored uc suggestion")
+  }
+  debug_assert(w31_sent_count(h, sug_uc) == uc_sent, "no extra POST on waiting=true")
+
+  // Active non-waiting again, then participant_status_cleared restores.
+  debug_assert(h.stream_push(uc_ev, "data: {\"type\":\"participant_status\",\"conversation_id\":\"uc_1\",\"participant_id\":\"uw1\",\"state\":\"active\",\"status\":\"working\",\"waiting\":false,\"updated_at\":1720000002}\n\n"), "push active non-waiting again")
+  debug_assert(h.core.chat_suggestions("g_1", "uc_1") == None, "user_chat hidden again")
+  debug_assert(h.stream_push(uc_ev, "data: {\"type\":\"participant_status_cleared\",\"conversation_id\":\"uc_1\",\"participant_id\":\"uw1\",\"reason\":\"owner_unavailable\"}\n\n"), "push cleared")
+  match h.core.chat_suggestions("g_1", "uc_1") {
+    Some(xs) => debug_assert(xs.length() == 1 && xs[0].id == "u1", "participant_status_cleared restores user_chat suggestions")
+    None => debug_assert(false, "expected restored uc suggestion after clear")
+  }
+  debug_assert(w31_sent_count(h, sug_uc) == uc_sent, "no extra POST on participant_status_cleared")
+}
+
+test "P-472: dismissing suggestions in en keeps zh-CN visible and preserves en dismissal across Bridge -> AppState" {
+  let (h, sigs, b) = w31_boot([])
+  let sug_path = "/v1/comma/groups/g_1/conversations/t_1/suggestions"
+  w31_set_locale(h, sigs, b, "en")
+  w31_open_task_with_status(h, sigs, b, "g_1", "t_1", "m1", "completed")
+  debug_assert(w31_answer_exact(h, "POST", sug_path + "?locale=en&message_id=m1", 200, "{\"data\":[{\"id\":\"en1\",\"label\":\"Next EN\",\"prompt\":\"Next EN\"}],\"status\":\"ready\",\"target_message_id\":\"m1\"}"), "en suggestions")
+  w31_sync(h, sigs, b)
+  debug_assert(w31_sug_ids(b, "t_1") == ["en1"], "en shown")
+
+  // Dismiss in en via AcceptSuggestion (keeps same settled turn m1, no pending send).
+  b.act(comma_app_state::AppAction::AcceptSuggestion("t_1", "en1"))
+  w31_sync(h, sigs, b)
+  debug_assert(w31_sug_ids(b, "t_1").length() == 0, "en dismissed")
+
+  // Switch to zh-CN on the exact same conversation and settled turn m1.
+  w31_set_locale(h, sigs, b, "zh-CN")
+  debug_assert(w31_answer_exact(h, "POST", sug_path + "?locale=zh-CN&message_id=m1", 200, "{\"data\":[{\"id\":\"zh1\",\"label\":\"下一步中文\",\"prompt\":\"下一步中文\"}],\"status\":\"ready\",\"target_message_id\":\"m1\"}"), "zh suggestions")
+  w31_sync(h, sigs, b)
+  debug_assert(w31_sug_ids(b, "t_1") == ["zh1"], "zh-CN suggestions remain visible after en dismissal")
+
+  // Switch back to en -> hits core cache (0 extra requests), and en dismissal is STILL respected.
+  let en_sent_before = w31_sent_count(h, sug_path + "?locale=en&message_id=m1")
+  w31_set_locale(h, sigs, b, "en")
+  debug_assert(w31_sent_count(h, sug_path + "?locale=en&message_id=m1") == en_sent_before, "en cache reused")
+  debug_assert(w31_sug_ids(b, "t_1").length() == 0, "original en dismissal preserved after switching back")
+}
+
+test "P-469: collaborator viewing joined task in external host group emits 0 host-group HTTP/SSE/retry requests while own workspace task still requests" {
+  let (h, sigs, b) = w31_boot([w31_ws("ws_team", "g_team", "Team", kind="team")])
+  // Pre-seed cached suggestions for g_host3/t_ext3 AND an open stream with pending card + in-flight suggestions POST
+  // for g_host/t_ext BEFORE memberships settle (initial memberships 500 lets open_chat_now run so real Bridge
+  // MoreCmd::OpenTaskIn auto-subscribes WatchRequests).
+  let collab_path = comma_protocol::collaborations_of_path("ws_1")
+  let ev_ext = comma_protocol::agent_requests_events_path("g_host", "t_ext")
+  let sug_ext = "/v1/comma/groups/g_host/conversations/t_ext/suggestions"
+  let sug_ext3 = "/v1/comma/groups/g_host3/conversations/t_ext3/suggestions"
+
+  h.cmd(comma_core::CoreCmd::OpenTaskIn("g_host3", "t_ext3"))
+  debug_assert(w31_answer_exact(h, "GET", collab_path, 500, "{}"), "initial memberships 500 for t_ext3")
+  h.cmd(comma_core::CoreCmd::ShowSuggestions("g_host3", "t_ext3", "m3", "en"))
+  debug_assert(w31_answer_exact(h, "POST", sug_ext3 + "?locale=en&message_id=m3", 200, "{\"data\":[{\"id\":\"stale3\",\"label\":\"Stale\",\"prompt\":\"Stale\"}],\"status\":\"ready\",\"target_message_id\":\"m3\"}"), "t_ext3 cached before memberships")
+  h.cmd(comma_core::CoreCmd::HideSuggestions("g_host3", "t_ext3"))
+
+  // (a) Real Bridge OpenLink(LinkTask) opens g_host/t_ext and auto-subscribes WatchRequests -> receives pending AgentRequest card.
+  b.act(comma_app_state::AppAction::OpenLink(comma_app_state::AppLink::LinkTask("ws_1", "g_host", "t_ext")))
+  debug_assert(w31_answer_exact(h, "GET", collab_path, 500, "{}"), "initial memberships 500 for t_ext")
+  w31_sync(h, sigs, b)
+  debug_assert(h.stream_open(ev_ext), "Bridge auto-subscribed WatchRequests for opened task")
+  debug_assert(h.stream_accept(ev_ext, 200, ""), "ext requests stream opened before memberships")
+  let snap = "{\"data\":[" +
+    "{\"id\":\"rq_ext\",\"type\":\"location\",\"status\":\"pending\",\"location\":{\"reason\":\"near me\"}}," +
+    "{\"id\":\"rq_err\",\"type\":\"location\",\"status\":\"pending\",\"location\":{\"reason\":\"err\"}}," +
+    "{\"id\":\"rq_to\",\"type\":\"location\",\"status\":\"pending\",\"location\":{\"reason\":\"timeout\"}}" +
+    "]}"
+  debug_assert(h.stream_push(ev_ext, "event: snapshot\ndata: " + snap + "\n\n"), "ext pending cards pushed")
+  debug_assert(h.core.chat_cards("t_ext").requests.length() == 3, "pending cards visible before memberships settle")
+
+  // Fire in-flight DeclineRequest POSTs before memberships arrive (covering 200 receipt, 500 error, and 30s timeout).
+  h.cmd(comma_core::CoreCmd::DeclineRequest("g_host", "t_ext", "rq_ext"))
+  h.cmd(comma_core::CoreCmd::DeclineRequest("g_host", "t_ext", "rq_err"))
+  h.cmd(comma_core::CoreCmd::DeclineRequest("g_host", "t_ext", "rq_to"))
+  let decline_ok_id = w31_waiting_id(h, "POST", "/v1/comma/groups/g_host/conversations/t_ext/requests/rq_ext/decline")
+  let decline_err_id = w31_waiting_id(h, "POST", "/v1/comma/groups/g_host/conversations/t_ext/requests/rq_err/decline")
+  let decline_to_id = w31_waiting_id(h, "POST", "/v1/comma/groups/g_host/conversations/t_ext/requests/rq_to/decline")
+  debug_assert(decline_ok_id >= 0 && decline_err_id >= 0 && decline_to_id >= 0, "decline POSTs waiting before memberships")
+  debug_assert(h.core.chat_cards("t_ext").requests_busy.length() == 3, "decline requests marked busy")
+
+  // Fire an in-flight suggestions POST before memberships arrive; capture its id so we can deliver a late response.
+  h.cmd(comma_core::CoreCmd::ShowSuggestions("g_host", "t_ext", "m1", "en"))
+  let late_sug_id = w31_waiting_id(h, "POST", sug_ext + "?locale=en&message_id=m1")
+  debug_assert(late_sug_id >= 0, "in-flight suggestions POST exists before memberships")
+
+  // Now memberships arrive marking g_host and g_host3 as external host groups (and g_team as own workspace).
+  h.cmd(comma_core::CoreCmd::TaskWork(comma_core::TaskWorkCmd::ReadMemberships))
+  let memberships_json = "{\"data\":[" +
+    "{\"id\":\"m_ext\",\"status\":\"active\",\"title\":\"External\",\"task\":{\"id\":\"t_ext\",\"group_id\":\"g_host\",\"workspace_id\":\"ws_host\"},\"host\":null,\"members\":[]}," +
+    "{\"id\":\"m_ext3\",\"status\":\"active\",\"title\":\"External 3\",\"task\":{\"id\":\"t_ext3\",\"group_id\":\"g_host3\",\"workspace_id\":\"ws_host3\"},\"host\":null,\"members\":[]}," +
+    "{\"id\":\"m_own\",\"status\":\"active\",\"title\":\"Own Team\",\"task\":{\"id\":\"t_team\",\"group_id\":\"g_team\",\"workspace_id\":\"ws_team\"},\"host\":null,\"members\":[]}" +
+    "]}"
+  debug_assert(w31_answer_exact(h, "GET", collab_path, 200, memberships_json), "memberships ok")
+  w31_sync(h, sigs, b)
+
+  // Verify (a): stream closed, pending card/busy/failures cleared, not_found, late decline 200/500/30s-timeout
+  // and late suggestions POST all dropped without rewriting cards/failures/action_error.
+  debug_assert(!h.stream_open(ev_ext), "ext stream closed when memberships arrive")
+  let ext_cards = h.core.chat_cards("t_ext")
+  debug_assert(ext_cards.requests.length() == 0 && ext_cards.requests_busy.length() == 0 && ext_cards.request_failures.length() == 0, "pending card, busy, and failures cleared")
+  debug_assert(ext_cards.requests_error && !ext_cards.requests_loading && ext_cards.request_error == Some("not_found"), "external requests feed settles locally as not_found")
+  for r in h.waiting() {
+    debug_assert(r.id != decline_ok_id && r.id != decline_err_id && r.id != decline_to_id, "cancelled DeclineRequest aborted out of waiting queue")
+  }
+  let host_sent_after_members = w31_sent_count(h, "/v1/comma/groups/g_host/")
+  h.answer_id(decline_ok_id, 200, [], "{\"id\":\"rq_ext\",\"type\":\"location\",\"status\":\"cancelled\",\"outcome\":\"declined\",\"location\":{\"reason\":\"near me\"}}".to_bytes())
+  let ext_cards_ok = h.core.chat_cards("t_ext")
+  debug_assert(ext_cards_ok.requests.length() == 0 && ext_cards_ok.requests_busy.length() == 0 && ext_cards_ok.request_failures.length() == 0 && ext_cards_ok.request_error == Some("not_found"), "late decline 200 receipt dropped")
+  h.answer_id(decline_err_id, 500, [], "{\"error\":{\"code\":\"server_error\",\"message\":\"boom\"}}".to_bytes())
+  let ext_cards_err = h.core.chat_cards("t_ext")
+  debug_assert(ext_cards_err.requests.length() == 0 && ext_cards_err.requests_busy.length() == 0 && ext_cards_err.request_failures.length() == 0 && ext_cards_err.request_error == Some("not_found"), "late decline 500 error dropped")
+  h.answer_id(late_sug_id, 200, [], "{\"data\":[{\"id\":\"leak\",\"label\":\"Leak\",\"prompt\":\"Leak\"}],\"status\":\"ready\",\"target_message_id\":\"m1\"}".to_bytes())
+  w31_sync(h, sigs, b)
+  debug_assert(h.core.chat_suggestions("g_host", "t_ext") == Some([]), "late POST response dropped after memberships")
+  h.advance(60000L)
+  w31_sync(h, sigs, b)
+  let ext_cards_to = h.core.chat_cards("t_ext")
+  debug_assert(ext_cards_to.requests.length() == 0 && ext_cards_to.requests_busy.length() == 0 && ext_cards_to.request_failures.length() == 0 && ext_cards_to.request_error == Some("not_found"), "cancelled decline 30s timeout cannot overwrite not_found")
+  debug_assert(w31_sent_count(h, "/v1/comma/groups/g_host/") == host_sent_after_members, "no 404 retry loop to g_host")
+
+  // Verify (c): cached AND busy ShowSuggestions bypasses are refused locally with 0 HTTP.
+  let host3_sent_before = w31_sent_count(h, "/v1/comma/groups/g_host3/")
+  h.cmd(comma_core::CoreCmd::ShowSuggestions("g_host3", "t_ext3", "m3", "en"))
+  w31_sync(h, sigs, b)
+  debug_assert(w31_sent_count(h, "/v1/comma/groups/g_host3/") == host3_sent_before, "cached external host group emits 0 suggestions POST")
+  debug_assert(h.core.chat_suggestions("g_host3", "t_ext3") == Some([]), "cached external host group suggestions cleared locally")
+
+  // Busy bypass: answer t_ext detail, queue a pending send so chat_busy is true, then call ShowSuggestions ->
+  // refused locally without arming recheck, and still 0 POSTs after failing send back to idle.
+  let _ = w31_answer_prefix(h, "GET", comma_protocol::conversation_path("g_host", "t_ext"), 200, w31_detail("g_host", "t_ext", "completed", "agent_task", [w31_msg("u0", 1, "user"), w31_msg("m1", 2, "agent")]))
+  let _ = w31_answer_prefix(h, "GET", "/v1/comma/collaborations/g_host/t_ext", 200, w31_detail("g_host", "t_ext", "completed", "agent_task", [w31_msg("u0", 1, "user"), w31_msg("m1", 2, "agent")]))
+  h.cmd(comma_core::CoreCmd::HideSuggestions("g_host", "t_ext"))
+  h.cmd(comma_core::CoreCmd::SetComposer("t_ext", "msg"))
+  h.cmd(comma_core::CoreCmd::Send("t_ext"))
+  debug_assert(w31_waiting_count(h, "POST", "/v1/comma/collaborations/g_host/t_ext/messages") + w31_waiting_count(h, "POST", "/v1/comma/groups/g_host/conversations/t_ext/messages") >= 1, "t_ext send queued so chat is busy; waiting=" + w31_waiting_paths(h))
+  let ext_sug_before_busy = w31_sent_count(h, sug_ext)
+  h.cmd(comma_core::CoreCmd::ShowSuggestions("g_host", "t_ext", "m_busy", "en"))
+  w31_sync(h, sigs, b)
+  debug_assert(h.core.chat_suggestions("g_host", "t_ext") == Some([]), "busy external host group settles locally as empty")
+  debug_assert(w31_sent_count(h, sug_ext) == ext_sug_before_busy, "busy external host group emits 0 suggestions POST")
+  let _ = h.fail("POST", "/v1/comma/collaborations/", "offline")
+  let _ = h.fail("POST", "/v1/comma/groups/g_host/", "offline")
+  h.advance(60000L)
+  w31_sync(h, sigs, b)
+  debug_assert(w31_sent_count(h, sug_ext) == ext_sug_before_busy, "no recheck POST armed after busy returns to idle")
+  debug_assert(w31_sent_count(h, sug_ext) == 1, "only the pre-membership suggestions POST was ever sent for g_host")
+
+  // Reverse assertion: own workspace normal task (g_1) AND own team workspace task with active membership (g_team) still send real requests.
+  h.cmd(comma_core::CoreCmd::WatchRequests("g_1", "t_own"))
+  h.cmd(comma_core::CoreCmd::ShowSuggestions("g_1", "t_own", "m2", "en"))
+  h.cmd(comma_core::CoreCmd::WatchRequests("g_team", "t_team"))
+  h.cmd(comma_core::CoreCmd::ShowSuggestions("g_team", "t_team", "m3", "en"))
+  w31_sync(h, sigs, b)
+  debug_assert(w31_sent_count(h, comma_protocol::agent_requests_events_path("g_1", "t_own")) == 1, "own workspace task opens requests stream")
+  debug_assert(w31_sent_count(h, "/v1/comma/groups/g_1/conversations/t_own/suggestions") == 1, "own workspace task requests suggestions")
+  debug_assert(w31_sent_count(h, comma_protocol::agent_requests_events_path("g_team", "t_team")) == 1, "own team workspace task with membership still opens requests stream")
+  debug_assert(w31_sent_count(h, "/v1/comma/groups/g_team/conversations/t_team/suggestions") == 1, "own team workspace task with membership still requests suggestions")
+
+  // (b) Dedicated Bridge rig: g_host2/t_ext2 stays the active open_conv (watching == true) when stream_accept(404)
+  // arms a 1s reconnect timer, then memberships arrive -> timer invalidated, 0 reconnects after 60s.
+  let (h2, sigs2, b2) = w31_boot([])
+  let ev_ext2 = comma_protocol::agent_requests_events_path("g_host2", "t_ext2")
+  b2.act(comma_app_state::AppAction::OpenLink(comma_app_state::AppLink::LinkTask("ws_1", "g_host2", "t_ext2")))
+  debug_assert(w31_answer_exact(h2, "GET", collab_path, 500, "{}"), "initial memberships 500 for t_ext2")
+  w31_sync(h2, sigs2, b2)
+  debug_assert(h2.stream_open(ev_ext2), "Bridge auto-subscribed WatchRequests for g_host2/t_ext2")
+  debug_assert(h2.stream_accept(ev_ext2, 404, "{\"error\":\"not_found\"}"), "404 injected on g_host2 stream")
+  let host2_sent_before = w31_sent_count(h2, "/v1/comma/groups/g_host2/")
+  h2.cmd(comma_core::CoreCmd::TaskWork(comma_core::TaskWorkCmd::ReadMemberships))
+  let memberships_json2 = "{\"data\":[{\"id\":\"m_ext2\",\"status\":\"active\",\"title\":\"External 2\",\"task\":{\"id\":\"t_ext2\",\"group_id\":\"g_host2\",\"workspace_id\":\"ws_host2\"},\"host\":null,\"members\":[]}]}"
+  debug_assert(w31_answer_exact(h2, "GET", collab_path, 200, memberships_json2), "memberships 2 ok")
+  h2.advance(60000L)
+  w31_sync(h2, sigs2, b2)
+  debug_assert(w31_sent_count(h2, "/v1/comma/groups/g_host2/") == host2_sent_before, "404 on joined external host group does not retry")
+  let ext2_cards = h2.core.chat_cards("t_ext2")
+  debug_assert(ext2_cards.requests_error && ext2_cards.request_error == Some("not_found") && ext2_cards.requests.length() == 0, "race feed settles as not_found")
+}
+
+test "P-469: already-active external host group emits 0 requests from first open through 60s" {
+  let (h, sigs, b) = w31_boot([w31_ws("ws_team", "g_team", "Team", kind="team")])
+  let collab_path = comma_protocol::collaborations_of_path("ws_1")
+  h.cmd(comma_core::CoreCmd::TaskWork(comma_core::TaskWorkCmd::ReadMemberships))
+  let memberships_json = "{\"data\":[" +
+    "{\"id\":\"m_known\",\"status\":\"active\",\"title\":\"External Known\",\"task\":{\"id\":\"t_known\",\"group_id\":\"g_host\",\"workspace_id\":\"ws_host\"},\"host\":null,\"members\":[]}," +
+    "{\"id\":\"m_own\",\"status\":\"active\",\"title\":\"Own Team\",\"task\":{\"id\":\"t_team\",\"group_id\":\"g_team\",\"workspace_id\":\"ws_team\"},\"host\":null,\"members\":[]}" +
+    "]}"
+  debug_assert(w31_answer_exact(h, "GET", collab_path, 200, memberships_json), "memberships preloaded")
+  w31_sync(h, sigs, b)
+
+  // Open via real Bridge OpenLink(LinkTask) and answer member-route detail with a settled agent reply.
+  b.act(comma_app_state::AppAction::OpenLink(comma_app_state::AppLink::LinkTask("ws_1", "g_host", "t_known")))
+  w31_sync(h, sigs, b)
+  debug_assert(w31_answer_prefix(h, "GET", "/v1/comma/collaborations/g_host/t_known", 200, w31_detail("g_host", "t_known", "completed", "agent_task", [w31_msg("u0", 1, "user"), w31_msg("m1", 2, "agent")])), "member detail ok")
+  w31_sync(h, sigs, b)
+
+  // From t=0 through 60s: 0 host-group HTTP/SSE requests, local not_found cards, empty suggestions.
+  debug_assert(w31_sent_count(h, "/v1/comma/groups/g_host/") == 0, "0 host-group requests at first open")
+  let cards0 = h.core.chat_cards("t_known")
+  debug_assert(cards0.requests_error && !cards0.requests_loading && cards0.request_error == Some("not_found") && cards0.requests.length() == 0, "first open settles requests feed as not_found")
+  debug_assert(h.core.chat_suggestions("g_host", "t_known") == Some([]) && w31_sug_ids(b, "t_known").length() == 0, "first open settles suggestions locally as empty")
+  h.advance(60000L)
+  w31_sync(h, sigs, b)
+  debug_assert(w31_sent_count(h, "/v1/comma/groups/g_host/") == 0, "0 host-group requests after 60s")
+}
+
+test "P-469: accepting invited collaboration immediately refuses open host-group stream, cards, and suggestions before refresh GET settles" {
+  let (h, sigs, b) = w31_boot([])
+  let collab_path = comma_protocol::collaborations_of_path("ws_1")
+  let ev_acc = comma_protocol::agent_requests_events_path("g_host_acc", "t_acc")
+  let sug_acc = "/v1/comma/groups/g_host_acc/conversations/t_acc/suggestions"
+
+  // Load an invited collaboration row into extra.collabs.
+  h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::Open("incoming_requests")))
+  let invited_json = "{\"data\":[{\"id\":\"col_acc\",\"status\":\"invited\",\"title\":\"Joint Task\",\"task\":{\"id\":\"t_acc\",\"group_id\":\"g_host_acc\",\"workspace_id\":\"ws_host_acc\"},\"host\":{\"id\":\"u_h\",\"name\":\"Maya\",\"avatar_id\":\"\"},\"members\":[],\"invited_at\":1720000000}]}"
+  debug_assert(w31_answer_exact(h, "GET", collab_path, 200, invited_json), "invited collab loaded")
+  w31_sync(h, sigs, b)
+
+  // Deep-link open while still invited (initial memberships GET fails 500 so stream and suggestions open).
+  b.act(comma_app_state::AppAction::OpenLink(comma_app_state::AppLink::LinkTask("ws_1", "g_host_acc", "t_acc")))
+  debug_assert(w31_answer_exact(h, "GET", collab_path, 500, "{}"), "initial memberships 500")
+  w31_sync(h, sigs, b)
+  debug_assert(h.stream_open(ev_acc), "stream opened before accept")
+  debug_assert(h.stream_accept(ev_acc, 200, ""), "stream accepted")
+  debug_assert(h.stream_push(ev_acc, "event: snapshot\ndata: {\"data\":[{\"id\":\"rq_acc\",\"type\":\"location\",\"status\":\"pending\",\"location\":{\"reason\":\"near\"}}]}\n\n"), "pending card pushed")
+  debug_assert(h.core.chat_cards("t_acc").requests.length() == 1, "pending card visible before accept")
+  h.cmd(comma_core::CoreCmd::ShowSuggestions("g_host_acc", "t_acc", "m1", "en"))
+  debug_assert(w31_answer_exact(h, "POST", sug_acc + "?locale=en&message_id=m1", 200, "{\"data\":[{\"id\":\"acc1\",\"label\":\"Go\",\"prompt\":\"Go\"}],\"status\":\"ready\",\"target_message_id\":\"m1\"}"), "suggestions ready before accept")
+  match h.core.chat_suggestions("g_host_acc", "t_acc") {
+    Some(xs) => debug_assert(xs.length() == 1 && xs[0].id == "acc1", "suggestion visible before accept")
+    None => debug_assert(false, "expected suggestion before accept")
+  }
+
+  // Accept invitation 200 while the follow-up refresh GET is still pending -> MUST immediately clear everything!
+  h.cmd(comma_core::CoreCmd::ChatMore(comma_core::ChatMoreCmd::AnswerCollaboration("col_acc", "accept")))
+  debug_assert(w31_answer_exact(h, "POST", "/v1/comma/collaborations/col_acc/accept", 200, "{\"id\":\"col_acc\",\"status\":\"active\"}"), "accept 200")
+  let refresh_id = w31_waiting_id(h, "GET", collab_path)
+  debug_assert(refresh_id >= 0, "follow-up memberships refresh GET still pending")
+  let sent_after_accept = w31_sent_count(h, "/v1/comma/groups/g_host_acc/")
+  debug_assert(!h.stream_open(ev_acc), "stream closed immediately on accept 200")
+  let acc_cards = h.core.chat_cards("t_acc")
+  debug_assert(acc_cards.requests.length() == 0 && acc_cards.requests_busy.length() == 0 && acc_cards.request_failures.length() == 0 && acc_cards.requests_error && acc_cards.request_error == Some("not_found"), "cards cleared and not_found immediately on accept 200")
+  debug_assert(h.core.chat_suggestions("g_host_acc", "t_acc") == Some([]), "suggestions cleared immediately on accept 200")
+
+  // Even when the follow-up refresh GET returns 500, state stays cleared with 0 retries after 60s.
+  h.answer_id(refresh_id, 500, [], "{}".to_bytes())
+  h.advance(60000L)
+  w31_sync(h, sigs, b)
+  debug_assert(w31_sent_count(h, "/v1/comma/groups/g_host_acc/") == sent_after_accept, "no host-group requests after refresh 500")
+  let acc_cards2 = h.core.chat_cards("t_acc")
+  debug_assert(acc_cards2.requests.length() == 0 && acc_cards2.request_error == Some("not_found"), "cards stay cleared after refresh 500")
+  debug_assert(h.core.chat_suggestions("g_host_acc", "t_acc") == Some([]), "suggestions stay empty after refresh 500")
+}
+
+test "P-469: own-group concurrent card 404 does not stick sibling card busy" {
+  let (h, sigs, b) = w31_boot([])
+  let ev = comma_protocol::agent_requests_events_path("g_1", "t_own_cards")
+  let dec_a = "/v1/comma/groups/g_1/conversations/t_own_cards/requests/rq_a/decline"
+  let dec_b = "/v1/comma/groups/g_1/conversations/t_own_cards/requests/rq_b/decline"
+  h.cmd(comma_core::CoreCmd::OpenChat("g_1", "t_own_cards"))
+  h.cmd(comma_core::CoreCmd::WatchRequests("g_1", "t_own_cards"))
+  debug_assert(h.stream_accept(ev, 200, ""), "own stream accepted")
+  let snap = "{\"data\":[" +
+    "{\"id\":\"rq_a\",\"type\":\"location\",\"status\":\"pending\",\"location\":{\"reason\":\"a\"}}," +
+    "{\"id\":\"rq_b\",\"type\":\"location\",\"status\":\"pending\",\"location\":{\"reason\":\"b\"}}" +
+    "]}"
+  debug_assert(h.stream_push(ev, "event: snapshot\ndata: " + snap + "\n\n"), "two pending cards pushed")
+  h.cmd(comma_core::CoreCmd::DeclineRequest("g_1", "t_own_cards", "rq_a"))
+  h.cmd(comma_core::CoreCmd::DeclineRequest("g_1", "t_own_cards", "rq_b"))
+  let id_a = w31_waiting_id(h, "POST", dec_a)
+  let id_b = w31_waiting_id(h, "POST", dec_b)
+  debug_assert(id_a >= 0 && id_b >= 0, "both decline POSTs in flight")
+  debug_assert(h.core.chat_cards("t_own_cards").requests_busy.length() == 2, "both cards busy")
+
+  // Card A returns 404 (sets shared action_error = Some("not_found")); card B returns 500 afterwards.
+  h.answer_id(id_a, 404, [], "{\"error\":{\"code\":\"not_found\",\"message\":\"gone\"}}".to_bytes())
+  let after_a = h.core.chat_cards("t_own_cards")
+  debug_assert(after_a.request_error == Some("not_found"), "card A 404 sets shared action_error to not_found")
+  debug_assert(after_a.requests_busy == ["rq_b"], "card A cleared busy while card B remains busy")
+
+  h.answer_id(id_b, 500, [], "{\"error\":{\"code\":\"server_error\",\"message\":\"boom\"}}".to_bytes())
+  let after_b = h.core.chat_cards("t_own_cards")
+  debug_assert(after_b.requests_busy.length() == 0, "card B exits busy despite prior card A 404")
+  let mut fail_a = ""
+  let mut fail_b = ""
+  for f in after_b.request_failures {
+    if f.0 == "rq_a" { fail_a = f.1 }
+    if f.0 == "rq_b" { fail_b = f.1 }
+  }
+  debug_assert(fail_a == "not_found" && fail_b == "server_error", "failures tracked separately per card id")
+
+  // Card B can be retried cleanly.
+  h.cmd(comma_core::CoreCmd::DeclineRequest("g_1", "t_own_cards", "rq_b"))
+  w31_sync(h, sigs, b)
+  debug_assert(w31_sent_exact(h, dec_b) == 2, "card B retries cleanly after exiting busy")
+}
+
+test "P-463: task list refresh expires mention_tasks cache and immediately refetches open @ menu; reopen within 60s sees new task" {
+  let (h, sigs, b) = w31_boot([])
+  let mentions_path = comma_protocol::mention_tasks_path("g_1")
+  // Answer initial task list so we start from a settled baseline.
+  let _ = w31_answer_task_list(h, "g_1", [w31_task_row("g_1", "t1", "Initial Task", 10)])
+  w31_sync(h, sigs, b)
+
+  // Open @ menu in home -> loads and caches Initial Task for 60s.
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Mentions("home", ""))))
+  w31_sync(h, sigs, b)
+  debug_assert(w31_waiting_exact(h, "GET", mentions_path) == 1, "first @ open fetches mention_tasks; waiting=" + w31_waiting_paths(h))
+  debug_assert(w31_answer_exact(h, "GET", mentions_path, 200, w31_page([w31_task_row("g_1", "t1", "Initial Task", 10)])), "initial mentions ok")
+  w31_sync(h, sigs, b)
+  debug_assert(w31_mention_labels(b) == ["Initial Task"], "initial task shown in @ menu")
+
+  // Main task list refreshes with a brand new task while @ menu is open -> MUST immediately refetch mention_tasks!
+  h.advance(1000L)
+  h.cmd(comma_core::CoreCmd::RefreshTasks)
+  debug_assert(w31_answer_task_list(h, "g_1", [w31_task_row("g_1", "t2", "Created Task", 20), w31_task_row("g_1", "t1", "Initial Task", 10)]), "task list refreshed")
+  w31_sync(h, sigs, b)
+  debug_assert(w31_waiting_exact(h, "GET", mentions_path) == 1, "open @ menu immediately refetches on task list refresh")
+  debug_assert(w31_answer_exact(h, "GET", mentions_path, 200, w31_page([w31_task_row("g_1", "t2", "Created Task", 20), w31_task_row("g_1", "t1", "Initial Task", 10)])), "refetched mentions ok")
+  w31_sync(h, sigs, b)
+  debug_assert(w31_mention_labels(b) == ["Created Task", "Initial Task"], "new task appears immediately in open @ menu")
+
+  // Close @ menu, then refresh task list again with a newer task -> 0 background mention_tasks GET while closed,
+  // and reopening within 60s MUST NOT hit the stale cache and MUST immediately fetch and show Newer Task.
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Mentions("", ""))))
+  w31_sync(h, sigs, b)
+  let sent_before_closed_refresh = w31_sent_exact(h, mentions_path)
+  h.advance(5000L)
+  h.cmd(comma_core::CoreCmd::RefreshTasks)
+  debug_assert(w31_answer_task_list(h, "g_1", [w31_task_row("g_1", "t3", "Newer Task", 30), w31_task_row("g_1", "t2", "Created Task", 20), w31_task_row("g_1", "t1", "Initial Task", 10)]), "closed task list refreshed")
+  w31_sync(h, sigs, b)
+  debug_assert(w31_sent_exact(h, mentions_path) == sent_before_closed_refresh, "closed @ menu does not background refetch")
+
+  // Reopen well within 60s (only 5s elapsed) -> cache expired, must refetch immediately!
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Mentions("home", ""))))
+  w31_sync(h, sigs, b)
+  debug_assert(w31_waiting_exact(h, "GET", mentions_path) == 1, "reopening within 60s refetches expired mention_tasks")
+  debug_assert(w31_answer_exact(h, "GET", mentions_path, 200, w31_page([w31_task_row("g_1", "t3", "Newer Task", 30), w31_task_row("g_1", "t2", "Created Task", 20), w31_task_row("g_1", "t1", "Initial Task", 10)])), "reopen mentions ok")
+  w31_sync(h, sigs, b)
+  debug_assert(w31_mention_labels(b) == ["Newer Task", "Created Task", "Initial Task"], "newer task immediately visible on reopen within 60s")
+
+  // Hold the first GET pending, trigger two consecutive task-list refreshes, assert at most 1 in-flight GET per group,
+  // and deliver responses out of order (stale r1, latest r3, stale r2): latest response wins without stale overwrite.
+  h.cmd(comma_core::CoreCmd::RefreshTasks)
+  debug_assert(w31_answer_task_list(h, "g_1", [w31_task_row("g_1", "t4", "Task 4", 40)]), "refresh 1 ok")
+  debug_assert(w31_waiting_exact(h, "GET", mentions_path) == 1, "first pending mention_tasks GET")
+  let r1_id = w31_waiting_id(h, "GET", mentions_path)
+  debug_assert(r1_id >= 0, "captured r1 id")
+
+  h.cmd(comma_core::CoreCmd::RefreshTasks)
+  debug_assert(w31_answer_task_list(h, "g_1", [w31_task_row("g_1", "t5", "Task 5", 50)]), "refresh 2 ok")
+  debug_assert(w31_waiting_exact(h, "GET", mentions_path) == 1, "refresh 2 cancels r1 and keeps at most 1 waiting GET")
+  let r2_id = w31_waiting_id(h, "GET", mentions_path)
+  debug_assert(r2_id >= 0 && r2_id != r1_id, "r2 supersedes r1")
+
+  h.cmd(comma_core::CoreCmd::RefreshTasks)
+  debug_assert(w31_answer_task_list(h, "g_1", [w31_task_row("g_1", "t6", "Task 6", 60)]), "refresh 3 ok")
+  debug_assert(w31_waiting_exact(h, "GET", mentions_path) == 1, "refresh 3 cancels r2 and keeps at most 1 waiting GET")
+  let r3_id = w31_waiting_id(h, "GET", mentions_path)
+  debug_assert(r3_id >= 0 && r3_id != r2_id, "r3 supersedes r2")
+
+  h.answer_id(r1_id, 200, [], w31_page([w31_task_row("g_1", "t4", "Stale 1", 40)]).to_bytes())
+  h.answer_id(r3_id, 200, [], w31_page([w31_task_row("g_1", "t6", "Latest 6", 60)]).to_bytes())
+  h.answer_id(r2_id, 200, [], w31_page([w31_task_row("g_1", "t5", "Stale 2", 50)]).to_bytes())
+  w31_sync(h, sigs, b)
+  debug_assert(w31_mention_labels(b) == ["Latest 6"], "out-of-order stale responses never overwrite latest mention_tasks")
+}

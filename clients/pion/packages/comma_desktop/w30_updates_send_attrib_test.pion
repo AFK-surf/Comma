@@ -1,0 +1,676 @@
+// Pre-R1 desktop tests for W30 (P-467 Shell update check from ReadyOnRestart + P-470 status-driven LocalStationHost attribution & session epoch isolation).
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_host"
+import "comma_net"
+import "comma_protocol"
+import "crypto"
+import "hostapi"
+import "json"
+import "signals"
+import "ui"
+import "updater"
+import "view"
+import "zip"
+
+fn w30_expect_new_post_json(h : comma_core::FakeHost, before : Int, path : String, label : String) -> json::Json {
+  debug_assert(h.sent.length() == before + 1, label + ": expected 1 new request, before=\{before} after=\{h.sent.length()}")
+  let r = h.sent[before]
+  debug_assert(r.req.method == "POST" && r.req.path.starts_with(path), label + ": expected POST " + path + ", got " + r.req.method + " " + r.req.path)
+  let body = r.req.body.unwrap_or("")
+  debug_assert(body != "", label + ": expected POST body")
+  match json::parse(body) {
+    Ok(v) => v
+    Err(_) => panic(label + ": invalid JSON body=" + body)
+  }
+}
+
+fn w30_desktop_msg_text(j : json::Json) -> Option[String] {
+  match j.get("message") {
+    Some(m) => m.get_str("text")
+    None => None
+  }
+}
+
+fn w30_write_status(tmp : String, ws : String, state : String, device_id : String, lfi_ver : Int, updated_at : Int64) -> Unit {
+  let dir = connector_instances_dir(tmp + "/station")
+  let _ = fs_mkdir_private(dir)
+  let status_path = connector_instance_status_path(tmp + "/station", ws)
+  let body = "{\"device_id\":\"" + device_id + "\",\"scope\":\"\",\"state\":\"" + state + "\",\"local_file_index_version\":" + lfi_ver.to_string() + ",\"updated_at\":" + updated_at.to_string() + "}"
+  debug_assert(fs_write_atomic(status_path, body, mode_0600=true), "write status json for " + ws)
+}
+
+fn w30_tok(token : String, device_id : String) -> comma_protocol::ConnectorToken {
+  comma_protocol::ConnectorToken::{
+    token,
+    server: "wss://salix.example/ws",
+    connect_url: None,
+    device_id: Some(device_id),
+    name: Some("L"),
+    alias: Some("L"),
+    access_scope: Some(""),
+    expires_at: Some(2000000000L),
+    station_device_cutover: false,
+    env: [].to_imm(),
+  }
+}
+
+fn w30_respond_exact(h : comma_core::FakeHost, method : String, path : String, status : Int, body : String) -> Bool {
+  for r in h.waiting() {
+    if r.req.method == method && r.req.path == path {
+      h.answer_id(r.id, status, [], body.to_bytes())
+      return true
+    }
+  }
+  false
+}
+
+fn w30_desktop_ack(conv : String, group : String, msg_id : String) -> String {
+  "{\"id\":\"" + conv + "\",\"group_id\":\"" + group + "\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"" + msg_id + "\",\"messages\":[]}"
+}
+
+fn w30_velo_pkg(id : String, version : String, channel : String, helper : String) -> Bytes {
+  let meta = "<?xml version=\"1.0\"?><package><metadata><id>" + id + "</id><version>" + version + "</version><channel>" + channel + "</channel></metadata></package>"
+  let z = zip::ZipWriter::new()
+  let _ = z.add_file(id + ".nuspec", meta.to_bytes())
+  let _ = z.add_file("lib/app/sq.version", meta.to_bytes())
+  let _ = z.add_file("lib/app/comma-staging.exe", "MZ".to_bytes())
+  let _ = z.add_file("lib/app/Squirrel.exe", helper.to_bytes())
+  match z.finish() {
+    Ok(b) => b
+    Err(_) => Bytes::new(0)
+  }
+}
+
+fn w30_velo_ctx(tmp : String, version : String, feed : String) -> VeloCtx {
+  VeloCtx::{
+    install: VeloInstall::{ root: tmp + "/root", current: tmp + "/root" + sep() + "current", id: "surf.comma.desktop.staging", version, channel: "staging" },
+    feed,
+    data: tmp + "/data",
+    ledger_name: "velo.json",
+    restart_when_ready: false,
+  }
+}
+
+fn w30_velo_ledger(data : Bytes, version : String, feed : String, state : VeloState, attempts : Array[VeloAttempt]) -> VeloLedger {
+  VeloLedger::{
+    file: "p-full.nupkg",
+    id: "surf.comma.desktop.staging",
+    version,
+    channel: "staging",
+    sha256: crypto::sha256_hex(data),
+    size: data.length().to_int64(),
+    feed,
+    state,
+    attempts,
+  }
+}
+
+fn w30_velo_stage_files(w : World, c : VeloCtx, pkg : Bytes, helper : String) -> Unit {
+  debug_assert(fs_write_bytes(w, velo_packages(c) + sep() + "p-full.nupkg", pkg) is Ok(_), "write staged nupkg")
+  debug_assert(fs_write_bytes(w, c.install.root + sep() + "Update.exe", helper.to_bytes()) is Ok(_), "write Update.exe")
+}
+
+fn w30_velo_clean(w : World, c : VeloCtx, tmp : String) -> Unit {
+  let _ = fs_remove(w, velo_ledger_path(c))
+  let _ = fs_remove(w, velo_packages(c) + sep() + "p-full.nupkg")
+  let _ = fs_remove(w, c.install.root + sep() + "Update.exe")
+  let _ = fs_remove(w, tmp)
+}
+
+test "w30 desktop P-467: auto-first dedupe, same-file skip, real hostapi polling, and velopack Assets:[] recheck" (w : World) {
+  let channel = comma_protocol::CommaChannel::Staging
+  let app = comma_bridge::DemoApp::new(host_info(channel, 7L), fn(_settings) { () })
+  let bridge = comma_bridge::Bridge::new(app.ports(fn(_url : String) { () }, platform_now(), false))
+  app.on_step(fn() { bridge.sync() })
+  app.start()
+
+  let host_state = signals::ref_new("{\"phase\":\"ready\",\"file\":\"Comma.zip\",\"percent\":100}")
+  let fetch_calls = signals::ref_new(0)
+  let fetch_next_state = signals::ref_new("")
+  let last_fetch_name = signals::ref_new("")
+  let applied_args : Array[String] = []
+
+  let velo_tmp = "/tmp/comma-w30-velo-shell-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(velo_tmp)
+  let velo_feed_url = "https://updates.example.com/releases.staging.json"
+  let velo_ctx = w30_velo_ctx(velo_tmp, "2.0.0-pion.1", velo_feed_url)
+  let velo_helper = "updater 1.2.0"
+  let velo_pkg = w30_velo_pkg("surf.comma.desktop.staging", "2.0.0-pion.2", "staging", velo_helper)
+  w30_velo_stage_files(w, velo_ctx, velo_pkg, velo_helper)
+  debug_assert(write_ledger(velo_ctx, w30_velo_ledger(velo_pkg, "2.0.0-pion.2", velo_feed_url, VeloState::VeloReady, [])), "write initial velo ledger")
+
+  let sent_checks = signals::ref_new(0)
+  let velo_feed = signals::ref_new("{\"Assets\":[]}")
+  let velo_feed_err = signals::ref_new("")
+  let use_velo_worker = signals::ref_new(false)
+  let updates : ui::Worker[UpdateCmd, UpdateEv] = ui::Worker::inline(fn(cmd : UpdateCmd, emit : (UpdateEv) -> Unit) {
+    match cmd {
+      UpdateCmd::CheckFeed(_, _) => { sent_checks.v = sent_checks.v + 1 }
+      UpdateCmd::VeloCheck(c) => {
+        sent_checks.v = sent_checks.v + 1
+        if use_velo_worker.v {
+          let out = velo_check_feed(
+            w,
+            c,
+            fn() { if velo_feed_err.v != "" { Err(velo_feed_err.v) } else { Ok(velo_feed.v) } },
+            fn(_v, _pct) { () },
+          )
+          emit(UpdateEv::VeloDone(out))
+        }
+      }
+      _ => ()
+    }
+  })
+  let mini = comma_host::install_mini_app_host(bridge, windows=false)
+  let slot : Array[Shell] = []
+  let t = ui::Tester::tree(fn(_root : view::View) {
+    slot.push(install_shell(bridge, channel, "https://updates.example.com/feed.json", updates, mini))
+  })
+  let native = hostapi::host()
+  let prior_fetch = native.update_fetch
+  let prior_state = native.update_state
+  let prior_apply = native.update_apply
+  native.update_state = fn() { host_state.v }
+  native.update_fetch = fn(_url, _sha, _size, name, _now, _delta) {
+    fetch_calls.v = fetch_calls.v + 1
+    last_fetch_name.v = name
+    host_state.v = fetch_next_state.v
+  }
+  native.update_apply = fn(said) { applied_args.push(said) }
+  let shell = slot[0]
+  let m = bridge.model
+  let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::ReadyOnRestart("0.2.0")))
+
+  // Scheduled check fires FIRST while ReadyOnRestart(v1) via the real frame hook, then manual check joins and dedupes
+  t.frame(ms=16.0)
+  debug_assert(shell.check_in_flight && sent_checks.v == 1, "one scheduled check sent while ReadyOnRestart(v1)")
+  debug_assert(signals::untracked(fn() { m.update.get() }) == comma_app_state::UpdateView::ReadyOnRestart("0.2.0"), "v1 stays ready during scheduled check")
+  debug_assert(m.dispatch(comma_app_state::AppAction::CheckUpdates) == [comma_app_state::Effect::CheckUpdates], "manual click emits CheckUpdates to join")
+  shell.effect(comma_app_state::Effect::CheckUpdates)
+  debug_assert(sent_checks.v == 1, "manual check joins in-flight scheduled check without duplicate worker send")
+  debug_assert(signals::untracked(fn() { m.update_checking.get() }), "update_checking true while joined")
+  debug_assert(signals::untracked(fn() { m.update.get() }) == comma_app_state::UpdateView::ReadyOnRestart("0.2.0"), "v1 stays ready while joined")
+
+  // FeedFailed preserves v1 and clears checking
+  shell.feed_said(UpdateEv::FeedFailed("offline"))
+  debug_assert(signals::untracked(fn() { m.update.get() }) == comma_app_state::UpdateView::ReadyOnRestart("0.2.0"), "FeedFailed keeps v1")
+  debug_assert(!signals::untracked(fn() { m.update_checking.get() }), "FeedFailed clears checking")
+
+  // NotNewer preserves v1 and clears checking
+  debug_assert(m.dispatch(comma_app_state::AppAction::CheckUpdates) == [comma_app_state::Effect::CheckUpdates], "second manual check")
+  shell.effect(comma_app_state::Effect::CheckUpdates)
+  debug_assert(sent_checks.v == 2, "second check sent after FeedFailed")
+  shell.feed_said(UpdateEv::NotNewer)
+  debug_assert(signals::untracked(fn() { m.update.get() }) == comma_app_state::UpdateView::ReadyOnRestart("0.2.0"), "NotNewer keeps v1")
+  debug_assert(!signals::untracked(fn() { m.update_checking.get() }), "NotNewer clears checking")
+
+  // Same version Newer("0.2.0") preserves v1 and clears checking
+  debug_assert(m.dispatch(comma_app_state::AppAction::CheckUpdates) == [comma_app_state::Effect::CheckUpdates], "third manual check")
+  shell.effect(comma_app_state::Effect::CheckUpdates)
+  debug_assert(sent_checks.v == 3, "third check sent after NotNewer")
+  shell.feed_said(UpdateEv::Newer("0.2.0", "https://updates.example.com/0.2.0", "sha", 10.0, "Comma.zip", ""))
+  debug_assert(fetch_calls.v == 0, "same version never calls update_fetch")
+  debug_assert(signals::untracked(fn() { m.update.get() }) == comma_app_state::UpdateView::ReadyOnRestart("0.2.0"), "same version keeps v1")
+  debug_assert(!signals::untracked(fn() { m.update_checking.get() }), "same version clears checking")
+
+  // Same basename, DIFFERENT version ("0.3.0" vs ready "Comma.zip"): Invar skips download and leaves v1 on disk -> keep honest v1, never mislabel v2
+  debug_assert(m.dispatch(comma_app_state::AppAction::CheckUpdates) == [comma_app_state::Effect::CheckUpdates], "same basename check")
+  shell.effect(comma_app_state::Effect::CheckUpdates)
+  host_state.v = "{\"phase\":\"ready\",\"file\":\"Comma.zip\",\"percent\":100}"
+  shell.feed_said(UpdateEv::Newer("0.3.0", "https://updates.example.com/0.3.0", "sha2", 12.0, "downloads/Comma.zip", ""))
+  debug_assert(fetch_calls.v == 0, "same basename different version skips update_fetch")
+  debug_assert(shell.fetching == "", "same basename leaves shell.fetching empty")
+  debug_assert(signals::untracked(fn() { m.update.get() }) == comma_app_state::UpdateView::ReadyOnRestart("0.2.0"), "same basename keeps honest v1 instead of mislabeling v2")
+  debug_assert(!signals::untracked(fn() { m.update_checking.get() }), "same basename clears update_checking")
+  debug_assert(m.dispatch(comma_app_state::AppAction::RestartToUpdate) == [comma_app_state::Effect::ApplyUpdate], "intact v1 still applies")
+
+  // Different basename: real CheckUpdates -> update_fetch -> frame poll -> host reports wrong ready file -> fails instead of mislabeling v2
+  fetch_next_state.v = "{\"phase\":\"downloading\",\"file\":\"Comma-0.3.0.zip\",\"percent\":25}"
+  debug_assert(m.dispatch(comma_app_state::AppAction::CheckUpdates) == [comma_app_state::Effect::CheckUpdates], "wrong file check")
+  shell.effect(comma_app_state::Effect::CheckUpdates)
+  shell.feed_said(UpdateEv::Newer("0.3.0", "https://updates.example.com/0.3.0", "sha2", 20.0, "downloads/Comma-0.3.0.zip", ""))
+  debug_assert(fetch_calls.v == 1 && last_fetch_name.v == "downloads/Comma-0.3.0.zip", "update_fetch called once with v2 asset")
+  debug_assert(signals::untracked(fn() { m.update.get() }) == comma_app_state::UpdateView::Downloading("0.3.0", 25), "downloading v2 via host state")
+  host_state.v = "{\"phase\":\"ready\",\"file\":\"Comma-0.2.0.zip\",\"percent\":100}"
+  t.frame(ms=16.0)
+  debug_assert(shell.fetching == "", "wrong ready file clears fetching on frame poll")
+  debug_assert(signals::untracked(fn() { m.update.get() }) == comma_app_state::UpdateView::UpdateFailed("the update did not start"), "wrong ready file rejected on frame poll")
+  debug_assert(m.dispatch(comma_app_state::AppAction::RestartToUpdate).length() == 0, "no ApplyUpdate after wrong ready file")
+
+  // Different basename: host returns empty state (updater unavailable) -> fails and clears v1
+  let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::ReadyOnRestart("0.2.0")))
+  fetch_next_state.v = ""
+  debug_assert(m.dispatch(comma_app_state::AppAction::CheckUpdates) == [comma_app_state::Effect::CheckUpdates], "empty state check")
+  shell.effect(comma_app_state::Effect::CheckUpdates)
+  shell.feed_said(UpdateEv::Newer("0.3.0", "https://updates.example.com/0.3.0", "sha3", 20.0, "Comma-0.3.0.zip", ""))
+  debug_assert(fetch_calls.v == 2 && shell.fetching == "", "empty host state stops fetching")
+  debug_assert(signals::untracked(fn() { m.update.get() }) == comma_app_state::UpdateView::UpdateFailed("this build does not update itself"), "empty host state never resurrects v1")
+  debug_assert(m.dispatch(comma_app_state::AppAction::RestartToUpdate).length() == 0, "no ApplyUpdate after empty host state")
+
+  // Different basename: real frame poll observes Failed -> clears v1 and blocks apply
+  let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::ReadyOnRestart("0.2.0")))
+  fetch_next_state.v = "{\"phase\":\"downloading\",\"file\":\"Comma-0.3.0.zip\",\"percent\":12}"
+  debug_assert(m.dispatch(comma_app_state::AppAction::CheckUpdates) == [comma_app_state::Effect::CheckUpdates], "failed download check")
+  shell.effect(comma_app_state::Effect::CheckUpdates)
+  shell.feed_said(UpdateEv::Newer("0.3.0", "https://updates.example.com/0.3.0", "sha4", 20.0, "Comma-0.3.0.zip", ""))
+  debug_assert(signals::untracked(fn() { m.update.get() }) == comma_app_state::UpdateView::Downloading("0.3.0", 12), "downloading v2 before failure")
+  host_state.v = "{\"phase\":\"failed\",\"error\":\"disk full\",\"percent\":12}"
+  t.frame(ms=16.0)
+  debug_assert(shell.fetching == "", "failed download clears fetching")
+  debug_assert(signals::untracked(fn() { m.update.get() }) == comma_app_state::UpdateView::UpdateFailed("disk full"), "failed download clears v1 via frame poll")
+  debug_assert(m.dispatch(comma_app_state::AppAction::RestartToUpdate).length() == 0, "no ApplyUpdate after failed download")
+
+  // Different basename: real frame poll observes Ready(v2) -> upgrades to ReadyOnRestart(v2) and ApplyUpdate runs
+  let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::ReadyOnRestart("0.2.0")))
+  fetch_next_state.v = "{\"phase\":\"downloading\",\"file\":\"Comma-0.3.0.zip\",\"percent\":50}"
+  debug_assert(m.dispatch(comma_app_state::AppAction::CheckUpdates) == [comma_app_state::Effect::CheckUpdates], "v2 upgrade check")
+  shell.effect(comma_app_state::Effect::CheckUpdates)
+  shell.feed_said(UpdateEv::Newer("0.3.0", "https://updates.example.com/0.3.0", "sha5", 20.0, "Comma-0.3.0.zip", ""))
+  host_state.v = "{\"phase\":\"ready\",\"file\":\"Comma-0.3.0.zip\",\"percent\":100}"
+  t.frame(ms=16.0)
+  debug_assert(shell.fetching == "", "v2 ready clears fetching")
+  debug_assert(signals::untracked(fn() { m.update.get() }) == comma_app_state::UpdateView::ReadyOnRestart("0.3.0"), "upgraded to v2 via frame poll")
+  debug_assert(m.dispatch(comma_app_state::AppAction::RestartToUpdate) == [comma_app_state::Effect::ApplyUpdate], "v2 allows ApplyUpdate")
+  shell.effect(comma_app_state::Effect::ApplyUpdate)
+  debug_assert(applied_args == ["Comma 0.3.0"], "ApplyUpdate passed v2 to hostapi::update_apply")
+
+  // Velopack path through real velo_check_feed (real ledger + still_ready + velo_gate + full_check) inside worker:
+  use_velo_worker.v = true
+  shell.velo = Some(velo_ctx)
+  let drain_updates = fn() { let _ = updates.drain(fn(ev : UpdateEv) { shell.feed_said(ev) }) }
+
+  // (a) Assets: [] with valid candidate on disk -> VeloReadyAt(v1) keeps ReadyOnRestart(v1)
+  let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::ReadyOnRestart("2.0.0-pion.2")))
+  velo_feed.v = "{\"Assets\":[]}"
+  velo_feed_err.v = ""
+  debug_assert(m.dispatch(comma_app_state::AppAction::CheckUpdates) == [comma_app_state::Effect::CheckUpdates], "velo empty assets valid disk check")
+  shell.effect(comma_app_state::Effect::CheckUpdates)
+  drain_updates()
+  debug_assert(signals::untracked(fn() { m.update.get() }) == comma_app_state::UpdateView::ReadyOnRestart("2.0.0-pion.2"), "Assets:[] with valid disk candidate keeps v1")
+  debug_assert(m.dispatch(comma_app_state::AppAction::RestartToUpdate) == [comma_app_state::Effect::ApplyUpdate], "verified v1 allows ApplyUpdate")
+
+  // (b) Assets: [] with LOST candidate on disk -> VeloNothing clears ReadyOnRestart(v1) to UpToDate (no dead restart)
+  debug_assert(fs_remove(w, velo_packages(velo_ctx) + sep() + "p-full.nupkg"), "remove nupkg")
+  debug_assert(m.dispatch(comma_app_state::AppAction::CheckUpdates) == [comma_app_state::Effect::CheckUpdates], "velo empty assets lost disk check")
+  shell.effect(comma_app_state::Effect::CheckUpdates)
+  drain_updates()
+  debug_assert(signals::untracked(fn() { m.update.get() }) == comma_app_state::UpdateView::UpToDate, "Assets:[] with lost candidate clears v1 to UpToDate")
+  debug_assert(!signals::untracked(fn() { m.update_checking.get() }), "VeloNothing clears update_checking")
+  debug_assert(m.dispatch(comma_app_state::AppAction::RestartToUpdate).length() == 0, "no ApplyUpdate after Assets:[] with lost candidate")
+
+  // (c) Feed error with valid disk candidate -> VeloReadyAt(v1)
+  w30_velo_stage_files(w, velo_ctx, velo_pkg, velo_helper)
+  let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::ReadyOnRestart("2.0.0-pion.2")))
+  velo_feed_err.v = "offline"
+  debug_assert(m.dispatch(comma_app_state::AppAction::CheckUpdates) == [comma_app_state::Effect::CheckUpdates], "velo error valid disk check")
+  shell.effect(comma_app_state::Effect::CheckUpdates)
+  drain_updates()
+  debug_assert(signals::untracked(fn() { m.update.get() }) == comma_app_state::UpdateView::ReadyOnRestart("2.0.0-pion.2"), "feed error with valid disk candidate restores v1")
+
+  // (d) Feed error with LOST candidate -> VeloError clears v1 and blocks apply
+  debug_assert(fs_remove(w, velo_packages(velo_ctx) + sep() + "p-full.nupkg"), "remove nupkg again")
+  velo_feed_err.v = "corrupt"
+  debug_assert(m.dispatch(comma_app_state::AppAction::CheckUpdates) == [comma_app_state::Effect::CheckUpdates], "velo error lost disk check")
+  shell.effect(comma_app_state::Effect::CheckUpdates)
+  drain_updates()
+  debug_assert(signals::untracked(fn() { m.update.get() }) == comma_app_state::UpdateView::UpdateFailed("corrupt"), "VeloError clears invalidated v1")
+  debug_assert(m.dispatch(comma_app_state::AppAction::RestartToUpdate).length() == 0, "no ApplyUpdate after VeloError")
+
+  // (e) VeloProgress(v2) -> VeloError clears v1; VeloReadyAt(v2) upgrades
+  let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::ReadyOnRestart("2.0.0-pion.2")))
+  shell.feed_said(UpdateEv::VeloProgress("2.0.0-pion.3", 60))
+  debug_assert(signals::untracked(fn() { m.update.get() }) == comma_app_state::UpdateView::Downloading("2.0.0-pion.3", 60), "downloading v2")
+  shell.feed_said(UpdateEv::VeloDone(VeloOutcome::VeloError("disk full")))
+  debug_assert(signals::untracked(fn() { m.update.get() }) == comma_app_state::UpdateView::UpdateFailed("disk full"), "VeloError after download clears v1")
+  shell.feed_said(UpdateEv::VeloDone(VeloOutcome::VeloReadyAt("2.0.0-pion.3")))
+  debug_assert(signals::untracked(fn() { m.update.get() }) == comma_app_state::UpdateView::ReadyOnRestart("2.0.0-pion.3"), "VeloReadyAt(v2) upgrades to v2")
+
+  w30_velo_clean(w, velo_ctx, velo_tmp)
+  native.update_fetch = prior_fetch
+  native.update_state = prior_state
+  native.update_apply = prior_apply
+  comma_app::set_web_views(None)
+  comma_app::set_browser_view(None)
+  t.dispose()
+  updates.close()
+}
+
+test "w30 desktop P-467: velopack still_ready shares velo_gate and full_check on Assets:[] and VeloFailedBefore" (w : World) {
+  let tmp = "/tmp/comma-w30-velo-gate-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(tmp)
+  let feed = "https://updates.example.com/releases.staging.json"
+  let other_feed = "https://other.example.com/releases.staging.json"
+  let helper = "updater 1.2.0"
+  let pkg = w30_velo_pkg("surf.comma.desktop.staging", "2.0.0-pion.2", "staging", helper)
+  let c = w30_velo_ctx(tmp, "2.0.0-pion.1", feed)
+  w30_velo_stage_files(w, c, pkg, helper)
+  let empty_feed = fn() { Ok("{\"Assets\":[]}") }
+  let noop_prog = fn(_v : String, _pct : Int) { () }
+
+  // 1. VeloFailed with unused manual retry + intact files + Assets:[] -> VeloReadyAt(v1)
+  debug_assert(write_ledger(c, w30_velo_ledger(pkg, "2.0.0-pion.2", feed, VeloState::VeloFailed, [VeloAttempt::{ how: "start", result: "failed" }])), "write failed retryable ledger")
+  debug_assert(velo_check_feed(w, c, empty_feed, noop_prog) == VeloOutcome::VeloReadyAt("2.0.0-pion.2"), "retryable VeloFailed stays ready on Assets:[]")
+
+  // Exhausted manual retry + intact files + Assets:[] -> VeloNothing
+  debug_assert(write_ledger(c, w30_velo_ledger(pkg, "2.0.0-pion.2", feed, VeloState::VeloFailed, [VeloAttempt::{ how: "retry", result: "failed" }])), "write exhausted ledger")
+  debug_assert(velo_check_feed(w, c, empty_feed, noop_prog) == VeloOutcome::VeloNothing, "exhausted VeloFailed cleared on Assets:[]")
+
+  // 2. VeloReady with changed feed URL + Assets:[] -> VeloNothing
+  debug_assert(write_ledger(c, w30_velo_ledger(pkg, "2.0.0-pion.2", feed, VeloState::VeloReady, [])), "write ready ledger")
+  let c_other_feed = w30_velo_ctx(tmp, "2.0.0-pion.1", other_feed)
+  debug_assert(velo_check_feed(w, c_other_feed, empty_feed, noop_prog) == VeloOutcome::VeloNothing, "changed feed rejects cached candidate on Assets:[]")
+
+  // VeloReady when installed version already equals ledger version + Assets:[] -> VeloNothing
+  let c_same_ver = w30_velo_ctx(tmp, "2.0.0-pion.2", feed)
+  debug_assert(velo_check_feed(w, c_same_ver, empty_feed, noop_prog) == VeloOutcome::VeloNothing, "already-installed version rejects cached candidate on Assets:[]")
+
+  // 3. VeloReady matching feed/version but missing .nupkg + Assets:[] -> VeloNothing
+  debug_assert(fs_remove(w, velo_packages(c) + sep() + "p-full.nupkg"), "remove nupkg")
+  debug_assert(velo_check_feed(w, c, empty_feed, noop_prog) == VeloOutcome::VeloNothing, "missing nupkg returns VeloNothing on Assets:[]")
+
+  // VeloFailed with unused retry + missing .nupkg + feed offering same asset -> VeloFailedBefore(v1, false)
+  debug_assert(write_ledger(c, w30_velo_ledger(pkg, "2.0.0-pion.2", feed, VeloState::VeloFailed, [VeloAttempt::{ how: "start", result: "failed" }])), "write retryable ledger for missing nupkg")
+  let same_sha = crypto::sha256_hex(pkg)
+  let same_feed = fn() {
+    Ok("{\"Assets\":[{\"PackageId\":\"surf.comma.desktop.staging\",\"Version\":\"2.0.0-pion.2\",\"Type\":\"Full\",\"FileName\":\"p-full.nupkg\",\"SHA1\":\"aa\",\"SHA256\":\"" + same_sha + "\",\"Size\":" + pkg.length().to_string() + "}]}")
+  }
+  debug_assert(velo_check_feed(w, c, same_feed, noop_prog) == VeloOutcome::VeloFailedBefore("2.0.0-pion.2", false), "missing nupkg clears retryable flag on VeloFailedBefore")
+
+  // 4. VeloReady intact + matching feed/version + Assets:[] -> VeloReadyAt(v1)
+  w30_velo_stage_files(w, c, pkg, helper)
+  debug_assert(write_ledger(c, w30_velo_ledger(pkg, "2.0.0-pion.2", feed, VeloState::VeloReady, [])), "restore ready ledger")
+  debug_assert(velo_check_feed(w, c, empty_feed, noop_prog) == VeloOutcome::VeloReadyAt("2.0.0-pion.2"), "intact matching VeloReady stays ready on Assets:[]")
+
+  w30_velo_clean(w, c, tmp)
+}
+
+test "w30 desktop P-470: device attribution follows real status.json connected/disconnected/error/missing ticks and isolates stale session epochs" {
+  let r = ld_rig(["standard", "standard"])
+  r.host.sync_session()
+  r.events()
+  debug_assert(r.credential("ws_1"), "ws_1 credential requested")
+  r.events()
+
+  // Open ws_1 Home: config is written, but NO status.json yet -> MUST omit client_device_id
+  r.fake.cmd(comma_core::CoreCmd::OpenHomeChat)
+  debug_assert(r.fake.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"id\":\"c_home_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[]}"), "open home ws_1")
+  let p1 = "/v1/comma/groups/g_1/conversations/c_home_1/messages"
+  let n0 = r.fake.sent.length()
+  r.fake.cmd(comma_core::CoreCmd::SetComposer("c_home_1", "before connected"))
+  r.fake.cmd(comma_core::CoreCmd::Send("c_home_1"))
+  let j0 = w30_expect_new_post_json(r.fake, n0, p1, "before connected")
+  debug_assert(w30_desktop_msg_text(j0) == Some("before connected") && j0.get("client_device_id").is_none(), "config write alone never binds client_device_id")
+  debug_assert(r.fake.respond("POST", p1, 200, w30_desktop_ack("c_home_1", "g_1", "m0")), "ack m0")
+
+  // Stale status.json (updated_at < written_at_s=1) is ignored
+  w30_write_status(r.tmp, "ws_1", "connected", "dev_stale", 1, 0L)
+  let _ = r.sw.send(StationCmd::Tick)
+  r.events()
+  let n_stale = r.fake.sent.length()
+  r.fake.cmd(comma_core::CoreCmd::SetComposer("c_home_1", "stale status"))
+  r.fake.cmd(comma_core::CoreCmd::Send("c_home_1"))
+  let j_stale = w30_expect_new_post_json(r.fake, n_stale, p1, "stale status")
+  debug_assert(w30_desktop_msg_text(j_stale) == Some("stale status") && j_stale.get("client_device_id").is_none(), "stale status.json ignored")
+  debug_assert(r.fake.respond("POST", p1, 200, w30_desktop_ack("c_home_1", "g_1", "ms")), "ack ms")
+
+  // Real connected status.json with local_file_index_version=1 (independent of LFI v2!) binds dev_ws_1
+  w30_write_status(r.tmp, "ws_1", "connected", "dev_ws_1", 1, 1000L)
+  let _ = r.sw.send(StationCmd::Tick)
+  r.events()
+  debug_assert(!r.b.local_files_ready_for("ws_1"), "LFI v1 not local-file ready")
+  let n1 = r.fake.sent.length()
+  r.fake.cmd(comma_core::CoreCmd::SetComposer("c_home_1", "connected lfi1"))
+  r.fake.cmd(comma_core::CoreCmd::Send("c_home_1"))
+  let j1 = w30_expect_new_post_json(r.fake, n1, p1, "connected lfi1")
+  debug_assert(w30_desktop_msg_text(j1) == Some("connected lfi1") && j1.get_str("client_device_id") == Some("dev_ws_1"), "connected status binds dev_ws_1 independently of LFI version")
+  debug_assert(r.fake.respond("POST", p1, 200, w30_desktop_ack("c_home_1", "g_1", "m1")), "ack m1")
+
+  // Unbound ws_2 strictly omits client_device_id
+  r.fake.cmd(comma_core::CoreCmd::SelectWorkspace("ws_2"))
+  (r.step)()
+  r.fake.cmd(comma_core::CoreCmd::OpenHomeChat)
+  debug_assert(r.fake.respond("POST", "/v1/comma/groups/g_2/assistant-chat", 200, "{\"id\":\"c_home_2\",\"group_id\":\"g_2\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[]}"), "open home ws_2")
+  let p2 = "/v1/comma/groups/g_2/conversations/c_home_2/messages"
+  let n2 = r.fake.sent.length()
+  r.fake.cmd(comma_core::CoreCmd::SetComposer("c_home_2", "hi ws2"))
+  r.fake.cmd(comma_core::CoreCmd::Send("c_home_2"))
+  let j2 = w30_expect_new_post_json(r.fake, n2, p2, "ws_2 unbound")
+  debug_assert(w30_desktop_msg_text(j2) == Some("hi ws2") && j2.get("client_device_id").is_none(), "unbound ws_2 omits client_device_id")
+  debug_assert(r.fake.respond("POST", p2, 200, w30_desktop_ack("c_home_2", "g_2", "m2")), "ack m2")
+
+  // Switch back to ws_1: disconnected clears client_device_id immediately on Tick
+  r.fake.cmd(comma_core::CoreCmd::SelectWorkspace("ws_1"))
+  (r.step)()
+  w30_write_status(r.tmp, "ws_1", "disconnected", "dev_ws_1", 2, 1001L)
+  let _ = r.sw.send(StationCmd::Tick)
+  r.events()
+  let n3 = r.fake.sent.length()
+  r.fake.cmd(comma_core::CoreCmd::SetComposer("c_home_1", "after disconnect"))
+  r.fake.cmd(comma_core::CoreCmd::Send("c_home_1"))
+  let j3 = w30_expect_new_post_json(r.fake, n3, p1, "after disconnect")
+  debug_assert(w30_desktop_msg_text(j3) == Some("after disconnect") && j3.get("client_device_id").is_none(), "disconnected clears client_device_id")
+  debug_assert(r.fake.respond("POST", p1, 200, w30_desktop_ack("c_home_1", "g_1", "m3")), "ack m3")
+
+  // Reconnect updates to dev_ws_1_re
+  w30_write_status(r.tmp, "ws_1", "connected", "dev_ws_1_re", 2, 1002L)
+  let _ = r.sw.send(StationCmd::Tick)
+  r.events()
+  let n4 = r.fake.sent.length()
+  r.fake.cmd(comma_core::CoreCmd::SetComposer("c_home_1", "reconnected"))
+  r.fake.cmd(comma_core::CoreCmd::Send("c_home_1"))
+  let j4 = w30_expect_new_post_json(r.fake, n4, p1, "reconnected")
+  debug_assert(w30_desktop_msg_text(j4) == Some("reconnected") && j4.get_str("client_device_id") == Some("dev_ws_1_re"), "reconnect updates client_device_id")
+  debug_assert(r.fake.respond("POST", p1, 200, w30_desktop_ack("c_home_1", "g_1", "m4")), "ack m4")
+
+  // Error state clears client_device_id
+  w30_write_status(r.tmp, "ws_1", "error", "dev_ws_1_re", 2, 1003L)
+  let _ = r.sw.send(StationCmd::Tick)
+  r.events()
+  let n5 = r.fake.sent.length()
+  r.fake.cmd(comma_core::CoreCmd::SetComposer("c_home_1", "after error"))
+  r.fake.cmd(comma_core::CoreCmd::Send("c_home_1"))
+  let j5 = w30_expect_new_post_json(r.fake, n5, p1, "after error")
+  debug_assert(w30_desktop_msg_text(j5) == Some("after error") && j5.get("client_device_id").is_none(), "error status clears client_device_id")
+  debug_assert(r.fake.respond("POST", p1, 200, w30_desktop_ack("c_home_1", "g_1", "m5")), "ack m5")
+
+  // Reconnect then delete status.json -> clears client_device_id
+  w30_write_status(r.tmp, "ws_1", "connected", "dev_ws_1_del", 2, 1004L)
+  let _ = r.sw.send(StationCmd::Tick)
+  r.events()
+  let status_path = connector_instance_status_path(r.tmp + "/station", "ws_1")
+  debug_assert(ls_fs_remove(status_path), "remove status json")
+  let _ = r.sw.send(StationCmd::Tick)
+  r.events()
+  let n6 = r.fake.sent.length()
+  r.fake.cmd(comma_core::CoreCmd::SetComposer("c_home_1", "after delete"))
+  r.fake.cmd(comma_core::CoreCmd::Send("c_home_1"))
+  let j6 = w30_expect_new_post_json(r.fake, n6, p1, "after delete")
+  debug_assert(w30_desktop_msg_text(j6) == Some("after delete") && j6.get("client_device_id").is_none(), "missing status.json clears client_device_id")
+  debug_assert(r.fake.respond("POST", p1, 200, w30_desktop_ack("c_home_1", "g_1", "m6")), "ack m6")
+
+  // Cross-session delayed event isolation: capture real worker events in session A, sign in as session B on same ws_1
+  let ep_a = r.host.session_epoch
+  let tok_a = w30_tok("ct_a", "dev_A")
+  let delayed_a : Array[StationEv] = []
+  let cap_a = fn(ev : StationEv) {
+    match ev {
+      StationEv::LocalDeviceUpdated(_, _, _) => delayed_a.push(ev)
+      _ => ()
+    }
+  }
+  let lru_dir = r.tmp + "/epoch"
+  let _ = fs_mkdir_private(lru_dir)
+  let st_ep = StationWorkerState::new(lru_dir, lru_dir, lru_dir, desktop_os())
+  station_step_at(1000L, "", st_ep, StationCmd::SetSession(ep_a), cap_a)
+  station_step_at(1000L, "", st_ep, StationCmd::AdmitWorkspace("ws_1"), cap_a)
+  station_step_at(1000L, "", st_ep, StationCmd::TokenCreated("ws_1", Ok(tok_a)), cap_a)
+  debug_assert(delayed_a.length() == 0, "no LocalDeviceUpdated emitted before status.json connected")
+  w30_write_status(lru_dir, "ws_1", "connected", "dev_A", 2, 1000L)
+  station_step_at(1000L, "", st_ep, StationCmd::Tick, cap_a)
+  station_step_at(1001L, "", st_ep, StationCmd::SignOut, cap_a)
+  debug_assert(delayed_a.length() == 2, "captured delayed bind and clear from session A, got=\{delayed_a.length()}")
+
+  // Sign out A, drain stale session A requests so session B never answers them, then sign in as B (u_2, s_b) sharing ws_1
+  r.fake.cmd(comma_core::CoreCmd::SignOut)
+  for stale in r.fake.waiting() {
+    let code = if stale.req.method == "POST" && stale.req.path == "/v1/comma/auth/logout" { 204 } else { 401 }
+    r.fake.answer_id(stale.id, code, [], "".to_bytes())
+  }
+  r.host.sync_session()
+  r.events()
+  r.fake.cmd(comma_core::CoreCmd::RequestEmailCode("other@example.com"))
+  debug_assert(r.fake.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_b\"}"), "login B")
+  r.fake.cmd(comma_core::CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(r.fake.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_b\",\"token\":\"bearer-b\",\"user\":{\"id\":\"u_2\",\"email\":\"other@example.com\",\"name\":\"Other\"}}"), "verify B")
+  debug_assert(r.fake.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_2\",\"email\":\"other@example.com\",\"name\":\"Other\",\"locale\":\"en\"}"), "profile B")
+  debug_assert(w30_respond_exact(r.fake, "GET", comma_protocol::WORKSPACES_PATH, 200, ld_list(["standard"])), "workspaces B")
+  debug_assert(r.fake.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"W1\"}}"), "bootstrap B")
+  debug_assert(r.fake.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[]}"), "convs B")
+  (r.step)()
+  r.host.sync_session()
+  r.events()
+  debug_assert(r.host.session_epoch > ep_a, "session B advances epoch")
+  debug_assert(signals::untracked(fn() { r.b.model.ui.workspace_id.get() }) == "ws_1", "session B selected ws_1")
+  r.fake.cmd(comma_core::CoreCmd::OpenHomeChat)
+  debug_assert(r.fake.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"id\":\"c_home_b\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[]}"), "open home B")
+  let pb = "/v1/comma/groups/g_1/conversations/c_home_b/messages"
+
+  // Deliver delayed bind from session A -> MUST be dropped
+  r.host.on_event(delayed_a[0])
+  (r.step)()
+  let nb1 = r.fake.sent.length()
+  r.fake.cmd(comma_core::CoreCmd::SetComposer("c_home_b", "b before connect"))
+  r.fake.cmd(comma_core::CoreCmd::Send("c_home_b"))
+  let jb1 = w30_expect_new_post_json(r.fake, nb1, pb, "B ignores delayed A bind")
+  debug_assert(w30_desktop_msg_text(jb1) == Some("b before connect") && jb1.get("client_device_id").is_none(), "delayed session A bind ignored by session B")
+  debug_assert(r.fake.respond("POST", pb, 200, w30_desktop_ack("c_home_b", "g_1", "mb1")), "ack mb1")
+
+  // Connect session B's ws_1 via real credential + status.json + Tick, then deliver delayed clear from A -> B keeps dev_B
+  debug_assert(r.credential("ws_1"), "ws_1 credential for B")
+  r.events()
+  w30_write_status(r.tmp, "ws_1", "connected", "dev_B", 2, 2000L)
+  let _ = r.sw.send(StationCmd::Tick)
+  r.events()
+  r.host.on_event(delayed_a[1])
+  (r.step)()
+  let nb2 = r.fake.sent.length()
+  r.fake.cmd(comma_core::CoreCmd::SetComposer("c_home_b", "b after stale clear"))
+  r.fake.cmd(comma_core::CoreCmd::Send("c_home_b"))
+  let jb2 = w30_expect_new_post_json(r.fake, nb2, pb, "B ignores delayed A clear")
+  debug_assert(w30_desktop_msg_text(jb2) == Some("b after stale clear") && jb2.get_str("client_device_id") == Some("dev_B"), "delayed session A clear does not wipe session B dev_B")
+  debug_assert(r.fake.respond("POST", pb, 200, w30_desktop_ack("c_home_b", "g_1", "mb2")), "ack mb2")
+
+  // LRU eviction, PruneWorkspaces, and SignOut emit clear only for previously connected slots
+  let lru_dir2 = r.tmp + "/lru"
+  let _ = fs_mkdir_private(lru_dir2)
+  let st_lru = StationWorkerState::new(lru_dir2, lru_dir2, lru_dir2, desktop_os())
+  let cleared : Array[String] = []
+  let cap_emit = fn(ev : StationEv) {
+    match ev {
+      StationEv::LocalDeviceUpdated(_, ws, dev) if dev == "" => cleared.push(ws)
+      _ => ()
+    }
+  }
+  let limit = st_lru.connector.max_concurrent
+  for i in 0..<limit {
+    let ws_name = "ws_lru_" + i.to_string()
+    let tok_i = w30_tok("ct_" + i.to_string(), "dev_" + i.to_string())
+    station_step_at(2000L + i.to_int64(), "", st_lru, StationCmd::AdmitWorkspace(ws_name), cap_emit)
+    station_step_at(2000L + i.to_int64(), "", st_lru, StationCmd::TokenCreated(ws_name, Ok(tok_i)), cap_emit)
+    w30_write_status(lru_dir2, ws_name, "connected", "dev_" + i.to_string(), 2, 2000L + i.to_int64())
+  }
+  station_step_at(2500L, "", st_lru, StationCmd::Tick, cap_emit)
+  station_step_at(3000L, "", st_lru, StationCmd::AdmitWorkspace("ws_lru_new"), cap_emit)
+  debug_assert(cleared == ["ws_lru_0"], "LRU eviction emits LocalDeviceUpdated clear for oldest connected slot, got=" + cleared.join(","))
+
+  cleared.clear()
+  station_step_at(3100L, "", st_lru, StationCmd::PruneWorkspaces("u_1", ["ws_lru_new"].to_imm()), cap_emit)
+  debug_assert(cleared.length() == limit - 1 && !cleared.contains("ws_lru_new"), "PruneWorkspaces emits clear for pruned connected slots only, got=" + cleared.join(","))
+
+  cleared.clear()
+  let tok_new = w30_tok("ct_new", "dev_new")
+  station_step_at(3200L, "", st_lru, StationCmd::TokenCreated("ws_lru_new", Ok(tok_new)), cap_emit)
+  w30_write_status(lru_dir2, "ws_lru_new", "connected", "dev_new", 2, 3200L)
+  station_step_at(3300L, "", st_lru, StationCmd::Tick, cap_emit)
+  station_step_at(4000L, "", st_lru, StationCmd::SignOut, cap_emit)
+  debug_assert(cleared == ["ws_lru_new"], "SignOut emits LocalDeviceUpdated clear for active connected slot, got=" + cleared.join(","))
+
+  r.sw.close()
+  r.aw.close()
+}
+
+test "w30 desktop P-470: station abnormal exit revokes connected device attribution and blocks stale status.json until fresh write after restart" {
+  let tmp = "/tmp/comma-w30-exit-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(tmp)
+  let station_dir = tmp + "/station"
+  let _ = fs_mkdir_private(station_dir)
+  let keep = station_dir + "/keep"
+  let stub = tmp + "/stub-station.sh"
+  let stub_script = "#!/bin/sh\nSLEEP=/bin/sleep\n[ -x \"$SLEEP\" ] || SLEEP=/usr/bin/sleep\n[ -x \"$SLEEP\" ] || SLEEP=sleep\ni=0\nwhile [ -f \"$COMMA_STATION_DATA/keep\" ] && [ \"$i\" -lt 600 ]; do\n  i=$((i + 1))\n  \"$SLEEP\" 0.05 || break\ndone\nexit 1\n"
+  debug_assert(fs_write_atomic(keep, "1", mode_0600=true), "write keep flag")
+  debug_assert(fs_write_atomic(stub, stub_script, mode_0600=true), "write stub-station.sh")
+  debug_assert(ls_fs_chmod_exec(stub), "chmod +x stub-station.sh")
+
+  let st = StationWorkerState::new(tmp, tmp, tmp, desktop_os(), bin_override=stub)
+  let events : Array[(String, String)] = []
+  let cap = fn(ev : StationEv) {
+    match ev {
+      StationEv::LocalDeviceUpdated(_, ws, dev) => events.push((ws, dev))
+      _ => ()
+    }
+  }
+  station_step_at(1000_000L, "", st, StationCmd::Start, cap)
+  debug_assert(st.station.running() && st.station_started && !st.station_down, "stub station started")
+
+  let tok = w30_tok("ct_exit", "dev_exit_1")
+  station_step_at(1000_000L, "", st, StationCmd::AdmitWorkspace("ws_1"), cap)
+  station_step_at(1000_000L, "", st, StationCmd::TokenCreated("ws_1", Ok(tok)), cap)
+  w30_write_status(tmp, "ws_1", "connected", "dev_exit_1", 2, 1000L)
+  station_step_at(1000_000L, "", st, StationCmd::Tick, cap)
+  debug_assert(events == [("ws_1", "dev_exit_1")], "bound while station running")
+
+  // Simulate abnormal exit while stale connected status.json remains on disk
+  events.clear()
+  debug_assert(ls_fs_remove(keep), "remove keep flag to trigger exit 1")
+  let mut saw_down = false
+  for _ in 0..<100 {
+    station_step_at(1000_500L, "", st, StationCmd::Tick, cap)
+    if !st.station.running() {
+      saw_down = true
+      break
+    }
+    ls_sleep_ms(20)
+  }
+  debug_assert(saw_down && st.station_down, "station abnormal exit observed")
+  debug_assert(st.station_min_status_s >= 1001L, "watermark advanced past stale updated_at=1000")
+  debug_assert(events == [("ws_1", "")], "exit immediately clears connected device attribution")
+
+  // Restart fails while stub is temporarily absent -> stale connected status.json never revives dev_exit_1
+  debug_assert(ls_fs_remove(stub), "remove stub to simulate restart failure")
+  events.clear()
+  station_step_at(1005_000L, "", st, StationCmd::Tick, cap)
+  debug_assert(!st.station.running() && st.station_down, "restart failed remains down")
+  debug_assert(events.length() == 0 && st.connected_devices.get("ws_1").is_none(), "stale status.json never revives while restart fails")
+
+  // Restore stub and keep flag -> process restarts, but stale updated_at=1000 stays rejected until fresh status is written
+  debug_assert(fs_write_atomic(keep, "1", mode_0600=true), "restore keep flag")
+  debug_assert(fs_write_atomic(stub, stub_script, mode_0600=true), "restore stub-station.sh")
+  debug_assert(ls_fs_chmod_exec(stub), "chmod +x restored stub")
+  events.clear()
+  station_step_at(1020_000L, "", st, StationCmd::Tick, cap)
+  debug_assert(st.station.running() && !st.station_down, "stub station restarted")
+  debug_assert(events.length() == 0 && st.connected_devices.get("ws_1").is_none(), "stale updated_at=1000 stays rejected after restart")
+
+  // Fresh status.json written at >= station_min_status_s restores attribution
+  w30_write_status(tmp, "ws_1", "connected", "dev_exit_2", 2, st.station_min_status_s)
+  station_step_at(1020_500L, "", st, StationCmd::Tick, cap)
+  debug_assert(events == [("ws_1", "dev_exit_2")], "fresh status.json after restart restores attribution")
+
+  // Clean shutdown of stub child
+  let _ = ls_fs_remove(keep)
+  station_step_at(1021_000L, "", st, StationCmd::Shutdown, cap)
+}

@@ -106,6 +106,39 @@ test "chat: a Task opened from a search shows its find in the header, steps thro
   t.dispose()
 }
 
+test "chat: unmatched palette reveal keeps original message, shows – / N, enables Up to last and Down to first (P-451)" {
+  let (m, fx, t) = task_with([said_msg("m1", "original"), said_msg("m2", "deploy alpha"), agent_msg("m9", "deploy beta")])
+  m.more.search_reveal.set("m1")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchOpen("t-smoke")))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchType("deploy")))
+  // Restore search_reveal after SearchType as PaletteChoose does before Search arrives
+  m.more.search_reveal.set("m1")
+  more_fed(m, comma_app_state::MoreFeed::Search(Some(comma_app_state::SearchFeed::{ thread: "t-smoke", query: "deploy", hits: ["m2", "m9"], at: 0, status: "ready" })))
+  t.run_for(250.0)
+  let words = joined(drawn_words(t))
+  debug_assert(words.contains("–") && words.contains("2"), "shows – / 2: \{words}")
+  debug_assert(t.query(view::Role::Text, label=msg("task_find_position", args=[("index", "0"), ("total", "2")])) is None, "no Match 0 of 2 announced")
+  debug_assert(found_shown(m) == Some("m1"), "original revealed message preserved")
+  debug_assert(t.query(view::Role::Button, label=msg("task_find_previous"), disabled=false) is Some(_), "Up enabled")
+  debug_assert(t.query(view::Role::Button, label=msg("task_find_next"), disabled=false) is Some(_), "Down enabled")
+  t.click(view::Role::Button, label=msg("task_find_previous"))
+  t.run_for(200.0)
+  debug_assert(m.search_hit() == Some("m9") && found_shown(m) == Some("m9") && asked_more(fx, comma_app_state::MoreCmd::SearchStep("t-smoke", -1)), "Up jumped to last hit")
+  // Now test Down jumps to first hit, and empty hits disable both buttons
+  fx.clear()
+  m.more.search_reveal.set("m1")
+  more_fed(m, comma_app_state::MoreFeed::Search(Some(comma_app_state::SearchFeed::{ thread: "t-smoke", query: "deploy", hits: ["m2", "m9"], at: 0, status: "ready" })))
+  t.run_for(200.0)
+  t.click(view::Role::Button, label=msg("task_find_next"))
+  t.run_for(200.0)
+  debug_assert(m.search_hit() == Some("m2") && found_shown(m) == Some("m2"), "Down jumped to first hit")
+  m.more.search_reveal.set("m1")
+  more_fed(m, comma_app_state::MoreFeed::Search(Some(comma_app_state::SearchFeed::{ thread: "t-smoke", query: "deploy", hits: [], at: -1, status: "ready" })))
+  t.run_for(200.0)
+  debug_assert(found_shown(m) == Some("m1") && t.query(view::Role::Button, label=msg("task_find_previous"), disabled=true) is Some(_) && t.query(view::Role::Button, label=msg("task_find_next"), disabled=true) is Some(_), "empty hits keep original and disable both")
+  t.dispose()
+}
+
 test "composer: `@` lists Tasks and Drive files, `/` lists skills, a pick takes the token" {
   debug_assert(composer_token_of("ask @dep") == ("@", "dep") && composer_token_of("/sta") == ("/", "sta") && composer_token_of("a /b") == ("/", "b") && composer_token_of("a/b") == ("", ""), "the token the words end in: `/` after white space too (old behavior: only at the start; findAiInputMenuMatch)")
   debug_assert(with_token_taken("ask @dep", "@Deploy") == "ask @Deploy ", "a pick takes the token")

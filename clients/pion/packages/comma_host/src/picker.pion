@@ -105,7 +105,6 @@ pub fn take_picked_attachments(bridge : comma_bridge::Bridge, thread : String, f
   let byte_items : Array[(String, Bytes)] = []
   let worker_held : Array[(String, Int, Int64, Int64)] = []
   let pre_refused : Array[Refusal] = []
-  let mut unsupported_held = 0
   let mut remaining = ATTACH_FILES_MAX - thread_attach_count(bridge.model, thread) - files_host_pending_count(thread)
   if remaining < 0 {
     remaining = 0
@@ -188,7 +187,7 @@ pub fn take_picked_attachments(bridge : comma_bridge::Bridge, thread : String, f
             remaining = remaining - 1
           }
           Err(Some(r)) => pre_refused.push(r)
-          Err(None) => unsupported_held = unsupported_held + 1
+          Err(None) => pre_refused.push(Refusal::Incomplete(f.name))
         }
       }
     } else if f.bytes.length() == 0 && f.src != "" {
@@ -219,9 +218,9 @@ pub fn take_picked_attachments(bridge : comma_bridge::Bridge, thread : String, f
   flush_paths()
   flush_bytes()
   if pre_refused.length() > 0 {
+    keep_refusals(bridge, thread, pre_refused)
     notify_pick_refusals(bridge, pre_refused)
   }
-  notify_unsupported_held(bridge, unsupported_held)
 }
 
 // Delivers the first valid re-selected file for an explicit failed-message attachment rebind (`PickRebindAttachment`),
@@ -462,6 +461,8 @@ pub fn pick_effect(bridge : comma_bridge::Bridge, waits : Array[PickWait], fx : 
       let why = if voice_why != "" { voice_why } else { comma_app::msg("voice_no_mic_input_app_yet") }
       bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::VoiceSaid(comma_app_state::VoiceState::VoiceUnavailable(why))))
     }
+    // (none was started, so there is none to stop or give up)
+    comma_app_state::SurfaceFx::StopVoice | comma_app_state::SurfaceFx::CancelVoice => ()
     _ => ()
   }
 }

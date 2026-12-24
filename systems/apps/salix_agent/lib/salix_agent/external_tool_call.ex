@@ -132,6 +132,7 @@ defmodule SalixAgent.ExternalToolCall do
       with {:ok, admission} <- admit(agent_id, session_id, call, ctx),
            [result] <- SessionToolDispatch.execute([call], ctx),
            {result, store?} = close(result, admission),
+           :ok <- settle_owed_sources(agent_id, session_id, call, result, requester),
            :ok <- SalixAgent.ToolSideEffects.validate_events(events(result)),
            {:ok, result} <-
              SalixAgent.WorkspaceEvents.commit_result(
@@ -264,10 +265,26 @@ defmodule SalixAgent.ExternalToolCall do
       with {:ok, fallback} <- session_origins(agent_id, session_id, missing) do
         inputs = Enum.filter(ids, &(&1 in known or Map.has_key?(stored, &1)))
 
-        {:ok, Map.merge(origins, fallback), %{inputs: inputs, session_read: missing != []}}
+        resolved =
+          Map.new(Map.merge(origins, fallback), fn {id, origin} ->
+            {id, delivery_origin(id, origin)}
+          end)
+
+        {:ok, resolved, %{inputs: inputs, session_read: missing != []}}
       end
     end
   end
+
+  # The signed token keeps the original source ID in its origin. After verification,
+  # align the server-side origin with the delivery that carried it.
+  defp delivery_origin(id, %{"source_message_id" => original} = origin)
+       when is_binary(original) and original != "" do
+    if String.starts_with?(id, original <> ":redelivery:"),
+      do: Map.put(origin, "source_message_id", id),
+      else: origin
+  end
+
+  defp delivery_origin(_id, origin), do: origin
 
   defp dedupe_provenance(agent_id, session_id, ids) do
     case PG.load_dedupe_provenance(agent_id, session_id, ids) do
@@ -619,9 +636,53 @@ defmodule SalixAgent.ExternalToolCall do
     end
   end
 
-  # A CMFT Session stages every input `no_wake`, so it holds no ledger entry a
-  # send could answer: the external runtime's turn settles its inputs at its
-  # ACK (`external_ack_events`). A send's egress fact is not committed here.
+  # A CMFT Session stages every input `no_wake`, so it holds no cloud ledger
+  # entry a send could answer: egress facts settle the owner-local external
+  # turn ledger (`SalixAgent.ExternalTurnSources`) before `events/1` filters
+  # them out so they are still not committed into the Session.
+  defp settle_owed_sources(agent_id, session_id, call, result, requester) do
+    raw_events = result[:events] || result["events"] || []
+
+    outcome_events =
+      Enum.filter(raw_events, &settlement_event?/1) ++
+        handoff_resolution_events(session_id, call, result)
+
+    if outcome_events != [] do
+      _ =
+        SalixAgent.AgentActor.settle_external_sources(
+          agent_id,
+          session_id,
+          outcome_events,
+          requester,
+          timeout: @step_timeout_ms
+        )
+    end
+
+    :ok
+  rescue
+    _ -> :ok
+  catch
+    _, _ -> :ok
+  end
+
+  defp handoff_resolution_events(session_id, call, result) do
+    {resolutions, _cards} =
+      SalixAgent.InternalSession.result_obligation_events(session_id, result, call)
+
+    Enum.filter(resolutions, &handed_off?/1)
+  rescue
+    _ -> []
+  catch
+    _, _ -> []
+  end
+
+  defp settlement_event?(event), do: egress?(event) or handed_off?(event)
+
+  defp handed_off?(%{"type" => "provider_reply_obligation_resolved", "handed_off" => true}),
+    do: true
+
+  defp handed_off?(_event), do: false
+
   defp events(result),
     do: Enum.reject(result[:events] || result["events"] || [], &egress?/1)
 

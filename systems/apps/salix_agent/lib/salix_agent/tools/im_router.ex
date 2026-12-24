@@ -613,7 +613,37 @@ defmodule SalixAgent.Tools.ImRouter do
   defp connect_id(_), do: ""
 
   @doc false
-  def call_dynamic_operation("im_api." <> rest, args, ctx) when is_map(args) do
+  def sole_visible_read_connect_id("im_api." <> rest, ctx) when is_map(ctx) do
+    mod = SystemsRuntime.get_env(:salix_agent, :im_provider_mod)
+
+    with true <-
+           is_atom(mod) and not is_nil(mod) and SystemsRuntime.Proc.ensure_loaded?(mod) and
+             function_exported?(mod, :provider_manual, 1),
+         {:ok, provider, api} <- parse_operation(rest),
+         {:ok, %{"apis" => apis}} when is_list(apis) <- mod.provider_manual(provider),
+         %{} = contract <- Enum.find(apis, &(operation_name(&1) == api)),
+         true <- connect_required?(contract),
+         "read" <- to_string(contract["safety"] || contract[:safety] || ""),
+         true <- operation_allowed?(contract, ctx),
+         {:ok, connects} when is_list(connects) <- discovery_connects(mod, ctx),
+         [sole] <-
+           Enum.filter(
+             connects,
+             &(connect_provider(&1) == provider and connect_visible_by_plugin?(ctx, &1) and
+                 String.trim(connect_id(&1)) != "")
+           ) do
+      {:ok, connect_id(sole)}
+    else
+      _ -> :none
+    end
+  end
+
+  def sole_visible_read_connect_id(_target, _ctx), do: :none
+
+  @doc false
+  def call_dynamic_operation("im_api." <> rest = operation_id, args, ctx) when is_map(args) do
+    args = SalixAgent.Tools.normalize_tool_params(operation_id, args, ctx)
+
     case parse_operation(rest) do
       {:ok, provider, api} ->
         mod = seam!()

@@ -10,7 +10,7 @@ metadata:
 The user wants to start a new Task and choose its parameters (where it runs or who receives it, whether it is a New task, New request, or Task together, and which model to use) on an interactive card in this chat.
 
 ## Workflow
-1. Call `task.request_create` directly with `prompt` set to the user's task instructions (without the `/new-task` tag itself) and an optional short `title`.
+1. Read `task.request_create` with `help` (`cft_tool_help` on CMFT) before its first call, then call it with `prompt` set to the user's task instructions (without the `/new-task` tag itself) and an optional short `title`.
 2. Do **not** call `im_api.internal.task.create`, `task_request.send`, or ask follow-up questions in prose before calling `task.request_create`. The card lets the user select the target, kind, and model and submits the task directly.
 3. Wait for `task.request_create` to settle:
    - If it returns `status: "created"`, briefly confirm that the Task (or request / collaborative Task) was started. Do not create a duplicate Task.

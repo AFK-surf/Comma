@@ -273,6 +273,7 @@ fn Bridge::settings_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> U
     comma_app_state::SettingsCmd::EnterInvite(t) => send(extra(comma_core::ExtraCmd::EnterInvite(t)))
     comma_app_state::SettingsCmd::AcceptEntered => send(extra(comma_core::ExtraCmd::AcceptEntered))
     comma_app_state::SettingsCmd::ClearInvite => send(extra(comma_core::ExtraCmd::ClearInvite))
+    comma_app_state::SettingsCmd::ClearEnteredInvite => send(extra(comma_core::ExtraCmd::ClearEnteredInvite))
     comma_app_state::SettingsCmd::NearbyRead(t, ws) => send(extra(comma_core::ExtraCmd::NearbyRead(t, ws)))
     comma_app_state::SettingsCmd::NearbyAccept(t, back) => send(extra(comma_core::ExtraCmd::NearbyAccept(t, back)))
     comma_app_state::SettingsCmd::NearbyForget => send(extra(comma_core::ExtraCmd::NearbyForget))
@@ -2026,13 +2027,17 @@ fn label_proposal_rows(ps : Array[comma_protocol::LabelProposal]) -> Array[comma
   let out : Array[comma_app_state::LabelProposalRow] = []
   for p in ps {
     let names : Array[String] = []
+    let descriptions : Array[String] = []
     for l in p.labels {
       names.push(l.0)
+      descriptions.push(l.1)
     }
     out.push(comma_app_state::LabelProposalRow::{
       id: p.id,
       op: p.op,
       names,
+      descriptions,
+      description: p.description,
       task_title: p.conversation_title,
       summary: p.summary,
       status: p.status,

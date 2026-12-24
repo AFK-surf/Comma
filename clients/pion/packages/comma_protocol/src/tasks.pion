@@ -975,6 +975,25 @@ pub fn parse_salix_turn_failure(m : SalixMessage) -> Option[TurnFailure] {
   Some(TurnFailure::{ reason: matched.0, error, code })
 }
 
+///|
+/// Parses a station-hosted Task's system (`ember`) warning notice (`⚠️ ...`) into a structured
+/// `TurnFailure` (`turnFailure.ts` `parseStationHostedTurnFailure`).
+pub fn parse_station_hosted_turn_failure(actor_type : String, text : String) -> Option[TurnFailure] {
+  if actor_type != "system" {
+    return None
+  }
+  let warning_body = match strip_warning_emoji(text) {
+    Some(wb) => wb
+    None => return None
+  }
+  let matched = match match_station_notice_body(warning_body, true) {
+    Some(x) => x
+    None => return None
+  }
+  let (error, code) = unwrap_provider_api_error(matched.1)
+  Some(TurnFailure::{ reason: matched.0, error, code })
+}
+
 // A message's Task milestones (taskActivity.ts `milestonesOfBlocks`): the titles of its `milestone` blocks, and whether
 // the message holds nothing else (one the transcript does not show).
 ///| An Agent's message's milestones as the client core reads them (taskActivity.ts `milestonesOfBlocks`, read only for an

@@ -113,7 +113,7 @@ pub fn browser_send_to_chat(m : comma_app_state::AppModel, thread : String, pick
   pick_serial.v = pick_serial.v + 1
   let key = match pick.png {
     Some(png) => {
-      let staged = signals::untracked(fn() { m.pasted_for(thread).items.length() + m.attachments_for(thread).length() })
+      let staged = signals::untracked(fn() { m.attachment_count(thread) })
       if staged >= comma_app_state::ATTACHMENTS_MAX {
         m.say("", said="chat_selections_full", tone=comma_app_state::NoticeTone::NoticeWarning, key="comma-browser-inspect-full")
         return false

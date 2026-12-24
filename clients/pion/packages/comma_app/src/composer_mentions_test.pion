@@ -88,6 +88,65 @@ test "`@` menu: a Task together's chat offers Add and its Worker, `@Comma`, alon
   debug_assert(picked == ["@Comma"], "written as the server wakes the Worker on it")
 }
 
+test "P-447 `@` Drive menu: prefiltered cross-segment path and space-name matches stay visible; stale query rows hidden" {
+  let m = mention_home()
+  let noop = fn(_l : String, _w : String, _d : String) { () }
+  let drive_labels = fn(q : String, level : String) {
+    let out : Array[String] = []
+    for sec in composer_sections(m, "home", ("@", q), level, noop, fn(_w : String) { () }, fn(_l : String) { () }) {
+      if level != "" || sec.0 == msg("nav_drive") {
+        for e in sec.1 {
+          out.push(e.label)
+        }
+      }
+    }
+    out
+  }
+  more_fed(m, comma_app_state::MoreFeed::MentionDriveQuery("docs/q4/plan"))
+  more_fed(m, comma_app_state::MoreFeed::Mentions([
+    comma_app_state::MentionRow::{ kind: comma_app_state::MentionKind::MentionFile, id: "synch:s-mac:docs/q4/plan-new.md", label: "plan-new.md", detail: "Lin's Mac / docs / q4" },
+  ]))
+  let main_path = drive_labels("docs/q4/plan", "")
+  debug_assert(main_path.contains("plan-new.md"), "main menu keeps cross-segment @docs/q4/plan match: \{main_path.join(" | ")}")
+  let browse_path = drive_labels("docs/q4/plan", "@drive")
+  debug_assert(browse_path == ["plan-new.md"], "browse menu keeps cross-segment @docs/q4/plan match: \{browse_path.join(" | ")}")
+  // Space-name query where `detail` holds only the folder (hosted file matched by core space name) stays visible.
+  more_fed(m, comma_app_state::MoreFeed::MentionDriveQuery("acme drive"))
+  more_fed(m, comma_app_state::MoreFeed::Mentions([
+    comma_app_state::MentionRow::{ kind: comma_app_state::MentionKind::MentionFile, id: "synch:comma-drive:brief.md", label: "brief.md", detail: "docs" },
+  ]))
+  let main_space = drive_labels("acme drive", "")
+  debug_assert(main_space.contains("brief.md"), "main menu keeps space-name match: \{main_space.join(" | ")}")
+  let browse_space = drive_labels("acme drive", "@drive")
+  debug_assert(browse_space == ["brief.md"], "browse menu keeps space-name match: \{browse_space.join(" | ")}")
+  // Mismatched served query must not leak stale rows into the new query.
+  let stale = drive_labels("other/query", "@drive")
+  debug_assert(stale == [msg("chat_menu_drive_no_results")], "stale Drive rows hidden on query mismatch: \{stale.join(" | ")}")
+}
+
+test "P-447 mounted `@` menu: updating MentionDriveQuery alone from `@pla` to `@plan` rebuilds menu with unchanged rows" {
+  let m = mention_home()
+  let t = page(m)
+  t.run_for(300.0)
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.type_text("@pla")
+  t.run_for(200.0)
+  more_fed(m, comma_app_state::MoreFeed::MentionDriveQuery("pla"))
+  more_fed(m, comma_app_state::MoreFeed::Mentions([
+    comma_app_state::MentionRow::{ kind: comma_app_state::MentionKind::MentionFile, id: "f-plan", label: "roadmap.md", detail: "Acme / docs" },
+  ]))
+  t.run_for(300.0)
+  debug_assert(shows(t, "roadmap.md"), "shown for @pla")
+  t.type_text("n")
+  t.run_for(300.0)
+  debug_assert(!shows(t, "roadmap.md"), "hidden while served query is still pla")
+  // Only MentionDriveQuery advances to `plan` (Mentions array unchanged): switch_by must rebuild menu.
+  more_fed(m, comma_app_state::MoreFeed::MentionDriveQuery("plan"))
+  t.run_for(300.0)
+  debug_assert(shows(t, "roadmap.md"), "rebuilt and shown once MentionDriveQuery updates to plan")
+  t.dispose()
+}
+
 test "`@` menu keys: → or Enter on View more steps into all the Tasks, ← and Esc back; Enter picks a Task as the Agent reads it" {
   let m = mention_home()
   let t = page(m)
@@ -199,4 +258,60 @@ test "Edit in chat: the card's text staged as a tile, the words kept; × takes i
   debug_assert(fx.contains(comma_app_state::Effect::SendMessage("home", "Attached text from Linear:\n> Look into it\n\nabc")), "the staged text leads the words (composeMessageWithAttachedTexts)")
   debug_assert(m.snippets_for("home").length() == 0 && composer_value(t) == "", "sent with it, both gone")
   t.dispose()
+}
+
+test "P-447 `@` menu: leaving `@` via typing, Esc/close, or unmount dispatches Mentions(\"\", \"\") without clearing held rows" {
+  let close_cmd = comma_app_state::Effect::More(comma_app_state::MoreCmd::Mentions("", ""))
+  let count_fx = fn(xs : Array[comma_app_state::Effect], want : comma_app_state::Effect) -> Int {
+    let mut n = 0
+    for e in xs {
+      if e == want { n = n + 1 }
+    }
+    n
+  }
+  let m = mention_home()
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_for(400.0)
+  let before_rows = m.more.mentions.get().length()
+  debug_assert(before_rows > 0, "fixture has mention rows")
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.type_text("@plan")
+  t.run_for(200.0)
+  let c0 = count_fx(fx, close_cmd)
+  // Leaving `@` via typing (space ends `@plan`, `/` switches to skills).
+  t.type_text(" /")
+  t.run_for(200.0)
+  let c1 = count_fx(fx, close_cmd)
+  debug_assert(c1 == c0 + 1 && asked_more(fx, comma_app_state::MoreCmd::OpenSkills), "leaving `@` via typing dispatches Mentions(\"\", \"\") once and opens skills")
+  debug_assert(m.more.mentions.get().length() == before_rows, "held rows kept when leaving `@` via typing")
+  t.dispose()
+
+  // Esc / close while `@` is open.
+  let m2 = mention_home()
+  let fx2 = effects_of(m2)
+  let t2 = page(m2)
+  t2.run_for(400.0)
+  t2.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t2.type_text("@plan")
+  t2.run_for(200.0)
+  let e0 = count_fx(fx2, close_cmd)
+  t2.key(ui::key_escape)
+  t2.run_for(200.0)
+  let e1 = count_fx(fx2, close_cmd)
+  debug_assert(e1 == e0 + 1 && m2.more.mentions.get().length() == before_rows, "Esc while `@` is open dispatches Mentions(\"\", \"\") once and keeps held rows")
+  t2.dispose()
+  debug_assert(count_fx(fx2, close_cmd) == e1, "dispose after close does not double-dispatch Mentions(\"\", \"\")")
+
+  // Unmount while `@` is still open.
+  let m3 = mention_home()
+  let fx3 = effects_of(m3)
+  let t3 = page(m3)
+  t3.run_for(400.0)
+  t3.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t3.type_text("@plan")
+  t3.run_for(200.0)
+  let u0 = count_fx(fx3, close_cmd)
+  t3.dispose()
+  debug_assert(count_fx(fx3, close_cmd) == u0 + 1 && m3.more.mentions.get().length() == before_rows, "unmount while `@` is open dispatches Mentions(\"\", \"\") once and keeps held rows")
 }

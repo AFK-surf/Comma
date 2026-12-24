@@ -244,6 +244,10 @@ fn Core::send_home(self : Core, text : String) -> Unit {
   }
   match self.home_conversation() {
     Some(c) => {
+      match self.chats.get(c) {
+        Some(cs) if is_conversation_unavailable(cs).is_some() => return
+        _ => ()
+      }
       self.set_composer(c, words)
       self.send(c)
     }
@@ -251,6 +255,10 @@ fn Core::send_home(self : Core, text : String) -> Unit {
       self.open_home_chat()
       match self.home_conversation() {
         Some(c) => {
+          match self.chats.get(c) {
+            Some(cs) if is_conversation_unavailable(cs).is_some() => return
+            _ => ()
+          }
           self.set_composer(c, words)
           self.send(c)
         }

@@ -503,6 +503,31 @@ defmodule Comma.Ports.CmftControl do
 
   def runs_on_cmft_cached?(_group_id, _role), do: false
 
+  @doc """
+  Whether `salix_group_id` has a bound Monoid workspace when this node last
+  knew, from its ETS cache alone (no database or RPC): the group in `"cmft"`
+  mode with a non-empty cached `cmft_workspace_mode` (the schema constraint
+  keeps `cmft_workspace_device_id` and `cmft_workspace_mode` populated
+  together). Unknown answers false. A hint for cloud round configuration,
+  never a routing decision (`resolve_cmft_project/1` decides).
+  """
+  def cmft_workspace_cached?(salix_group_id)
+      when is_binary(salix_group_id) and salix_group_id != "" do
+    member? =
+      case Cache.get_groups(SystemsClock.monotonic_time(:millisecond)) do
+        {:hit, group_set} -> MapSet.member?(group_set, salix_group_id)
+        :miss -> Cache.last_known_member?(salix_group_id)
+      end
+
+    member? and
+      case Cache.workspace_mode(salix_group_id) do
+        {:ok, mode} when is_binary(mode) and mode != "" -> true
+        _ -> false
+      end
+  end
+
+  def cmft_workspace_cached?(_group_id), do: false
+
   def invalidate_cmft_group_cache do
     Cache.invalidate()
   end

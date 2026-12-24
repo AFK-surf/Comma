@@ -417,13 +417,85 @@ describe("holdScreenStream", () => {
       const held = holdScreenStream({ source: meshSource(), ...options }, (view) =>
         views.push(view)
       );
-      mesh[0]!.onUnavailable();
+      mesh[0]!.onUnavailable("unreachable");
       expect(views.at(-1)).toMatchObject({ state: "failed", failure: "unreachable" });
-      clock.advance(30_000);
+      clock.advance(500);
       expect(mesh).toHaveLength(2);
       mesh[1]!.onState("live");
       expect(views.at(-1)?.state).toBe("live");
       held.release();
+    });
+
+    it("tries a computer that stays out of reach a few times soon, then every 30 s", () => {
+      const held = holdScreenStream(
+        { source: meshSource(), ...options },
+        () => undefined
+      );
+      for (const [i, wait] of [500, 1000, 2000, 4000, 8000, 30_000, 30_000].entries()) {
+        mesh[i]!.onUnavailable("timeout");
+        clock.advance(wait - 1);
+        expect(mesh).toHaveLength(i + 1);
+        clock.advance(1);
+        expect(mesh).toHaveLength(i + 2);
+      }
+      held.release();
+    });
+
+    it.each(["sandbox_unreachable", "sandbox_has_no_screen"])(
+      "tries a sandbox whose station is not connected yet again soon (%s)",
+      (code) => {
+        const held = holdScreenStream(
+          { source: meshSource(), ...options },
+          () => undefined
+        );
+        mesh[0]!.onFailure(code, code);
+        mesh[0]!.onState("failed");
+        clock.advance(500);
+        expect(mesh).toHaveLength(2);
+        held.release();
+      }
+    );
+
+    it("a stream that came back by itself and then opens anew to drive says it failed, and tries again soon", () => {
+      const views: HeldScreenStreamView[] = [];
+      const held = holdScreenStream({ source: meshSource(), ...options }, (view) =>
+        views.push(view)
+      );
+      mesh[0]!.onUnavailable("unreachable");
+      clock.advance(500);
+      mesh[1]!.onState("live");
+      // Its station cannot switch the open view.
+      held.control(true);
+      expect(mesh).toHaveLength(3);
+      mesh[2]!.onUnavailable("unreachable");
+      expect(views.at(-1)).toMatchObject({ state: "failed", failure: "unreachable" });
+      clock.advance(500);
+      expect(mesh).toHaveLength(4);
+      held.release();
+    });
+
+    it("waits 30 s where the computer has no such view, or a view that showed was already tried again", () => {
+      for (const fail of [
+        (peer: Opened) => peer.onUnavailable("unsupported"),
+        (peer: Opened) => {
+          peer.onState("live");
+          peer.onFailure("it went", "unreachable");
+          peer.onState("failed");
+        },
+      ]) {
+        mesh.length = 0;
+        const held = holdScreenStream(
+          { source: meshSource(), ...options },
+          () => undefined
+        );
+        fail(mesh[0]!);
+        clock.advance(29_999);
+        expect(mesh).toHaveLength(1);
+        clock.advance(1);
+        expect(mesh).toHaveLength(2);
+        held.release();
+        clock.advance(1_000);
+      }
     });
 
     it("opens a failed stream anew for all who hold it, on one's retry", () => {

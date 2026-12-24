@@ -1444,3 +1444,32 @@ test "HomeReel exits with a continuous desk blur and fading tools" {
   }
   t.dispose()
 }
+
+test "P-491 failed Home attachment preserves review and inline follow-up" {
+  let (m, t) = reel_step_open()
+  let fx = effects_of(m)
+  let (draft, _) = comma_app_state::Attachments::new().add([("bad", "report.pdf", 4L)], false)
+  more_fed(m, comma_app_state::MoreFeed::Attachments(comma_app_state::ThreadAttachments::new().with("home", draft.uploaded("bad", Err("failed")))))
+  t.run_for(200.0)
+  t.key(1100)
+  t.run_for(80.0)
+  t.type_text("Hold until Friday")
+  t.key(ui::key_enter)
+  t.run_for(200.0)
+  debug_assert(t.get(view::Role::TextField, label=msg("home_reel_tell_comma")).value == "Hold until Friday", "blocked follow-up stays editable")
+  debug_assert(m.ui.notice.get().is_some(), "blocked follow-up explains how to resume")
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  fr_press(t, greeting_subtitle(m))
+  let focus_before = m.ui.router_focus_req.get()
+  t.run_for(400.0)
+  t.key(ui::key_enter)
+  t.run_for(500.0)
+  debug_assert(m.ui.router_focus_req.get() > focus_before && deck_count(m) == 3, "Home Router refocused without settling the review")
+  for e in fx {
+    if e is comma_app_state::Effect::SendMessage(_, _) { panic("partial send") }
+    if e is comma_app_state::Effect::HandleRecommendation(_, _) { panic("review marked handled") }
+  }
+  t.dispose()
+  ui::set_reduced_motion(None)
+}

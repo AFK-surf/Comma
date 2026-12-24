@@ -116,6 +116,59 @@ defmodule CommaWeb.RecommendationLarkMemberSourceTest do
     assert msg["permalink"] == "https://applink.feishu.cn/client/chat/open?openChatId=oc_release"
   end
 
+  test "only verified public groups can supply portrait topics" do
+    RecommendationLarkMemberSource.clear_cache()
+
+    chats = [
+      %{"chat_id" => "oc_public", "chat_mode" => "group", "chat_type" => "public"},
+      %{"chat_id" => "oc_private", "chat_mode" => "group", "chat_type" => "private"},
+      %{"chat_id" => "oc_unknown", "chat_mode" => "group"},
+      %{"chat_id" => "oc_direct", "chat_mode" => "p2p"}
+    ]
+
+    request = fn
+      :get, "/authen/v1/user_info", _ ->
+        {:ok, %{"open_id" => "ou_owner"}}
+
+      :post, "/im/v1/messages/search", _ ->
+        {:ok, %{"items" => [%{"meta_data" => %{"message_id" => "om_1"}}]}}
+
+      :get, "/im/v1/messages/mget", _ ->
+        items =
+          for chat <- chats do
+            %{
+              "chat_id" => chat["chat_id"],
+              "sender" => %{"id" => "ou_owner"},
+              "msg_type" => "text",
+              "body" => %{"content" => Jason.encode!(%{"text" => "Ship PionRelay"})}
+            }
+          end
+
+        {:ok, %{"items" => items}}
+
+      :post, "/im/v1/chats/batch_query", _ ->
+        {:ok, %{"items" => chats}}
+    end
+
+    for app <- ~w(feishu lark) do
+      assert {:ok, messages, _} =
+               RecommendationLarkMemberSource.own_messages(
+                 app,
+                 request,
+                 ~U[2026-12-22 12:00:00Z],
+                 %{"provider_user_id" => "ou_owner"}
+               )
+
+      input = CommaWeb.MemberPortrait.input(messages, [], [], "lin")
+
+      assert [%{"text" => "Ship PionRelay", "permalink" => url}] =
+               Enum.filter(input["ownMessages"], & &1["text"])
+
+      assert url =~ "oc_public"
+      assert Enum.any?(messages, &(&1["direct"] and &1["permalink"] =~ "oc_direct"))
+    end
+  end
+
   test "read drops p2p chats where the member sent the newest message while keeping unanswered chats" do
     RecommendationLarkMemberSource.clear_cache()
     now = ~U[2026-12-04 12:00:00Z]

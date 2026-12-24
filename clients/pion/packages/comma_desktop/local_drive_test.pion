@@ -297,19 +297,22 @@ test "team workspace connector: pruned on removal from GET /workspaces, revokes 
 
 test "LocalDeviceUpdated from a previous workspace does not overwrite current workspace local_device" {
   let r = ld_rig(["standard", "team"])
-  r.host.on_event(StationEv::LocalDeviceUpdated("ws_1", "dev_ws_1"))
+  r.host.sync_session()
+  r.events()
+  let ep = r.host.session_epoch
+  r.host.on_event(StationEv::LocalDeviceUpdated(ep, "ws_1", "dev_ws_1"))
   (r.step)()
   debug_assert(r.b.ports.core.settings_devices().local == "dev_ws_1", "ws_1 local device set")
 
   r.fake.cmd(comma_core::CoreCmd::SelectWorkspace("ws_2"))
   (r.step)()
   debug_assert(signals::untracked(fn() { r.b.model.ui.workspace_id.get() }) == "ws_2", "ws_2 active")
-  r.host.on_event(StationEv::LocalDeviceUpdated("ws_2", "dev_ws_2"))
+  r.host.on_event(StationEv::LocalDeviceUpdated(ep, "ws_2", "dev_ws_2"))
   (r.step)()
   debug_assert(r.b.ports.core.settings_devices().local == "dev_ws_2", "ws_2 local device set")
 
   // Stale LocalDeviceUpdated from ws_1 must be ignored
-  r.host.on_event(StationEv::LocalDeviceUpdated("ws_1", "dev_ws_1_stale"))
+  r.host.on_event(StationEv::LocalDeviceUpdated(ep, "ws_1", "dev_ws_1_stale"))
   (r.step)()
   debug_assert(r.b.ports.core.settings_devices().local == "dev_ws_2", "stale ws_1 LocalDeviceUpdated ignored")
   r.sw.close()

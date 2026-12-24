@@ -30,7 +30,7 @@ public enum HostCommand: Decodable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case type, strings, tap, requestId, ok, message, clipId, text, url, ticket, steps, running, taskTitle, epoch
-        case liveAudio, commandId, final, code, skydive, level, confirm, speech, statusLabel, controls, draft, draftNonce, drafts, draftSession
+        case liveAudio, commandId, final, code, skydive, level, actions, confirm, speech, statusLabel, controls, draft, draftNonce, drafts, draftSession
     }
 
     public init(from decoder: Decoder) throws {
@@ -75,6 +75,7 @@ public enum HostCommand: Decodable, Equatable, Sendable {
                 running: try container.decode(Int.self, forKey: .running),
                 taskTitle: try container.decodeIfPresent(String.self, forKey: .taskTitle),
                 level: try container.decodeIfPresent(Double.self, forKey: .level),
+                actions: try container.decodeIfPresent([QuickCuaAction].self, forKey: .actions) ?? [],
                 confirm: try container.decodeIfPresent(QuickCuaConfirm.self, forKey: .confirm),
                 speech: try container.decodeIfPresent(String.self, forKey: .speech),
                 statusLabel: try container.decodeIfPresent(String.self, forKey: .statusLabel),
@@ -141,6 +142,16 @@ public struct SkydiveControls: Decodable, Equatable, Sendable {
     public let annotationsCount: Int
 }
 
+public struct QuickCuaAction: Decodable, Equatable, Sendable {
+    public enum ID: String, Codable, Sendable {
+        case openDebugSettings = "open_debug_settings"
+        case switchLiveControl = "switch_live_control"
+    }
+    public let id: ID
+    public let label: String
+    public let primary: Bool?
+}
+
 public struct QuickCuaStatus: Equatable, Sendable {
     public var steps: [QuickCuaStep]
     public var running: Int
@@ -148,6 +159,7 @@ public struct QuickCuaStatus: Equatable, Sendable {
     public var taskTitle: String?
     /// Skydive: the microphone's level, 0…1; nil from Live Control and the Router.
     public var level: Double?
+    public var actions: [QuickCuaAction]
     /// Skydive: an action waiting for the person's Continue or Cancel.
     public var confirm: QuickCuaConfirm?
     public var speech: String?
@@ -160,7 +172,7 @@ public struct QuickCuaStatus: Equatable, Sendable {
 
     public init(
         steps: [QuickCuaStep], running: Int, taskTitle: String? = nil, level: Double? = nil,
-        confirm: QuickCuaConfirm? = nil, speech: String? = nil, statusLabel: String? = nil, controls: SkydiveControls? = nil,
+        actions: [QuickCuaAction] = [], confirm: QuickCuaConfirm? = nil, speech: String? = nil, statusLabel: String? = nil, controls: SkydiveControls? = nil,
         draft: String? = nil, drafts: [String]? = nil, draftSession: Int? = nil, draftNonce: Int? = nil
     ) {
         self.steps = steps
@@ -179,6 +191,7 @@ public struct QuickCuaStatus: Equatable, Sendable {
         let reply = speech?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.speech = reply?.isEmpty == false ? reply : nil
         self.level = level.map { min(max($0.isFinite ? $0 : 0, 0), 1) }
+        self.actions = actions
         self.confirm = confirm
     }
 
@@ -378,6 +391,7 @@ public enum HostEvent: Encodable, Equatable, Sendable {
     case cuaAudioCancel(epoch: Int, commandId: String?)
     /// Skydive's card for action `commandId` was answered: Continue (`proceed`) or Cancel.
     case cuaConfirmReply(commandId: String, proceed: Bool)
+    case cuaAction(epoch: Int, action: QuickCuaAction.ID)
     case cuaControl(epoch: Int, action: String, value: String)
 
     private enum CodingKeys: String, CodingKey {
@@ -444,6 +458,10 @@ public enum HostEvent: Encodable, Equatable, Sendable {
             try container.encode("cuaAudioCancel", forKey: .type)
             try container.encode(epoch, forKey: .epoch)
             try container.encodeIfPresent(commandId, forKey: .commandId)
+        case let .cuaAction(epoch, action):
+            try container.encode("cuaAction", forKey: .type)
+            try container.encode(epoch, forKey: .epoch)
+            try container.encode(action, forKey: .action)
         case let .cuaControl(epoch, action, value):
             try container.encode("cuaControl", forKey: .type)
             try container.encode(epoch, forKey: .epoch)

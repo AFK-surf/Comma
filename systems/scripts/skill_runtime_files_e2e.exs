@@ -13,6 +13,7 @@ defmodule SkillRuntimeFilesE2E do
 
   alias SalixAgent.{
     AgentWorkspace,
+    PolicyDecoder,
     SkillProjection,
     SkillStore,
     ToolDisclosure,
@@ -507,16 +508,19 @@ defmodule SkillRuntimeFilesE2E do
   end
 
   defp ctx(agent_id, group_id, session_id) do
-    base = %{
-      tenant_id: tenant_id!(),
-      group_id: group_id,
-      agent_id: agent_id,
-      session_id: session_id,
-      role: "worker",
-      runtime_kind: :internal,
-      llm_tool_envelope: true,
-      plugin_projection: runtime_plugin_projection!(group_id)
-    }
+    identity = %{tenant_id: tenant_id!(), group_id: group_id, agent_id: agent_id}
+    {policies, _privacy_scope} = PolicyDecoder.resolve_agent_policies(identity)
+
+    base =
+      identity
+      |> Map.merge(policies)
+      |> Map.merge(%{
+        session_id: session_id,
+        role: "worker",
+        runtime_kind: :internal,
+        llm_tool_envelope: true,
+        plugin_projection: runtime_plugin_projection!(group_id)
+      })
 
     Map.put(base, :tool_disclosure, ToolDisclosure.materialize("worker", :internal, base))
   end

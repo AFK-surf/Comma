@@ -1,11 +1,36 @@
 import "../../styles.css";
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
+import { useRef } from "react";
 import { uiClock } from "../../clock";
 import { afterEach, expect, it, vi } from "vitest";
 import { page } from "vitest/browser";
+import { commaReducedMotionAttribute } from "../../tokens";
 import { PointToAskOverlay, PointToAskPanel } from "../PointToAskSurface";
 
 afterEach(cleanup);
+
+/** The animations a turn started. The logo and the thinking words loop on their own. */
+const motion = () =>
+  document
+    .getAnimations()
+    .filter(
+      (a) =>
+        !(a instanceof CSSAnimation) &&
+        Number(a.effect?.getComputedTiming().endTime) < 1000
+    );
+const seekMotion = (at: "start" | "end") =>
+  motion().forEach((a) => {
+    a.pause();
+    a.currentTime = at === "start" ? 0 : Number(a.effect!.getComputedTiming().endTime);
+  });
+const nextFrame = () => new Promise<void>((resolve) => uiClock.frame(() => resolve()));
+async function finishMotion() {
+  motion().forEach((a) => a.finish());
+  await act(async () => {
+    await nextFrame();
+    await nextFrame();
+  });
+}
 
 it("anchors a short protection label below the target on a secondary display", async () => {
   await page.viewport(800, 480);
@@ -789,11 +814,7 @@ it("morphs compact pill into expanded card with stable outer layout height and r
   expect(card.getBoundingClientRect().height).toBeLessThan(lockedAnchorHeight);
 
   // Finishing clears all inline layout locks so subsequent growth is unconstrained.
-  for (const a of card.getAnimations({ subtree: true })) {
-    if (Number.isFinite(a.effect?.getComputedTiming().endTime)) a.finish();
-  }
-  await cardAnim.finished;
-  await new Promise<void>((resolve) => uiClock.frame(() => resolve()));
+  await finishMotion();
   expect(anchor.style.height).toBe("");
   expect(card.style.position).toBe("");
   expect(inner.style.height).toBe("");
@@ -1038,4 +1059,232 @@ it("keeps the transcript scrollbar flush with the card right edge without overla
   // Scrollbar sits flush against the card right edge (1px border + 2px scrollbar inset).
   expect(card.right - sb.right).toBeLessThanOrEqual(4);
   expect(userBubble.right).toBeLessThanOrEqual(sb.left);
+});
+
+const pickedProps = {
+  appName: "Slack",
+  summary: "Launch budget",
+  protectedTarget: false,
+  originX: 0,
+  originY: 0,
+  bounds: { x: 60, y: 40, w: 320, h: 80 },
+  onHover: vi.fn(),
+  onSelect: vi.fn(),
+  onCancel: vi.fn(),
+  onRetry: vi.fn(),
+  onOpenMain: vi.fn(),
+  onClose: vi.fn(),
+};
+/** The overlay and the panel in one window, as the picker window draws them. */
+function Picked(p: {
+  picking?: boolean;
+  status?: string;
+  messages?: { id: string; role: "user" | "assistant"; text: string }[];
+  draftText?: string;
+  leaving?: boolean;
+  onLeft?: () => void;
+  onSubmit?: (text: string) => void;
+}) {
+  const labelRef = useRef<HTMLSpanElement>(null);
+  const shared = { ...pickedProps, labelRef, leaving: p.leaving };
+  return (
+    <div
+      style={{ position: "fixed", left: 0, top: 64, width: 612, padding: "64px 96px" }}
+    >
+      <PointToAskOverlay {...shared} anchor={p.picking ? undefined : { x: 0, y: 64 }} />
+      {!p.picking && (
+        <PointToAskPanel
+          {...shared}
+          closeMs={240}
+          onLeft={p.onLeft}
+          status={p.status ?? "ready"}
+          messages={p.messages ?? []}
+          draftText={p.draftText ?? ""}
+          onSubmit={p.onSubmit ?? vi.fn()}
+        />
+      )}
+    </div>
+  );
+}
+const box = (el: Element) => {
+  const { left, top, width, height } = el.getBoundingClientRect();
+  return { left, top, width, height };
+};
+const expectSameBox = (a: ReturnType<typeof box>, b: ReturnType<typeof box>) => {
+  for (const side of ["left", "top", "width", "height"] as const)
+    expect(Math.abs(a[side] - b[side]), side).toBeLessThanOrEqual(1);
+};
+const labelOf = (container: HTMLElement) =>
+  container.querySelector("button")!.lastElementChild!;
+const shellIn = (container: HTMLElement) =>
+  container.querySelector('[data-testid="ai-input-shell"]')!;
+
+it("opens the composer from the picked label and leaves nothing behind", async () => {
+  await page.viewport(800, 600);
+  const { container, getByRole, getAllByText, rerender } = render(<Picked picking />);
+  const label = box(labelOf(container));
+  rerender(<Picked />);
+  expect(motion().length).toBeGreaterThan(0);
+  seekMotion("start");
+  expectSameBox(box(shellIn(container)), label);
+  // The words are typed into the field from the first frame.
+  expect(document.activeElement).toBe(getByRole("textbox"));
+
+  await finishMotion();
+  expect(motion()).toHaveLength(0);
+  expect(shellIn(container).getAttribute("style") ?? "").toBe("");
+  expect(box(shellIn(container)).width).toBeGreaterThan(label.width);
+  // The label's words were drawn twice on the way. Only the label itself is left.
+  expect(getAllByText("Launch budget")).toHaveLength(1);
+});
+
+it("starts the question where it was typed", async () => {
+  await page.viewport(800, 600);
+  const onSubmit = vi.fn();
+  const { container, getByRole, rerender } = render(<Picked onSubmit={onSubmit} />);
+  await finishMotion();
+  const field = getByRole("textbox") as HTMLTextAreaElement;
+  fireEvent.change(field, { target: { value: "Who approves?" } });
+  const typed = field.getBoundingClientRect();
+  const inset = parseFloat(getComputedStyle(field).paddingLeft);
+  fireEvent.keyDown(field, { key: "Enter" });
+  expect(onSubmit).toHaveBeenCalledExactlyOnceWith("Who approves?");
+
+  rerender(
+    <Picked
+      status="sending"
+      messages={[{ id: "q", role: "user", text: "Who approves?" }]}
+    />
+  );
+  seekMotion("start");
+  const card = container.querySelector('[data-testid="point-to-ask-card"]')!;
+  const walker = document.createTreeWalker(card, NodeFilter.SHOW_TEXT);
+  while (walker.nextNode() && walker.currentNode.textContent !== "Who approves?");
+  const words = document.createRange();
+  words.selectNodeContents(walker.currentNode);
+  const asked = words.getBoundingClientRect();
+  expect(Math.abs(asked.left - typed.left - inset)).toBeLessThan(1.5);
+  expect(
+    Math.abs(asked.top + asked.height / 2 - (typed.top + typed.height / 2))
+  ).toBeLessThan(2);
+});
+
+it("closes the composer and the card back to the label, then reports it once", async () => {
+  await page.viewport(800, 600);
+  const messages = [{ id: "q", role: "user" as const, text: "Who approves?" }];
+  for (const open of [{}, { status: "sending", messages }]) {
+    const onLeft = vi.fn();
+    const { container, rerender, unmount } = render(
+      <Picked {...open} onLeft={onLeft} />
+    );
+    await finishMotion();
+    const surface = open.status
+      ? container.querySelector('[data-testid="point-to-ask-card"]')!
+      : shellIn(container);
+    const before = box(surface);
+    rerender(<Picked {...open} onLeft={onLeft} leaving />);
+    seekMotion("start");
+    expectSameBox(box(surface), before);
+    seekMotion("end");
+    expectSameBox(box(surface), box(labelOf(container)));
+    expect(onLeft).not.toHaveBeenCalled();
+    await finishMotion();
+    expect(onLeft).toHaveBeenCalledOnce();
+    unmount();
+  }
+});
+
+it("grows the card with the answer from the height it had", async () => {
+  await page.viewport(800, 600);
+  const messages = [{ id: "q", role: "user" as const, text: "Who approves?" }];
+  const at = (draftText: string) => (
+    <Picked status="streaming" messages={messages} draftText={draftText} />
+  );
+  const { container, rerender } = render(at("Finance."));
+  await act(nextFrame);
+  await finishMotion();
+  const card = container.querySelector('[data-testid="point-to-ask-card"]')!;
+  const before = box(card).height;
+  rerender(at("Finance approves every change to the budget.\n\n".repeat(3)));
+  await act(nextFrame);
+  await act(nextFrame);
+  seekMotion("start");
+  expect(Math.abs(box(card).height - before)).toBeLessThanOrEqual(1);
+  await finishMotion();
+  const once = box(card).height;
+  expect(once).toBeGreaterThan(before + 20);
+
+  // And from there with the next part of it.
+  rerender(at("Finance approves every change to the budget.\n\n".repeat(4)));
+  await act(nextFrame);
+  await act(nextFrame);
+  seekMotion("start");
+  expect(Math.abs(box(card).height - once)).toBeLessThanOrEqual(1);
+  await finishMotion();
+  expect(box(card).height).toBeGreaterThan(once + 10);
+});
+
+it("leaves the last answer still when a follow-up fails", async () => {
+  await page.viewport(800, 600);
+  const messages = [
+    { id: "q", role: "user" as const, text: "Who approves?" },
+    { id: "a", role: "assistant" as const, text: "Finance approves the budget." },
+    { id: "q2", role: "user" as const, text: "And who pays?" },
+  ];
+  const { container, rerender } = render(
+    <Picked status="sending" messages={messages} />
+  );
+  await finishMotion();
+  rerender(<Picked status="error" messages={messages} />);
+  const old = container.querySelector(".markdown-stream-bubble")!;
+  expect(old.textContent).toContain("Finance approves");
+  expect(
+    old
+      .getAnimations({ subtree: true })
+      .filter((a) => !(a instanceof CSSAnimation) && !(a instanceof CSSTransition))
+  ).toHaveLength(0);
+});
+
+it("opens and closes at once when motion is reduced", async () => {
+  await page.viewport(800, 600);
+  const real = window.matchMedia.bind(window);
+  const spy = vi
+    .spyOn(window, "matchMedia")
+    .mockImplementation((query: string) =>
+      query === "(prefers-reduced-motion: reduce)"
+        ? ({ ...real("all"), matches: true } as MediaQueryList)
+        : real(query)
+    );
+  try {
+    const onLeft = vi.fn();
+    const { rerender } = render(<Picked onLeft={onLeft} />);
+    expect(motion()).toHaveLength(0);
+    rerender(<Picked onLeft={onLeft} leaving />);
+    expect(onLeft).toHaveBeenCalledOnce();
+  } finally {
+    spy.mockRestore();
+  }
+  // Comma's own setting counts like the system's.
+  cleanup();
+  document.documentElement.setAttribute(commaReducedMotionAttribute, "true");
+  try {
+    render(<Picked />);
+    expect(motion()).toHaveLength(0);
+  } finally {
+    document.documentElement.removeAttribute(commaReducedMotionAttribute);
+  }
+});
+
+it("closes from where it is when the pick is still opening", async () => {
+  await page.viewport(800, 600);
+  const { container, rerender } = render(<Picked picking />);
+  rerender(<Picked />);
+  motion().forEach((a) => {
+    a.pause();
+    a.currentTime = 40;
+  });
+  const halfway = box(shellIn(container));
+  rerender(<Picked leaving />);
+  seekMotion("start");
+  expectSameBox(box(shellIn(container)), halfway);
 });

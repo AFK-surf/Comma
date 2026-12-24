@@ -11,10 +11,10 @@
 // connection when the first went before the stream opened), and its writing side finishes on `close_write`;
 // `cancel` ends both sides. A socket through Salix (`carry`: Comma's client relay, opened with a single-use ticket) is said once
 // Salix registered it (`Carried`) or it failed, then once it closed (`Uncarried`), however it closed. Each socket the
-// library makes has, from then on, one wait for its close (`mesh.carried`, as `mobile-mesh.ts`'s `closed`), which is
-// what lets the library's handle go: `uncarry`, a late success and `reset` only close it, and that wait, never cancelled
+// mesh makes has, from then on, one wait for its close (`mesh.carried`, as `mobile-mesh.ts`'s `closed`), which is
+// what lets the mesh's handle go: `uncarry`, a late success and `reset` only close it, and that wait, never cancelled
 // or forgotten, says `Uncarried`. One given up while it opens still owns what it opens: its result is waited for, a late
-// success closed at once, a late failure dropped (the library may have registered it before the result was taken, and
+// success closed at once, a late failure dropped (the mesh may have registered it before the result was taken, and
 // an abort cannot close it then). Every dial is reachable through Salix as well (`salix`): its packets are dropped
 // while no socket carries them. Nothing here waits: `step` takes the mesh's answers as they come, and says what each request said.
 
@@ -69,8 +69,11 @@ struct Link {
   mut conn : Int64
   mut control : Int64
   reader : MeshFrameReader
-  // The credential the core last gave for the link: said at hello and at a renewal.
+  // The credential the core last requested for the link, and the one actually sent on the latest Hello/Renew.
   mut credential : String
+  mut sent_credential : String
+  // Deadline (ms) covering Connecting/Opening/Hello or Renewing (`NO_DEADLINE` once Ready).
+  mut handshake_deadline : Int64
   // Requests waiting for the link to be ready, or for its renewal.
   waiting : Array[Int]
   // How its connection runs now (`mesh.nextVia`: "direct", "relay" or "salix"; "" not yet said), and whether that is
@@ -124,10 +127,16 @@ pub struct MeshHub {
   dropped : Map[Int, Bool]
   // How each link's connection came to run since `take_vias` (its link, "" once it went).
   vias : Array[(String, String)]
+  // Held-link failures/refusals since `take_hold_events`: (link, refused, code, message).
+  hold_events : Array[(String, Bool, String, String)]
+  // Links held open by a screen view (`holdComputer`), even with no ask in flight.
+  held : Map[String, Bool]
+  // Links dropped while busy: kept by key across redials until the link goes idle or is held again.
+  pending_drops : Map[String, Bool]
 }
 
 pub fn MeshHub::new(c : MeshCaller, endpoint : MeshEndpoint) -> MeshHub {
-  MeshHub::{ c, endpoint, links: Map::new(), asks: Map::new(), owner: Map::new(), done: [], taken: 0, carries: Map::new(), dropped: Map::new(), vias: [] }
+  MeshHub::{ c, endpoint, links: Map::new(), asks: Map::new(), owner: Map::new(), done: [], taken: 0, carries: Map::new(), dropped: Map::new(), vias: [], hold_events: [], held: Map::new(), pending_drops: Map::new() }
 }
 
 ///|
@@ -155,14 +164,14 @@ pub fn MeshHub::uncarry(self : MeshHub, id : Int) -> Unit {
   self.close_carry(socket)
 }
 
-/// Closes a socket the library made: its wait for its close (started with it) lets the handle go and says it.
+/// Closes a socket the mesh made: its wait for its close (started with it) lets the handle go and says it.
 fn MeshHub::close_carry(self : MeshHub, socket : Int64) -> Unit {
   self.c.forget(self.c.start("mesh.uncarry", link_id(socket), None))
 }
 
 fn MeshHub::on_carry(self : MeshHub, id : Int, opened : Bool, a : MeshAnswer) -> Unit {
   if opened {
-    // (its close, however it came: the library let its handle go)
+    // (its close, however it came: the mesh let its handle go)
     self.carries.remove(id)
     self.done.push((id, MeshOutcome::Uncarried))
     return
@@ -210,11 +219,13 @@ pub fn MeshHub::reset(self : MeshHub) -> Unit {
     }
   }
   // (the sockets through Salix go too, the next account asks for its own: each keeps its waits, its opening's so that
-  // what it opens is closed once it is said, its close's so that the library lets it go and it is said)
+  // what it opens is closed once it is said, its close's so that the mesh lets it go and it is said)
+  let now = hub_now()
   let opening : Array[(Int64, Op)] = []
   for k in self.owner.keys() {
     match self.owner.get(k) {
       Some(Op::OnCarry(id, o)) => opening.push((k, Op::OnCarry(id, o)))
+      Some(Op::OnLink(_, LinkStep::Connect)) => self.close_cancelled_connect(k, now)
       _ => self.c.cancel(k)
     }
   }
@@ -244,7 +255,79 @@ pub fn MeshHub::reset(self : MeshHub) -> Unit {
     self.via_gone(key)
   }
   self.links.clear()
+  self.held.clear()
+  self.pending_drops.clear()
+  self.hold_events.clear()
   self.done.clear()
+}
+
+///|
+/// Whether `link` has an active request in flight.
+fn MeshHub::has_active_ask(self : MeshHub, link : String) -> Bool {
+  for id in self.asks.keys() {
+    match self.asks.get(id) {
+      Some(st) if st.ask.link == link => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+fn MeshHub::maybe_drop_idle(self : MeshHub, key : String) -> Unit {
+  if self.held.contains(key) || !self.pending_drops.contains(key) || self.has_active_ask(key) {
+    return
+  }
+  match self.links.get(key) {
+    Some(l) => {
+      if l.waiting.length() > 0 {
+        return
+      }
+      self.pending_drops.remove(key)
+      if l.conn >= 0L {
+        let k = self.c.start("mesh.close", json::Json::obj([("id", json::Json::Int(l.conn)), ("code", json::Json::Int(MESH_CLOSE_DONE.to_int64())), ("reason", json::Json::Str("closed"))]), None)
+        self.c.forget(k)
+      }
+      self.drop_link(key)
+    }
+    None => self.pending_drops.remove(key)
+  }
+}
+
+///|
+/// Holds `key`'s link connected while a screen view needs it, opening it now even with no request in flight.
+pub fn MeshHub::hold(self : MeshHub, key : String, station : String, relays : Array[String], ips : Array[String], credential : String) -> Unit {
+  self.held.set(key, true)
+  self.pending_drops.remove(key)
+  match self.links.get(key) {
+    Some(l) => {
+      match l.phase {
+        LinkPhase::Ready =>
+          if credential != l.credential {
+            l.credential = credential
+            self.start_renew(key, l)
+          }
+        _ => l.credential = credential
+      }
+    }
+    None => {
+      let l = Link::{ key, phase: LinkPhase::Connecting, conn: -1L, control: -1L, reader: MeshFrameReader::new(), credential, sent_credential: credential, handshake_deadline: hub_now() + HANDSHAKE_TIMEOUT_MS, waiting: [], via: "", following: false }
+      self.links.set(key, l)
+      let addr = MeshAddr::{ id: station, relays, ips, salix: true }
+      self.start(Op::OnLink(key, LinkStep::Connect), "mesh.connect", json::Json::obj([("id", json::Json::Int(self.endpoint.handle)), ("addr", addr_json(addr))]), Some(MESH_ALPN.to_bytes()))
+    }
+  }
+}
+
+///|
+/// Releases `key`'s hold, closing its link immediately once no request uses it.
+pub fn MeshHub::drop(self : MeshHub, key : String) -> Unit {
+  self.held.remove(key)
+  if self.links.get(key) is Some(_) || self.has_active_ask(key) {
+    self.pending_drops.set(key, true)
+    self.maybe_drop_idle(key)
+  } else {
+    self.pending_drops.remove(key)
+  }
 }
 
 ///|
@@ -253,6 +336,14 @@ pub fn MeshHub::reset(self : MeshHub) -> Unit {
 pub fn MeshHub::take_vias(self : MeshHub) -> Array[(String, String)] {
   let out = self.vias.copy()
   self.vias.clear()
+  out
+}
+
+///|
+/// Held-link failures/refusals since the last take: (link, refused, code, message).
+pub fn MeshHub::take_hold_events(self : MeshHub) -> Array[(String, Bool, String, String)] {
+  let out = self.hold_events.copy()
+  self.hold_events.clear()
   out
 }
 
@@ -290,6 +381,9 @@ fn MeshHub::on_via(self : MeshHub, key : String, conn : Int64, a : MeshAnswer) -
   }
   if open {
     self.follow_via(key, l)
+  } else if self.held.contains(key) {
+    let why = if a.error != "" { a.error } else { "The link closed." }
+    self.fail_link(key, MeshOutcome::Failed("disconnected", why), -1)
   }
 }
 
@@ -329,6 +423,17 @@ pub fn MeshHub::wait_ms(self : MeshHub) -> Int {
       None => ()
     }
   }
+  for key in self.links.keys() {
+    match self.links.get(key) {
+      Some(l) if !(l.phase is LinkPhase::Ready) && l.handshake_deadline != NO_DEADLINE =>
+        if due < 0L || l.handshake_deadline < due { due = l.handshake_deadline }
+      _ => ()
+    }
+  }
+  match self.c.next_cancelled_connect_deadline() {
+    Some(exp) => if due < 0L || exp < due { due = exp }
+    None => ()
+  }
   if due < 0L {
     return -1
   }
@@ -337,8 +442,10 @@ pub fn MeshHub::wait_ms(self : MeshHub) -> Int {
   if left < 0L { 0 } else { (left + 1L).to_int() }
 }
 
-// The deadline of a request that has none (a stream past its head).
+// The deadline of a request or Ready link that has none (a stream past its head).
 let NO_DEADLINE : Int64 = 9223372036854775807L
+// Matches Electron `STATION_TIMEOUT_MS` for link connect/hello/renew handshakes.
+let HANDSHAKE_TIMEOUT_MS : Int64 = 30000L
 
 fn hub_now() -> Int64 {
   clock_monotonic_us() / 1000L
@@ -354,9 +461,9 @@ fn MeshHub::start(self : MeshHub, op : Op, name : String, args : json::Json, byt
 }
 
 fn MeshHub::finish(self : MeshHub, id : Int, outcome : MeshOutcome) -> Unit {
-  match self.asks.get(id) {
+  let link = match self.asks.get(id) {
     None => return
-    Some(_) => ()
+    Some(st) => st.ask.link
   }
   self.asks.remove(id)
   // What it still asked of the mesh is given up.
@@ -372,6 +479,7 @@ fn MeshHub::finish(self : MeshHub, id : Int, outcome : MeshOutcome) -> Unit {
     self.c.cancel(k)
   }
   self.done.push((id, outcome))
+  self.maybe_drop_idle(link)
 }
 
 ///|
@@ -493,7 +601,10 @@ fn MeshHub::route(self : MeshHub, id : Int) -> Unit {
   }
   let a = st.ask
   match self.links.get(a.link) {
-    Some(l) =>
+    Some(l) => {
+      if self.held.contains(a.link) {
+        self.pending_drops.remove(a.link)
+      }
       match l.phase {
         // (another credential for the link: renewed on the connection before the request goes)
         LinkPhase::Ready =>
@@ -508,8 +619,9 @@ fn MeshHub::route(self : MeshHub, id : Int) -> Unit {
           l.waiting.push(id)
         }
       }
+    }
     None => {
-      let l = Link::{ key: a.link, phase: LinkPhase::Connecting, conn: -1L, control: -1L, reader: MeshFrameReader::new(), credential: a.credential, waiting: [id], via: "", following: false }
+      let l = Link::{ key: a.link, phase: LinkPhase::Connecting, conn: -1L, control: -1L, reader: MeshFrameReader::new(), credential: a.credential, sent_credential: a.credential, handshake_deadline: hub_now() + HANDSHAKE_TIMEOUT_MS, waiting: [id], via: "", following: false }
       self.links.set(a.link, l)
       // (through Salix as well: its packets are dropped while no socket carries them)
       let addr = MeshAddr::{ id: a.station, relays: a.relays, ips: a.ips, salix: true }
@@ -603,6 +715,19 @@ fn MeshHub::check(self : MeshHub, id : Int) -> Unit {
   }
 }
 
+fn MeshHub::start_renew(self : MeshHub, key : String, l : Link) -> Unit {
+  l.phase = LinkPhase::Renewing
+  l.sent_credential = l.credential
+  l.handshake_deadline = hub_now() + HANDSHAKE_TIMEOUT_MS
+  match mesh_encode_frame(mesh_control_json(MeshControl::Credential(l.credential))) {
+    Ok(f) => {
+      self.start(Op::OnLink(key, LinkStep::WriteControl), "mesh.write", link_id(l.control), Some(f))
+      self.start(Op::OnLink(key, LinkStep::ReadControl), "mesh.read", link_id(l.control), None)
+    }
+    Err(e) => self.fail_link(key, MeshOutcome::Failed(e.code, e.message), MESH_CLOSE_PROTOCOL)
+  }
+}
+
 fn MeshHub::renew(self : MeshHub, id : Int, key : String) -> Unit {
   let l = match self.links.get(key) {
     Some(l) => l
@@ -613,16 +738,7 @@ fn MeshHub::renew(self : MeshHub, id : Int, key : String) -> Unit {
   }
   l.waiting.push(id)
   match l.phase {
-    LinkPhase::Ready => {
-      l.phase = LinkPhase::Renewing
-      match mesh_encode_frame(mesh_control_json(MeshControl::Credential(l.credential))) {
-        Ok(f) => {
-          self.start(Op::OnLink(key, LinkStep::WriteControl), "mesh.write", link_id(l.control), Some(f))
-          self.start(Op::OnLink(key, LinkStep::ReadControl), "mesh.read", link_id(l.control), None)
-        }
-        Err(e) => self.fail_link(key, MeshOutcome::Failed(e.code, e.message), MESH_CLOSE_PROTOCOL)
-      }
-    }
+    LinkPhase::Ready => self.start_renew(key, l)
     // (a renewal or the hello under way: it is waited for)
     _ => ()
   }
@@ -639,14 +755,35 @@ fn MeshHub::fail_link(self : MeshHub, key : String, outcome : MeshOutcome, code 
     self.c.forget(k)
   }
   self.drop_link(key)
+  if self.held.contains(key) {
+    match outcome {
+      MeshOutcome::Refused(c, m) => self.hold_events.push((key, true, c, m))
+      MeshOutcome::Failed(c, m) => self.hold_events.push((key, false, c, m))
+      _ => ()
+    }
+  }
   for id in l.waiting {
     self.finish(id, outcome)
+  }
+}
+
+fn MeshHub::close_cancelled_connect(self : MeshHub, k : Int64, now : Int64) -> Unit {
+  match self.c.cancel_connect(k, now) {
+    Some(a) if a.error == "" => {
+      let conn = answer_id(a)
+      if conn >= 0L {
+        let ck = self.c.start("mesh.close", json::Json::obj([("id", json::Json::Int(conn)), ("code", json::Json::Int(MESH_CLOSE_DONE.to_int64())), ("reason", json::Json::Str("cancelled"))]), None)
+        self.c.forget(ck)
+      }
+    }
+    _ => ()
   }
 }
 
 fn MeshHub::drop_link(self : MeshHub, key : String) -> Unit {
   self.via_gone(key)
   self.links.remove(key)
+  let now = hub_now()
   let mine : Array[Int64] = []
   for k in self.owner.keys() {
     match self.owner.get(k) {
@@ -655,13 +792,18 @@ fn MeshHub::drop_link(self : MeshHub, key : String) -> Unit {
     }
   }
   for k in mine {
+    let op = self.owner.get(k)
     self.owner.remove(k)
-    self.c.forget(k)
+    match op {
+      Some(Op::OnLink(_, LinkStep::Connect)) => self.close_cancelled_connect(k, now)
+      _ => self.c.forget(k)
+    }
   }
 }
 
 fn MeshHub::ready(self : MeshHub, l : Link) -> Unit {
   l.phase = LinkPhase::Ready
+  l.handshake_deadline = NO_DEADLINE
   if !l.following {
     self.follow_via(l.key, l)
   }
@@ -675,7 +817,13 @@ fn MeshHub::ready(self : MeshHub, l : Link) -> Unit {
 fn MeshHub::on_link(self : MeshHub, key : String, step : LinkStep, a : MeshAnswer) -> Unit {
   let l = match self.links.get(key) {
     Some(l) => l
-    None => return
+    None => {
+      if step is LinkStep::Connect && a.error == "" {
+        let k = self.c.start("mesh.close", json::Json::obj([("id", json::Json::Int(answer_id(a))), ("code", json::Json::Int(MESH_CLOSE_DONE.to_int64())), ("reason", json::Json::Str("cancelled"))]), None)
+        self.c.forget(k)
+      }
+      return
+    }
   }
   if a.error != "" && !(step is LinkStep::ReadControl) {
     let code = match step {
@@ -689,18 +837,17 @@ fn MeshHub::on_link(self : MeshHub, key : String, step : LinkStep, a : MeshAnswe
     LinkStep::Connect => {
       l.conn = answer_id(a)
       l.phase = LinkPhase::Opening
-      self.start(Op::OnLink(key, LinkStep::OpenControl), "mesh.openBi", link_id(l.conn), None)
+      // (its control stream opens with the hello on it: a credential that comes later is renewed once the station welcomes this one)
+      l.sent_credential = l.credential
+      match mesh_encode_frame(mesh_control_json(MeshControl::Hello(l.sent_credential))) {
+        Ok(f) => self.start(Op::OnLink(key, LinkStep::OpenControl), "mesh.openBi", link_id(l.conn), Some(f))
+        Err(e) => self.fail_link(key, MeshOutcome::Failed(e.code, e.message), MESH_CLOSE_PROTOCOL)
+      }
     }
     LinkStep::OpenControl => {
       l.control = answer_id(a)
       l.phase = LinkPhase::Hello
-      match mesh_encode_frame(mesh_control_json(MeshControl::Hello(l.credential))) {
-        Ok(f) => {
-          self.start(Op::OnLink(key, LinkStep::WriteControl), "mesh.write", link_id(l.control), Some(f))
-          self.start(Op::OnLink(key, LinkStep::ReadControl), "mesh.read", link_id(l.control), None)
-        }
-        Err(e) => self.fail_link(key, MeshOutcome::Failed(e.code, e.message), MESH_CLOSE_PROTOCOL)
-      }
+      self.start(Op::OnLink(key, LinkStep::ReadControl), "mesh.read", link_id(l.control), None)
     }
     LinkStep::WriteControl => ()
     LinkStep::ReadControl => {
@@ -718,8 +865,18 @@ fn MeshHub::on_link(self : MeshHub, key : String, step : LinkStep, a : MeshAnswe
         Ok(MeshRead::Ended) => self.fail_link(key, MeshOutcome::Failed("disconnected", "The control stream ended."), MESH_CLOSE_DONE)
         Ok(MeshRead::Frame(v)) =>
         match (l.phase, mesh_control_frame(v)) {
-          (LinkPhase::Hello, Ok(MeshControl::Welcome)) => self.ready(l)
-          (LinkPhase::Renewing, Ok(MeshControl::Renewed)) => self.ready(l)
+          (LinkPhase::Hello, Ok(MeshControl::Welcome)) =>
+            if l.credential != l.sent_credential {
+              self.start_renew(key, l)
+            } else {
+              self.ready(l)
+            }
+          (LinkPhase::Renewing, Ok(MeshControl::Renewed)) =>
+            if l.credential != l.sent_credential {
+              self.start_renew(key, l)
+            } else {
+              self.ready(l)
+            }
           // As the TypeScript client drops it: a station that refused waits for the client to close.
           (_, Ok(MeshControl::Refused(code, message))) => self.fail_link(key, MeshOutcome::Refused(code, message), MESH_CLOSE_UNAUTHORIZED)
           (_, Err(e)) => self.fail_link(key, MeshOutcome::Failed(e.code, e.message), MESH_CLOSE_PROTOCOL)
@@ -730,43 +887,45 @@ fn MeshHub::on_link(self : MeshHub, key : String, step : LinkStep, a : MeshAnswe
   }
 }
 
-///|
-/// Takes one of the mesh's answers, waiting at most `timeout_ms` (-1: with no limit) or until `mesh_wake`, and gives the
-/// requests that ended since the last step (an answer, or a deadline passed).
-pub fn MeshHub::step(self : MeshHub, timeout_ms : Int) -> Array[(Int, MeshOutcome)] {
-  let owner = self.owner
-  let got = self.c.next_or_woken(fn(k : Int64) { owner.get(k) is Some(_) }, timeout_ms)
-  if got is Some(_) {
-    self.taken = self.taken + 1
-  }
-  match got {
-    Some(a) =>
-    match self.owner.get(a.id) {
-      Some(op) => {
-        self.owner.remove(a.id)
-        match op {
-          Op::OnLink(key, step) => self.on_link(key, step, a)
-          Op::OnCarry(id, opened) => self.on_carry(id, opened, a)
-          Op::OnVia(key, conn) => self.on_via(key, conn, a)
-          Op::OnAsk(id, slot) =>
-          match self.asks.get(id) {
-            Some(st) =>
-            match st.x {
-              Some(x) => {
-                self.asked(id, x.on(slot, a))
-                self.check(id)
-              }
-              None => ()
+fn MeshHub::handle_answer(self : MeshHub, a : MeshAnswer) -> Unit {
+  match self.owner.get(a.id) {
+    Some(op) => {
+      self.owner.remove(a.id)
+      match op {
+        Op::OnLink(key, step) => self.on_link(key, step, a)
+        Op::OnCarry(id, opened) => self.on_carry(id, opened, a)
+        Op::OnVia(key, conn) => self.on_via(key, conn, a)
+        Op::OnAsk(id, slot) =>
+        match self.asks.get(id) {
+          Some(st) =>
+          match st.x {
+            Some(x) => {
+              self.asked(id, x.on(slot, a))
+              self.check(id)
             }
             None => ()
           }
+          None => ()
         }
       }
-      None => ()
     }
     None => ()
   }
-  let now = hub_now()
+}
+
+fn MeshHub::check_deadlines(self : MeshHub, now : Int64) -> Unit {
+  self.c.prune_cancelled(now)
+  let stale_links : Array[(String, Int64)] = []
+  for key in self.links.keys() {
+    match self.links.get(key) {
+      Some(l) if !(l.phase is LinkPhase::Ready) && l.handshake_deadline <= now => stale_links.push((key, l.conn))
+      _ => ()
+    }
+  }
+  for pair in stale_links {
+    let (key, conn) = pair
+    self.fail_link(key, MeshOutcome::Failed("timeout", "The station handshake timed out."), if conn >= 0L { MESH_CLOSE_DONE } else { -1 })
+  }
   let late : Array[Int] = []
   for id in self.asks.keys() {
     match self.asks.get(id) {
@@ -788,6 +947,22 @@ pub fn MeshHub::step(self : MeshHub, timeout_ms : Int) -> Array[(Int, MeshOutcom
     }
     self.finish(id, MeshOutcome::Failed("timeout", "The station did not answer in time."))
   }
+}
+
+///|
+/// Takes one of the mesh's answers, waiting at most `timeout_ms` (-1: with no limit) or until `mesh_wake`, and gives the
+/// requests that ended since the last step (an answer, or a deadline passed).
+pub fn MeshHub::step(self : MeshHub, timeout_ms : Int) -> Array[(Int, MeshOutcome)] {
+  let owner = self.owner
+  let got = self.c.next_or_woken(fn(k : Int64) { owner.get(k) is Some(_) }, timeout_ms)
+  if got is Some(_) {
+    self.taken = self.taken + 1
+  }
+  match got {
+    Some(a) => self.handle_answer(a)
+    None => ()
+  }
+  self.check_deadlines(hub_now())
   let out = self.done.copy()
   self.done.clear()
   out

@@ -877,7 +877,7 @@ pub fn tray_menu_snapshot(m : comma_app_state::AppModel, extras : TrayMenuExtras
 
   // 3. In progress Tasks (signed in & non-empty)
   if signed_in {
-    let tasks = tray_in_progress_tasks(m.tasks.get())
+    let tasks = tray_in_progress_tasks(m.salix_tasks())
     if tasks.length() > 0 {
       push_sep(rows, row_ids)
       push_row(rows, row_ids, "tasks:header", TrayRowKind::SectionHeader(section_label(msg("tasks_in_progress"))))

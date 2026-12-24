@@ -6,7 +6,10 @@
 import "comma_app"
 import "comma_app_state"
 import "comma_core"
+import "comma_ui"
 import "signals"
+import "ui"
+import "view"
 
 struct PgRun {
   host : comma_core::FakeHost
@@ -318,4 +321,83 @@ test "P-214: bridge projects chat account linkPreview and acceptLink through Set
     }
   }
   debug_assert(matched, "acceptLink result bridged to SettingsFeed")
+}
+
+fn pg_shows(t : ui::Tester, words : String, min_alpha~ : Double = 0.5) -> Bool {
+  for d in t.drawn() {
+    if d.words == words && d.alpha > min_alpha {
+      return true
+    }
+  }
+  false
+}
+
+test "people add: Core -> Bridge -> UI invalid invite link, exit fade latch, clear on close, preserve created invite (P-436)" {
+  let r = pg_people()
+  let _ = r.host.respond("GET", pg_grants, 200, "[" + pg_grant("g1", "u_a", "Ann") + "]")
+  page_rest_of(r.host)
+  (r.settle)()
+  // Create an invite link first so extra.invite is non-empty
+  pg_do(r, comma_app_state::SettingsCmd::CreateInvite)
+  debug_assert(r.host.respond("POST", pg_grants, 201, "{\"id\":\"g_inv\",\"invite_url\":\"https://app.comma.surf/?invite=abc\",\"invite_expires_at\":1800000000000}"), "invite created")
+  page_rest_of(r.host)
+  (r.settle)()
+  debug_assert(r.host.core.extra().invite is Some(_), "created invite held in core")
+  let t = ui::Tester::tree(fn(root : view::View) {
+    render_app(root, r.b)
+    install_keys(root, r.b)
+  }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  // Opening and canceling empty dialog does not clear created invite
+  t.click(view::Role::Button, label=comma_app::msg("people_add"))
+  t.run_for(250.0)
+  t.click(view::Role::MenuItem, label=comma_app::msg("people_add_enter"))
+  t.run_for(250.0)
+  (r.settle)()
+  debug_assert(r.host.core.extra().invite is Some(_), "opening dialog kept created invite")
+  t.click(view::Role::Button, label=comma_app::msg("people_cancel"))
+  t.run_for(250.0)
+  (r.settle)()
+  debug_assert(r.host.core.extra().invite is Some(_), "canceling empty dialog kept created invite")
+  // Real EnterInvite("not a link") flows through Core -> Bridge -> UI error text
+  t.click(view::Role::Button, label=comma_app::msg("people_add"))
+  t.run_for(250.0)
+  t.click(view::Role::MenuItem, label=comma_app::msg("people_add_enter"))
+  t.run_for(250.0)
+  t.click(view::Role::TextField, label=comma_app::msg("task_requests_invite_link"))
+  t.type_text("not a link")
+  t.run_for(100.0)
+  (r.settle)()
+  t.run_for(200.0)
+  debug_assert(r.host.core.extra().failed == Some(("invite:enter", "invalid_link")), "core set invite:enter invalid_link")
+  debug_assert(pg_shows(t, comma_app::msg("task_requests_invite_unread")), "UI rendered invalid_link error")
+  // Clearing input clears invite:enter failure while preserving the created invite
+  t.act(view::Role::TextField, view::Action::SetText(""), label=comma_app::msg("task_requests_invite_link"))
+  t.run_for(100.0)
+  (r.settle)()
+  t.run_for(150.0)
+  debug_assert(r.host.core.extra().failed is None, "clearing input cleared invite:enter failure")
+  debug_assert(r.host.core.extra().invite is Some(_), "clearing input kept created invite")
+  // Re-entering invalid link and canceling clears failure, keeps exit-fade text, and preserves created invite
+  t.act(view::Role::TextField, view::Action::SetText("not a link"), label=comma_app::msg("task_requests_invite_link"))
+  t.run_for(100.0)
+  (r.settle)()
+  t.run_for(200.0)
+  debug_assert(r.host.core.extra().failed == Some(("invite:enter", "invalid_link")), "core set invite:enter invalid_link again")
+  t.click(view::Role::Button, label=comma_app::msg("people_cancel"))
+  t.run_for(40.0)
+  (r.settle)()
+  t.run_for(10.0)
+  debug_assert(pg_shows(t, comma_app::msg("task_requests_invite_unread"), min_alpha=0.01), "error stays frozen during exit fade")
+  t.run_for(250.0)
+  (r.settle)()
+  debug_assert(r.host.core.extra().failed is None, "core cleared invite:enter failure on close")
+  debug_assert(r.host.core.extra().invite is Some(_), "closing after invalid link kept created invite")
+  // Re-opening is clean
+  t.click(view::Role::Button, label=comma_app::msg("people_add"))
+  t.run_for(250.0)
+  t.click(view::Role::MenuItem, label=comma_app::msg("people_add_enter"))
+  t.run_for(250.0)
+  debug_assert(!pg_shows(t, comma_app::msg("task_requests_invite_unread"), min_alpha=0.01), "reopen shows no stale error")
+  t.dispose()
 }

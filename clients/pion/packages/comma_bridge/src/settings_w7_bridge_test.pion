@@ -1,0 +1,21 @@
+import "comma_protocol"
+import "json"
+
+test "w7 label_proposal_rows forwards per-label descriptions and update description" {
+  let raw =
+    "{\"labels\":[],\"proposals\":[{\"id\":\"p-create\",\"op\":\"create\",\"status\":\"pending\",\"summary\":\"Grouped bugs\",\"payload\":{\"conversation_id\":\"t-1\",\"conversation_title\":\"Fix login\",\"labels\":[{\"name\":\"Bug\",\"description\":\"Something broke\",\"color\":\"red\"},{\"name\":\"Ops\",\"description\":\"\",\"color\":\"blue\"}]}},{\"id\":\"p-upd\",\"op\":\"update\",\"status\":\"pending\",\"payload\":{\"label_id\":\"lb-1\",\"name\":\"Bug\",\"description\":\"Updated rule\"}}]}"
+  let v = match json::parse(raw) {
+    Ok(j) => j
+    Err(_) => abort("json parse failed")
+  }
+  let catalog = match comma_protocol::decode_label_catalog(v, "$") {
+    Ok(c) => c
+    Err(_) => abort("decode label catalog failed")
+  }
+  let rows = label_proposal_rows(catalog.proposals)
+  debug_assert(rows.length() == 2, "two rows")
+  debug_assert(rows[0].names == ["Bug", "Ops"], "create names")
+  debug_assert(rows[0].descriptions == ["Something broke", ""], "create descriptions aligned")
+  debug_assert(rows[1].label_id == "lb-1", "update label_id")
+  debug_assert(rows[1].description == "Updated rule", "update description")
+}

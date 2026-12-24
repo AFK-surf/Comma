@@ -93,10 +93,12 @@ type Scripted = ReturnType<typeof createScriptedCore>;
 function installQuickControl({
   os,
   engine,
+  enabled = false,
   auth,
 }: {
   os: "macos" | "windows";
   engine: "live_control" | "skydive";
+  enabled?: boolean;
   auth: SkydiveAuthState;
 }) {
   vi.spyOn(window.navigator, "platform", "get").mockReturnValue(
@@ -106,6 +108,7 @@ function installQuickControl({
     clientSettings: {
       ...defaultCommaClientSettings,
       quickControlComputerEngine: engine,
+      quickControlComputerEnabled: enabled,
     },
     launchAtLogin: false,
     quickChatSupported: true,
@@ -527,6 +530,47 @@ describe("AppSettingsRoute", () => {
   });
 
   describe("Quick Control Computer", () => {
+    it.each(["macos", "windows"] as const)(
+      "opens Debug with sign-in guidance on %s",
+      async (os) => {
+        installQuickControl({
+          os,
+          engine: "skydive",
+          enabled: true,
+          auth: { revision: 1, status: "signed_out" },
+        });
+        window.location.hash = "#/settings?category=debug";
+        try {
+          renderElectronSettings();
+          await flush();
+          expect(
+            setting("debug.quick-control-computer.chatgpt").getByText(
+              os === "macos"
+                ? /back to Comma Live Control/
+                : "Connect ChatGPT to use Quick Control Computer."
+            )
+          ).toBeVisible();
+        } finally {
+          window.location.hash = "";
+        }
+      }
+    );
+
+    it("keeps the sign-in error alongside recovery guidance", async () => {
+      installQuickControl({
+        os: "macos",
+        engine: "skydive",
+        enabled: true,
+        auth: { revision: 1, status: "error", error: "Connection lost" },
+      });
+      renderElectronSettings();
+      await user.click(screen.getByRole("button", { name: "Debug" }));
+      await flush();
+      const account = setting("debug.quick-control-computer.chatgpt");
+      expect(account.getByText(/back to Comma Live Control/)).toBeVisible();
+      expect(account.getByText(/Connection lost/)).toBeVisible();
+    });
+
     it("offers Skydive on Windows, with its ChatGPT sign-in and Dry Run", async () => {
       const { update, skydive } = installQuickControl({
         os: "windows",

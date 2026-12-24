@@ -2636,7 +2636,11 @@ int32_t comma_local_ipc_listener_fd(int32_t h) {
 }
 
 /* Full peer close, not a request-side shutdown(SHUT_WR). The Unix
- * request server may still need to answer a half-closed stream. */
+ * request server may still need to answer a half-closed stream.
+ * Darwin reports only what is asked for: nothing for `events = 0`, and for
+ * POLLIN or POLLHUP a half-close as POLLHUP too. Its write side ends only when
+ * the peer is gone. Linux reports POLLHUP for a full close alone, whatever is
+ * asked. A writable socket (POLLOUT) is no hang-up. */
 int32_t comma_local_ipc_hung_up(int32_t h) {
 #ifdef _WIN32
     (void)h;
@@ -2645,9 +2649,24 @@ int32_t comma_local_ipc_hung_up(int32_t h) {
     if (h <= 0 || h > COMMA_LOCAL_IPC_MAX) return 1;
     comma_tls_slot_lock();
     comma_local_ipc_conn_t *c = comma_local_ipc_conns[h];
-    struct pollfd p = { .fd = c ? c->fd : -1, .events = 0 };
+    struct pollfd p = { .fd = c ? c->fd : -1, .events = POLLOUT };
     comma_tls_slot_unlock();
     return p.fd < 0 || (poll(&p, 1, 0) > 0 && (p.revents & (POLLHUP | POLLERR | POLLNVAL)));
+#endif
+}
+
+/* For tests: the caller has sent all it will and still reads. */
+int32_t comma_test_local_ipc_finish_write(int32_t h) {
+#ifdef _WIN32
+    (void)h;
+    return -1;
+#else
+    if (h <= 0 || h > COMMA_LOCAL_IPC_MAX) return -1;
+    comma_tls_slot_lock();
+    comma_local_ipc_conn_t *c = comma_local_ipc_conns[h];
+    int fd = c ? c->fd : -1;
+    comma_tls_slot_unlock();
+    return shutdown(fd, SHUT_WR);
 #endif
 }
 

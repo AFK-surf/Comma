@@ -5,9 +5,9 @@
 //   row; after that the briefing is called unavailable),
 // - every 1.5 s while the sources are still being found or a first briefing is being prepared, at most 10 times per
 //   showing (`VisitRecommendations` starts the count over),
+// - shortly after the next daily delivery instant (on the schedule's own wall clock, when the host supplies a timezone
+//   offset resolver via `Core::set_tz_offset_sec`), and
 // - when the window comes back after a minute or more (`RevisitRecommendations`).
-// (The read shortly after the next daily delivery needs the schedule's own wall clock, a time zone database this core
-// does not carry: a Home shown then reads it on its revisit.)
 //
 // A row handled (acted on from Home) or dismissed is marked on the server by its source (`POST …/dismissals`, #6497:
 // `handled` hides what came before it, `dismissed` for good) and hidden at once. The mark is also kept on this device
@@ -24,8 +24,92 @@ pub let REC_RUN_POLL_MS : Int64 = 2000L
 pub let REC_DISCOVERY_MS : Int64 = 1500L
 pub let REC_MAX_DISCOVERY : Int = 10
 pub let REC_REVISIT_MS : Int64 = 60000L
+pub let REC_DELIVERY_GRACE_MS : Int64 = 120000L
 pub let REC_READ_FAILURES : Int = 45
 pub let REC_HIDDEN_MAX : Int = 200
+
+///|
+/// Supplies the host's IANA timezone offset resolver `(timezone, instant_ms) -> Some(offset_seconds)`
+/// (east of UTC is positive) so Home schedules a daily delivery refresh after the briefing's wall-clock time.
+pub fn Core::set_tz_offset_sec(self : Core, f : (String, Int64) -> Option[Int]) -> Unit {
+  self.tz_offset_sec = Some(f)
+}
+
+fn floor_div_i64(a : Int64, b : Int64) -> Int64 {
+  let q = a / b
+  let r = a % b
+  if r != 0L && (r < 0L) != (b < 0L) {
+    q - 1L
+  } else {
+    q
+  }
+}
+
+///|
+/// Milliseconds from `now` until the next daily delivery instant, read on the schedule's own wall clock
+/// (1:1 with `clients/packages/core/src/recommendations.ts` `msUntilDailyDelivery`).
+/// Additionally validates `0 <= hour <= 23` and `0 <= minute <= 59` (defending against malformed server values),
+/// and rejects `now` outside `[-8640000000000000 + 3*86400000, 8640000000000000 - 3*86400000]` so day-offset probes stay
+/// within the JS Date range.
+/// Returns `None` for invalid inputs, empty timezone, or when `tz_offset_sec` does not know the timezone.
+pub fn ms_until_daily_delivery(
+  hour : Int,
+  minute : Int,
+  timezone : String,
+  now : Int64,
+  tz_offset_sec : (String, Int64) -> Option[Int],
+) -> Option[Int64] {
+  if hour < 0 || hour > 23 || minute < 0 || minute > 59 || timezone == "" ||
+    now < -8640000000000000L + 3L * 86400000L || now > 8640000000000000L - 3L * 86400000L {
+    return None
+  }
+  let day_ms = 86400000L
+  let now_off = match tz_offset_sec(timezone, now) {
+    Some(off_sec) => off_sec.to_int64()
+    None => return None
+  }
+  let now_wall = floor_div_i64(now, 1000L) * 1000L + now_off * 1000L
+  let today = floor_div_i64(now_wall, day_ms) * day_ms
+  let target_time = (hour.to_int64() * 60L + minute.to_int64()) * 60000L
+  let days : FixedArray[Int64] = [today, today + day_ms, today + 2L * day_ms]
+  let shifts : FixedArray[Int64] = [-day_ms, 0L, day_ms]
+  for day in days {
+    let target = day + target_time
+    let offsets : Array[Int] = []
+    for shift in shifts {
+      match tz_offset_sec(timezone, target + shift) {
+        Some(off) => {
+          let mut seen = false
+          for prev in offsets {
+            if prev == off {
+              seen = true
+              break
+            }
+          }
+          if !seen {
+            offsets.push(off)
+          }
+        }
+        None => return None
+      }
+    }
+    let mut best : Option[Int64] = None
+    for off in offsets {
+      let cand = target - off.to_int64() * 1000L
+      if cand > now && tz_offset_sec(timezone, cand) == Some(off) {
+        best = match best {
+          Some(prev) => if cand < prev { Some(cand) } else { Some(prev) }
+          None => Some(cand)
+        }
+      }
+    }
+    match best {
+      Some(min_cand) => return Some(min_cand - now)
+      None => ()
+    }
+  }
+  None
+}
 
 // A row marked on this device: its source, its URL, handled (else dismissed), and the generation it was marked in.
 struct RecMark {
@@ -76,6 +160,9 @@ struct RecState {
   mut dismiss_failed_seq : Int
   mut dismiss_settled_seq : Int
   mut poll_timer : Option[Int]
+  // Latched daily delivery fire instant (workspace, hour, minute, timezone, due_at_ms) so a fast reopen
+  // or same-schedule mutation during the grace window still fires today's pending delivery refresh.
+  mut daily_due_at : Option[(String, Int, Int, String, Int64)]
   mut marks : Array[RecMark]
   mut marks_for : String
   mut ver : Int
@@ -104,6 +191,7 @@ fn new_rec_state() -> RecState {
     dismiss_failed_seq: 0,
     dismiss_settled_seq: 0,
     poll_timer: None,
+    daily_due_at: None,
     marks: [],
     marks_for: "",
     ver: 0,
@@ -218,6 +306,8 @@ fn Core::open_recommendations(self : Core, workspace : String, timezone : String
     }
     if stale || waiting_refusal || self.rec.server_refreshing || self.rec.discovery_wait {
       self.read_recommendations()
+    } else {
+      self.schedule_recommendations()
     }
     match self.rec.manual_refresh {
       ManualRefresh::RefusalReading(_, f) =>
@@ -304,15 +394,23 @@ fn Core::restart_recommendations(self : Core) -> Unit {
   }
 }
 
+fn Core::rec_settings_seq_of(self : Core, ws : String) -> Int {
+  self.rec_settings_seq.get(ws).unwrap_or(0)
+}
+
 fn Core::read_recommendations(self : Core) -> Unit {
   let r = self.rec
   if !r.open || r.reading || r.workspace == "" {
     return
   }
   let path = comma_protocol::recommendations_read_path(r.workspace, r.timezone)
-  if self.live_request("GET", path, None, LiveReq::RecRead(r.workspace, r.epoch, r.mutation_seq)) {
+  if self.live_request("GET", path, None, LiveReq::RecRead(r.workspace, r.epoch, r.mutation_seq, self.rec_settings_seq_of(r.workspace))) {
     r.reading = true
     r.refresh_hold_read = false
+    match r.daily_due_at {
+      Some((ws, _, _, _, due_at)) if ws == r.workspace && self.now >= due_at => r.daily_due_at = None
+      _ => ()
+    }
   }
 }
 
@@ -328,7 +426,35 @@ fn Core::rec_next_wait(self : Core) -> Option[Int64] {
   if r.discovery_wait {
     return Some(REC_DISCOVERY_MS)
   }
-  None
+  match (r.envelope, self.tz_offset_sec) {
+    (Some(e), Some(resolver)) =>
+      if e.settings.schedule_on {
+        let h = e.settings.hour
+        let m = e.settings.minute
+        let tz = e.settings.timezone
+        match r.daily_due_at {
+          Some((ws, dh, dm, dtz, due_at))
+            if ws == r.workspace && dh == h && dm == m && dtz == tz && due_at > self.now =>
+              return Some(due_at - self.now)
+          _ => ()
+        }
+        match ms_until_daily_delivery(h, m, tz, self.now, resolver) {
+          Some(delay) => {
+            let wait = delay + REC_DELIVERY_GRACE_MS
+            r.daily_due_at = Some((r.workspace, h, m, tz, self.now + wait))
+            Some(wait)
+          }
+          None => {
+            r.daily_due_at = None
+            None
+          }
+        }
+      } else {
+        r.daily_due_at = None
+        None
+      }
+    _ => None
+  }
 }
 
 fn Core::cancel_rec_poll(self : Core) -> Unit {
@@ -343,6 +469,29 @@ fn Core::cancel_rec_poll(self : Core) -> Unit {
 
 fn Core::schedule_recommendations(self : Core) -> Unit {
   self.cancel_rec_poll()
+  let r = self.rec
+  if r.open && !r.server_refreshing && !r.discovery_wait {
+    match (r.envelope, r.daily_due_at) {
+      (Some(e), Some((ws, dh, dm, dtz, due_at)))
+        if e.settings.schedule_on &&
+          ws == r.workspace &&
+          dh == e.settings.hour &&
+          dm == e.settings.minute &&
+          dtz == e.settings.timezone &&
+          due_at <= self.now => {
+            if !r.reading {
+              r.epoch = r.epoch + 1
+              self.read_recommendations()
+              if !r.reading {
+                // Signed out / live_request refused: clear so we don't spin
+                r.daily_due_at = None
+              }
+            }
+            return
+          }
+      _ => ()
+    }
+  }
   match self.rec_next_wait() {
     Some(ms) => self.rec.poll_timer = Some(self.set_timer(Timer::Live(LiveTimer::RecPoll(self.rec.epoch)), ms))
     None => ()
@@ -358,12 +507,13 @@ fn Core::on_rec_timer(self : Core, epoch : Int) -> Unit {
   }
 }
 
-fn Core::on_rec_read(self : Core, gen : Int, ws : String, epoch : Int, seq_before : Int, r : HttpResult, timed_out : Bool) -> Unit {
+fn Core::on_rec_read(self : Core, gen : Int, ws : String, epoch : Int, seq_before : Int, settings_seq_before : Int, r : HttpResult, timed_out : Bool) -> Unit {
   if epoch != self.rec.epoch || ws != self.rec.workspace || !self.rec.open {
     return
   }
   let predated_refresh = self.rec.refresh_hold_read
   let predated_mutation = self.rec.mutation_seq != seq_before
+  let predated_settings = self.rec_settings_seq_of(ws) != settings_seq_before
   self.rec.reading = false
   self.rec.refresh_hold_read = false
   if gen != self.lease_gen() {
@@ -381,7 +531,7 @@ fn Core::on_rec_read(self : Core, gen : Int, ws : String, epoch : Int, seq_befor
           _ => false
         }
         if !predated_mutation || is_newer_gen {
-          self.rec_merge_envelope(ws, e, v, RecSource::Read(predated_refresh))
+          self.rec_merge_envelope(ws, e, v, RecSource::Read(predated_refresh, predated_settings))
         }
       }
       Err(_) => if !predated_mutation { self.rec_read_failed() }
@@ -430,17 +580,56 @@ fn Core::refresh_recommendations(self : Core) -> Unit {
 }
 
 enum RecSource {
-  // (predated_refresh: true if a non-GET confirmed `refreshing` while this GET was in flight)
-  Read(Bool)
+  // (predated_refresh: true if a non-GET confirmed `refreshing` while this GET was in flight,
+  //  predated_settings: true if a SettingsPatch landed while this GET was in flight)
+  Read(Bool, Bool)
   // (active: true when this POST matches the active Home showing's epoch)
   Refresh(Bool)
   SettingsPatch
-  Dismiss
+  // (predated_settings: true if a SettingsPatch landed while this dismiss POST was in flight)
+  Dismiss(Bool)
 }
 
 fn rec_json_source_rev(v : json::Json) -> Option[Int64] {
   match v.get("settings") {
     Some(s) => s.get_i64("sourceRevision")
+    None => None
+  }
+}
+
+fn rec_json_with_field(base : json::Json, field : String, donor : json::Json) -> json::Json {
+  match (base, donor.get(field)) {
+    (json::Json::Object(o), Some(fv)) => {
+      let fields : Array[(String, json::Json)] = []
+      for k in o.keys() {
+        if k != field {
+          match o.get(k) {
+            Some(v) => fields.push((k, v))
+            None => ()
+          }
+        }
+      }
+      fields.push((field, fv))
+      comma_protocol::jobj(fields)
+    }
+    _ => base
+  }
+}
+
+fn Core::rec_current_envelope(self : Core, ws : String) -> Option[(comma_protocol::RecommendationEnvelope, Option[json::Json])] {
+  let kept = self.kept_json("recommendations:" + ws)
+  if self.rec.workspace == ws {
+    match self.rec.envelope {
+      Some(e) => return Some((e, kept))
+      None => ()
+    }
+  }
+  match kept {
+    Some(v) =>
+      match comma_protocol::decode_recommendation_envelope(v, "$") {
+        Ok(e) => Some((e, Some(v)))
+        Err(_) => None
+      }
     None => None
   }
 }
@@ -500,17 +689,65 @@ fn Core::rec_merge_envelope(
   }
 
   // Axis 2: snapshot_generation (same source_revision)
+  let mut merged_e = e
+  let mut merged_raw = raw
   if !newer_sources {
+    let predated_settings = match source {
+      RecSource::Read(_, ps) => ps
+      RecSource::Dismiss(ps) => ps
+      _ => false
+    }
+    if predated_settings {
+      match self.rec_current_envelope(ws) {
+        Some((cur, cur_raw_opt)) => {
+          if !cur.any_source_enabled() {
+            return
+          }
+          merged_e = comma_protocol::RecommendationEnvelope::{
+            ..e,
+            settings: cur.settings,
+            sources: cur.sources,
+            sources_checked_at: cur.sources_checked_at,
+          }
+          merged_raw = match cur_raw_opt {
+            Some(cur_raw) => rec_json_with_field(raw, "settings", cur_raw)
+            None => raw
+          }
+        }
+        None => ()
+      }
+    }
     match (cur_gen, e.snapshot) {
       (Some(_), None) =>
-        if e.any_source_enabled() && (e.state == "refreshing" || !(source is RecSource::Read(false))) {
+        if source is RecSource::SettingsPatch && e.any_source_enabled() {
+          match self.rec_current_envelope(ws) {
+            Some((cur, cur_raw_opt)) => {
+              let next_state = if e.state == "refreshing" { "refreshing" } else { cur.state }
+              merged_e = comma_protocol::RecommendationEnvelope::{
+                ..cur,
+                state: next_state,
+                settings: e.settings,
+                sources: e.sources,
+                sources_checked_at: e.sources_checked_at,
+              }
+              merged_raw = match cur_raw_opt {
+                Some(cur_raw) => {
+                  let r1 = rec_json_with_field(cur_raw, "settings", raw)
+                  if e.state == "refreshing" { rec_json_with_field(r1, "state", raw) } else { r1 }
+                }
+                None => raw
+              }
+            }
+            None => return
+          }
+        } else if e.any_source_enabled() && (e.state == "refreshing" || !(source is RecSource::Read(false, _))) {
           if e.state == "refreshing" && ws == self.rec.workspace {
             let r = self.rec
             r.server_refreshing = true
             r.failure = None
             r.discovering = false
             r.discovery_wait = false
-            if !(source is RecSource::Read(_)) && r.reading {
+            if !(source is RecSource::Read(_, _)) && r.reading {
               r.refresh_hold_read = true
             }
             self.bump_rec()
@@ -522,11 +759,34 @@ fn Core::rec_merge_envelope(
         }
       (Some(cur), Some(next)) => {
         if next.generation < cur {
-          return
+          if source is RecSource::SettingsPatch {
+            match self.rec_current_envelope(ws) {
+              Some((cur_env, cur_raw_opt)) => {
+                let next_state = if e.state == "refreshing" { "refreshing" } else { cur_env.state }
+                merged_e = comma_protocol::RecommendationEnvelope::{
+                  ..cur_env,
+                  state: next_state,
+                  settings: e.settings,
+                  sources: e.sources,
+                  sources_checked_at: e.sources_checked_at,
+                }
+                merged_raw = match cur_raw_opt {
+                  Some(cur_raw) => {
+                    let r1 = rec_json_with_field(cur_raw, "settings", raw)
+                    if e.state == "refreshing" { rec_json_with_field(r1, "state", raw) } else { r1 }
+                  }
+                  None => raw
+                }
+              }
+              None => return
+            }
+          } else {
+            return
+          }
         }
         if next.generation == cur {
           match source {
-            RecSource::Read(true) =>
+            RecSource::Read(true, _) =>
               if ws == self.rec.workspace && self.rec.server_refreshing && e.state != "refreshing" {
                 return
               }
@@ -538,25 +798,33 @@ fn Core::rec_merge_envelope(
     }
   }
 
-  self.keep_rec_envelope(ws, raw)
+  self.keep_rec_envelope(ws, merged_raw)
   if ws != self.rec.workspace {
     return
   }
   let r = self.rec
-  let next_gen = match e.snapshot {
+  let next_gen = match merged_e.snapshot {
     Some(s) => Some(s.generation)
     None => None
   }
+  let strictly_newer_gen = match (r.generation, next_gen) {
+    (Some(cur), Some(next)) => next > cur
+    (None, Some(_)) => true
+    _ => false
+  }
+  if strictly_newer_gen {
+    r.daily_due_at = None
+  }
   let changed = next_gen != r.generation
-  let keep_refreshing = !newer_sources && !changed && r.server_refreshing && e.state != "refreshing" &&
-    (source is RecSource::Dismiss || source is RecSource::SettingsPatch)
+  let keep_refreshing = !newer_sources && !changed && r.server_refreshing && merged_e.state != "refreshing" &&
+    (source is RecSource::Dismiss(_) || source is RecSource::SettingsPatch)
   r.source_revision = next_srev
   r.generation = next_gen
-  r.envelope = Some(if keep_refreshing { comma_protocol::RecommendationEnvelope::{ ..e, state: "refreshing" } } else { e })
+  r.envelope = Some(if keep_refreshing { comma_protocol::RecommendationEnvelope::{ ..merged_e, state: "refreshing" } } else { merged_e })
   r.poll_failures = 0
-  r.server_refreshing = keep_refreshing || e.state == "refreshing"
+  r.server_refreshing = keep_refreshing || merged_e.state == "refreshing"
   match source {
-    RecSource::Read(_) => {
+    RecSource::Read(_, _) => {
       r.last_loaded_at = self.now
       // (a refused refresh stays explained until a run starts or a new briefing comes)
       r.failure = if r.failure == Some("rate_limited") && e.state != "refreshing" && !changed { Some("rate_limited") } else { None }
@@ -581,7 +849,7 @@ fn Core::rec_merge_envelope(
         r.refresh_hold_read = true
       }
     }
-    RecSource::SettingsPatch | RecSource::Dismiss => {
+    RecSource::SettingsPatch | RecSource::Dismiss(_) => {
       if r.server_refreshing {
         r.failure = None
         r.discovering = false
@@ -594,7 +862,7 @@ fn Core::rec_merge_envelope(
   }
 
   // Axis 3: unified polling & notification (always bump_rec so off-Home cache updates reach subscribers)
-  if !(source is RecSource::Read(_)) && !(source is RecSource::Refresh(true)) {
+  if !(source is RecSource::Read(_, _)) && !(source is RecSource::Refresh(true)) {
     self.bump_rec()
     if r.open {
       self.schedule_recommendations()
@@ -701,6 +969,7 @@ fn Core::adopt_rec_envelope(self : Core, ws : String, e : comma_protocol::Recomm
   if ws == self.rec.workspace {
     self.rec.mutation_seq = self.rec.mutation_seq + 1
   }
+  self.rec_settings_seq.set(ws, self.rec_settings_seq_of(ws) + 1)
   self.rec_merge_envelope(ws, e, raw, RecSource::SettingsPatch)
 }
 
@@ -773,23 +1042,24 @@ fn Core::mark_recommendation(self : Core, source_id : String, source_url : Strin
     "POST",
     comma_protocol::recommendations_dismiss_path(ws),
     Some(comma_protocol::recommendation_dismiss_body(source_id, source_url, reason)),
-    LiveReq::RecDismiss(ws, source_id, source_url, handled),
+    LiveReq::RecDismiss(ws, source_id, source_url, handled, self.rec_settings_seq_of(ws)),
   )
   self.bump_rec()
 }
 
 // The server's answer to a mark: routed through the single 3-axis merge; a rejected dismiss restores the card (#6938).
-fn Core::on_rec_dismiss(self : Core, gen : Int, ws : String, source_id : String, source_url : String, handled : Bool, r : HttpResult, timed_out : Bool) -> Unit {
+fn Core::on_rec_dismiss(self : Core, gen : Int, ws : String, source_id : String, source_url : String, handled : Bool, settings_seq_before : Int, r : HttpResult, timed_out : Bool) -> Unit {
   if gen != self.lease_gen() {
     return
   }
+  let predated_settings = self.rec_settings_seq_of(ws) != settings_seq_before
   self.on_product(gen, r, timed_out, fn(v : json::Json) {
     match comma_protocol::decode_recommendation_envelope(v, "$") {
       Ok(e) => {
         if ws == self.rec.workspace {
           self.rec.mutation_seq = self.rec.mutation_seq + 1
         }
-        self.rec_merge_envelope(ws, e, v, RecSource::Dismiss)
+        self.rec_merge_envelope(ws, e, v, RecSource::Dismiss(predated_settings))
       }
       Err(_) => ()
     }

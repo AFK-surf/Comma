@@ -4,6 +4,7 @@
 
 import "base64"
 import "iroh_relay"
+import "tcp"
 import "tls13"
 import "url"
 import "webpki_roots"
@@ -68,13 +69,21 @@ enum LinkEnd {
   Broke(String)
 }
 
+enum RelaySocket {
+  Dialling(tcp::TcpDial)
+  Connected(tcp::TcpStream, Int)
+  Closed
+}
+
 struct RelayLink {
-  io : Int64
-  slot : Int
+  tcp : TcpWaiter
+  mut socket : RelaySocket
+  mut writable : Bool
   target : LinkTarget
   roots : Roots
+  /// The endpoint's key, for an iroh relay.
+  seed : Option[Bytes]
   mut tls : Option[tls13::TlsClient]
-  mut connected : Bool
   ws_key : String
   ws : websocket::Decoder
   /// The upgrade's answer until it is whole.
@@ -88,18 +97,19 @@ struct RelayLink {
   mut unsent_bytes : Int
 }
 
-fn RelayLink::dial(io : Int64, target : LinkTarget, roots : Roots) -> Result[RelayLink, String] {
-  let slot = dial_slot(io, target.host, target.port, link_dial_ms, false)
-  if slot < 0 {
-    return Err("the relay's address cannot be dialled")
+fn RelayLink::dial(tcp : TcpWaiter, target : LinkTarget, roots : Roots, seed : Option[Bytes]) -> Result[RelayLink, String] {
+  let dial = match tcp::TcpDial::start(target.host, target.port, link_dial_ms, waker=tcp.waker) {
+    Ok(d) => d
+    Err(e) => return Err(e.message())
   }
   Ok(RelayLink::{
-    io,
-    slot,
+    tcp,
+    socket: RelaySocket::Dialling(dial),
+    writable: false,
     target,
     roots,
+    seed,
     tls: None,
-    connected: false,
     ws_key: base64::encode(random_bytes(16)),
     ws: websocket::Decoder::new(websocket::Role::Client, 1 << 20),
     head: Bytes::new(0),
@@ -112,7 +122,13 @@ fn RelayLink::dial(io : Int64, target : LinkTarget, roots : Roots) -> Result[Rel
 }
 
 fn RelayLink::hang_up(self : RelayLink) -> Unit {
-  c_drop(self.io, self.slot)
+  let was = self.socket
+  self.socket = RelaySocket::Closed
+  match was {
+    RelaySocket::Dialling(dial) => dial.close()
+    RelaySocket::Connected(stream, token) => self.tcp.drop(stream, token)
+    RelaySocket::Closed => ()
+  }
 }
 
 fn broke[T](why : String) -> Result[T, LinkEnd] {
@@ -121,24 +137,42 @@ fn broke[T](why : String) -> Result[T, LinkEnd] {
 
 /// What came since the last call, and what it brings about up to the upgrade.
 fn RelayLink::step(self : RelayLink, into : Array[websocket::Message]) -> Result[Unit, LinkEnd] {
-  if !self.connected {
-    match c_state(self.io, self.slot) {
-      0 => return Ok(())
-      1 => self.connected = true
-      _ => return broke("the relay cannot be reached")
-    }
-    if self.target.tls {
-      let tls = link_tls(self.target.host, self.roots.get())?
-      self.tls = Some(tls)
-      match tls.start() {
-        Ok(outs) => self.tls_out(outs, into)?
-        Err(f) => return Err(self.tls_failed(f))
+  let (stream, token) = match self.socket {
+    RelaySocket::Connected(stream, token) => (stream, token)
+    RelaySocket::Closed => return broke("the relay ended the connection")
+    RelaySocket::Dialling(dial) => {
+      let stream = match dial.try_take() {
+        Ok(s) => s
+        Err(e) if e.is_would_block() => return Ok(())
+        Err(_) => return broke("the relay cannot be reached")
       }
-    } else {
-      self.ask_upgrade()?
+      let token = match self.tcp.add(stream) {
+        Ok(t) => t
+        Err(e) => {
+          let _ = stream.close()
+          return broke(e.message())
+        }
+      }
+      dial.close()
+      self.socket = RelaySocket::Connected(stream, token)
+      if self.target.tls {
+        let tls = link_tls(self.target.host, self.roots.get())?
+        self.tls = Some(tls)
+        match tls.start() {
+          Ok(outs) => self.tls_out(outs, into)?
+          Err(f) => return Err(self.tls_failed(f))
+        }
+      } else {
+        self.ask_upgrade()?
+      }
+      (stream, token)
     }
   }
-  if (c_ready(self.io, self.slot) & readable) == 0 {
+  let ready = self.tcp.take(token)
+  if (ready & tcp::EVENT_CLOSED) != 0 {
+    return broke("the relay ended the connection")
+  }
+  if (ready & tcp::EVENT_READ) == 0 {
     return Ok(())
   }
   let buf = Bytes::new(65536)
@@ -146,8 +180,8 @@ fn RelayLink::step(self : RelayLink, into : Array[websocket::Message]) -> Result
   // (what is left past these rounds has the next wait end at once)
   while rounds < 16 {
     rounds = rounds + 1
-    let n = c_read(self.io, self.slot, bytes_data_ptr(buf), buf.length().to_int64()).to_int()
-    if n == -1 {
+    let n = stream.read_status(buf, 0, buf.length())
+    if n == tcp::STATUS_WOULD_BLOCK {
       break
     }
     if n <= 0 {
@@ -173,7 +207,7 @@ fn link_tls(host : String, roots : tls13::RootStore) -> Result[tls13::TlsClient,
     ..tls13::ClientConfig::new(host),
     alpn: ["http/1.1"],
     verify: tls13::VerifyPolicy::{ anchor: tls13::TrustAnchor::Roots(roots), pin_sha256: [] },
-    now_unix: c_wall_us() / 1000000L,
+    now_unix: wall_us() / 1000000L,
   }
   let entropy = tls13::ClientEntropy::{
     random: random_bytes(32),
@@ -210,10 +244,29 @@ fn RelayLink::tls_failed(self : RelayLink, f : tls13::TlsFailure) -> LinkEnd {
   LinkEnd::Broke("TLS failed: " + tls13::tls_error_message(f.error))
 }
 
+/// Who we are, signed over this TLS session's own keys and said with the request: the relay need not ask first, a round
+/// trip less. One that cannot check it asks all the same, and so it does without TLS.
+fn RelayLink::auth(self : RelayLink) -> Option[String] {
+  match (self.seed, self.tls) {
+    (Some(seed), Some(tls)) => match iroh_relay::endpoint_id_from_secret(seed) {
+      Ok(id) => match tls.export_keying_material(iroh_relay::domain_sep_tls_export_label().to_bytes(), Some(id.to_bytes()), 32) {
+        Ok(shared) => match iroh_relay::KeyMaterialClientAuth::new(seed, shared) {
+          Ok(a) => Some(a.to_header_value())
+          Err(_) => None
+        }
+        Err(_) => None
+      }
+      Err(_) => None
+    }
+    _ => None
+  }
+}
+
 fn RelayLink::ask_upgrade(self : RelayLink) -> Result[Unit, LinkEnd] {
   let t = self.target
   if t.path == "" {
-    match iroh_relay::build_upgrade_request(iroh_relay::UpgradeRequest::new(t.authority, self.ws_key)) {
+    let ask = iroh_relay::UpgradeRequest::{ ..iroh_relay::UpgradeRequest::new(t.authority, self.ws_key), client_auth: self.auth() }
+    match iroh_relay::build_upgrade_request(ask) {
       Ok(b) => self.send_plain(b)
       Err(e) => broke(e.to_string())
     }
@@ -322,18 +375,19 @@ fn RelayLink::send_raw(self : RelayLink, b : Bytes) -> Unit {
 
 /// Hands the system what it takes of `unsent`, and has the wait end when it takes more.
 fn RelayLink::flush(self : RelayLink) -> Result[Unit, LinkEnd] {
-  if !self.connected {
-    return Ok(())
+  let (stream, token) = match self.socket {
+    RelaySocket::Connected(s, t) => (s, t)
+    _ => return Ok(())
   }
   let mut i = 0
   while i < self.unsent.length() {
     let b = self.unsent[i]
-    let n = c_write(self.io, self.slot, bytes_data_ptr(b), self.sent.to_int64(), (b.length() - self.sent).to_int64()).to_int()
-    if n == -2 {
-      return broke("the relay's connection broke")
-    }
-    if n == -1 {
+    let n = stream.write_status(b, self.sent, b.length() - self.sent)
+    if n == tcp::STATUS_WOULD_BLOCK {
       break
+    }
+    if n <= 0 {
+      return broke("the relay's connection broke")
     }
     self.unsent_bytes = self.unsent_bytes - n
     self.sent = self.sent + n
@@ -343,6 +397,11 @@ fn RelayLink::flush(self : RelayLink) -> Result[Unit, LinkEnd] {
     }
   }
   drop_first(self.unsent, i)
-  c_want(self.io, self.slot, if self.unsent.length() > 0 { 1 } else { 0 })
+  let writable = self.unsent.length() > 0
+  if writable == self.writable {
+    self.tcp.interest_is_current(token)
+  } else if self.tcp.want(stream, token, writable) {
+    self.writable = writable
+  }
   Ok(())
 }

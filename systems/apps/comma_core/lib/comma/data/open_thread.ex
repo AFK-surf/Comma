@@ -15,6 +15,7 @@ defmodule Comma.Data.OpenThread do
     field(:counterpart, :string)
     field(:url, :string)
     field(:due_on, :date)
+    field(:next_recheck_at, :utc_datetime_usec)
     field(:evidence_at, :utc_datetime_usec)
     field(:first_seen_at, :utc_datetime_usec)
     field(:changed_at, :utc_datetime_usec)

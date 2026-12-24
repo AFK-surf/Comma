@@ -223,12 +223,21 @@ defmodule SalixVerifiedKernel.Session.Request do
     Attachments.prefetch(fresh, watermark)
   end
 
-  def dispatch(state, args, prefetched \\ [])
+  def dispatch(state, args, prefetched \\ [], static_router_prompt \\ nil)
 
-  def dispatch(state, {delta, protocol, cfg, tools, mode}, prefetched) do
+  def dispatch(state, {delta, protocol, cfg, tools, mode}, prefetched, static_router_prompt) do
     {_, prompt} = Reply.prompt_snapshot(state, nil)
 
-    messages = build(state, {context(state), delta, prompt})
+    messages =
+      case build(state, {context(state), delta, prompt}) do
+        [%{role: "summary", system_part: "static_prompt", content: ^prompt} = head | rest]
+        when is_binary(prompt) and prompt == static_router_prompt ->
+          [Map.put(head, :static_router_instructions, true) | rest]
+
+        messages ->
+          messages
+      end
+
     watermark = Data.default(Round.value_of(state, "last_ack_message_id"), 0)
     messages = Attachments.inline(messages, watermark, true, prefetched)
 
@@ -244,7 +253,7 @@ defmodule SalixVerifiedKernel.Session.Request do
     end
   end
 
-  def dispatch(_state, _args, _prefetched), do: Effect.fail(:function_clause)
+  def dispatch(_state, _args, _prefetched, _prompt), do: Effect.fail(:function_clause)
 
   def part(_state, {:attachment_source, message}), do: Attachments.source(message)
 

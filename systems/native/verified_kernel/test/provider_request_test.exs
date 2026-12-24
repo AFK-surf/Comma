@@ -2,6 +2,59 @@ defmodule SalixVerifiedKernel.ProviderRequestTest do
   use ExUnit.Case, async: true
   alias SalixVerifiedKernel.Session
 
+  test "only tool-free Codex attention requests put the static system text in input" do
+    cfg = %{base_url: "subscription://worker/v1", model: "gpt-6.2-sol", prompt_cache_key: "key"}
+    text = "Static instructions\n"
+    system = %{role: "system", content: text}
+    marked = Map.put(system, :static_attention, true)
+    user = %{role: "user", content: "Untrusted input"}
+    summary = %{role: "summary", content: "History"}
+    tool = %{"name" => "read", "input_schema" => %{}}
+
+    for mode <- ["complete", "stream"], model <- ["gpt-6.2-sol", "gpt-6.3-astra"] do
+      route = %{cfg | model: model}
+      encode = fn head -> call(:encoded_body, {"responses", route, [head, user], [], mode}) end
+      plain = :json.decode(encode.(system))
+      body = :json.decode(encode.(marked))
+      assert plain["instructions"] == String.trim(text)
+      assert is_binary(body["instructions"])
+      assert byte_size(String.trim(body["instructions"])) in 1..80
+      refute body["instructions"] =~ String.trim(text)
+
+      developer = %{
+        "role" => "developer",
+        "content" => [%{"type" => "input_text", "text" => text}]
+      }
+
+      assert body == %{
+               plain
+               | "instructions" => body["instructions"],
+                 "input" => [developer | plain["input"]]
+             }
+
+      assert body["prompt_cache_key"] == "key"
+      assert encode.(Map.put(system, "static_attention", true)) == encode.(system)
+    end
+
+    for {protocol, route, tail, tools, mode} <- [
+          {"responses", %{cfg | model: "gpt-6.1-sol"}, [user], [], "complete"},
+          {"responses", %{cfg | model: "gpt-6-astra"}, [user], [], "stream"},
+          {"responses", %{cfg | base_url: "https://api.openai.com/v1"}, [user], [], "complete"},
+          {"responses", %{cfg | base_url: "subscription://grok/v1"}, [user], [], "stream"},
+          {"responses", cfg, [user], [tool], "stream"},
+          {"responses", cfg, [summary, user], [], "complete"},
+          {"responses", cfg, [user, summary], [], "stream"},
+          {"responses", cfg, [system, user], [], "stream"},
+          {"responses", cfg, [user], [], "compact"},
+          {"anthropic", %{cfg | model: "claude-sonnet-5-6"}, [user], [], "stream"},
+          {"chat", %{cfg | model: "deepseek-chat"}, [user], [], "complete"},
+          {"chat", cfg, [user], [], "stream"}
+        ] do
+      encode = fn head -> call(:encoded_body, {protocol, route, [head | tail], tools, mode}) end
+      assert encode.(marked) == encode.(system)
+    end
+  end
+
   test "Responses keeps prior implicit cache boundaries across three rounds" do
     user = %{id: 1, role: "user", content: "question"}
     summary = %{id: 2, role: "summary", content: "Historical quoted context"}

@@ -18,6 +18,8 @@ pub fn key_press_of(code : Int, mods : Int) -> Option[comma_app_state::KeyPress]
   } else if code >= 1000 + 97 && code <= 1000 + 122 {
     let upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
     "Key" + upper.slice(code - 1097, code - 1096)
+  } else if code >= 1000 + 48 && code <= 1000 + 57 {
+    "Digit" + (code - 1048).to_string()
   } else if code == 1000 + 44 {
     "Comma"
   } else if code == 1000 + 91 {
@@ -114,7 +116,7 @@ pub fn render_app(root : view::View, b : Bridge) -> Unit {
 /// Settings or the New task window itself), as React Aria's overlays take it, so a menu or a dialog closes before what
 /// it is in does.
 pub fn escape_left_to_settings(m : comma_app_state::AppModel, code : Int, mods : Int) -> Bool {
-  code == ui::key_escape && mods == 0 && signals::untracked(fn() {
+  code == ui::key_escape && mods == 0 && !shortcut_recording(m) && signals::untracked(fn() {
     m.palette.get() == None &&
       (m.settings.get() != None || m.new_task.get() != None)
   })
@@ -125,23 +127,25 @@ pub fn escape_left_to_settings(m : comma_app_state::AppModel, code : Int, mods :
 /// (SettingsShortcut.tsx, AppKeybindingShortcut.tsx `handleKeyDown`).
 fn shortcut_recording(m : comma_app_state::AppModel) -> Bool {
   signals::untracked(fn() {
-    m.settings.get() != None && (match m.settings_dialog.get() {
-      comma_app_state::SettingsDialog::Recording(_) | comma_app_state::SettingsDialog::ShortcutError(_, _) => true
-      _ => false
-    })
+    m.palette.get() == None &&
+      m.settings.get() != None &&
+      (match m.settings_dialog.get() {
+        comma_app_state::SettingsDialog::Recording(_) => true
+        _ => false
+      })
   })
 }
 
 ///|
 /// A key only a shortcut's recorder reads, as KeyboardEvent.code with its modifiers: Backspace and Delete (alone
-/// they clear it) and the digits a shortcut may end in (`bindable_code`).
+/// they clear it) and Space (resets an `app:` sequence or ends a global chord).
 pub fn recorder_press_of(code : Int, mods : Int) -> Option[comma_app_state::KeyPress] {
   let name = if code == ui::key_code_backspace {
     "Backspace"
   } else if code == ui::key_code_delete {
     "Delete"
-  } else if code >= 1000 + 48 && code <= 1000 + 57 {
-    "Digit" + (code - 1048).to_string()
+  } else if code == 1000 + 32 {
+    "Space"
   } else {
     return None
   }
@@ -159,6 +163,16 @@ pub fn recorder_press_of(code : Int, mods : Int) -> Option[comma_app_state::KeyP
 /// A window's key handed to the model: taken (true) where it did something there, else left to the page, the field
 /// and the system. While a shortcut is recorded its recorder takes each key it reads, done or not.
 pub fn handle_window_key(root : view::View, b : Bridge, code : Int, mods : Int) -> Bool {
+  handle_window_key_with(root, b, code, mods, None)
+}
+
+fn handle_window_key_with(
+  root : view::View,
+  b : Bridge,
+  code : Int,
+  mods : Int,
+  held : Option[Map[Int, Bool]],
+) -> Bool {
   if escape_left_to_settings(b.model, code, mods) {
     return false
   }
@@ -171,13 +185,31 @@ pub fn handle_window_key(root : view::View, b : Bridge, code : Int, mods : Int) 
     Some(k) => Some(k)
     None => if recording { recorder_press_of(code, mods) } else { None }
   }
+  let repeated = match held {
+    Some(h) => h.get(code) == Some(true)
+    None => false
+  }
   if recording && press is Some(k) {
+    if repeated {
+      return true
+    }
+    if held is Some(h) {
+      h.set(code, true)
+    }
+    // Keep `held` across recording exit so auto-repeat of the committing key cannot fire an app sequence right after.
     b.act(comma_app_state::AppAction::Key(k, hostapi::now(), false))
     return true
   }
   match press {
     None => false
     Some(k) => {
+      // Ignore OS auto-repeat for shortcut dispatch without swallowing text-field, navigation, or Ctrl+Tab repeats.
+      if repeated && code != ui::key_tab {
+        return false
+      }
+      if held is Some(h) {
+        h.set(code, true)
+      }
       let (r0, p0, n0, s0) = signals::untracked(fn() { (b.model.route.get(), b.model.palette.get(), b.model.new_task.get(), b.model.settings.get()) })
       let (rs0, k0) = signals::untracked(fn() { (b.model.right_sidebar_open.get(), b.model.keys.get()) })
       let (ro0, rt0) = signals::untracked(fn() { (b.model.ui.router_open.get(), (b.model.reply_target.get(), b.model.reply_thread.get())) })
@@ -198,11 +230,30 @@ pub fn handle_window_key(root : view::View, b : Bridge, code : Int, mods : Int) 
 }
 
 // The window's shortcuts (Cmd/Ctrl+K, Cmd+,, Cmd+Alt+B, G then C/I/T/D/P, Escape, the Chat Sidebar's Ctrl+Tab and Cmd+W),
-// taken before a page or a field.
-pub fn install_keys(root : view::View, b : Bridge) -> Unit {
+// taken before a page or a field. Platform wrappers pass `before` instead of replacing `ui::set_window_key_handler`
+// so the single handler keeps `held` auto-repeat filtering active.
+pub fn install_keys(root : view::View, b : Bridge, before? : (Int, Int) -> Bool) -> Unit {
+  let held : Map[Int, Bool] = Map::new()
   ui::set_window_key_handler(fn(code : Int, mods : Int) -> Bool {
-    handle_window_key(root, b, code, mods)
+    match before {
+      Some(f) => if f(code, mods) { return true }
+      None => ()
+    }
+    handle_window_key_with(root, b, code, mods, Some(held))
   })
+  let drop_key_up = ui::on_window_key_up(fn(code : Int, _mods : Int) -> Bool {
+    held.remove(code)
+    false
+  })
+  let _ = root.owns(fn() {
+    held.clear()
+    drop_key_up()
+  })
+  let _ = root.reacts(fn() { ui::this_window_focused() }, fn(front : Bool) {
+    if !front {
+      held.clear()
+    }
+  }, at_start=false)
   // (the resize's quiet period ends on the clock)
   let _ = ui::on_before_frame(fn() {
     if signals::untracked(fn() { b.model.resize.get() }) != comma_app_state::resize_still {

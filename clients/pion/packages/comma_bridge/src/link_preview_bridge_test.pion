@@ -1,0 +1,310 @@
+// Bridge projection & active release tests for link previews (P-462): non-sidebar chat hover projects into
+// `model.link_view`, re-hover keeps fresh preview while revalidating, 403/500/network/404 revoke to `LinkGone`,
+// `CloseLink` dispatches `StopLink` and fences late replies, open sidebar tabs stay visible past 5m TTL, and 65-link
+// eviction skips actively displayed links.
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+
+fn lpb_boot() -> (comma_core::FakeHost, comma_core::CoreSignals, Bridge) {
+  let (h, s, b) = ctw_rig()
+  h.seed_credential("tok_lpb", "s_lpb", "u_1", "lin@example.com")
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, ctw_probe("s_lpb", "u_1", "lin@example.com")), "session")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, ctw_page([ctw_ws("ws_1", "One", "standard"), ctw_ws("ws_2", "Two", "standard")])), "workspaces")
+  ctw_sync(h, s, b)
+  (h, s, b)
+}
+
+fn lpb_mail(href : String, title : String) -> String {
+  "{\"kind\":\"gmail_message\",\"href\":\"" + href + "\",\"title\":\"" + title + "\",\"excerpt\":\"Body\",\"sender\":\"lin@example.com\"}"
+}
+
+fn lpb_mail_title(v : Option[comma_app_state::LinkView]) -> String {
+  match v {
+    Some(comma_app_state::LinkView::LinkMail(m)) => m.title
+    _ => ""
+  }
+}
+
+fn lpb_count(h : comma_core::FakeHost, path : String) -> Int {
+  let mut n = 0
+  for r in h.sent {
+    if r.req.method == "GET" && r.req.path.starts_with(path) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+test "P-462 bridge: non-sidebar chat hover projects preview, revalidates without flash, and revokes on 403/500/network/404" {
+  let (h, s, b) = lpb_boot()
+  let href = "https://mail.google.com/mail/u/0/#inbox/hover1"
+  let path = "/v1/comma/workspaces/ws_1/recommendations/link-preview"
+  debug_assert(b.model.sidebar.tabs.get().length() == 0, "no sidebar tab open")
+
+  b.model.ask_work(comma_app_state::WorkCmd::HoverLink(href, ""))
+  ctw_sync(h, s, b)
+  debug_assert(b.model.link_view(href) == Some(comma_app_state::LinkView::LinkLoading), "hover starts at LinkLoading")
+  debug_assert(h.respond("GET", path, 200, lpb_mail(href, "Initial")), "initial 200")
+  ctw_sync(h, s, b)
+  debug_assert(lpb_mail_title(b.model.link_view(href)) == "Initial", "chat hover projects LinkMail into model.link_view")
+
+  // CloseLink then reopen HoverLink keeps fresh preview visible while revalidating in background.
+  h.advance(30000L)
+  b.model.ask_work(comma_app_state::WorkCmd::CloseLink(href, ""))
+  ctw_sync(h, s, b)
+  debug_assert(b.model.link_view(href) is None, "CloseLink clears projection")
+  b.model.ask_work(comma_app_state::WorkCmd::HoverLink(href, ""))
+  ctw_sync(h, s, b)
+  debug_assert(lpb_count(h, path) == 2, "reopen hover sends revalidation GET")
+  debug_assert(lpb_mail_title(b.model.link_view(href)) == "Initial", "keeps fresh preview during revalidation")
+
+  // 403 revokes preview to LinkGone.
+  debug_assert(h.respond("GET", path, 403, "{\"error\":\"forbidden\"}"), "403")
+  ctw_sync(h, s, b)
+  debug_assert(b.model.link_view(href) == Some(comma_app_state::LinkView::LinkGone), "403 revokes to LinkGone")
+
+  // 500 revokes fresh preview to LinkGone.
+  b.model.ask_work(comma_app_state::WorkCmd::HoverLink(href, ""))
+  debug_assert(h.respond("GET", path, 200, lpb_mail(href, "Before500")), "200 before 500")
+  ctw_sync(h, s, b)
+  b.model.ask_work(comma_app_state::WorkCmd::HoverLink(href, ""))
+  debug_assert(h.respond("GET", path, 500, "{\"error\":\"server_error\"}"), "500")
+  ctw_sync(h, s, b)
+  debug_assert(b.model.link_view(href) == Some(comma_app_state::LinkView::LinkGone), "500 revokes to LinkGone")
+
+  // Network error revokes fresh preview to LinkGone.
+  b.model.ask_work(comma_app_state::WorkCmd::HoverLink(href, ""))
+  debug_assert(h.respond("GET", path, 200, lpb_mail(href, "BeforeNet")), "200 before network failure")
+  ctw_sync(h, s, b)
+  b.model.ask_work(comma_app_state::WorkCmd::HoverLink(href, ""))
+  debug_assert(h.fail("GET", path, "network"), "network failure")
+  ctw_sync(h, s, b)
+  debug_assert(b.model.link_view(href) == Some(comma_app_state::LinkView::LinkGone), "network failure revokes to LinkGone")
+
+  // 404 revokes fresh preview to LinkGone.
+  b.model.ask_work(comma_app_state::WorkCmd::HoverLink(href, ""))
+  debug_assert(h.respond("GET", path, 200, lpb_mail(href, "Before404")), "200 before 404")
+  ctw_sync(h, s, b)
+  b.model.ask_work(comma_app_state::WorkCmd::HoverLink(href, ""))
+  debug_assert(h.respond("GET", path, 404, "{\"error\":\"not_found\"}"), "404")
+  ctw_sync(h, s, b)
+  debug_assert(b.model.link_view(href) == Some(comma_app_state::LinkView::LinkGone), "404 revokes to LinkGone")
+}
+
+test "P-462 bridge: CloseLink stops in-flight read and open sidebar tab stays visible past 5m TTL and survives 65-link eviction" {
+  let (h, s, b) = lpb_boot()
+  let path = "/v1/comma/workspaces/ws_1/recommendations/link-preview"
+
+  // CloseLink removes hover projection, dispatches StopLink, and drops late 200.
+  let h_hover = "https://mail.google.com/mail/u/0/#inbox/cancel"
+  b.model.ask_work(comma_app_state::WorkCmd::HoverLink(h_hover, ""))
+  ctw_sync(h, s, b)
+  let late = match h.find("GET", path) { Some(r) => r.id; None => { debug_assert(false, "pending hover GET"); -1 } }
+  b.model.ask_work(comma_app_state::WorkCmd::CloseLink(h_hover, ""))
+  ctw_sync(h, s, b)
+  debug_assert(b.model.link_view(h_hover) is None, "CloseLink clears model.link_view")
+  h.answer_id(late, 200, [], lpb_mail(h_hover, "Late").to_bytes())
+  ctw_sync(h, s, b)
+  debug_assert(h.core.link_tab(h_hover, "") is None && b.model.link_view(h_hover) is None, "late reply dropped after CloseLink")
+
+  // Sidebar tab stays visible past 5m TTL; closing the tab sends StopLink and clears expired cache.
+  let h_tab = "https://mail.google.com/mail/u/0/#inbox/tab"
+  b.model.sidebar.tabs.set([comma_app_state::SideTab::Link(comma_app_state::LinkTab::{ kind: "mail", href: h_tab, title: "Mail" })])
+  b.model.ask_work(comma_app_state::WorkCmd::ReadLink(h_tab, "", false))
+  debug_assert(h.respond("GET", path, 200, lpb_mail(h_tab, "OpenTab")), "tab 200")
+  ctw_sync(h, s, b)
+  debug_assert(lpb_mail_title(b.model.link_view(h_tab)) == "OpenTab", "tab visible")
+  h.advance(300001L)
+  ctw_sync(h, s, b)
+  debug_assert(lpb_mail_title(b.model.link_view(h_tab)) == "OpenTab", "open tab survives >5m TTL")
+
+  // 64 additional opened/closed hover links do not evict the open sidebar tab.
+  let mut first_bulk = ""
+  for i in 1..=64 {
+    let u = "https://mail.google.com/mail/u/0/#inbox/b" + i.to_string()
+    if i == 1 {
+      first_bulk = u
+    }
+    b.model.ask_work(comma_app_state::WorkCmd::HoverLink(u, ""))
+    debug_assert(h.respond("GET", path, 200, lpb_mail(u, "B" + i.to_string())), "bulk 200")
+    ctw_sync(h, s, b)
+    b.model.ask_work(comma_app_state::WorkCmd::CloseLink(u, ""))
+    ctw_sync(h, s, b)
+  }
+  debug_assert(lpb_mail_title(b.model.link_view(h_tab)) == "OpenTab", "open tab survives 65-link eviction")
+  debug_assert(h.core.link_tab(first_bulk, "") is None, "oldest closed hover link evicted")
+
+  // Closing the expired sidebar tab dispatches StopLink and clears it from core and model.
+  b.model.sidebar.tabs.set([])
+  ctw_sync(h, s, b)
+  debug_assert(b.model.link_view(h_tab) is None && h.core.link_tab(h_tab, "") is None, "closing expired tab clears preview")
+
+  // Closed fresh preview that later expires must project LinkLoading (never stale body) when tab reopens before ReadLink.
+  let h_exp = "https://mail.google.com/mail/u/0/#inbox/reopen_exp"
+  b.model.sidebar.tabs.set([comma_app_state::SideTab::Link(comma_app_state::LinkTab::{ kind: "mail", href: h_exp, title: "Mail" })])
+  b.model.ask_work(comma_app_state::WorkCmd::ReadLink(h_exp, "", false))
+  debug_assert(h.respond("GET", path, 200, lpb_mail(h_exp, "OldTitle")), "fresh 200")
+  ctw_sync(h, s, b)
+  b.model.sidebar.tabs.set([])
+  ctw_sync(h, s, b)
+  h.advance(300001L)
+  // Step core clock to h.now() without sending ReadLink for h_exp (no timers fire during h.advance).
+  h.cmd(comma_core::CoreCmd::TaskWork(comma_core::TaskWorkCmd::StopLink("https://unused.example/", "")))
+  b.model.sidebar.tabs.set([comma_app_state::SideTab::Link(comma_app_state::LinkTab::{ kind: "mail", href: h_exp, title: "Mail" })])
+  ctw_sync(h, s, b)
+  debug_assert(h.core.link_tab(h_exp, "") is None, "expired closed entry returns None")
+  debug_assert(b.model.link_view(h_exp) == Some(comma_app_state::LinkView::LinkLoading), "reopened expired tab projects LinkLoading before ReadLink")
+  let exp_tabs = b.model.sidebar.tabs.get()
+  debug_assert(exp_tabs.length() == 1, "expected reopened expired sidebar tab")
+  match exp_tabs[0] {
+    comma_app_state::SideTab::Link(lt) => debug_assert(lt.href == h_exp && lt.title == "Mail", "reopened expired tab keeps neutral title instead of OldTitle")
+    _ => debug_assert(false, "expected reopened expired link tab")
+  }
+}
+
+fn lpb_sign_in(h : comma_core::FakeHost, s : comma_core::CoreSignals, b : Bridge, user : String, email : String, bearer : String) -> Unit {
+  h.cmd(comma_core::CoreCmd::RequestEmailCode(email))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_" + user + "\"}"), "login")
+  h.cmd(comma_core::CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_" + user + "\",\"token\":\"" + bearer + "\",\"user\":{\"id\":\"" + user + "\",\"email\":\"" + email + "\",\"name\":\"Lin\"}}"), "verify")
+  while ctw_respond_exact(h, "GET", "/v1/comma/me/profile", 200, "{\"id\":\"" + user + "\",\"email\":\"" + email + "\",\"name\":\"Lin\",\"locale\":\"en\"}") { () }
+  while ctw_respond_exact(h, "GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_ws_1\",\"name\":\"One\",\"kind\":\"standard\",\"status\":\"ready\"}]}") { () }
+  while ctw_respond_exact(h, "POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"id\":\"ws_1\",\"group_id\":\"g_ws_1\",\"name\":\"One\"}}") { () }
+  debug_assert(h.core.current_workspace() == Some("ws_1"), "signed-in workspace ready for " + user)
+  ctw_sync(h, s, b)
+}
+
+test "P-462 bridge: shared href keeps reading until both sidebar and hover close, and direct SwitchAccount clears model.link_view with zero GETs" {
+  let (h, s, b) = lpb_boot()
+  let path = "/v1/comma/workspaces/ws_1/recommendations/link-preview"
+  let shared = "https://mail.google.com/mail/u/0/#inbox/shared"
+  let tab = comma_app_state::SideTab::Link(comma_app_state::LinkTab::{ kind: "mail", href: shared, title: "Shared" })
+
+  // 1. Sidebar first, then hover, then close sidebar while revalidation is in flight: hover keeps it alive.
+  b.model.sidebar.tabs.set([tab])
+  b.model.ask_work(comma_app_state::WorkCmd::ReadLink(shared, "", false))
+  debug_assert(h.respond("GET", path, 200, lpb_mail(shared, "V1")), "shared V1")
+  ctw_sync(h, s, b)
+  b.model.ask_work(comma_app_state::WorkCmd::HoverLink(shared, ""))
+  ctw_sync(h, s, b)
+  b.model.sidebar.tabs.set([])
+  ctw_sync(h, s, b)
+  debug_assert(h.respond("GET", path, 200, lpb_mail(shared, "V2Hover")), "in-flight revalidation not stopped by sidebar close")
+  ctw_sync(h, s, b)
+  debug_assert(lpb_mail_title(b.model.link_view(shared)) == "V2Hover", "hover keeps shared preview alive")
+
+  // 2. Reverse order: hover is open, reopen sidebar, then close hover while revalidation is in flight: sidebar keeps it alive.
+  b.model.sidebar.tabs.set([tab])
+  b.model.ask_work(comma_app_state::WorkCmd::ReadLink(shared, "", false))
+  ctw_sync(h, s, b)
+  b.model.ask_work(comma_app_state::WorkCmd::CloseLink(shared, ""))
+  ctw_sync(h, s, b)
+  debug_assert(h.respond("GET", path, 200, lpb_mail(shared, "V3Tab")), "in-flight revalidation not stopped by CloseLink while tab open")
+  ctw_sync(h, s, b)
+  debug_assert(lpb_mail_title(b.model.link_view(shared)) == "V3Tab", "sidebar keeps shared preview alive")
+
+  // 3. Closing both emits StopLink and fences a late reply.
+  b.model.ask_work(comma_app_state::WorkCmd::ReadLink(shared, "", false))
+  let late_shared = match h.find("GET", path) { Some(r) => r.id; None => { debug_assert(false, "pending shared GET"); -1 } }
+  b.model.sidebar.tabs.set([])
+  ctw_sync(h, s, b)
+  h.answer_id(late_shared, 200, [], lpb_mail(shared, "LateBothClosed").to_bytes())
+  ctw_sync(h, s, b)
+  debug_assert(b.model.link_view(shared) is None && lpb_mail_title(b.model.link_view(shared)) == "", "both closed stops and fences late reply")
+  match h.core.link_tab(shared, "") {
+    Some(comma_core::LinkTabState::LinkReady(comma_protocol::LinkTabPreview::MailTab(m))) => debug_assert(m.title == "V3Tab", "core keeps V3Tab instead of LateBothClosed")
+    _ => debug_assert(false, "expected core to keep V3Tab after fencing late reply")
+  }
+
+  // 4. Direct SwitchAccount (u_2 -> u_1) clears sidebar.tabs, sidebar.kept, core cache, and model.link_view with zero GETs.
+  let (h2, s2, b2) = ctw_rig()
+  h2.start()
+  lpb_sign_in(h2, s2, b2, "u_1", "lin@example.com", "tok_1")
+  h2.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::AddAccount))
+  lpb_sign_in(h2, s2, b2, "u_2", "kai@example.com", "tok_2")
+  let href_a = "https://mail.google.com/mail/u/0/#inbox/u2_tab"
+  let href_cur = "https://mail.google.com/mail/u/0/#inbox/u2_cur"
+  let href_h = "https://mail.google.com/mail/u/0/#inbox/u2_hover"
+  // Save href_a into sidebar.kept under conv_u2, then open href_cur on Home plus hover href_h.
+  b2.model.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Chat("conv_u2")))
+  b2.model.sidebar.tabs.set([comma_app_state::SideTab::Link(comma_app_state::LinkTab::{ kind: "mail", href: href_a, title: "A" })])
+  b2.model.ask_work(comma_app_state::WorkCmd::ReadLink(href_a, "", false))
+  debug_assert(h2.respond("GET", path, 200, lpb_mail(href_a, "U2Private")), "u2_tab 200")
+  ctw_sync(h2, s2, b2)
+  b2.model.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  b2.model.sidebar.tabs.set([comma_app_state::SideTab::Link(comma_app_state::LinkTab::{ kind: "mail", href: href_cur, title: "Cur" })])
+  b2.model.ask_work(comma_app_state::WorkCmd::ReadLink(href_cur, "", false))
+  b2.model.ask_work(comma_app_state::WorkCmd::HoverLink(href_h, ""))
+  let mut ans = 0
+  for r in h2.waiting() {
+    if r.req.method == "GET" && r.req.path.starts_with(path) {
+      let target = if r.req.path.contains("u2_hover") { href_h } else { href_cur }
+      h2.answer_id(r.id, 200, [], lpb_mail(target, "U2Private").to_bytes())
+      ans = ans + 1
+    }
+  }
+  debug_assert(ans == 2, "both u2 current previews loaded")
+  ctw_sync(h2, s2, b2)
+  debug_assert(lpb_mail_title(b2.model.link_view(href_cur)) == "U2Private" && lpb_mail_title(b2.model.link_view(href_h)) == "U2Private", "u2 previews visible")
+  let before = lpb_count(h2, path)
+  h2.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::SwitchAccount("u_1")))
+  ctw_sync(h2, s2, b2)
+  debug_assert(b2.model.user_id.get() == "u_1", "switched to u_1")
+  debug_assert(lpb_count(h2, path) == before, "direct SwitchAccount issues zero link-preview GETs for u2")
+  debug_assert(h2.core.link_tab(href_a, "") is None && h2.core.link_tab(href_cur, "") is None && h2.core.link_tab(href_h, "") is None, "u2 core cache cleared on SwitchAccount")
+  debug_assert(b2.model.link_view(href_a) is None && b2.model.link_view(href_cur) is None && b2.model.link_view(href_h) is None, "u2 link views cleared after SwitchAccount")
+  debug_assert(b2.model.sidebar.tabs.get().length() == 0, "sidebar.tabs cleared on SwitchAccount")
+  b2.model.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Chat("conv_u2")))
+  debug_assert(b2.model.sidebar.tabs.get().length() == 0, "sidebar.kept cleared on SwitchAccount (no stale U2Private restored)")
+}
+
+test "P-462 bridge: pure-hover and running stillfail SwitchAccount clear state with zero GETs" {
+  let path = "/v1/comma/workspaces/ws_1/recommendations/link-preview"
+  // 1. Standalone pure-hover (no sidebar tab) real SwitchAccount (u_2 -> u_1).
+  let (h, s, b) = ctw_rig()
+  h.start()
+  lpb_sign_in(h, s, b, "u_1", "lin@example.com", "tok_1")
+  h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::AddAccount))
+  lpb_sign_in(h, s, b, "u_2", "kai@example.com", "tok_2")
+  let href_only = "https://mail.google.com/mail/u/0/#inbox/pure_hover"
+  debug_assert(b.model.sidebar.tabs.get().length() == 0, "no sidebar tab")
+  b.model.ask_work(comma_app_state::WorkCmd::HoverLink(href_only, ""))
+  debug_assert(h.respond("GET", path, 200, lpb_mail(href_only, "U2HoverOnly")), "pure hover 200")
+  ctw_sync(h, s, b)
+  debug_assert(lpb_mail_title(b.model.link_view(href_only)) == "U2HoverOnly", "pure hover visible")
+  let before_hover = lpb_count(h, path)
+  h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::SwitchAccount("u_1")))
+  ctw_sync(h, s, b)
+  debug_assert(b.model.user_id.get() == "u_1", "pure hover switched to u_1")
+  debug_assert(lpb_count(h, path) == before_hover, "pure hover SwitchAccount issues zero GETs")
+  debug_assert(h.core.link_tab(href_only, "") is None && b.model.link_view(href_only) is None, "pure hover cleared under u_1")
+
+  // 2. Running still.fail sidebar tab direct SwitchAccount (u_2 -> u_1) drops tab and sends zero GETs past poll interval.
+  let (h2, s2, b2) = ctw_rig()
+  h2.start()
+  lpb_sign_in(h2, s2, b2, "u_1", "lin@example.com", "tok_1")
+  h2.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::AddAccount))
+  lpb_sign_in(h2, s2, b2, "u_2", "kai@example.com", "tok_2")
+  let sf = "https://still.fail/o/acme/station-1/run-1"
+  let sf_json = "{\"kind\":\"stillfail_chat\",\"href\":\"" + sf + "\",\"title\":\"U2RunTitle\",\"stationName\":\"station-1\",\"status\":\"running\",\"note\":\"\",\"offline\":false,\"messages\":[{\"seq\":1,\"authorKind\":\"agent\",\"text\":\"Working\",\"createdAt\":1720000000000}]}"
+  b2.model.sidebar.tabs.set([comma_app_state::SideTab::Link(comma_app_state::LinkTab::{ kind: "stillfail", href: sf, title: "Run" })])
+  b2.model.ask_work(comma_app_state::WorkCmd::ReadLink(sf, "", false))
+  debug_assert(h2.respond("GET", path, 200, sf_json), "stillfail running 200")
+  ctw_sync(h2, s2, b2)
+  match b2.model.link_view(sf) {
+    Some(comma_app_state::LinkView::LinkStillfail(v)) => debug_assert(v.status == "running" && v.title == "U2RunTitle", "stillfail running loaded")
+    _ => debug_assert(false, "expected LinkStillfail")
+  }
+  let before_sf = lpb_count(h2, path)
+  h2.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::SwitchAccount("u_1")))
+  ctw_sync(h2, s2, b2)
+  h2.advance(12000L)
+  ctw_sync(h2, s2, b2)
+  debug_assert(b2.model.user_id.get() == "u_1", "stillfail switched to u_1")
+  debug_assert(b2.model.sidebar.tabs.get().length() == 0, "stillfail sidebar tab cleared on SwitchAccount")
+  debug_assert(h2.core.link_tab(sf, "") is None && b2.model.link_view(sf) is None, "stillfail preview cleared under u_1")
+  debug_assert(lpb_count(h2, path) == before_sf, "no stillfail GETs after SwitchAccount across poll interval")
+}

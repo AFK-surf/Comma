@@ -58,6 +58,153 @@ test "Questions: three in a row fold the first two as replaced; words in the cha
   debug_assert(rp_states(h5) == "q_1=replied", "replied while the words are sent: " + rp_states(h5))
 }
 
+fn rp_question_indep(id : String, seq : Int) -> String {
+  "{\"message_id\":\"" + id + "\",\"seq\":" + seq.to_string() + ",\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\",\"content\":[{\"type\":\"text\",\"text\":\"One thing\"},{\"type\":\"question\",\"prompt\":\"Ship " + id + "?\",\"independent\":true,\"choices\":[{\"id\":\"now\",\"label\":\"Now\"},{\"id\":\"later\",\"label\":\"Later\"}]}]}"
+}
+
+fn rp_only_crid(h : FakeHost) -> String {
+  match h.core.chats.get("t_run") {
+    Some(c) => {
+      debug_assert(c.sends.length() == 1, "expected 1 pending send, got " + c.sends.length().to_string())
+      c.sends[0].client_request_id
+    }
+    None => {
+      debug_assert(false, "missing t_run chat")
+      ""
+    }
+  }
+}
+
+fn rp_pending_is_accepted(h : FakeHost, accepted_id : String) -> Bool {
+  match h.core.chats.get("t_run") {
+    Some(c) => c.sends.length() == 1 && (match c.sends[0].status { SendStatus::Accepted(id) => id == accepted_id; _ => false })
+    None => false
+  }
+}
+
+fn rp_pending_count(h : FakeHost) -> Int {
+  match h.core.chats.get("t_run") {
+    Some(c) => c.sends.length()
+    None => -1
+  }
+}
+
+test "Questions P-490 Col 1: failed untargeted plain send keeps card replied until DiscardSend; accepted keeps replied until canonical arrives; independent, targeted reply, and failed AnswerCard stay unaffected" {
+  let msg_path = "/v1/comma/groups/g_1/conversations/t_run/messages"
+  // Scenario A: HTTP 500 keeps untargeted plain send in c.sends -> q_1 stays replied until DiscardSend restores open.
+  let ha = rp_chat(rp_question("q_1", 1))
+  ha.cmd(CoreCmd::SetComposer("t_run", "let me think"))
+  ha.cmd(CoreCmd::Send("t_run"))
+  let crid_a = rp_only_crid(ha)
+  debug_assert(rp_states(ha) == "q_1=replied", "A: replied while sending: " + rp_states(ha))
+  debug_assert(ha.respond("POST", msg_path, 500, "{\"error\":{\"code\":\"server_error\",\"message\":\"boom\"}}"), "A: 500 failed")
+  debug_assert(rp_pending_count(ha) == 1, "A: failed send retained")
+  debug_assert(rp_states(ha) == "q_1=replied", "A: failed untargeted plain send keeps q_1 replied: " + rp_states(ha))
+  ha.cmd(CoreCmd::DiscardSend("t_run", crid_a))
+  debug_assert(rp_pending_count(ha) == 0 && rp_states(ha) == "q_1=open", "A: DiscardSend restores q_1 open: " + rp_states(ha))
+
+  // Scenario B: HTTP 200 accepted before canonical snapshot arrives -> q_1 stays replied; canonical clears c.sends and keeps replied.
+  let hb = rp_chat(rp_question("q_1", 1))
+  hb.cmd(CoreCmd::SetComposer("t_run", "just ship it"))
+  hb.cmd(CoreCmd::Send("t_run"))
+  let crid_b = rp_only_crid(hb)
+  debug_assert(hb.respond("POST", msg_path, 200, "{\"id\":\"t_run\",\"group_id\":\"g_1\",\"title\":\"t_run\",\"status\":\"active\",\"kind\":\"agent_task\",\"accepted_message_id\":\"m_acc\"}"), "B: 200 accepted")
+  debug_assert(rp_pending_is_accepted(hb, "m_acc"), "B: accepted send waiting for canonical snapshot")
+  debug_assert(rp_states(hb) == "q_1=replied", "B: accepted send before canonical keeps q_1 replied: " + rp_states(hb))
+  let canonical = "{\"message_id\":\"m_acc\",\"seq\":2,\"kind\":\"message\",\"actor_type\":\"user\",\"client_request_id\":\"" + crid_b + "\",\"content\":[{\"type\":\"text\",\"text\":\"just ship it\"}]}"
+  debug_assert(hb.answer_detail("g_1", "t_run", "{\"data\":[" + rp_question("q_1", 1) + "," + canonical + "]}", kind="agent_task"), "B: canonical detail delivered")
+  debug_assert(rp_pending_count(hb) == 0 && rp_states(hb) == "q_1=replied", "B: canonical keeps q_1 replied and clears pending: " + rp_states(hb))
+
+  // Scenario C1: independent card stays open across Sending, Failed, and Accepted plain sends.
+  let hc1 = rp_chat(rp_question_indep("q_ind", 1))
+  hc1.cmd(CoreCmd::SetComposer("t_run", "unrelated words"))
+  hc1.cmd(CoreCmd::Send("t_run"))
+  let crid_c1 = rp_only_crid(hc1)
+  debug_assert(rp_states(hc1) == "q_ind=open", "C1: independent stays open while sending: " + rp_states(hc1))
+  debug_assert(hc1.respond("POST", msg_path, 500, "{\"error\":{\"code\":\"server_error\"}}"), "C1: 500")
+  debug_assert(rp_states(hc1) == "q_ind=open", "C1: independent stays open while failed: " + rp_states(hc1))
+  hc1.cmd(CoreCmd::RetrySend("t_run", crid_c1))
+  debug_assert(hc1.respond("POST", msg_path, 200, "{\"id\":\"t_run\",\"group_id\":\"g_1\",\"title\":\"t_run\",\"status\":\"active\",\"kind\":\"agent_task\",\"accepted_message_id\":\"m_ind\"}"), "C1: 200 accepted")
+  debug_assert(rp_pending_is_accepted(hc1, "m_ind") && rp_states(hc1) == "q_ind=open", "C1: independent stays open while accepted: " + rp_states(hc1))
+
+  // Scenario C2: targeted reply to another message M does not close unrelated q_1 across Sending, Failed, or Accepted.
+  let hc2 = rp_chat(rp_question("q_1", 1) + "," + lv_text_msg("m_other", 2, "agent", "Side note"))
+  hc2.cmd(CoreCmd::SetReplyTo("t_run", Some("m_other")))
+  hc2.cmd(CoreCmd::SetComposer("t_run", "about the side note"))
+  hc2.cmd(CoreCmd::Send("t_run"))
+  let crid_c2 = rp_only_crid(hc2)
+  debug_assert(rp_states(hc2) == "q_1=open", "C2: targeted reply sending leaves q_1 open: " + rp_states(hc2))
+  debug_assert(hc2.respond("POST", msg_path, 500, "{\"error\":{\"code\":\"server_error\"}}"), "C2: 500")
+  debug_assert(rp_states(hc2) == "q_1=open", "C2: targeted reply failed leaves q_1 open: " + rp_states(hc2))
+  hc2.cmd(CoreCmd::RetrySend("t_run", crid_c2))
+  debug_assert(hc2.respond("POST", msg_path, 200, "{\"id\":\"t_run\",\"group_id\":\"g_1\",\"title\":\"t_run\",\"status\":\"active\",\"kind\":\"agent_task\",\"accepted_message_id\":\"m_rep\"}"), "C2: 200 accepted")
+  debug_assert(rp_pending_is_accepted(hc2, "m_rep") && rp_states(hc2) == "q_1=open", "C2: targeted reply accepted leaves q_1 open: " + rp_states(hc2))
+
+  // Scenario C3: targeted reply to q_1 itself in non-folded chat marks q_1 replied without closing q_2.
+  let hc3 = rp_chat(rp_question("q_1", 1) + "," + rp_question("q_2", 2))
+  hc3.cmd(CoreCmd::SetReplyTo("t_run", Some("q_1")))
+  hc3.cmd(CoreCmd::SetComposer("t_run", "replying to q_1"))
+  hc3.cmd(CoreCmd::Send("t_run"))
+  debug_assert(hc3.respond("POST", msg_path, 500, "{\"error\":{\"code\":\"server_error\"}}"), "C3: 500")
+  debug_assert(rp_states(hc3) == "q_1=replied q_2=open", "C3: targeted reply to q_1 closes q_1 only: " + rp_states(hc3))
+
+  // Scenario C4: explicit AnswerCard failure stays AnswerFailed, never Replied.
+  let hc4 = rp_chat(rp_question("q_1", 1))
+  hc4.cmd(CoreCmd::AnswerCard("t_run", "q_1", ["now"].to_imm(), None, false))
+  debug_assert(rp_states(hc4) == "q_1=sending", "C4: sending answer")
+  debug_assert(hc4.respond("POST", msg_path, 500, "{\"error\":{\"code\":\"server_error\"}}"), "C4: answer 500")
+  debug_assert(rp_states(hc4) == "q_1=failed", "C4: explicit AnswerCard failure stays AnswerFailed: " + rp_states(hc4))
+}
+
+test "Questions P-490 Col 2: RetrySend stays replied with zero extra requests; later question arriving behind retained failed send marks older replaced and newer replied until DiscardSend" {
+  let msg_path = "/v1/comma/groups/g_1/conversations/t_run/messages"
+  // RetrySend: stays replied across Sending -> Failed -> RetrySend(Sending) -> Accepted with exactly one retry POST.
+  let hr = rp_chat(rp_question("q_1", 1))
+  hr.cmd(CoreCmd::SetComposer("t_run", "ship after checks"))
+  hr.cmd(CoreCmd::Send("t_run"))
+  let crid_r = rp_only_crid(hr)
+  debug_assert(hr.respond("POST", msg_path, 500, "{\"error\":{\"code\":\"server_error\"}}"), "R: 500")
+  debug_assert(rp_states(hr) == "q_1=replied", "R: stays replied after 500: " + rp_states(hr))
+  let total_before = hr.sent.length()
+  let posts_before = lv_count(hr, "POST", msg_path)
+  hr.cmd(CoreCmd::RetrySend("t_run", crid_r))
+  debug_assert(rp_states(hr) == "q_1=replied", "R: stays replied immediately on RetrySend: " + rp_states(hr))
+  debug_assert(lv_count(hr, "POST", msg_path) == posts_before + 1 && hr.sent.length() == total_before + 1, "R: RetrySend sends exactly one retry POST and zero unrelated requests")
+  debug_assert(hr.respond("POST", msg_path, 200, "{\"id\":\"t_run\",\"group_id\":\"g_1\",\"title\":\"t_run\",\"status\":\"active\",\"kind\":\"agent_task\",\"accepted_message_id\":\"m_retried\"}"), "R: retry 200")
+  debug_assert(rp_states(hr) == "q_1=replied", "R: stays replied when retry accepted: " + rp_states(hr))
+
+  // Ordering with retained failed plain send: q_1 -> plain 500 retained -> q_2 arrives -> q_1=replaced q_2=replied; DiscardSend -> q_1=replaced q_2=open.
+  let ho = rp_chat(rp_question("q_1", 1))
+  ho.cmd(CoreCmd::SetComposer("t_run", "hold on"))
+  ho.cmd(CoreCmd::Send("t_run"))
+  let crid_o = rp_only_crid(ho)
+  debug_assert(ho.respond("POST", msg_path, 500, "{\"error\":{\"code\":\"server_error\"}}"), "O: 500")
+  debug_assert(rp_states(ho) == "q_1=replied", "O: q_1 replied while failed send retained: " + rp_states(ho))
+  debug_assert(ho.task_said("g_1", "t_run", "v2", "{\"data\":[" + rp_question("q_1", 1) + "," + rp_question("q_2", 2) + "]}"), "O: q_2 arrived")
+  debug_assert(rp_states(ho) == "q_1=replaced q_2=replied", "O: retained failed send sits at tail so q_1=replaced q_2=replied: " + rp_states(ho))
+  ho.cmd(CoreCmd::DiscardSend("t_run", crid_o))
+  debug_assert(rp_states(ho) == "q_1=replaced q_2=open", "O: DiscardSend restores q_2=open while q_1 stays replaced: " + rp_states(ho))
+}
+
+test "Questions P-490 scope=main: failed and accepted untargeted plain sends keep card replied until DiscardSend or canonical arrival" {
+  let h = signed_in_host()
+  let base = rt_conv_prefix(GROUP, CONV)
+  let ev_path = qa_main_chat(h)
+  let _ = h.stream_push(ev_path, qa_snap([qa_q("q1", 1)], []))
+  h.cmd(CoreCmd::SetComposer(CONV, "replying in main"))
+  h.cmd(CoreCmd::Send(CONV))
+  let crid = match h.core.chats.get(CONV) { Some(c) => c.sends[0].client_request_id; None => "" }
+  debug_assert(qa_card(h, "q1") == "replied", "main: sending replied")
+  debug_assert(h.respond("POST", base + "/messages", 500, "{\"error\":{\"code\":\"server_error\"}}"), "main: 500")
+  debug_assert(qa_card(h, "q1") == "replied", "main: failed keeps replied: " + qa_card(h, "q1"))
+  h.cmd(CoreCmd::DiscardSend(CONV, crid))
+  debug_assert(qa_card(h, "q1") == "open", "main: discard restores open: " + qa_card(h, "q1"))
+  h.cmd(CoreCmd::SetComposer(CONV, "second try"))
+  h.cmd(CoreCmd::Send(CONV))
+  debug_assert(h.respond("POST", base + "/messages", 200, "{\"id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m_main_acc\"}"), "main: 200 accepted")
+  debug_assert(qa_card(h, "q1") == "replied", "main: accepted before canonical keeps replied: " + qa_card(h, "q1"))
+}
+
 fn rp_num(v : json::Json, key : String) -> Double {
   match v.get(key) {
     Some(json::Json::Float(f)) => f
@@ -443,4 +590,190 @@ test "Agent requests: a task_create card is read and completed through task-crea
     comma_protocol::AgentRequestKind::TaskCreate(_, _, Some(r)) => debug_assert(r.kind == "task" && r.conversation_id == "cnv-task-1" && r.target_label == "Lin's Mac" && r.model_label == "claude-fable-5-2", "what it made")
     _ => debug_assert(false, "its result")
   }
+}
+
+fn rp_reply_msg(id : String, seq : Int, reply_to : String, text : String, crid~ : String = "") -> String {
+  "{\"message_id\":\"" + id + "\",\"seq\":" + seq.to_string() + ",\"kind\":\"message\",\"actor_type\":\"user\",\"reply_to_message_id\":\"" + reply_to + "\"" + (if crid != "" { ",\"client_request_id\":\"" + crid + "\"" } else { "" }) + ",\"content\":[{\"type\":\"text\",\"text\":\"" + text + "\"}]}"
+}
+
+fn rp_outgoing_crids(h : FakeHost, conv : String) -> Array[String] {
+  let out : Array[String] = []
+  match h.core.chat_view(conv) {
+    Some(v) => {
+      for r in v.rows {
+        match r {
+          ChatRow::Outgoing(s) => out.push(s.client_request_id)
+          _ => ()
+        }
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+fn rp_last_body(h : FakeHost, method : String, prefix : String) -> String {
+  let mut out = ""
+  for r in h.sent {
+    if r.req.method == method && r.req.path.starts_with(prefix) {
+      out = r.req.body.unwrap_or("")
+    }
+  }
+  out
+}
+
+fn rp_post_reply(h : FakeHost, conv : String, reply_to : Option[String], text : String) -> String {
+  h.cmd(CoreCmd::SetReplyTo(conv, reply_to))
+  h.cmd(CoreCmd::SetComposer(conv, text))
+  h.cmd(CoreCmd::Send(conv))
+  let out = rp_outgoing_crids(h, conv)
+  if out.length() > 0 { out[out.length() - 1] } else { "" }
+}
+
+test "Questions (P-479): non-folded task targeted reply to M leaves open question Q open while sending, after 200, and once canonical arrives" {
+  let post = "/v1/comma/groups/g_1/conversations/t_run/messages"
+  let h = rp_chat(lv_text_msg("m_1", 1, "agent", "context") + "," + rp_question("q_1", 2))
+  let crid = rp_post_reply(h, "t_run", Some("m_1"), "note on m_1")
+  debug_assert(crid != "" && h.core.send_reply_to("t_run", crid) == Some("m_1"), "reply target captured on send")
+  debug_assert(rp_last_body(h, "POST", post).contains("\"reply_to_message_id\":\"m_1\""), "wire body targets m_1")
+  debug_assert(rp_states(h) == "q_1=open", "targeted reply to M in flight must keep Q open: " + rp_states(h))
+  debug_assert(rp_outgoing_crids(h, "t_run").length() == 1, "non-folded task keeps outgoing bubble")
+  // POST 200 without embedded messages (canonical snapshot delayed): Q stays open.
+  debug_assert(h.respond("POST", post, 200, "{\"id\":\"t_run\",\"group_id\":\"g_1\",\"title\":\"\",\"status\":\"active\",\"kind\":\"agent_task\",\"accepted_message_id\":\"m_2\"}"), "post 200")
+  debug_assert(rp_states(h) == "q_1=open", "targeted reply to M accepted must keep Q open: " + rp_states(h))
+  // Canonical detail arrives: Q stays open and outgoing row reconciles away.
+  debug_assert(h.answer_detail("g_1", "t_run", "{\"data\":[" + lv_text_msg("m_1", 1, "agent", "context") + "," + rp_question("q_1", 2) + "," + rp_reply_msg("m_2", 3, "m_1", "note on m_1", crid=crid) + "]}", kind="agent_task"), "detail")
+  debug_assert(rp_states(h) == "q_1=open" && rp_outgoing_crids(h, "t_run").length() == 0, "canonical reply to M keeps Q open: " + rp_states(h))
+  // Non-regression: plain untargeted send after Q still marks Q replied.
+  let h_plain = rp_chat(lv_text_msg("m_1", 1, "agent", "context") + "," + rp_question("q_1", 2))
+  let _ = rp_post_reply(h_plain, "t_run", None, "plain words")
+  debug_assert(!rp_last_body(h_plain, "POST", post).contains("reply_to_message_id"), "plain send omits reply_to_message_id")
+  debug_assert(rp_states(h_plain) == "q_1=replied", "plain send in flight marks Q replied: " + rp_states(h_plain))
+  // Non-regression: intervening agent message claims a later plain send.
+  let h_mid = rp_chat(rp_question("q_1", 1) + "," + lv_text_msg("m_mid", 2, "agent", "update"))
+  let _ = rp_post_reply(h_mid, "t_run", None, "plain after update")
+  debug_assert(rp_states(h_mid) == "q_1=open", "intervening agent message keeps Q open for plain send: " + rp_states(h_mid))
+}
+
+test "Questions (P-479): non-folded task targeted reply to Q itself marks Q replied across sending, failed, retry, accepted, and canonical arrival" {
+  let post = "/v1/comma/groups/g_1/conversations/t_run/messages"
+  // Intervening agent message proves the direct reply targets q_1 itself instead of relying on nearestPerson.
+  let h = rp_chat(rp_question("q_1", 1) + "," + lv_text_msg("m_mid", 2, "agent", "unrelated update"))
+  let crid = rp_post_reply(h, "t_run", Some("q_1"), "answering q_1 in prose")
+  debug_assert(rp_last_body(h, "POST", post).contains("\"reply_to_message_id\":\"q_1\""), "wire body targets q_1")
+  debug_assert(rp_states(h) == "q_1=replied", "direct reply to Q in flight marks Q replied even after intervening agent message: " + rp_states(h))
+  debug_assert(h.respond("POST", post, 500, "{\"error\":{\"code\":\"server_error\"}}"), "post 500")
+  debug_assert(rp_states(h) == "q_1=replied", "failed direct reply to Q keeps Q replied: " + rp_states(h))
+  h.cmd(CoreCmd::RetrySend("t_run", crid))
+  debug_assert(lv_count(h, "POST", post) == 2 && rp_last_body(h, "POST", post).contains("\"reply_to_message_id\":\"q_1\""), "manual retry preserves reply_to q_1")
+  debug_assert(rp_states(h) == "q_1=replied", "retried direct reply to Q keeps Q replied: " + rp_states(h))
+  debug_assert(h.respond("POST", post, 200, "{\"id\":\"t_run\",\"group_id\":\"g_1\",\"title\":\"\",\"status\":\"active\",\"kind\":\"agent_task\",\"accepted_message_id\":\"m_3\"}"), "post 200")
+  debug_assert(rp_states(h) == "q_1=replied", "accepted direct reply to Q keeps Q replied before snapshot: " + rp_states(h))
+  debug_assert(h.answer_detail("g_1", "t_run", "{\"data\":[" + rp_question("q_1", 1) + "," + lv_text_msg("m_mid", 2, "agent", "unrelated update") + "," + rp_reply_msg("m_3", 3, "q_1", "answering q_1 in prose", crid=crid) + "]}", kind="agent_task"), "detail")
+  debug_assert(rp_states(h) == "q_1=replied" && rp_outgoing_crids(h, "t_run").length() == 0, "canonical direct reply keeps Q replied: " + rp_states(h))
+  // Direct reply to earlier q_1 must not close a newer open q_2.
+  let h2 = rp_chat(rp_question("q_1", 1) + "," + rp_question("q_2", 2))
+  let _ = rp_post_reply(h2, "t_run", Some("q_1"), "only about q_1")
+  debug_assert(rp_states(h2) == "q_1=replied q_2=open", "direct reply to q_1 leaves q_2 open: " + rp_states(h2))
+  // Explicit card answer remains allowed after Replied and outranks the direct reply.
+  h2.cmd(CoreCmd::AnswerCard("t_run", "q_1", ["now"].to_imm(), None, false))
+  debug_assert(rp_states(h2) == "q_1=sending q_2=open", "explicit answer outranks direct reply: " + rp_states(h2))
+  // Discarding a failed direct reply to Q returns Q to open.
+  let h3 = rp_chat(rp_question("q_1", 1))
+  let crid3 = rp_post_reply(h3, "t_run", Some("q_1"), "will discard")
+  debug_assert(h3.respond("POST", post, 500, "{\"error\":{\"code\":\"server_error\"}}"), "post 500")
+  debug_assert(rp_states(h3) == "q_1=replied", "failed direct reply keeps q_1 replied")
+  h3.cmd(CoreCmd::DiscardSend("t_run", crid3))
+  debug_assert(rp_states(h3) == "q_1=open", "discarded direct reply reopens q_1: " + rp_states(h3))
+}
+
+test "Questions (P-479): non-folded task failed reply to M (500/409), retry, concurrent plain send, and out-of-order snapshots stay aligned with zero extra requests" {
+  let post = "/v1/comma/groups/g_1/conversations/t_run/messages"
+  let detail = "/v1/comma/groups/g_1/conversations/t_run"
+  let task_ev = "/v1/comma/groups/g_1/conversations/events"
+  // 500 + manual retry on reply to M.
+  let h = rp_chat(lv_text_msg("m_1", 1, "agent", "context") + "," + rp_question("q_1", 2))
+  let c1 = rp_post_reply(h, "t_run", Some("m_1"), "reply m 500")
+  debug_assert(h.respond("POST", post, 500, "{\"error\":{\"code\":\"server_error\"}}"), "500")
+  debug_assert(rp_states(h) == "q_1=open" && h.core.send_reply_to("t_run", c1) == Some("m_1"), "500 keeps Q open and reply target")
+  h.cmd(CoreCmd::RetrySend("t_run", c1))
+  debug_assert(rp_states(h) == "q_1=open" && lv_count(h, "POST", post) == 2 && rp_last_body(h, "POST", post).contains("\"reply_to_message_id\":\"m_1\""), "retry keeps Q open and targets m_1")
+  debug_assert(h.respond("POST", post, 200, "{\"id\":\"t_run\",\"group_id\":\"g_1\",\"title\":\"\",\"status\":\"active\",\"kind\":\"agent_task\",\"accepted_message_id\":\"m_2\"}"), "200")
+  debug_assert(rp_states(h) == "q_1=open", "200 after retry keeps Q open")
+  // 409 on direct reply to M triggers zero extra GETs; concurrent plain send marks Q replied until it fails and is discarded, then retry M keeps Q open.
+  let h2 = rp_chat(lv_text_msg("m_1", 1, "agent", "context") + "," + rp_question("q_1", 2))
+  let gets_before = lv_count(h2, "GET", detail)
+  let c_m = rp_post_reply(h2, "t_run", Some("m_1"), "reply m 409")
+  debug_assert(h2.respond("POST", post, 409, "{\"error\":{\"code\":\"conflict\"}}"), "409")
+  debug_assert(rp_states(h2) == "q_1=open" && lv_count(h2, "GET", detail) == gets_before, "409 on direct reply keeps Q open with zero extra GETs")
+  let c_plain = rp_post_reply(h2, "t_run", None, "plain while m failed")
+  debug_assert(c_plain != "" && c_plain != c_m, "plain send captured")
+  debug_assert(!rp_last_body(h2, "POST", post).contains("reply_to_message_id"), "plain send omits reply_to_message_id")
+  debug_assert(rp_states(h2) == "q_1=replied", "concurrent plain send in flight marks Q replied: " + rp_states(h2))
+  debug_assert(h2.respond("POST", post, 500, "{\"error\":{\"code\":\"server_error\"}}"), "plain 500")
+  h2.cmd(CoreCmd::DiscardSend("t_run", c_plain))
+  debug_assert(rp_states(h2) == "q_1=open" && !rp_outgoing_crids(h2, "t_run").contains(c_plain) && h2.core.send_reply_to("t_run", c_m) == Some("m_1"), "after discarding failed plain send, failed reply to M keeps Q open and reply target: " + rp_states(h2))
+  h2.cmd(CoreCmd::RetrySend("t_run", c_m))
+  debug_assert(rp_states(h2) == "q_1=open" && lv_count(h2, "POST", post) == 3 && rp_last_body(h2, "POST", post).contains("\"reply_to_message_id\":\"m_1\""), "retry M keeps Q open with exact POST count")
+  // Out-of-order: snapshot arrives before POST 200 (reply to M).
+  let h3 = rp_chat(lv_text_msg("m_1", 1, "agent", "context") + "," + rp_question("q_1", 2))
+  let c3 = rp_post_reply(h3, "t_run", Some("m_1"), "early snap m")
+  debug_assert(h3.stream_push(task_ev, "data: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"g_1\",\"kind\":\"agent_task\",\"version\":\"w36-1\"}\n\n"), "invalidate m")
+  debug_assert(h3.answer_detail("g_1", "t_run", "{\"data\":[" + lv_text_msg("m_1", 1, "agent", "context") + "," + rp_question("q_1", 2) + "," + rp_reply_msg("m_2", 3, "m_1", "early snap m", crid=c3) + "]}", kind="agent_task"), "early snapshot m")
+  debug_assert(rp_states(h3) == "q_1=open" && rp_outgoing_crids(h3, "t_run").length() == 0, "early snapshot reconciles M reply, Q open")
+  debug_assert(h3.respond("POST", post, 200, "{\"id\":\"t_run\",\"group_id\":\"g_1\",\"title\":\"\",\"status\":\"active\",\"kind\":\"agent_task\",\"accepted_message_id\":\"m_2\"}"), "late 200 m")
+  debug_assert(rp_states(h3) == "q_1=open" && lv_count(h3, "POST", post) == 1, "late 200 m keeps Q open, zero duplicate POSTs")
+  // Out-of-order: snapshot arrives before POST 200 (reply to Q after intervening agent message).
+  let h4 = rp_chat(rp_question("q_1", 1) + "," + lv_text_msg("m_mid", 2, "agent", "mid"))
+  let c4 = rp_post_reply(h4, "t_run", Some("q_1"), "early snap q")
+  debug_assert(rp_states(h4) == "q_1=replied", "sending reply q marks replied")
+  debug_assert(h4.stream_push(task_ev, "data: {\"type\":\"conversation_list_invalidated\",\"group_id\":\"g_1\",\"kind\":\"agent_task\",\"version\":\"w36-2\"}\n\n"), "invalidate q")
+  debug_assert(h4.answer_detail("g_1", "t_run", "{\"data\":[" + rp_question("q_1", 1) + "," + lv_text_msg("m_mid", 2, "agent", "mid") + "," + rp_reply_msg("m_3", 3, "q_1", "early snap q", crid=c4) + "]}", kind="agent_task"), "early snapshot q")
+  debug_assert(rp_states(h4) == "q_1=replied" && rp_outgoing_crids(h4, "t_run").length() == 0, "early snapshot reconciles Q reply")
+  debug_assert(h4.respond("POST", post, 200, "{\"id\":\"t_run\",\"group_id\":\"g_1\",\"title\":\"\",\"status\":\"active\",\"kind\":\"agent_task\",\"accepted_message_id\":\"m_3\"}"), "late 200 q")
+  debug_assert(rp_states(h4) == "q_1=replied" && lv_count(h4, "POST", post) == 1, "late 200 q keeps Q replied, zero duplicate POSTs")
+  // Out-of-order: POST 200 arrives before stale snapshot lacking the new message (both M and Q).
+  let h5 = rp_chat(lv_text_msg("m_1", 1, "agent", "context") + "," + rp_question("q_1", 2))
+  let _ = rp_post_reply(h5, "t_run", Some("m_1"), "late snap m")
+  debug_assert(h5.respond("POST", post, 200, "{\"id\":\"t_run\",\"group_id\":\"g_1\",\"title\":\"\",\"status\":\"active\",\"kind\":\"agent_task\",\"accepted_message_id\":\"m_2\"}"), "200 m")
+  debug_assert(h5.answer_detail("g_1", "t_run", "{\"data\":[" + lv_text_msg("m_1", 1, "agent", "context") + "," + rp_question("q_1", 2) + "]}", kind="agent_task"), "stale snapshot m")
+  debug_assert(rp_states(h5) == "q_1=open", "stale snapshot after 200 keeps Q open: " + rp_states(h5))
+  let h6 = rp_chat(rp_question("q_1", 1) + "," + lv_text_msg("m_mid", 2, "agent", "mid"))
+  let _ = rp_post_reply(h6, "t_run", Some("q_1"), "late snap q")
+  debug_assert(h6.respond("POST", post, 200, "{\"id\":\"t_run\",\"group_id\":\"g_1\",\"title\":\"\",\"status\":\"active\",\"kind\":\"agent_task\",\"accepted_message_id\":\"m_3\"}"), "200 q")
+  debug_assert(h6.answer_detail("g_1", "t_run", "{\"data\":[" + rp_question("q_1", 1) + "," + lv_text_msg("m_mid", 2, "agent", "mid") + "]}", kind="agent_task"), "stale snapshot q")
+  debug_assert(rp_states(h6) == "q_1=replied", "stale snapshot after 200 keeps Q replied: " + rp_states(h6))
+}
+
+test "Questions (P-479): folded Home chat (scope=main) keeps targeted replies to M and Q aligned and folded out of chat_view" {
+  let h = signed_in_host()
+  let post = rt_conv_prefix(GROUP, CONV) + "/messages"
+  let ev_path = qa_main_chat(h)
+  debug_assert(h.stream_push(ev_path, qa_snap([lv_text_msg("m_1", 1, "agent", "context"), qa_q("q_1", 2)], [])), "initial snapshot")
+  debug_assert(qa_card(h, "q_1") == "open" && qa_rows(h) == 2, "open initially")
+  // Targeted reply to M in folded Home stays folded and leaves Q open.
+  h.cmd(CoreCmd::SetReplyTo(CONV, Some("m_1")))
+  h.cmd(CoreCmd::SetComposer(CONV, "folded reply m"))
+  h.cmd(CoreCmd::Send(CONV))
+  debug_assert(qa_card(h, "q_1") == "open" && qa_rows(h) == 2, "folded reply to M keeps Q open and hidden")
+  debug_assert(h.respond("POST", post, 200, "{\"id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m_2\"}"), "post 200 m")
+  debug_assert(h.stream_push(ev_path, qa_snap([lv_text_msg("m_1", 1, "agent", "context"), qa_q("q_1", 2)], [qa_rep("m_2", 3, "m_1", "m_1")])), "snap after m")
+  debug_assert(qa_card(h, "q_1") == "open" && qa_rows(h) == 2, "confirmed folded reply to M keeps Q open")
+  // Targeted reply to Q in folded Home stays folded and marks Q replied across sending, 500, retry, 200, and snapshot.
+  h.cmd(CoreCmd::SetReplyTo(CONV, Some("q_1")))
+  h.cmd(CoreCmd::SetComposer(CONV, "folded reply q"))
+  h.cmd(CoreCmd::Send(CONV))
+  let mut q_crid = ""
+  match h.core.chats.get(CONV) {
+    Some(c) => if c.sends.length() > 0 { q_crid = c.sends[c.sends.length() - 1].client_request_id }
+    None => ()
+  }
+  debug_assert(q_crid != "" && qa_card(h, "q_1") == "replied" && qa_rows(h) == 2, "folded reply to Q marks Q replied and hidden")
+  debug_assert(h.respond("POST", post, 500, "{\"error\":{\"code\":\"server_error\"}}"), "post 500 q")
+  debug_assert(qa_card(h, "q_1") == "replied" && qa_rows(h) == 2, "failed folded reply to Q keeps Q replied")
+  h.cmd(CoreCmd::RetrySend(CONV, q_crid))
+  debug_assert(qa_card(h, "q_1") == "replied" && qa_rows(h) == 2, "retried folded reply to Q keeps Q replied")
+  debug_assert(h.respond("POST", post, 200, "{\"id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m_3\"}"), "post 200 q")
+  debug_assert(h.stream_push(ev_path, qa_snap([lv_text_msg("m_1", 1, "agent", "context"), qa_q("q_1", 2)], [qa_rep("m_3", 4, "q_1", "q_1")])), "snap after q")
+  debug_assert(qa_card(h, "q_1") == "replied" && qa_rows(h) == 2 && lv_count(h, "POST", post) == 3, "confirmed folded reply to Q with exact POST count")
 }

@@ -509,7 +509,14 @@ pub fn Core::notch_tasks(
     Some(id) => id
     None => return []
   }
-  let running = to_notch_task_items(self.tasks_in(Some(comma_protocol::TaskBucket::InProgress)), ws_id)
+  // (a station's Tasks are never the Notch's: NotchTaskSync.tsx reads the list without `hosted`)
+  let own : Array[comma_protocol::TaskConversation] = []
+  for t in self.tasks_in(Some(comma_protocol::TaskBucket::InProgress)) {
+    if !comma_protocol::is_station_hosted_task_id(t.id) {
+      own.push(t)
+    }
+  }
+  let running = to_notch_task_items(own, ws_id)
   let steps : Map[String, String] = Map::new()
   for entry in self.worker_steps() {
     let w = step_words(entry.1)

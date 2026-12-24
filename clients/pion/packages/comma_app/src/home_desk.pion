@@ -856,8 +856,8 @@ fn daily_reminders(col : view::View, f : Frame, one : Bool, rw : () -> Double) -
   let m = f.model
   // (C04 + #6908: merge direct calendar meetings with all briefing routine rows unfiltered by snooze/handled)
   let meetings = col.memo_by(fn() { daily_meetings_with_upcoming(routine_rows(m.recommendations.get()), m.upcoming_meetings.get().meetings, m.clock.get()) }, fn(a, b) { a == b })
-  let todos = col.memo_by(fn() { daily_todos(m.tasks.get(), metas=m.more.task_meta.get()) }, fn(a, b) { a == b })
-  let loops = col.memo_by(fn() { daily_loops(m.tasks.get(), metas=m.more.task_meta.get()) }, fn(a, b) { a == b })
+  let todos = col.memo_by(fn() { daily_todos(m.salix_tasks(), metas=m.more.task_meta.get()) }, fn(a, b) { a == b })
+  let loops = col.memo_by(fn() { daily_loops(m.salix_tasks(), metas=m.more.task_meta.get()) }, fn(a, b) { a == b })
   let leaving_collabs : signals::Signal[Array[String]] = signals::signal([])
   col.reacts(fn() { m.more.changes.get() }, fn(changes : Array[(String, String)]) {
     let cur = signals::untracked(fn() { leaving_collabs.get() })
@@ -913,7 +913,7 @@ fn daily_reminders(col : view::View, f : Frame, one : Bool, rw : () -> Double) -
       }
       out
     }
-    daily_collabs(m.tasks.get(), m.more.task_meta.get(), filtered, sf.people.unwrap_or([]), m.more.work.me.get())
+    daily_collabs(m.salix_tasks(), m.more.task_meta.get(), filtered, sf.people.unwrap_or([]), m.more.work.me.get())
   }, fn(a, b) { a == b })
   let sources = col.memo_by(fn() { daily_sources(m) }, fn(a, b) { a == b })
   let logos = col.memo_by(fn() { daily_source_logos(m) }, fn(a, b) { a == b })

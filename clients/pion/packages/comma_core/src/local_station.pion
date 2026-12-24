@@ -15,6 +15,8 @@ pub enum HostRpcCmd {
   RevokeConnectorToken(Int, String, String, Int64)
   // (req_id, workspace_id, connector_run_id, local_file_ref, stable_device_id)
   RegisterLocalFileRef(Int, String, String, String, String)
+  // (workspace_id, device_id): workspace-scoped connected local connector device id for outgoing message attribution
+  SetClientDevice(String, Option[String])
 }
 
 pub enum HostRpcResult {
@@ -33,10 +35,59 @@ struct HostRpcState {
   results : Array[HostRpcResult]
   mut ver : Int
   local_file_sends : Map[String, Array[comma_protocol::LocalFileBlock]]
+  client_devices : Map[String, String]
+  mut client_devices_account : String
+  mut client_devices_session : String
+  mut client_devices_open : Int
+  local_file_empty_text : Map[String, Bool]
 }
 
 fn new_host_rpc_state() -> HostRpcState {
-  HostRpcState::{ results: [], ver: 0, local_file_sends: Map::new() }
+  HostRpcState::{ results: [], ver: 0, local_file_sends: Map::new(), client_devices: Map::new(), client_devices_account: "", client_devices_session: "", client_devices_open: 0, local_file_empty_text: Map::new() }
+}
+
+fn Core::sync_client_devices_scope(self : Core) -> Bool {
+  let sid = self.session_id()
+  if self.account_key == "" || sid == "" {
+    if self.host_rpc.client_devices.length() > 0 || self.host_rpc.client_devices_account != "" || self.host_rpc.client_devices_session != "" {
+      self.host_rpc.client_devices.clear()
+      self.host_rpc.client_devices_account = ""
+      self.host_rpc.client_devices_session = ""
+      self.host_rpc.client_devices_open = self.account_open
+    }
+    return false
+  }
+  if self.host_rpc.client_devices_account != self.account_key || self.host_rpc.client_devices_open != self.account_open || self.host_rpc.client_devices_session != sid {
+    self.host_rpc.client_devices.clear()
+    self.host_rpc.client_devices_account = self.account_key
+    self.host_rpc.client_devices_session = sid
+    self.host_rpc.client_devices_open = self.account_open
+  }
+  true
+}
+
+fn Core::set_client_device(self : Core, ws : String, device_id : Option[String]) -> Unit {
+  if ws == "" || !self.sync_client_devices_scope() {
+    return
+  }
+  match device_id {
+    Some(id) if id != "" && id.to_bytes().length() <= 256 => self.host_rpc.client_devices.set(ws, id)
+    _ => self.host_rpc.client_devices.remove(ws)
+  }
+}
+
+pub fn Core::client_device_for_workspace(self : Core, ws : String) -> Option[String] {
+  if ws == "" || !self.sync_client_devices_scope() {
+    return None
+  }
+  self.host_rpc.client_devices.get(ws)
+}
+
+fn Core::client_device_for_group(self : Core, group : String) -> Option[String] {
+  match self.workspace_for_group(group) {
+    Some(ws) => self.client_device_for_workspace(ws)
+    None => None
+  }
 }
 
 pub fn Core::version_host_rpc(self : Core) -> Int {
@@ -118,6 +169,7 @@ fn Core::on_host_rpc_cmd(self : Core, cmd : HostRpcCmd) -> Unit {
         None => self.push_host_rpc(HostRpcResult::LocalFileRefRegistered(req_id, Err((401, "session_changed"))))
       }
     }
+    HostRpcCmd::SetClientDevice(ws, device_id) => self.set_client_device(ws, device_id)
   }
 }
 
@@ -170,6 +222,9 @@ fn Core::send_local_files(self : Core, conv : String, text : String, files : Arr
     Some(c) => c
     None => return
   }
+  if is_conversation_unavailable(c).is_some() {
+    return
+  }
   let trimmed = text.trim()
   if trimmed == "" && files.length() == 0 {
     return
@@ -178,6 +233,7 @@ fn Core::send_local_files(self : Core, conv : String, text : String, files : Arr
   self.note_send_made()
   if files.length() > 0 {
     self.host_rpc.local_file_sends.set(crid, files.copy())
+    self.host_rpc.local_file_empty_text.set(crid, trimmed == "")
   }
   let display = if trimmed != "" { trimmed } else { comma_protocol::ATTACHED_ONLY_TEXT }
   c.sends.push(PendingSend::{ client_request_id: crid, text: display, status: SendStatus::Sending, created_at: self.now, message_type: None })

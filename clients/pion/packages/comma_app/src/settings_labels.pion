@@ -1,4 +1,6 @@
 // TaskLabelsSettings.tsx and label-picker.css. Only a mounted Settings page owns its draft.
+import "comma_protocol"
+
 fn label_sheet(v : view::View) -> Unit {
   comma_ui::face(v, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_popup_secondary },
     edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) },
@@ -210,14 +212,14 @@ fn labels_table(c : view::View, f : Frame) -> Unit {
     let count = fn(l : comma_app_state::LabelRow) { match l.task_count { Some(n) => n.to_string(); None => "—" } }
     let date = fn(l : comma_app_state::LabelRow) { if l.created_ms <= 0L { "—" } else { task_date(l.created_ms) } }
     let layout = signals::computed(fn(_last : Option[(Array[comma_app_state::LabelRow], Double, Double, Double)]) {
-      let q = ascii_lower(filter.text().trim())
+      let q = comma_protocol::unicode_lower(comma_protocol::trim_es_whitespace(filter.text()))
       let rows : Array[comma_app_state::LabelRow] = []
       let measure = fn(t : String) { ui::measure_text_width(t, comma_tokens::type_small.size).ceil() }
       let mut nm = comma_tokens::space_11xl - md * 2.0
       let mut tasks = measure(msg("settings_labels_column_tasks"))
       let mut created = measure(msg("settings_labels_column_created"))
       for l in catalog().unwrap_or([]) {
-        if q == "" || ascii_lower(l.name).contains(q) {
+        if q == "" || comma_protocol::unicode_lower(l.name).contains(q) {
           rows.push(l)
           nm = nm.max(measure(l.name))
           tasks = tasks.max(measure(count(l)))
@@ -232,10 +234,10 @@ fn labels_table(c : view::View, f : Frame) -> Unit {
       (data.1, data.2, data.3)
     })
     let name_width = fn() { widths.get().0 }
-    let numbers = fn(r : view::View, n : () -> String, d : () -> String) {
+    let numbers = fn(r : view::View, n : () -> String, d : () -> String, tabular : Bool) {
       let ink = fn() { comma_ui::colors().text_secondary }
-      let _ = words_node(label_cell(r, fn() { widths.get().1 }, right=true), n, comma_tokens::type_small, ink)
-      let _ = words_node(label_cell(r, fn() { widths.get().2 }, right=true), d, comma_tokens::type_small, ink)
+      let _ = words_node(label_cell(r, fn() { widths.get().1 }, right=true), n, comma_tokens::type_small, ink, tabular=tabular)
+      let _ = words_node(label_cell(r, fn() { widths.get().2 }, right=true), d, comma_tokens::type_small, ink, tabular=tabular)
     }
     let _ = table.box(fn(h : view::View) -> Unit {
       let _ = h.row(true).gap(2.0 * md).padding((xs,sm,md,sm))
@@ -243,15 +245,17 @@ fn labels_table(c : view::View, f : Frame) -> Unit {
       let ink = fn() { comma_ui::colors().text_tertiary }
       let _ = words_node(label_cell(h, name_width), fn() { msg("settings_labels_column_name") }, comma_tokens::type_small, ink)
       let _ = words_node(label_cell(h, fn() { 0.0 }), fn() { msg("settings_labels_column_description") }, comma_tokens::type_small, ink, max_lines=1)
-      numbers(h, fn() { msg("settings_labels_column_tasks") }, fn() { msg("settings_labels_column_created") })
+      numbers(h, fn() { msg("settings_labels_column_tasks") }, fn() { msg("settings_labels_column_created") }, false)
       let _ = label_cell(h, fn() { side }, right=true)
     })
     table.show(fn() { active.get() }, fn(r : view::View) { label_draft(r, f, active, name_width) }, at_once=true)
     table.show(fn() { m.settings_feed.get().labels_failed }, fn(e : view::View) {
+      let _ = e.says(view::Live::Is(Some(view::said(view::Role::Status, label=msg("settings_labels_error")))))
       band(e, msg("settings_labels_error"))
       row_button(e, fn() { msg("tasks_archive_retry") }, fn() { act_do(m, comma_app_state::SettingsCmd::OpenArea("labels")) })
     })
     table.show(fn() { m.settings_failed_prefix("label:") && !m.settings_failed("label:policy") }, fn(e : view::View) {
+      let _ = e.says(view::Live::Is(Some(view::said(view::Role::Alert, label=msg("settings_labels_save_failed")))))
       let _ = words_node(e, fn() { msg("settings_labels_save_failed") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary })
     })
     table.show(fn() { layout.get().0.length() == 0 && !active.get() && !m.settings_feed.get().labels_failed }, fn(e : view::View) {
@@ -314,7 +318,7 @@ fn labels_table(c : view::View, f : Frame) -> Unit {
       })
       label_editor(label_cell(r, name_width), f, item, true, rename, busy)
       label_editor(label_cell(r, fn() { 0.0 }), f, item, false, describing, busy)
-      numbers(r, fn() { count(item()) }, fn() { date(item()) })
+      numbers(r, fn() { count(item()) }, fn() { date(item()) }, true)
       label_actions(r, f, id, rename, busy)
     })
   })

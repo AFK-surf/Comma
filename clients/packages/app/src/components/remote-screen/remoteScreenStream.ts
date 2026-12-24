@@ -20,6 +20,7 @@ import {
   screenFailureKind,
   screenFailureRetries,
   screenIsLocked,
+  screenNotReached,
 } from "./screenFailure";
 import type { ScreenStreamSource, ScreenStreamTarget } from "./ScreenStreamStage";
 import {
@@ -111,6 +112,9 @@ const REPAINT_AFTER_MS = [50, 250];
 // A stream that failed tries again this often and when the network comes back, showing what it shows meanwhile: a
 // person may be away, and the way back may have come by itself.
 const TRY_AGAIN_MS = 30_000;
+// One that was not reached before it showed anything tries again after each of these first: a sandbox that just started,
+// or a connection replaced as the view opened, is there a moment later.
+const FIRST_AGAIN_MS = [500, 1000, 2000, 4000, 8000];
 
 // A stream keeps the apps it started with, so one opened on a locked Mac stays on loginwindow after the unlock. While it
 // says locked, a new stream with nothing pinned looks at what is frontmost by then.
@@ -196,6 +200,9 @@ function open(
   let cancelAgain = nothing;
   // Trying again by itself: a mesh still out of reach is a reason to wait, not to go another way.
   let quietly = false;
+  // How many of `FIRST_AGAIN_MS` were waited, since the network came back, a person asked or a stream opened anew: none
+  // are left once it showed.
+  let firstTries = 0;
   const stopAgain = () => {
     cancelAgain();
     cancelAgain = nothing;
@@ -217,6 +224,7 @@ function open(
       stopLooking = nothing;
       if (closed) return;
       looking = true;
+      firstTries = 0;
       peer.close();
       peer = start();
     });
@@ -224,17 +232,24 @@ function open(
   const armAgain = (why: string, code?: string) => {
     stopAgain();
     if (closed || !screenFailureRetries(why, code)) return;
-    const stopTimer = uiClock.after(TRY_AGAIN_MS, tryAgain);
-    globalThis.addEventListener?.("online", tryAgain);
+    const soon = screenNotReached(code) ? FIRST_AGAIN_MS[firstTries] : undefined;
+    if (soon !== undefined) firstTries++;
+    const stopTimer = uiClock.after(soon ?? TRY_AGAIN_MS, tryAgain);
+    const online = () => {
+      firstTries = 0;
+      tryAgain();
+    };
+    globalThis.addEventListener?.("online", online);
     cancelAgain = () => {
       stopTimer();
-      globalThis.removeEventListener?.("online", tryAgain);
+      globalThis.removeEventListener?.("online", online);
     };
   };
   // A stream of its own, to drive where the open one cannot switch.
   const reopen = () => {
     stopAgain();
     stopLooking();
+    firstTries = 0;
     peer.close();
     peer = start();
   };
@@ -288,6 +303,7 @@ function open(
       stopAgain();
       stopLooking();
       quietly = false;
+      firstTries = 0;
       peer.close();
       publish(key, shared, { state: "connecting", media: null, failure: undefined });
       peer = start();
@@ -356,6 +372,12 @@ function open(
       onState: (state) => {
         if (state === "live" || state === "failed") {
           shared.markOpened();
+        }
+        if (state === "live") {
+          // (it is back: a failure from here on is said)
+          quietly = false;
+          // (one that showed was tried again soon by itself before it failed: meshScreenStream.ts)
+          firstTries = FIRST_AGAIN_MS.length;
         }
         // (a stream that failed has no link to tell of)
         if (state === "failed") {
@@ -453,7 +475,7 @@ function open(
         shared.stats.bytes = (shared.stats.bytes ?? 0) + bytes;
       },
       // Out of the mesh's reach (or this page decodes nothing): said so, and tried again by itself.
-      onUnavailable: () => {
+      onUnavailable: (code) => {
         shared.markOpened();
         if (closed) return;
         if (looking) {
@@ -466,7 +488,7 @@ function open(
           });
         }
         if (!quietly) publish(key, shared, { state: "failed", failure: "unreachable" });
-        armAgain("unreachable");
+        armAgain("unreachable", code);
       },
     });
   let peer = start();

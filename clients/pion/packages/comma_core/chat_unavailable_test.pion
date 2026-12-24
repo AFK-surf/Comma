@@ -1,0 +1,294 @@
+// P-431 (upstream #8653, `2c9369cad3`): unavailable conversations (`not_found` / `http_404`, `forbidden` / `http_403`)
+// reject every send, retry, attachment send, card answer, direct send, quick chat, router thread reply, and task feed
+// reply before consuming drafts or attachments, while allowing transient errors (500) and `unauthorized` (401).
+
+import "json"
+
+fn cu_question(id : String, seq : Int) -> String {
+  "{\"message_id\":\"" + id + "\",\"seq\":" + seq.to_string() + ",\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\",\"content\":[{\"type\":\"question\",\"prompt\":\"Pick\",\"multi_select\":false,\"allow_other\":true,\"choices\":[{\"id\":\"c1\",\"label\":\"Yes\"},{\"id\":\"c2\",\"label\":\"No\"}]}]}"
+}
+
+fn cu_chat_of(h : FakeHost, conv : String) -> ChatState {
+  match h.core.chats.get(conv) {
+    Some(c) => c
+    None => abort("missing chat " + conv)
+  }
+}
+
+fn cu_open_cold_refused(h : FakeHost, conv : String, status : Int, body : String) -> String {
+  h.cmd(CoreCmd::OpenChat("g_1", conv))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/" + conv, status, body), "cold refused " + conv)
+  "/v1/comma/groups/g_1/conversations/" + conv + "/messages"
+}
+
+fn cu_refuse_open_home_twice(h : FakeHost, status : Int, body : String) -> String {
+  let ev = "/v1/comma/groups/g_1/conversations/r_1/events"
+  let detail = "/v1/comma/groups/g_1/conversations/r_1"
+  debug_assert(h.stream_accept(ev, status, body), "first home refusal")
+  // First refusal keeps history and retries once after backoff (`conversationChannel.ts:4104`).
+  debug_assert(cu_chat_of(h, "r_1").error is None, "first refusal does not mark unavailable yet")
+  h.advance(1300L)
+  debug_assert(h.stream_accept(ev, status, body) || h.respond("GET", detail, status, body), "second home refusal")
+  "/v1/comma/groups/g_1/conversations/r_1/messages"
+}
+
+test "chat unavailable: predicate blocks only not_found/http_404/forbidden/http_403, not unauthorized or transient" {
+  let c = new_chat("g_1", "c_1")
+  debug_assert(is_conversation_unavailable(c) is None, "no error")
+  for code in ["not_found", "http_404"] {
+    c.error = Some(code)
+    debug_assert(is_conversation_unavailable(c) == Some("not_found"), code + " -> not_found")
+  }
+  for code in ["forbidden", "http_403"] {
+    c.error = Some(code)
+    debug_assert(is_conversation_unavailable(c) == Some("forbidden"), code + " -> forbidden")
+  }
+  for code in ["unauthorized", "http_401", "http_500", "internal_error", "network", "timeout", "bad_response"] {
+    c.error = Some(code)
+    debug_assert(is_conversation_unavailable(c) is None, code + " must not be blocked")
+  }
+}
+
+test "chat unavailable: cold 404/403 (with and without body) block send, local files, after-uploads, direct, and task feed reply" {
+  let cases = [
+    ("c_nf", 404, "{\"error\":\"not_found\"}", "not_found"),
+    ("c_404", 404, "", "not_found"),
+    ("c_fb", 403, "{\"error\":\"forbidden\"}", "forbidden"),
+    ("c_403", 403, "", "forbidden"),
+  ]
+  for item in cases {
+    let (conv, status, body, want) = item
+    let h = fu_host()
+    let path = cu_open_cold_refused(h, conv, status, body)
+    h.cmd(CoreCmd::SetComposer(conv, "keep my draft"))
+    h.cmd(CoreCmd::SetReplyTo(conv, Some("m_orig")))
+
+    h.cmd(CoreCmd::Send(conv))
+    h.cmd(CoreCmd::SendLocalFiles(conv, "with file", [("ref-1", "a.txt", "text/plain", 12L)].to_imm()))
+    h.cmd(CoreCmd::SendAfterUploads(conv, "uploaded", [("b.txt", "u-1")].to_imm()))
+    h.cmd(CoreCmd::SendDirect(conv, "direct", "qa-" + conv, ""))
+    h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Reply("g_1", conv, "feed reply")))
+
+    debug_assert(cc_count(h, "POST", path) == 0, conv + ": zero HTTP POST")
+    let c = cu_chat_of(h, conv)
+    debug_assert(c.composer == "keep my draft", conv + ": draft preserved")
+    debug_assert(c.reply_to == Some("m_orig"), conv + ": reply target preserved")
+    debug_assert(c.sends.length() == 0, conv + ": no pending send created")
+    debug_assert(h.core.host_rpc.local_file_sends.keys().length() == 0, conv + ": no local file send staged")
+    debug_assert(h.core.live.held_files.keys().length() == 0 && h.core.live.held.length() == 0, conv + ": no held upload queued")
+    debug_assert(h.core.direct_send_status("qa-" + conv) == (2, want), conv + ": direct refused with " + want)
+    debug_assert(h.core.feed.replies.get(conv) == Some(want), conv + ": feed reply refused with " + want)
+  }
+}
+
+test "chat unavailable: loaded chat turned 403/404 blocks retry (keeping held_files), answer_card, home, quick chat, and router thread" {
+  for pair in [(404, "{\"error\":\"not_found\"}", "not_found"), (403, "{\"error\":\"forbidden\"}", "forbidden")] {
+    let (status, body, want) = pair
+    let h = nt_home([cu_question("q1", 1)])
+    let path = "/v1/comma/groups/g_1/conversations/r_1/messages"
+    let t = rt_target("ws_1", "g_1", "r_1", "q1")
+    h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::SetDraft(t, "thread draft")))
+
+    // Create a real failed send carrying held_files before the chat becomes unavailable.
+    h.cmd(CoreCmd::SendAfterUploads("r_1", "attach me", [("spec.pdf", "k-spec")].to_imm()))
+    let crid = cu_chat_of(h, "r_1").sends[0].client_request_id
+    h.core.set_send_status(cu_chat_of(h, "r_1"), crid, SendStatus::Failed("http_500"))
+    let posts_before = cc_count(h, "POST", path)
+
+    let _ = cu_refuse_open_home_twice(h, status, body)
+    h.cmd(CoreCmd::SetComposer("r_1", "home draft"))
+
+    h.cmd(CoreCmd::RetrySend("r_1", crid))
+    h.cmd(CoreCmd::RebindSendAttachment("r_1", crid, crid + ":0", "new.pdf", "k-new"))
+    h.cmd(CoreCmd::AnswerCard("r_1", "q1", ["c1"].to_imm(), None, false))
+    h.cmd(CoreCmd::SendHomeMessage("overwrite attempt"))
+    h.cmd(CoreCmd::QuickChatSend("ws_1", "qc-1", "quick hi"))
+    h.cmd(CoreCmd::QuickChatSendAfterUploads("ws_1", "qc-2", "quick file", [("f.txt", "k-f", "")].to_imm()))
+    h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::Send(t, None, Some("rt-1"))))
+
+    debug_assert(cc_count(h, "POST", path) == posts_before, want + ": zero new HTTP POST")
+    let c = cu_chat_of(h, "r_1")
+    debug_assert(c.composer == "home draft", want + ": home draft untouched")
+    debug_assert(match c.sends[0].status { SendStatus::Failed("http_500") => true; _ => false }, want + ": retry kept failed status")
+    match h.core.live.held_files.get(crid) {
+      Some(fs) => debug_assert(fs.length() == 1 && fs[0].upload_key == "k-spec", want + ": held_files preserved")
+      None => debug_assert(false, want + ": held_files missing")
+    }
+    debug_assert(h.core.live.card_answers.keys().length() == 0, want + ": card answer not staged")
+    debug_assert(match h.core.quick_chat_send_status("qc-1") { Some(QuickChatSendStatus::QuickChatFailed(_, code, _)) => code == want; _ => false }, want + ": quick chat failed")
+    debug_assert(match h.core.quick_chat_send_status("qc-2") { Some(QuickChatSendStatus::QuickChatFailed(_, code, _)) => code == want; _ => false }, want + ": quick chat upload failed")
+    debug_assert(h.core.rt.drafts.get(rt_thread_key(t)) == Some("thread draft"), want + ": router thread draft preserved")
+    debug_assert(h.core.router_threads_last_error() == Some(want), want + ": router thread error recorded")
+  }
+}
+
+test "chat unavailable: queued upload fails without posting or dropping held_files when chat turns forbidden before release" {
+  let h = nt_home([nt_msg("m1", 1, "agent", "Hi")])
+  let path = "/v1/comma/groups/g_1/conversations/r_1/messages"
+  let upload_key = "k-late"
+  h.core.live.held_files.set("crid-held", [HeldAttachment::{ id: "crid-held:0", name: "a.txt", upload_key, ready_path: "" }])
+  let c = cu_chat_of(h, "r_1")
+  c.sends.push(PendingSend::{ client_request_id: "crid-held", text: "wait", status: SendStatus::Sending, created_at: 100L, message_type: None })
+  h.core.live.held.push(HeldSend::{ thread: "r_1", conv: "r_1", crid: "crid-held", text: "wait", files: [HeldAttachment::{ id: "crid-held:0", name: "a.txt", upload_key, ready_path: "" }], reply_to: None, created_at: 100L, quick_chat_ws: "", qc_retry: None })
+  h.core.live.drive.uploads.set(upload_key, GroupUpload::Uploaded("files/a.txt"))
+  let _ = cu_refuse_open_home_twice(h, 403, "{\"error\":\"forbidden\"}")
+  h.core.release_held()
+  debug_assert(cc_count(h, "POST", path) == 0, "release_held sends zero POST")
+  debug_assert(match cu_chat_of(h, "r_1").sends[0].status { SendStatus::Failed("forbidden") => true; _ => false }, "marked failed forbidden")
+  debug_assert(h.core.live.held_files.get("crid-held").is_some(), "held_files kept")
+}
+
+test "chat unavailable: transient 500 is not blocked; switching conv_A -> conv_B(404) -> conv_A, recovery, and SignOut stay isolated" {
+  let h = fu_host()
+  // Transient 500 does not block send.
+  let p500 = cu_open_cold_refused(h, "c_500", 500, "")
+  h.cmd(CoreCmd::SetComposer("c_500", "retryable"))
+  h.cmd(CoreCmd::Send("c_500"))
+  debug_assert(cc_count(h, "POST", p500) == 1, "500 must not block send")
+
+  // conv_A is healthy with an unsent draft.
+  h.cmd(CoreCmd::OpenChat("g_1", "conv_A"))
+  debug_assert(h.answer_detail("g_1", "conv_A", "{\"data\":[]}", kind="agent_task"), "conv_A loaded")
+  h.cmd(CoreCmd::SetComposer("conv_A", "draft A"))
+
+  // Switch to unavailable conv_B.
+  let pB = cu_open_cold_refused(h, "conv_B", 404, "{\"error\":\"not_found\"}")
+  h.cmd(CoreCmd::SetComposer("conv_B", "draft B"))
+  h.cmd(CoreCmd::Send("conv_B"))
+  debug_assert(cc_count(h, "POST", pB) == 0, "conv_B blocked")
+  debug_assert(cu_chat_of(h, "conv_B").composer == "draft B", "conv_B draft intact")
+
+  // Switch back to conv_A: draft intact and send succeeds.
+  h.cmd(CoreCmd::OpenChat("g_1", "conv_A"))
+  debug_assert(cu_chat_of(h, "conv_A").error is None, "conv_A has no error leak")
+  debug_assert(cu_chat_of(h, "conv_A").composer == "draft A", "conv_A draft intact")
+  h.cmd(CoreCmd::Send("conv_A"))
+  debug_assert(cc_count(h, "POST", "/v1/comma/groups/g_1/conversations/conv_A/messages") == 1, "conv_A sends normally")
+
+  // conv_B recovers on a real 200 detail read (with c.error cleared before release_held runs).
+  let pending_held_key = "k-recover"
+  h.core.live.held_files.set("crid-rec", [HeldAttachment::{ id: "crid-rec:0", name: "rec.txt", upload_key: pending_held_key, ready_path: "" }])
+  let cb = cu_chat_of(h, "conv_B")
+  cb.sends.push(PendingSend::{ client_request_id: "crid-rec", text: "wait rec", status: SendStatus::Sending, created_at: 100L, message_type: None })
+  h.core.live.held.push(HeldSend::{ thread: "conv_B", conv: "conv_B", crid: "crid-rec", text: "wait rec", files: [HeldAttachment::{ id: "crid-rec:0", name: "rec.txt", upload_key: pending_held_key, ready_path: "" }], reply_to: None, created_at: 100L, quick_chat_ws: "", qc_retry: None })
+  h.core.live.drive.uploads.set(pending_held_key, GroupUpload::Uploaded("files/rec.txt"))
+  h.cmd(CoreCmd::OpenChat("g_1", "conv_B"))
+  debug_assert(h.answer_detail("g_1", "conv_B", "{\"data\":[]}", kind="agent_task"), "conv_B real 200 detail recovery")
+  debug_assert(cu_chat_of(h, "conv_B").error is None, "conv_B recovered via detail")
+  debug_assert(cc_count(h, "POST", pB) == 1, "queued upload released immediately during detail recovery: \{cc_count(h, "POST", pB)}")
+  // Answer the released in-flight send so the next queued send transmits in FIFO order.
+  debug_assert(h.respond("POST", pB, 200, "{\"group_id\":\"g_1\",\"id\":\"conv_B\",\"title\":\"B\",\"status\":\"active\",\"kind\":\"agent_task\",\"accepted_message_id\":\"m-rec\",\"messages\":[]}"), "rec POST answered")
+  h.cmd(CoreCmd::Send("conv_B"))
+  debug_assert(cc_count(h, "POST", pB) == 2, "conv_B sends after recovery")
+
+  // SignOut clears all ChatState including unavailable error.
+  let _ = cu_open_cold_refused(h, "conv_C", 403, "{\"error\":\"forbidden\"}")
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(h.core.chats.get("conv_C") is None, "SignOut cleared chats")
+}
+
+test "chat unavailable: router thread refusal emits send_failed with original crid" {
+  let h = nt_home([nt_msg("q1", 1, "agent", "Hi")])
+  let t = rt_target("ws_1", "g_1", "r_1", "q1")
+  let _ = cu_refuse_open_home_twice(h, 403, "{\"error\":\"forbidden\"}")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::Send(t, Some("blocked reply"), Some("rt-orig-1"))))
+  let failures = h.core.take_router_thread_send_failures()
+  debug_assert(failures.length() == 1 && failures[0].0 == t && failures[0].1 == "rt-orig-1", "send_failed emitted with original crid")
+}
+
+test "chat unavailable: quick chat keeps file snapshot when already unavailable and keeps held_files without double-appending when turning unavailable mid-upload" {
+  // Timing A: already unavailable before quick_chat_send_after_uploads.
+  let hA = nt_home([nt_msg("m1", 1, "agent", "Hi")])
+  let _ = cu_refuse_open_home_twice(hA, 404, "{\"error\":\"not_found\"}")
+  hA.cmd(CoreCmd::QuickChatSendAfterUploads("ws_1", "qc-A", "with ready", [("a.txt", "k-a", "files/a.txt")].to_imm()))
+  let snapA = hA.core.quick_chat_send_files("qc-A")
+  debug_assert(snapA.length() == 1 && snapA[0].name == "a.txt" && snapA[0].ready_path == "files/a.txt" && snapA[0].error == "", "Timing A keeps ready file snapshot")
+  debug_assert(cc_count(hA, "POST", "/v1/comma/groups/g_1/conversations/r_1/messages") == 0, "Timing A zero POST")
+
+  // Timing B: queued while uploading, chat turns 403 before release_held finishes.
+  let hB = nt_home([nt_msg("m1", 1, "agent", "Hi")])
+  let path = "/v1/comma/groups/g_1/conversations/r_1/messages"
+  hB.cmd(CoreCmd::QuickChatSendAfterUploads("ws_1", "qc-B", "body B", [("b.pdf", "k-b", "")].to_imm()))
+  let _ = cu_refuse_open_home_twice(hB, 403, "{\"error\":\"forbidden\"}")
+  hB.core.live.drive.uploads.set("k-b", GroupUpload::Uploaded("files/b.pdf"))
+  hB.core.release_held()
+  debug_assert(cc_count(hB, "POST", path) == 0, "Timing B zero POST")
+  let snapB = hB.core.quick_chat_send_files("qc-B")
+  debug_assert(snapB.length() == 1 && snapB[0].ready_path == "files/b.pdf" && snapB[0].error == "", "Timing B keeps resolved snapshot")
+  // Bridge consumes and forgets quick chat status; Home failed row must retain held_files.
+  hB.core.forget_quick_chat_send("qc-B")
+  debug_assert(hB.core.live.held_files.get("qc-B").is_some(), "Timing B held_files kept after forget_quick_chat_send")
+  debug_assert(cu_chat_of(hB, "r_1").sends[0].text == "body B", "Timing B preserves base text without pre-appending attachments")
+
+  // Reopen Home stream and receive a 200 snapshot; error clears before retry, and retry sends attachments exactly once.
+  hB.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(hB.stream_accept("/v1/comma/groups/g_1/conversations/r_1/events", 200, ""), "Home stream reopened")
+  nt_snapshot(hB, [nt_msg("m1", 1, "agent", "Hi")])
+  debug_assert(cu_chat_of(hB, "r_1").error is None, "snapshot cleared error")
+  hB.cmd(CoreCmd::RetrySend("r_1", "qc-B"))
+  let mut body = ""
+  for s in hB.sent {
+    if s.req.method == "POST" && s.req.path.starts_with(path) {
+      body = s.req.body.unwrap_or("")
+    }
+  }
+  let first_file = body.index_of("files/b.pdf")
+  debug_assert(cc_count(hB, "POST", path) == 1 && body.contains("body B") && first_file >= 0, "retry posts full body + attachment once: " + body)
+  debug_assert(!body.slice(first_file + 11, body.length()).contains("files/b.pdf"), "no duplicate attachment entry: " + body)
+
+  // Discard cleans up held_files on a failed row.
+  let hC = nt_home([nt_msg("m1", 1, "agent", "Hi")])
+  hC.cmd(CoreCmd::QuickChatSendAfterUploads("ws_1", "qc-C", "drop me", [("c.pdf", "k-c", "")].to_imm()))
+  let _ = cu_refuse_open_home_twice(hC, 403, "{\"error\":\"forbidden\"}")
+  hC.core.live.drive.uploads.set("k-c", GroupUpload::Uploaded("files/c.pdf"))
+  hC.core.release_held()
+  debug_assert(cu_chat_of(hC, "r_1").awaited_crid == "", "Timing B releases awaited_crid immediately")
+  hC.core.forget_quick_chat_send("qc-C")
+  hC.cmd(CoreCmd::DiscardSend("r_1", "qc-C"))
+  debug_assert(hC.core.live.held_files.get("qc-C") is None, "Discard clears held_files")
+
+  // Repeated retry: Quick Chat re-submits same crid with already-composed wire_text while Home is still 403,
+  // then Home recovers and user retries from Home -> attachments appear once and awaited_crid clears immediately.
+  let hD = nt_home([nt_msg("m1", 1, "agent", "Hi")])
+  hD.cmd(CoreCmd::QuickChatSendAfterUploads("ws_1", "qc-dup", "body dup", [("d.pdf", "k-d", "")].to_imm()))
+  let _ = cu_refuse_open_home_twice(hD, 403, "{\"error\":\"forbidden\"}")
+  hD.core.live.drive.uploads.set("k-d", GroupUpload::Uploaded("files/d.pdf"))
+  hD.core.release_held()
+  debug_assert(cu_chat_of(hD, "r_1").awaited_crid == "", "initial refusal clears awaited_crid")
+  debug_assert(hD.core.live.held_files.get("qc-dup").is_some(), "held_files kept before Quick Chat resubmit")
+  let wire_dup = words_with_files("body dup", [("d.pdf", "files/d.pdf")])
+  hD.cmd(CoreCmd::QuickChatPrepare("ws_1", "qc-dup", wire_dup))
+  hD.cmd(CoreCmd::QuickChatSend("ws_1", "qc-dup", wire_dup))
+  debug_assert(cc_count(hD, "POST", path) == 0, "resubmit still refused while 403")
+  debug_assert(cu_chat_of(hD, "r_1").awaited_crid == "", "resubmit refusal clears awaited_crid immediately")
+  debug_assert(hD.core.live.held_files.get("qc-dup") is None, "PrepareMessage cleared stale held_files")
+  hD.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(hD.stream_accept("/v1/comma/groups/g_1/conversations/r_1/events", 200, ""), "hD stream reopened")
+  nt_snapshot(hD, [nt_msg("m1", 1, "agent", "Hi")])
+  hD.cmd(CoreCmd::RetrySend("r_1", "qc-dup"))
+  let mut dup_body = ""
+  for s in hD.sent {
+    if s.req.method == "POST" && s.req.path.starts_with(path) {
+      dup_body = s.req.body.unwrap_or("")
+    }
+  }
+  let first_d = dup_body.index_of("files/d.pdf")
+  debug_assert(cc_count(hD, "POST", path) == 1 && dup_body.contains("body dup") && first_d >= 0, "repeated retry posts body + attachment: " + dup_body)
+  debug_assert(!dup_body.slice(first_d + 11, dup_body.length()).contains("files/d.pdf"), "repeated retry never duplicates attachment: " + dup_body)
+}
+
+test "chat unavailable: send_after_uploads on home re-checks after synchronous cache resolution" {
+  let h = nt_home([nt_msg("m1", 1, "agent", "Hi")])
+  let _ = cu_refuse_open_home_twice(h, 404, "{\"error\":\"not_found\"}")
+  h.cmd(CoreCmd::SetReplyTo("r_1", Some("m1")))
+  // Reset live.home to unresolved while kept cache still resolves synchronously to unavailable r_1.
+  h.core.kept.set(h.core.acct_key("home_chat:ws_1"), "r_1")
+  h.core.live.home = HomeState::{ ..new_home(), workspace: "ws_1", group: "g_1" }
+  debug_assert(h.core.home_conversation() is None, "home initially unresolved")
+  let made_before = h.core.sends_made()
+  h.cmd(CoreCmd::SendAfterUploads("home", "after", [("x.txt", "k-x")].to_imm()))
+  debug_assert(h.core.home_conversation() == Some("r_1"), "resolved synchronously from kept cache")
+  debug_assert(h.core.sends_made() == made_before, "sends_made unchanged when blocked after cache hit")
+  debug_assert(cu_chat_of(h, "r_1").reply_to == Some("m1"), "reply_to preserved")
+  debug_assert(h.core.live.held_files.keys().length() == 0 && h.core.live.held.length() == 0, "nothing queued")
+}

@@ -1054,7 +1054,10 @@ test "R7: short user reply (Skip for now) is immediately visible at 192ms/275ms 
   t.dispose()
   set_locale(prev_locale)
   debug_assert(first_reply_frame >= 0, "R7 #1: blue Skip for now reply bubble never appeared")
-  debug_assert(w_at_0 >= 440.0 && max_w >= 440.0, "R7 #1: reply bubble must launch near full 480px launchpad width, got w_at_0=" + w_at_0.to_string() + ", max_w=" + max_w.to_string())
+  // (the reply is told on the 150 ms beat, a hair after frame 18 (149.999… ms), so frame 19 draws it first, 8.33 ms into
+  //  its flight: the width spring is 4.8% of its way from 480 px to the bubble's own ~102 px (462 px laid out) and the
+  //  pulse draws that at 0.95, ~439 px)
+  debug_assert(w_at_0 >= 435.0 && max_w >= 435.0, "R7 #1: reply bubble must launch within a frame's travel of the 480px launchpad width (~439px drawn at +8.33ms), got w_at_0=" + w_at_0.to_string() + ", max_w=" + max_w.to_string())
   debug_assert(a_at_0 >= 0.0 && a_at_0 <= 0.08, "R8 #1: launch frame must not flash solid blue 480px bar (ground alpha ~0), got a_at_0=" + a_at_0.to_string())
   debug_assert(w_at_192 >= 180.0 && w_at_192 <= 360.0, "R7 #1: blue bubble must be visible and morphing (~262px) at 192ms after click, got w_at_192=" + w_at_192.to_string())
   debug_assert(a_at_192 >= 0.18 && a_at_192 <= 0.40, "R8 #1: material alpha must linearly fade (~0.28 at +42ms / 192ms), got a_at_192=" + a_at_192.to_string())

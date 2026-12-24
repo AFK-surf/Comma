@@ -1,8 +1,10 @@
 import "comma_app_state"
 import "comma_bridge"
 import "comma_core"
+import "comma_net"
 import "comma_protocol"
 import "comma_store"
+import "hostapi"
 import "json"
 import "ui"
 
@@ -139,16 +141,20 @@ test "diagnostics allow only unknown or a full lowercase build sha" {
 }
 
 fn diagnostic_bridge(pref : String, sent : Array[String], captures : Array[Int]) -> comma_bridge::Bridge {
-  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_s : comma_core::Settings) { () })
-  app.host.store.set(comma_core::PREFS_KEY, "[[\"usageAnalyticsEnabled\",\"" + pref + "\"]]")
-  let b = comma_bridge::Bridge::new(app.ports(fn(_u : String) { () }, comma_app_state::Platform::MacOS, false))
-  app.on_step(fn() { b.sync() })
-  b.set_analytics(comma_app_state::AnalyticsCommon::{ channel: "prod", app_version: "1.0.0", build_sha: "unknown" }, fn() { 1L }, fn(r) {
+  diagnostic_bridge_to(pref, fn(r) {
     captures.push(1)
     if r.event.name == "comma_crash_summary" || r.event.name == "comma_frame_summary" {
       sent.push(analytics_envelope(r, "phc_x", fn(_n) { "anon" }, "id", "time").unwrap_or(""))
     }
   }, fn(_g) { () })
+}
+
+fn diagnostic_bridge_to(pref : String, sink : (comma_app_state::AnalyticsRecord) -> Unit, stopped : (Int) -> Unit) -> comma_bridge::Bridge {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_s : comma_core::Settings) { () })
+  app.host.store.set(comma_core::PREFS_KEY, "[[\"usageAnalyticsEnabled\",\"" + pref + "\"]]")
+  let b = comma_bridge::Bridge::new(app.ports(fn(_u : String) { () }, comma_app_state::Platform::MacOS, false))
+  app.on_step(fn() { b.sync() })
+  b.set_analytics(comma_app_state::AnalyticsCommon::{ channel: "prod", app_version: "1.0.0", build_sha: "unknown" }, fn() { 1L }, sink, stopped)
   b.act(comma_app_state::AppAction::AnalyticsLegacyProfile(false))
   app.start()
   b.sync()
@@ -164,7 +170,12 @@ fn diagnostic_start(w : World, dir : String, pref : String, toggle : Bool) -> In
     commands = commands + 1
     desk_step_with(w, cmd, emit, read_idle=fn() { -1.0 }, now_sec=fn() { 700000L })
   })
-  let _ = DeskHost::new(b, worker, "", script_book([], []))
+  let desk = DeskHost::new(b, worker, "", script_book([], []))
+  let tags : Array[Int] = []
+  desk.crashes_to(fn(text, tag) {
+    tags.push(tag)
+    report_crash(b, text)
+  })
   let finish = install_diagnostics(b, dir, worker)
   if toggle {
     if pref == "true" {
@@ -178,6 +189,9 @@ fn diagnostic_start(w : World, dir : String, pref : String, toggle : Bool) -> In
   }
   t.frame()
   t.frame()
+  for tag in tags {
+    debug_assert(desk.analytics_done(comma_net::NetEvent::AnalyticsDone(0, tag, 200)), "the desk's own event")
+  }
   let _ = finish()
   worker.close()
   let mut crashes = 0
@@ -259,4 +273,332 @@ test "diagnostic idle bounds outstanding work and expires the previous answer" {
   polls[1].store(0)
   debug_assert(!p.idle(2100L, worker), "activity clears idle")
   worker.close()
+}
+
+// A crash report's way whole: read from disk, made into its event, sent by the real net worker to a receiver on this
+// machine, its end heard by the desk. The receiver holds each request till the test answers it (0: the connection
+// closed without an answer, as a network that fails), and a try again waits for nothing, so no clock decides.
+struct CrashNet {
+  calls : Channel[comma_net::NetEvent]
+  results : Channel[comma_net::NetEvent]
+  got : Channel[String]
+  answers : Channel[Int]
+}
+
+fn crash_request(w : World, c : Int) -> String {
+  let text = StringBuilder::new()
+  while true {
+    let all = text.to_string()
+    let end = all.index_of("\r\n\r\n")
+    if end >= 0 {
+      let mut len = 0
+      for line in all.slice(0, end).to_string().split("\r\n") {
+        let low = comma_protocol::ascii_lower(line)
+        if low.starts_with("content-length:") {
+          len = low.slice(15, low.length()).trim().to_int().unwrap_or(0)
+        }
+      }
+      if all.length() >= end + 4 + len { return all.slice(end + 4, all.length()).to_string() }
+    }
+    let more = tcp_read(w, c, 4096)
+    if more.length() == 0 { return "" }
+    text.write_string(more)
+  }
+  ""
+}
+
+fn with_crash_net(w : World, body : (CrashNet) -> Unit) -> Unit {
+  let n = CrashNet::{ calls: Channel::new(0), results: Channel::new(0), got: Channel::new(0), answers: Channel::new(0) }
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  debug_assert(listener >= 0, "loopback listener")
+  let port = tcp_local_port(w, listener)
+  let stop = AtomicInt::new(0)
+  let calls = n.calls
+  let results = n.results
+  let got = n.got
+  let answers = n.answers
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        let c = tcp_accept(w, listener)
+        if c < 0 { break }
+        let text = if stop.load() == 0 { crash_request(w, c) } else { "" }
+        if text != "" {
+          let _ = got.send(text)
+          let status = answers.recv().unwrap_or(0)
+          if status > 0 {
+            let _ = tcp_write(w, c, "HTTP/1.1 " + status.to_string() + " Told\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")
+          }
+        }
+        tcp_close(w, c)
+        if stop.load() != 0 { break }
+      }
+    })
+    spawn(s, fn() -> Unit {
+      let host = comma_net::NetHost::new(calls, comma_net::MemorySecretStore::new(), comma_store::MemoryStore::new())
+      host.set_analytics_fixture(comma_net::Origin::{ scheme: "http", host: "127.0.0.1", port }, backoff_ms=0)
+      host.run(w, fn(ev : comma_net::NetEvent) -> Bool { results.send(ev) })
+    })
+    body(n)
+    let _ = calls.send(comma_net::NetEvent::Quit)
+    stop.store(1)
+    answers.close()
+    let wake = tcp_connect(w, "127.0.0.1", port)
+    if wake >= 0 { tcp_close(w, wake) }
+  })
+  tcp_close(w, listener)
+}
+
+fn CrashNet::took(self : CrashNet) -> String {
+  match self.got.recv_timeout(20000L) {
+    Ok(Some(body)) => body
+    _ => abort("no request came")
+  }
+}
+
+// (the next analytics end, whatever else the worker says left out)
+fn CrashNet::end(self : CrashNet) -> comma_net::NetEvent {
+  while true {
+    match self.results.recv_timeout(20000L) {
+      Ok(Some(ev)) => if ev is comma_net::NetEvent::AnalyticsDone(_, _, _) { return ev }
+      _ => abort("no end said")
+    }
+  }
+  abort("no end said")
+}
+
+fn CrashNet::plain(self : CrashNet, gen : Int) -> Unit {
+  let _ = self.calls.send(comma_net::NetEvent::Call(comma_net::HostCall::AnalyticsCapture(gen, 0, "https://ph.example.test", "{\"event\":\"plain\"}")))
+}
+
+struct CrashLaunch {
+  bridge : comma_bridge::Bridge
+  desk : DeskHost
+  worker : ui::Worker[DeskCmd, DeskEv]
+  tester : ui::Tester
+  finish : () -> Bool
+}
+
+// (a launch over `dir`: the reports it finds are read and handed on by the second frame)
+fn crash_launch(w : World, dir : String, n : CrashNet) -> CrashLaunch {
+  let tester = ui::Tester::tree(fn(_root) { () })
+  let calls = n.calls
+  let host = AnalyticsHost::new(
+    AnalyticsBuild::{ key: "phc_x", host: "https://ph.example.test", build_sha: "unknown" },
+    fn() { "00000000000000000000" },
+    fn() { 1765411200000L },
+    fn(g, tag, base, body) { calls.send(comma_net::NetEvent::Call(comma_net::HostCall::AnalyticsCapture(g, tag, base, body))) },
+    fn(g) { calls.send(comma_net::NetEvent::Call(comma_net::HostCall::AnalyticsStop(g))) },
+  )
+  let bridge = diagnostic_bridge_to("true", fn(r) {
+    if r.event.name == "comma_crash_summary" { host.sink(r) }
+  }, fn(g) { host.stopped(g) })
+  let worker : ui::Worker[DeskCmd, DeskEv] = ui::Worker::inline(fn(cmd, emit) {
+    desk_step_with(w, cmd, emit, read_idle=fn() { -1.0 }, now_sec=fn() { 700000L })
+  })
+  let desk = DeskHost::new(bridge, worker, "", script_book([], []))
+  desk.crashes_to(fn(text, tag) { host.send_crash(bridge, text, tag) })
+  let finish = install_diagnostics(bridge, dir, worker)
+  for _ in 0..<2 { tester.frame() }
+  CrashLaunch::{ bridge, desk, worker, tester, finish }
+}
+
+fn CrashLaunch::close(self : CrashLaunch) -> Unit {
+  let _ = (self.finish)()
+  self.desk.release_crashes()
+  self.worker.close()
+}
+
+// (a report's files: "kept" to be sent by the next launch, "pending", or "sent" once and for all)
+fn crash_state(path : String) -> String {
+  if !ls_fs_kind(path).starts_with("file:") { return "report lost" }
+  match (ls_fs_exists(path + ".pending"), ls_fs_exists(path + ".sent")) {
+    (false, false) => "kept"
+    (true, false) => "pending"
+    (false, true) => "sent"
+    (true, true) => "both"
+  }
+}
+
+fn crash_case(w : World, name : String, signals : Array[Int], body : (String, Array[String], CrashNet) -> Unit) -> Unit {
+  let dir = join_path(comma_store::temp_dir(), "comma-receipt-" + name + comma_proc_pid().to_string())
+  debug_assert(native_mkdir_exclusive(dir) == 0, "own directory")
+  let paths : Array[String] = []
+  for sig in signals {
+    let path = dir + "/crash-700000-" + sig.to_string() + ".txt"
+    let _ = fs_write_atomic(path, "signal=" + sig.to_string() + "\n")
+    paths.push(path)
+  }
+  with_crash_net(w, fn(n) { body(dir, paths, n) })
+  let _ = remove_tree(w, dir, [])
+}
+
+test "crash receipt: sent only once the server answered 2xx, never again after" (w : World) {
+  crash_case(w, "ok", [11], fn(dir, paths, n) {
+    hostapi::set_test_log_capture(true)
+    let _ = hostapi::take_test_logs()
+    let a = crash_launch(w, dir, n)
+    debug_assert(n.took().contains("sigsegv"), "the report's event")
+    debug_assert(crash_state(paths[0]) == "pending", "handed on is not received: " + crash_state(paths[0]))
+    let _ = n.answers.send(200)
+    debug_assert(a.desk.analytics_done(n.end()) && crash_state(paths[0]) == "sent", crash_state(paths[0]))
+    let logs = hostapi::take_test_logs()
+    hostapi::set_test_log_capture(false)
+    let mut receipts = 0
+    for line in logs {
+      if line == "diagnostics: crash_upload_http_2xx" { receipts = receipts + 1 }
+      debug_assert(!line.contains("crash-700000") && !line.contains(dir), line)
+    }
+    debug_assert(receipts == 1, "one receipt line")
+    a.close()
+    let b = crash_launch(w, dir, n)
+    debug_assert(b.desk.pending_crashes.length() == 0 && crash_state(paths[0]) == "sent", "nothing handed on again")
+    b.close()
+  })
+}
+
+fn crash_fails_then_sent(w : World, name : String, status : Int, tries : Int) -> Unit {
+  crash_case(w, name, [11], fn(dir, paths, n) {
+    let a = crash_launch(w, dir, n)
+    for _ in 0..<tries {
+      let _ = n.took()
+      let _ = n.answers.send(status)
+    }
+    debug_assert(a.desk.analytics_done(n.end()), "its end")
+    debug_assert(crash_state(paths[0]) == "kept", name + " leaves the report to the next launch: " + crash_state(paths[0]))
+    a.close()
+    let b = crash_launch(w, dir, n)
+    debug_assert(n.took().contains("sigsegv"), "sent again")
+    let _ = n.answers.send(200)
+    debug_assert(b.desk.analytics_done(n.end()) && crash_state(paths[0]) == "sent", crash_state(paths[0]))
+    b.close()
+  })
+}
+
+test "crash receipt: a network that fails every try keeps the report for the next launch" (w : World) { crash_fails_then_sent(w, "offline", 0, 4) }
+test "crash receipt: a server that fails every try keeps the report for the next launch" (w : World) { crash_fails_then_sent(w, "unavailable", 503, 4) }
+test "crash receipt: a refusal keeps the report for the next launch" (w : World) { crash_fails_then_sent(w, "refused", 400, 1) }
+
+test "crash receipt: a report dropped from a full queue is let go" (w : World) {
+  crash_case(w, "full", [11], fn(dir, paths, n) {
+    n.plain(0)
+    let _ = n.took()
+    let a = crash_launch(w, dir, n)
+    debug_assert(crash_state(paths[0]) == "pending", "waits behind the one under way")
+    for _ in 0..<comma_net::ANALYTICS_QUEUE_MAX { n.plain(0) }
+    let end = n.end()
+    debug_assert(end is comma_net::NetEvent::AnalyticsDone(0, 1, 0), "the report's own end")
+    debug_assert(a.desk.analytics_done(end) && crash_state(paths[0]) == "kept", crash_state(paths[0]))
+    a.close()
+  })
+}
+
+test "crash receipt: consent turned off lets go of the report under way and the one waiting" (w : World) {
+  crash_case(w, "off", [6, 11], fn(dir, paths, n) {
+    let a = crash_launch(w, dir, n)
+    let _ = n.took()
+    debug_assert(crash_state(paths[0]) == "pending" && crash_state(paths[1]) == "pending", "both handed on")
+    a.bridge.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetUsageAnalytics(false))))
+    for _ in 0..<2 {
+      let end = n.end()
+      debug_assert(end is comma_net::NetEvent::AnalyticsDone(0, _, 0) && a.desk.analytics_done(end), "ended unsent")
+    }
+    debug_assert(a.desk.pending_crashes.length() == 0 && crash_state(paths[0]) == "kept" && crash_state(paths[1]) == "kept", "no marker left")
+    a.close()
+  })
+}
+
+test "crash receipt: each end settles its own report, once, among plain events" (w : World) {
+  crash_case(w, "mixed", [6, 11], fn(dir, paths, n) {
+    n.plain(0)
+    let _ = n.took()
+    let a = crash_launch(w, dir, n)
+    n.plain(0)
+    let _ = n.answers.send(200)
+    let ends = [n.end()]
+    for _ in 0..<3 {
+      let body = n.took()
+      let _ = n.answers.send(if body.contains("sigabrt") { 400 } else { 200 })
+      ends.push(n.end())
+    }
+    debug_assert(ends[0] is comma_net::NetEvent::AnalyticsDone(0, 0, 200) && ends[3] is comma_net::NetEvent::AnalyticsDone(0, 0, 200), "plain events carry no tag")
+    let _ = a.desk.analytics_done(ends[0])
+    debug_assert(crash_state(paths[0]) == "pending" && crash_state(paths[1]) == "pending", "a plain event's end settles none")
+    // The later report's end heard first, then each again, and one never given.
+    for i in [2, 1, 3, 1, 2] { let _ = a.desk.analytics_done(ends[i]) }
+    for tag in [1, 2, 99] { let _ = a.desk.analytics_done(comma_net::NetEvent::AnalyticsDone(0, tag, 200)) }
+    debug_assert(crash_state(paths[0]) == "kept" && crash_state(paths[1]) == "sent", crash_state(paths[0]) + ", " + crash_state(paths[1]))
+    debug_assert(!a.desk.analytics_done(comma_net::NetEvent::ReturnToApp), "what is not an end is the app's")
+    a.close()
+  })
+}
+
+test "crash receipt: a quit lets go of a report under way, a late answer changes nothing" (w : World) {
+  crash_case(w, "quit", [11], fn(dir, paths, n) {
+    let b = crash_launch(w, dir, n)
+    let _ = n.took()
+    b.close()
+    debug_assert(crash_state(paths[0]) == "kept", crash_state(paths[0]))
+    let _ = n.answers.send(200)
+    let _ = b.desk.analytics_done(n.end())
+    debug_assert(crash_state(paths[0]) == "kept", "after the quit")
+  })
+}
+
+test "crash receipt: a quit between a report's marker and its text leaves none held" (w : World) {
+  crash_case(w, "race", [11], fn(dir, paths, n) {
+    let (worker, ctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
+    let desk = DeskHost::new(diagnostic_bridge("true", [], []), worker, "", script_book([], []))
+    desk.crashes_to(fn(_text, _tag) { abort("handed on after the quit") })
+    let marked : Channel[Bool] = Channel::new(0)
+    let go : Channel[Bool] = Channel::new(0)
+    let reg = QuitRegistry::new()
+    let slot = reg.register_slot("desk", fn() {
+      desk.release_crashes()
+      worker.close()
+    })
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        slot.run(fn() {
+          // The app's own loop, its scan held once the marker is made and before the text is told.
+          desk_run(w, ctx, step=fn(cmd, emit, claims) {
+            desk_step_with(w, cmd, fn(ev) {
+              if ev is DeskEv::CrashText(_, _, _) {
+                let _ = marked.send(true)
+                let _ = go.recv_timeout(20000L)
+              }
+              emit(ev)
+            }, now_sec=fn() { 700000L }, claims~)
+          })
+        })
+      })
+      worker.send(DeskCmd::ScanCrashes(dir, 0, false))
+      debug_assert(marked.recv_timeout(20000L) is Ok(Some(true)) && crash_state(paths[0]) == "pending", "held at the marker")
+      reg.stop_all()
+      debug_assert(crash_state(paths[0]) == "pending", "the quit's hooks ran first")
+      let _ = go.send(true)
+    })
+    debug_assert(slot.done.load() == 1 && crash_state(paths[0]) == "kept", "let go as the worker ended: " + crash_state(paths[0]))
+    let b = crash_launch(w, dir, n)
+    debug_assert(n.took().contains("sigsegv"), "the next launch sends it")
+    let _ = n.answers.send(200)
+    debug_assert(b.desk.analytics_done(n.end()) && crash_state(paths[0]) == "sent", crash_state(paths[0]))
+    b.close()
+  })
+}
+
+test "crash receipt: a marker that cannot be renamed is let go, and no receipt is said" (w : World) {
+  crash_case(w, "rename", [11], fn(_dir, paths, _n) {
+    debug_assert(native_mkdir_exclusive(paths[0] + ".pending") == 0, "claimed")
+    // (what no folder can be renamed over: a file of that name)
+    let _ = fs_write_atomic(paths[0] + ".sent", "in the way")
+    hostapi::set_test_log_capture(true)
+    let _ = hostapi::take_test_logs()
+    desk_step(w, DeskCmd::FinishCrash(paths[0], true), fn(_ev) { () })
+    let logs = hostapi::take_test_logs()
+    hostapi::set_test_log_capture(false)
+    debug_assert(!logs.contains("diagnostics: crash_upload_http_2xx"), "no receipt")
+    let _ = ls_fs_remove(paths[0] + ".sent")
+    debug_assert(crash_state(paths[0]) == "kept", crash_state(paths[0]))
+  })
 }

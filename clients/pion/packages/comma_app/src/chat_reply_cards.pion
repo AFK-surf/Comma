@@ -1,0 +1,287 @@
+// Helper components and state for Wave P-W2-CHAT (P-412, P-419, P-421):
+// - P-412: sent quote block & attached text pill with full-text hover cards (never touching chat_link_hover.pion).
+// - P-419: matching & excerpt helpers for server `ReplyPreview` summaries when targets are out of window.
+// - P-421: reply chain highlight & arrival-hold state (hover never triggers network requests).
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_protocol"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "view"
+
+// Shared hover card for sent quotes and attached texts (`aiInputQuoteHoverCard`: `px-md py-sm`, title `text-sm
+// font-medium text-primary`, body `text-sm text-secondary max-h-[240px] overflow-hidden`, `gap-xxs`).
+fn attach_text_hover_card(
+  layer : () -> Option[comma_ui::Layer],
+  anchor : view::View,
+  title : String,
+  body : String,
+  end~ : Bool = true,
+) -> Unit {
+  match layer() {
+    Some(l) =>
+      comma_ui::hover_card_node(l, anchor, fn(c : view::View) {
+        // hover_card_node supplies `p-sm` (6px); add `space_xxs` (2px) horizontally for `px-md py-sm` (8px x 6px).
+        let _ = c.gap(view::Live::Is(comma_tokens::space_xxs)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
+        let _ = words_node(c, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+        let _ = c.box(fn(bt : view::View) -> Unit {
+          let _ = bt.max_height(view::Live::Is(Some(240.0))).clips(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
+          let _ = words_node(bt, fn() { body }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+        })
+      }, label=title, side=view::Side::Top, end~)
+    None => ()
+  }
+}
+
+// MessageQuoteBlocks.tsx + styles.ts `aiInputMessageQuote` / `aiInputQuoteExcerpt`:
+// max-w-60 (240px), rounded-xl, p-lg, bg-popup-primary, 0.5px border-primary hairline, 2px border-primary bar,
+// text-xs leading-[18px] ai-input-panel-text-attachment-secondary, max 3 lines, full text in hover card.
+fn w2_user_quote_pill(
+  parent : view::View,
+  quote : String,
+  other~ : Bool = false,
+  layer~ : () -> Option[comma_ui::Layer] = fn() { None },
+) -> view::View {
+  parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).lies_along(view::Live::Is(if other { view::Lies::Start } else { view::Lies::End }))
+    let btn = plain_button(row, fn() { msg("ui_ai_quoted_text_named", args=[("text", quote)]) }, fn() { () }, hover_ground=false, fn(pill : view::View) {
+      let _ = pill
+      .max_width(view::Live::Is(Some(comma_ui::tw(60.0))))
+      .shrink(view::Live::Is(1.0))
+      .min_width(view::Live::Is(Some(0.0)))
+      .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg)))
+      comma_ui::face(pill, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_popup_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
+      let _ = pill.box(fn(inner : view::View) -> Unit {
+        let _ = inner.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md)).min_width(view::Live::Is(Some(0.0)))
+        let _ = inner.box(fn(bar : view::View) -> Unit {
+          let _ = bar.width(view::Live::Is(Some(comma_tokens::space_xxs))).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+        })
+        let _ = inner.box(fn(w : view::View) -> Unit {
+          let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let _ = words_node(w, fn() { quote }, comma_ui::with_line(comma_tokens::type_mini, 18.0), fn() { comma_ui::colors().ai_input_panel_text_attachment_secondary }, wrap=true, max_lines=3)
+        })
+      })
+    })
+    comma_ui::ring_node(btn, ink=comma_ui::focus_ink_gray())
+    attach_text_hover_card(layer, btn, msg("ui_ai_quoted_text"), quote, end=!other)
+  })
+}
+
+// MessageAttachedTexts.tsx + chat-messages.css `.comma-chat-attached-text`:
+// single-line inline pill, max-width 100%, gap-md, py-sm pr-lg pl-md, rounded-xl, bg-popup-primary,
+// 0.5px border-primary (no shadow), 24x24 brand logo or FileTextIcon in fg-secondary, snippet_title text-sm.
+fn w2_user_attached_text_card(
+  parent : view::View,
+  source : String,
+  body : String,
+  other~ : Bool = false,
+  layer~ : () -> Option[comma_ui::Layer] = fn() { None },
+) -> view::View {
+  let caption = if source != "" { source } else { msg("chat_attached_text") }
+  let raw_title = comma_app_state::snippet_title(body)
+  let title = if raw_title != "" { raw_title } else { caption }
+  parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).lies_along(view::Live::Is(if other { view::Lies::Start } else { view::Lies::End }))
+    let btn = plain_button(row, fn() { title }, fn() { () }, hover_ground=false, fn(card : view::View) {
+      let _ = card
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .shrink(view::Live::Is(1.0))
+      .min_width(view::Live::Is(Some(0.0)))
+      .gap(view::Live::Is(comma_tokens::space_md))
+      .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_lg, comma_tokens::space_sm)))
+      comma_ui::face(card, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_popup_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
+      let _ = card.box(fn(icon_box : view::View) -> Unit {
+        let side = comma_tokens::space_3xl
+        let _ = icon_box.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+        match (if source != "" { comma_ui::brand_logo_node(icon_box, source, side, ink=fn() { comma_ui::colors().fg_secondary }) } else { None }) {
+          Some(_) => ()
+          None => { let _ = comma_ui::icon_node(icon_box, ic("FileTextIcon"), side, fn() { comma_ui::colors().fg_secondary }) }
+        }
+      })
+      let _ = card.box(fn(tw : view::View) -> Unit {
+        let _ = tw.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = words_node(tw, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+      })
+    })
+    comma_ui::ring_node(btn, ink=comma_ui::focus_ink_gray())
+    attach_text_hover_card(layer, btn, caption, body, end=!other)
+  })
+}
+
+// P-419: return `p` only when it targets `target_id`.
+fn reply_preview_for(preview : Option[comma_protocol::ReplyPreview], target_id : String) -> Option[comma_protocol::ReplyPreview] {
+  match preview {
+    Some(p) if p.message_id == target_id => Some(p)
+    _ => None
+  }
+}
+
+// P-419: excerpt text matching `MessageReplyPreview.tsx:69-74`.
+fn reply_preview_excerpt(p : comma_protocol::ReplyPreview) -> String {
+  let t = p.text.trim(" \t\r\n").to_string()
+  if t != "" {
+    return t
+  }
+  match p.attachment_name {
+    Some(a) => {
+      let at = a.trim(" \t\r\n").to_string()
+      if at != "" { at } else { msg("chat_reply_attachment") }
+    }
+    None => msg("chat_reply_attachment")
+  }
+}
+
+// P-421: arrival hold duration matching `useReplyChainHighlight.ts` (`REPLY_CHAIN_ARRIVAL_HOLD_MS`).
+let reply_chain_arrival_hold_ms : Double = 200.0
+
+// P-421: opacity for rows and reply lines outside the active reply chain (`chat-messages.css:1681-1683`).
+let reply_chain_muted_alpha : Double = 0.25
+
+// P-421: transcript-scoped reply chain highlight state (zero network side effects).
+struct ReplyChainState {
+  chat_scope : signals::Ref[String]
+  active : signals::Signal[String]
+  kind : signals::Ref[String]
+  seq : signals::Ref[Int]
+  cancel_timer : signals::Ref[() -> Unit]
+}
+
+fn ReplyChainState::new(initial_scope : String) -> ReplyChainState {
+  ReplyChainState::{
+    chat_scope: signals::ref_new(initial_scope),
+    active: signals::signal(""),
+    kind: signals::ref_new(""),
+    seq: signals::ref_new(0),
+    cancel_timer: signals::ref_new(fn() { () }),
+  }
+}
+
+fn ReplyChainState::clear(self : ReplyChainState) -> Unit {
+  (self.cancel_timer.v)()
+  self.cancel_timer.v = fn() { () }
+  self.kind.v = ""
+  if signals::untracked(fn() { self.active.get() }) != "" {
+    comma_ui::cause(fn() { self.active.set("") })
+  }
+}
+
+fn ReplyChainState::set_scope(self : ReplyChainState, next : String) -> Unit {
+  if next != self.chat_scope.v {
+    self.chat_scope.v = next
+    self.clear()
+  }
+}
+
+fn ReplyChainState::hover(self : ReplyChainState, mid : String) -> Unit {
+  if mid == "" || self.kind.v == "reveal" {
+    return
+  }
+  self.kind.v = "hover"
+  if signals::untracked(fn() { self.active.get() }) != mid {
+    comma_ui::cause(fn() { self.active.set(mid) })
+  }
+}
+
+fn ReplyChainState::leave(self : ReplyChainState, mid : String) -> Unit {
+  if self.kind.v == "hover" && signals::untracked(fn() { self.active.get() }) == mid {
+    self.clear()
+  }
+}
+
+fn ReplyChainState::begin_reveal(self : ReplyChainState, mid : String) -> Int {
+  (self.cancel_timer.v)()
+  self.cancel_timer.v = fn() { () }
+  let tok = self.seq.v + 1
+  self.seq.v = tok
+  self.kind.v = "reveal"
+  if signals::untracked(fn() { self.active.get() }) != mid {
+    comma_ui::cause(fn() { self.active.set(mid) })
+  }
+  tok
+}
+
+fn ReplyChainState::arrive_reveal(self : ReplyChainState, owner : view::View, tok : Int, on_done~ : () -> Unit = fn() { () }) -> Unit {
+  if self.kind.v != "reveal" || self.seq.v != tok {
+    return
+  }
+  (self.cancel_timer.v)()
+  self.cancel_timer.v = owner.at_moment(owner.cause_at() + reply_chain_arrival_hold_ms, fn() {
+    if self.kind.v == "reveal" && self.seq.v == tok {
+      self.clear()
+      on_done()
+    }
+  })
+}
+
+fn ReplyChainState::cancel_reveal(self : ReplyChainState, tok : Int) -> Unit {
+  if self.kind.v == "reveal" && self.seq.v == tok {
+    self.clear()
+  }
+}
+
+// P-421: compute message -> thread root map matching `messageRelationships.ts:43-59` (`messageThreadRoots`).
+fn reply_chain_roots(
+  messages : Array[comma_app_state::Message],
+  replies : Array[comma_app_state::ReplyLink],
+  senders : Array[comma_app_state::ChatSender],
+  always_preview_assistant~ : Bool = false,
+  joins~ : Array[comma_app_state::ReplyLink] = [],
+) -> Map[String, String] {
+  let roots : Map[String, String] = Map::new()
+  let link_by : Map[String, comma_app_state::ReplyLink] = Map::new()
+  for rl in replies { link_by.set(rl.message, rl) }
+  let join_by : Map[String, String] = Map::new()
+  for j in joins { if j.message != "" && j.reply_to != "" { join_by.set(j.message, j.reply_to) } }
+  let sender_by : Map[String, comma_app_state::ChatSender] = Map::new()
+  for s in senders { sender_by.set(s.message, s) }
+  for m in messages {
+    if m.id == "" { continue }
+    let is_user = match sender_by.get(m.id) { Some(s) => s.role == "self" || s.role == "member"; None => mine(m) }
+    let root = match sender_by.get(m.id) {
+      Some(s) if s.root != "" => s.root
+      _ => match link_by.get(m.id) {
+        Some(l) if l.thread_root != "" => l.thread_root
+        Some(l) if always_preview_assistant && !is_user && l.reply_to != "" => roots.get(l.reply_to).unwrap_or(l.reply_to)
+        _ => m.id
+      }
+    }
+    roots.set(m.id, root)
+  }
+  // Pending sends and streaming drafts inherit the target's root (following draft -> pending -> server).
+  for id in join_by.keys() {
+    if roots.get(id).unwrap_or(id) != id { continue }
+    let mut cur = id
+    for _ in 0..<16 {
+      match join_by.get(cur) {
+        Some(to) if to != cur => {
+          cur = to
+          match roots.get(cur) { Some(r) if r != cur => { roots.set(id, r); break }; _ => () }
+        }
+        _ => break
+      }
+    }
+    if roots.get(id).unwrap_or(id) == id && cur != id { roots.set(id, roots.get(cur).unwrap_or(cur)) }
+  }
+  roots
+}
+
+fn same_roots(a : Map[String, String], b : Map[String, String]) -> Bool {
+  if a.length() != b.length() { return false }
+  for k in a.keys() { if a.get(k) != b.get(k) { return false } }
+  true
+}
+
+// P-421: 0 = none, 1 = active chain, 2 = muted (outside active chain).
+fn reply_chain_role(roots : Map[String, String], highlighted_id : String, mid : String) -> Int {
+  if highlighted_id == "" {
+    return 0
+  }
+  match roots.get(highlighted_id) {
+    None => 0
+    Some(hi_root) =>
+      if mid != "" && roots.get(mid) == Some(hi_root) { 1 } else { 2 }
+  }
+}

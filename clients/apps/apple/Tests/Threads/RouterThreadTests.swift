@@ -1300,6 +1300,12 @@ import CommaCore
         XCTAssertEqual(try pixel(comma, .dark, at: mark), [0x0F, 0x0F, 0x10, 0xFF], "Dark: a dark mark")
         XCTAssertEqual(try pixel(InboxOriginAvatar(origin: "slack"), .dark, at: rim), [0x4A, 0x15, 0x4B, 0xFF],
                        "An app keeps its colour")
+        // iMessage uses the full-bleed glossy Messages logo (vertical green gradient), not a flat #34C759 disc.
+        let imessage = InboxOriginAvatar(origin: "imessage")
+        let imTop = try pixel(imessage, .light, at: CGPoint(x: 16, y: 2))
+        let imBottom = try pixel(imessage, .light, at: CGPoint(x: 16, y: 30))
+        XCTAssertGreaterThan(Int(imTop[1]) - Int(imBottom[1]), 20,
+                             "iMessage avatar should render the gradient Messages logo (top=\(imTop), bottom=\(imBottom))")
     }
 
     /// The rule under a row is drawn only between two read rows of a day: an unread row's surface sets it apart.

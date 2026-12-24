@@ -8,6 +8,7 @@ import type {
 import type { CommaLocalFileRef } from "@comma/core/chat";
 import {
   defaultPointToAskShortcut,
+  pointToAskCloseMs,
   type AppPreferences,
   type GlobalShortcutBinding,
   type PointToAskAction,
@@ -116,9 +117,11 @@ export type PointToAskWindow = {
   moveToPoint?:
     | ((x: number, y: number) => { originX: number; originY: number })
     | undefined;
-  anchor(target: ScreenBounds): { x: number; y: number };
+  /** Where the panel for `target` stands. It keeps the place for the whole session. */
+  anchor(target: ScreenBounds): NonNullable<PointToAskView["anchor"]>;
   setInteractive(value: boolean): void;
-  paint(height: number, target?: ScreenBounds): void;
+  /** The renderer drew the session: a window still hidden shows. */
+  paint(): void;
   show(): void;
   close(): void;
 };
@@ -186,25 +189,81 @@ export function createPickerFocusGuard(win: {
   };
 }
 
-export function computeAnchoredBounds(
-  t: ScreenBounds,
-  wa: { x: number; y: number; width: number; height: number },
-  height: number
+/** A closed panel stays up while it goes back to its label, but takes no more keys or clicks. */
+export function createPickerExit(
+  win: {
+    isDestroyed(): boolean;
+    isVisible(): boolean;
+    setIgnoreMouseEvents(ignore: boolean): void;
+    blur(): void;
+    hide(): void;
+  },
+  clock: Pick<MainClock, "setTimer">
 ) {
-  // Match the transparent shadow insets of PointToAskWindow.
-  const side = 96,
-    top = 64,
-    foot = 128;
-  const width = Math.min(420 + 2 * side, wa.width);
-  height = Math.min(Math.ceil(height), wa.height);
-  const bottom = wa.y + wa.height - height;
-  const below = Math.max(wa.y, t.y + t.h + 8 - top);
-  const above = Math.min(bottom, t.y - height - 8 + foot);
+  let stop: (() => void) | undefined;
+  const cancel = () => {
+    stop?.();
+    stop = undefined;
+  };
+  const hide = () => {
+    cancel();
+    if (!win.isDestroyed()) win.hide();
+  };
   return {
-    width,
-    height,
-    x: Math.round(Math.max(wa.x, Math.min(t.x - side, wa.x + wa.width - width))),
-    y: Math.round(below <= bottom ? below : above >= wa.y ? above : bottom),
+    cancel,
+    hide,
+    /**
+     * The window is needed again. One still on its way out hides first, so that the next session
+     * shows it, and gets the keys and Escape, like any other.
+     */
+    reopen: () => void (stop && hide()),
+    leave() {
+      cancel();
+      if (win.isDestroyed()) return;
+      if (!win.isVisible()) return win.hide();
+      win.setIgnoreMouseEvents(true);
+      // Gives the keyboard back to the app below. The panel floats above it, so it stays in sight.
+      win.blur();
+      // The panel starts a message and a frame later than this.
+      stop = clock.setTimer(pointToAskCloseMs + 60, hide);
+    },
+  };
+}
+
+/**
+ * Chooses, once at the pick, where the panel stands beside its target. The panel's window never moves
+ * or changes size after that: the answer only grows the panel away from the target, and `top` and
+ * `bottom` keep it on the screen.
+ */
+export function placePointToAskPanel(
+  target: ScreenBounds,
+  area: { x: number; y: number; width: number; height: number },
+  origin: { x: number; y: number }
+): NonNullable<PointToAskView["anchor"]> {
+  const width = 420,
+    gap = 8,
+    // A composer of four lines, and a card with a full transcript.
+    composer = 98,
+    card = 440;
+  const top = area.y + gap,
+    bottom = area.y + area.height - gap;
+  const below = Math.max(top, target.y + target.h + gap),
+    above = Math.min(bottom, target.y - gap);
+  const beside = (height: number) =>
+    below + height <= bottom
+      ? { y: below, up: false }
+      : above - height >= top
+        ? { y: above, up: true }
+        : undefined;
+  // Neither side of a whole window has room: the panel stands over its foot.
+  const { y, up } = beside(card) ?? beside(composer) ?? { y: bottom - 120, up: true };
+  const right = area.x + area.width - width - gap;
+  return {
+    x: Math.round(Math.max(area.x + gap, Math.min(target.x, right)) - origin.x),
+    y: Math.round(y - origin.y),
+    up,
+    top: top - origin.y,
+    bottom: bottom - origin.y,
   };
 }
 
@@ -576,8 +635,7 @@ export class PointToAskController implements PointToAskProvider {
         d.openMain(workspace);
       }
     };
-    const onBlur = () =>
-      void (current() && (view.mode === "picking" || view.anchor) && close());
+    const onBlur = () => void (current() && !view.messages.length && close());
     const win = d.openWindow(close, onBlur);
     this.#close = close;
     this.#openSource = openSource;
@@ -1164,11 +1222,6 @@ export class PointToAskController implements PointToAskProvider {
       if (options?.signal?.aborted) return "cancelled";
       const prevStatus = view.status;
       const prevMessages = view.messages;
-      const hadAnchor = view.anchor;
-      if (view.anchor) {
-        view.anchor = undefined;
-        win.setInteractive(true);
-      }
       cancelAutoClose?.();
       cancelAutoClose = undefined;
       view.fillBack = undefined;
@@ -1187,10 +1240,6 @@ export class PointToAskController implements PointToAskProvider {
       if (options?.signal?.aborted) {
         view.messages = prevMessages;
         view.status = prevStatus;
-        if (hadAnchor) {
-          view.anchor = hadAnchor;
-          win.setInteractive(false);
-        }
         publish();
         return "cancelled";
       }
@@ -1548,9 +1597,7 @@ export class PointToAskController implements PointToAskProvider {
           if (view.anchor) win.setInteractive(a.value);
           return;
         case "paint":
-          if (a.mode === view.mode && !view.anchor)
-            win.paint(a.height, view.mode === "panel" ? view.bounds : undefined);
-          return;
+          return win.paint();
         case "cancel":
           return close();
         case "openMain":

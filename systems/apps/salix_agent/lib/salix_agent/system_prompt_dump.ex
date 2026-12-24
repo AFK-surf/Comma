@@ -70,7 +70,9 @@ defmodule SalixAgent.SystemPromptDump do
     ctx =
       SalixAgent.PolicyDecoder.ordinary_defaults()
       |> Map.merge(%{
-        disabled_tools: if(with_screens, do: [], else: ["device.screens"]),
+        disabled_tools:
+          if(with_screens, do: [], else: ["device.screens"]) ++
+            ToolPolicy.role_disabled_tools(role),
         recommendation_policy: :ordinary
       })
       |> maybe_put(:cloud_vm_retired, cloud_vm_retired)
@@ -98,7 +100,12 @@ defmodule SalixAgent.SystemPromptDump do
 
     tool_disclosure_section = ToolDisclosure.prompt_section(disclosure, runtime_kind) || ""
     tool_disclosure_chars = String.length(tool_disclosure_section)
-    skills_chars = String.length(skill_prompt_section || "")
+
+    skills_chars =
+      if ToolPolicy.renders_skills?(role, disclosure),
+        do: String.length(skill_prompt_section || ""),
+        else: 0
+
     total_chars = String.length(prompt)
     total_bytes = byte_size(prompt)
 

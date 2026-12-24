@@ -46,7 +46,7 @@ test "New task kept place: on the desktop, the machines read late (the network u
   let hold = NtHold::{ on: false }
   let r = nt_run(hold, [], mesh=false)
   hold.on = true
-  // (the desktop says whether it reaches stations as it starts, by the mesh's library it carries, not by the network)
+  // (the desktop says whether it reaches stations as it starts, not by the network)
   r.app.host.core.set_station_mesh(true)
   let (t, _) = nt_window(r)
   r.b.act(comma_app_state::AppAction::OpenNewTask)

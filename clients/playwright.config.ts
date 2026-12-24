@@ -154,10 +154,6 @@ export default defineConfig({
         viewport: { width: 1280, height: 800 },
       },
     },
-    {
-      name: "computer-use",
-      testMatch: /apps\/electron\/e2e\/computer-use-permissions\.spec\.ts/,
-    },
     // The tests on a worker's shared app (`sharedElectron`, tagged @shared-app) run
     // together, so the app launches once for them; the rest launch their own.
     // Playwright's failure screenshot is taken of every window each time an app
@@ -168,7 +164,6 @@ export default defineConfig({
       name: "electron-shell-shared",
       dependencies: ["electron-runtime-setup"],
       testMatch: /apps\/electron\/e2e\/.*\.spec\.ts/,
-      testIgnore: /computer-use-permissions\.spec\.ts/,
       grep: /@shared-app/,
       use: { screenshot: electronScreenshot },
     },
@@ -176,7 +171,6 @@ export default defineConfig({
       name: "electron-shell",
       dependencies: ["electron-runtime-setup"],
       testMatch: /apps\/electron\/e2e\/.*\.spec\.ts/,
-      testIgnore: /computer-use-permissions\.spec\.ts/,
       grepInvert: /@shared-app/,
       use: { screenshot: electronScreenshot },
     },

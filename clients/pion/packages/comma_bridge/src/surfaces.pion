@@ -79,6 +79,7 @@ pub struct SurfaceLink {
   mut local_drive : Option[(comma_app_state::SurfaceFx) -> Bool]
   mut local_drive_upload : Option[(String, Array[String], Array[(Int, String, Bytes)]) -> Bool]
   mut local_drive_drop_paths : Option[(String, Array[String], Array[String]) -> Bool]
+  mut local_drive_read : Option[(Int, String, String, String) -> Bool]
   // Told when Drive is shown in a workspace that uses this device's node, and when it no longer is (the core's `drive`
   // topic watched: packages/core/src/drive/index.ts `#show`); what it was last told.
   mut local_drive_seen : Option[(Bool) -> Unit]
@@ -116,6 +117,7 @@ pub fn SurfaceLink::new() -> SurfaceLink {
     local_drive: None,
     local_drive_upload: None,
     local_drive_drop_paths: None,
+    local_drive_read: None,
     local_drive_seen: None,
     local_drive_seen_last: false,
   }
@@ -218,6 +220,14 @@ pub fn Bridge::on_local_drive_upload(self : Bridge, f : (String, Array[String], 
 /// Desktop local Drive dropped-path handler (`staged-imports`): `(space, folder_path, source_paths) -> handled`.
 pub fn Bridge::on_local_drive_drop_paths(self : Bridge, f : (String, Array[String], Array[String]) -> Bool) -> Unit {
   self.surf.local_drive_drop_paths = Some(f)
+}
+
+///|
+/// Desktop local Drive read handler for attaching local node `synch:` files:
+/// `(request_id, file_id, expected_origin, expected_root) -> handled`.
+/// Results arrive via `Bridge::deliver_local_drive_read`.
+pub fn Bridge::on_local_drive_read(self : Bridge, f : (Int, String, String, String) -> Bool) -> Unit {
+  self.surf.local_drive_read = Some(f)
 }
 
 ///|
@@ -325,13 +335,20 @@ pub fn Bridge::picked_for(self : Bridge, thread : String, p : comma_app_state::P
   let listed : Array[comma_app_state::PickedFile] = []
   let mut used_bytes = self.more.buffered_bytes()
   let mut skipped_mem = 0
+  let failures : Array[(String, String)] = []
+  let used = signals::untracked(fn() { self.model.attachment_count(thread) })
   for f in files {
     let sz = f.1.length().to_int64()
     if p == comma_app_state::PickFor::PickAttach && used_bytes + sz > BYTE_BUFFER_MAX {
       skipped_mem = skipped_mem + 1
+      failures.push((f.0, comma_app::msg("chat_attach_refused_budget", args=[("count", "1")])))
       continue
     }
     if p == comma_app_state::PickFor::PickAttach {
+      if used + listed.length() >= comma_app_state::ATTACHMENTS_MAX {
+        failures.push((f.0, comma_app::msg("chat_attach_refused_many", args=[("count", "1")])))
+        continue
+      }
       used_bytes = used_bytes + sz
     }
     self.surf.waiting.push((f.0, f.1, explicit_ws))
@@ -348,6 +365,7 @@ pub fn Bridge::picked_for(self : Bridge, thread : String, p : comma_app_state::P
     )))
   }
   self.surf.waiting.clear()
+  self.refuse_attachments(thread, failures)
 }
 
 fn Bridge::attachment_still_missing(self : Bridge, target_conv : String, crid : String, att_id : String) -> Bool {
@@ -641,7 +659,7 @@ pub fn Bridge::surface_effect(self : Bridge, fx : comma_app_state::SurfaceFx) ->
         }
       })
     // (the picker and the microphone are the host's)
-    comma_app_state::SurfaceFx::PickFiles(_) | comma_app_state::SurfaceFx::PickFilesFor(_, _) | comma_app_state::SurfaceFx::StartVoice | comma_app_state::SurfaceFx::StopVoice =>
+    comma_app_state::SurfaceFx::PickFiles(_) | comma_app_state::SurfaceFx::PickFilesFor(_, _) | comma_app_state::SurfaceFx::StartVoice | comma_app_state::SurfaceFx::StopVoice | comma_app_state::SurfaceFx::CancelVoice =>
       if self.surf.has_shell {
         (self.shell)(comma_app_state::Effect::Surface(fx))
       } else {
@@ -874,7 +892,12 @@ pub fn Bridge::surfaces_from_core(self : Bridge) -> Unit {
   // shows this computer's)
   let team = now != "" && comma_workspace::is_team(core.workspace_kind(now))
   let local_drive = core.workspace_local_drive(now)
-  if signals::untracked(fn() { (self.model.workspace_team.get(), self.model.workspace_local_drive.get()) }) != (team, local_drive) {
+  let (prev_team, prev_local_drive) = signals::untracked(fn() { (self.model.workspace_team.get(), self.model.workspace_local_drive.get()) })
+  if prev_local_drive != local_drive {
+    self.wire.local_drive_attach_epoch = self.wire.local_drive_attach_epoch + 1
+    self.wire.local_drive_attach = []
+  }
+  if (prev_team, prev_local_drive) != (team, local_drive) {
     self.model_do(comma_app_state::AppAction::WorkspaceKind(team, local_drive))
   }
   self.drive_node_enroll(now)

@@ -557,3 +557,19 @@ test "router threads e2e (#8327): a question the chat shows is marked as the cha
   debug_assert(m.card_state(card).answer == comma_app_state::CardAnswer::Open, "the chat's card stays as the chat decides it")
   debug_assert(m.card_images("q-1").items.length() == 1, "its images kept")
 }
+
+test "P-478 R2: router thread pending reply decodes Slack HTTPS mention through user_parts_of_decoded" {
+  let root = rtb_msg("u-1", 1, "user", "Plan", summary=rtb_sum("u-1", 1, "a-2", 2))
+  let hold = Hold::{ on: false }
+  let r = rtb_home([root], hold~)
+  rtb_open(r, "u-1", root, [rtb_msg("a-2", 2, "agent", "Sure", root="u-1")], rtb_sum("u-1", 1, "a-2", 2))
+  hold.on = true
+  let raw = "[Slack DM @Mia](https://app.slack.com/team/U1) check [Fix](comma:task/cnv_1)"
+  r.b.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Send(raw)))
+  r.b.sync()
+  let replies = rtb_pane(r).replies
+  debug_assert(replies.length() >= 2, "pending reply appended")
+  let pending = replies[replies.length() - 1]
+  debug_assert(pending.parts == [comma_app_state::Part::TaskMention("@Mia check ", "cnv_1", ""), comma_app_state::Part::CopyBody(raw)], "pending reply formatted with CopyBody")
+  debug_assert(comma_app::message_copy_words(pending) == raw, "pending reply copy preserves raw wire")
+}

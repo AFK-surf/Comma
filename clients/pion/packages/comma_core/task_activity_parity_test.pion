@@ -212,3 +212,367 @@ test "task_live_milestone tracks latest unsettled milestone and isolates rounds"
     td_msg("m4", 4, "agent", "worker", ",\"agent_id\":\"agt_w\",\"participant_id\":\"p_w\"", "[{\"type\":\"milestone\",\"title\":\"Run 2 step\"}]"),
   ], "Run 2 step", "new run milestone shows after loop wake")
 }
+
+fn loop_wake_row(id : String, seq : Int, created_at : Int64, provider : String, include_seq : Bool) -> String {
+  let seq_field = if include_seq { ",\"seq\":" + seq.to_string() } else { "" }
+  "{\"message_id\":\"" + id + "\"" + seq_field + ",\"kind\":\"agent_input\",\"actor_type\":\"system\",\"created_at\":" + created_at.to_string() + ",\"content\":[],\"agent_input\":{\"trusted_origin\":{\"provider\":\"" + provider + "\"}}}"
+}
+
+fn assert_activity_group(
+  g : TaskActivityGroup,
+  req : String,
+  req_text : String,
+  at_ms : Int64,
+  want : Array[(String, String)],
+  label : String,
+) -> Unit {
+  debug_assert(g.request == req, label + ": request got '" + g.request + "', want '" + req + "'")
+  debug_assert(g.request_text == req_text, label + ": request_text got '" + g.request_text + "', want '" + req_text + "'")
+  debug_assert(g.at_ms == at_ms, label + ": at_ms got \{g.at_ms}, want \{at_ms}")
+  debug_assert(g.entries.length() == want.length(), label + ": entries len got \{g.entries.length()}, want \{want.length()}")
+  for i, e in want {
+    let (title, _, target) = g.entries[i]
+    debug_assert(title == e.0 && target == e.1, label + ": entry \{i} got ('" + title + "', '" + target + "'), want ('" + e.0 + "', '" + e.1 + "')")
+  }
+}
+
+fn open_activity_host(rows : Array[String]) -> FakeHost {
+  let h = td_host()
+  h.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  debug_assert(h.answer_detail("g_1", "t1", td_page(rows), kind="agent_task"), "activity detail")
+  h
+}
+
+test "loop wake runs: brief then two wakes without user message split into brief and two run groups" {
+  let h = open_activity_host([
+    td_msg("m1", 1, "user", "", ",\"client_request_id\":\"delegate-task-t1\"", "[{\"type\":\"text\",\"text\":\"Monitor\"}]"),
+    td_msg("m2", 2, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"M0\"}]"),
+    loop_wake_row("w1", 3, 1720000003000L, "loop", true),
+    td_msg("m4", 4, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"M1\"}]"),
+    loop_wake_row("w2", 5, 1720000005000L, "loop", true),
+    td_msg("m6", 6, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"M2\"}]"),
+  ])
+  let sent_before = h.sent.length()
+  let (groups, live) = h.core.task_activity_and_live("t1")
+  debug_assert(h.sent.length() == sent_before, "no extra HTTP requests")
+  debug_assert(groups.length() == 3, "expected 3 groups, got \{groups.length()}")
+  assert_activity_group(groups[0], "brief", "", 1719999001000L, [("M0", "m1")], "brief")
+  assert_activity_group(groups[1], "run", "", 1720000003000L, [("M1", "m1")], "run 1")
+  assert_activity_group(groups[2], "run", "", 1720000005000L, [("M2", "m1")], "run 2")
+  debug_assert(live == "M2", "live got '" + live + "'")
+}
+
+test "loop wake runs: consecutive wakes collapse to latest run timestamp" {
+  let h = open_activity_host([
+    loop_wake_row("w1", 1, 1720000001000L, "loop", true),
+    loop_wake_row("w2", 2, 1720000002000L, "loop", true),
+    td_msg("m3", 3, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"M1\"}]"),
+  ])
+  let (groups, live) = h.core.task_activity_and_live("t1")
+  debug_assert(groups.length() == 1, "expected 1 run group, got \{groups.length()}")
+  assert_activity_group(groups[0], "run", "", 1720000002000L, [("M1", "")], "latest wake")
+  debug_assert(live == "M1", "live got '" + live + "'")
+}
+
+test "loop wake runs: visible assistant message after wake starts run group and anchors milestone" {
+  let h = open_activity_host([
+    td_msg("m1", 1, "user", "", ",\"client_request_id\":\"delegate-task-t1\"", "[{\"type\":\"text\",\"text\":\"Watch\"}]"),
+    loop_wake_row("w1", 2, 1720000002000L, "loop", true),
+    td_msg("a1", 3, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"text\",\"text\":\"Checking\"}]"),
+    td_msg("m4", 4, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"M1\"}]"),
+  ])
+  let (groups, live) = h.core.task_activity_and_live("t1")
+  debug_assert(groups.length() == 2, "expected 2 groups, got \{groups.length()}")
+  assert_activity_group(groups[0], "brief", "", 1719999001000L, [], "brief")
+  assert_activity_group(groups[1], "run", "", 1720000002000L, [("M1", "a1")], "run anchored to a1")
+  debug_assert(live == "M1", "live got '" + live + "'")
+}
+
+test "loop wake runs: user follow-up, brief, and router request take precedence over pending run" {
+  let h_user = open_activity_host([
+    loop_wake_row("w1", 1, 1720000001000L, "loop", true),
+    td_msg("u2", 2, "user", "", "", "[{\"type\":\"text\",\"text\":\"Check again\"}]"),
+    td_msg("m3", 3, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"M1\"}]"),
+  ])
+  let (g_user, _) = h_user.core.task_activity_and_live("t1")
+  debug_assert(g_user.length() == 1, "user precedence count got \{g_user.length()}")
+  assert_activity_group(g_user[0], "follow_up", "Check again", 1719999002000L, [("M1", "u2")], "user wins")
+
+  let h_brief = open_activity_host([
+    loop_wake_row("w1", 1, 1720000001000L, "loop", true),
+    td_msg("b2", 2, "user", "", ",\"client_request_id\":\"delegate-task-t1\"", "[{\"type\":\"text\",\"text\":\"Start\"}]"),
+    td_msg("m3", 3, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"M1\"}]"),
+  ])
+  let (g_brief, _) = h_brief.core.task_activity_and_live("t1")
+  debug_assert(g_brief.length() == 1, "brief precedence count got \{g_brief.length()}")
+  assert_activity_group(g_brief[0], "brief", "", 1719999002000L, [("M1", "b2")], "brief wins")
+
+  let h_req = open_activity_host([
+    loop_wake_row("w1", 1, 1720000001000L, "loop", true),
+    td_msg("r2", 2, "agent", "delegator", ",\"agent_id\":\"agt_r\",\"metadata\":{\"task_request\":true}", "[{\"type\":\"text\",\"text\":\"Handed in\"}]"),
+    td_msg("m3", 3, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"M1\"}]"),
+  ])
+  let (g_req, _) = h_req.core.task_activity_and_live("t1")
+  debug_assert(g_req.length() == 1, "router request precedence count got \{g_req.length()}")
+  assert_activity_group(g_req[0], "follow_up", "Handed in", 1719999002000L, [("M1", "r2")], "router request wins")
+}
+
+test "loop wake runs: trailing wake clears live milestone without emitting empty run group" {
+  let h = open_activity_host([
+    td_msg("m1", 1, "user", "", ",\"client_request_id\":\"delegate-task-t1\"", "[{\"type\":\"text\",\"text\":\"Watch\"}]"),
+    td_msg("m2", 2, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"M1\"}]"),
+    loop_wake_row("w2", 3, 1720000003000L, "loop", true),
+  ])
+  let (groups, live) = h.core.task_activity_and_live("t1")
+  debug_assert(groups.length() == 1, "expected 1 brief group, got \{groups.length()}")
+  assert_activity_group(groups[0], "brief", "", 1719999001000L, [("M1", "m1")], "brief only")
+  debug_assert(live == "", "live should be cleared, got '" + live + "'")
+}
+
+test "loop wake runs: activity history pagination preserves separate run groups and deduplicates overlap" {
+  let h = td_host()
+  h.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  debug_assert(
+    h.answer_detail(
+      "g_1",
+      "t1",
+      td_older_page([
+        loop_wake_row("w2", 20, 1720000020000L, "loop", true),
+        td_msg("m21", 21, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"M2\"}]"),
+      ], "", true),
+      kind="agent_task",
+    ),
+    "latest page",
+  )
+  h.cmd(CoreCmd::ReadTaskActivity("t1"))
+  debug_assert(
+    h.respond(
+      "GET",
+      "/v1/comma/groups/g_1/conversations/t1/messages",
+      200,
+      td_older_page([
+        td_msg("b1", 1, "user", "", ",\"client_request_id\":\"delegate-task-t1\"", "[{\"type\":\"text\",\"text\":\"Loop\"}]"),
+        loop_wake_row("w1", 10, 1720000010000L, "loop", true),
+        td_msg("m11", 11, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"M1\"}]"),
+        loop_wake_row("w2_dup", 20, 1720000099000L, "loop", true),
+      ], "{\"first\":1,\"last\":19}", false),
+    ),
+    "history page",
+  )
+  let sent_before = h.sent.length()
+  let (groups, live) = h.core.task_activity_and_live("t1")
+  debug_assert(h.sent.length() == sent_before, "no extra HTTP requests")
+  debug_assert(groups.length() == 3, "expected 3 groups across pages, got \{groups.length()}")
+  assert_activity_group(groups[0], "brief", "", 1719999001000L, [], "paged brief")
+  assert_activity_group(groups[1], "run", "", 1720000010000L, [("M1", "b1")], "paged run 1")
+  assert_activity_group(groups[2], "run", "", 1720000020000L, [("M2", "b1")], "paged run 2 deduped")
+  debug_assert(live == "M2", "live got '" + live + "'")
+
+  // Wake at the tail of activity_history starts the run for the first milestone in c.messages.
+  let h2 = td_host()
+  h2.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  debug_assert(
+    h2.answer_detail(
+      "g_1",
+      "t1",
+      td_older_page([
+        td_msg("m11", 11, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"M1\"}]"),
+      ], "", true),
+      kind="agent_task",
+    ),
+    "latest page 2",
+  )
+  h2.cmd(CoreCmd::ReadTaskActivity("t1"))
+  debug_assert(
+    h2.respond(
+      "GET",
+      "/v1/comma/groups/g_1/conversations/t1/messages",
+      200,
+      td_older_page([
+        loop_wake_row("w1", 10, 1720000010000L, "loop", true),
+      ], "{\"first\":10,\"last\":10}", false),
+    ),
+    "history page 2",
+  )
+  let (g2, live2) = h2.core.task_activity_and_live("t1")
+  debug_assert(g2.length() == 1, "expected 1 cross-boundary run group, got \{g2.length()}")
+  assert_activity_group(g2[0], "run", "", 1720000010000L, [("M1", "")], "boundary run")
+  debug_assert(live2 == "M1", "live2 got '" + live2 + "'")
+}
+
+test "loop wake runs: wake without seq or non-loop provider never starts a run group or clears live milestone" {
+  let h_noseq = open_activity_host([
+    td_msg("m1", 1, "user", "", ",\"client_request_id\":\"delegate-task-t1\"", "[{\"type\":\"text\",\"text\":\"Watch\"}]"),
+    td_msg("m2", 2, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"M1\"}]"),
+    loop_wake_row("w_noseq", 3, 1720000003000L, "loop", false),
+  ])
+  let sent_before = h_noseq.sent.length()
+  let (g_noseq, live_noseq) = h_noseq.core.task_activity_and_live("t1")
+  debug_assert(h_noseq.sent.length() == sent_before, "no extra HTTP requests")
+  debug_assert(g_noseq.length() == 1, "no-seq wake count got \{g_noseq.length()}")
+  assert_activity_group(g_noseq[0], "brief", "", 1719999001000L, [("M1", "m1")], "no-seq brief")
+  debug_assert(live_noseq == "M1", "no-seq wake must keep live milestone, got '" + live_noseq + "'")
+
+  let h_other = open_activity_host([
+    td_msg("m1", 1, "user", "", ",\"client_request_id\":\"delegate-task-t1\"", "[{\"type\":\"text\",\"text\":\"Watch\"}]"),
+    td_msg("m2", 2, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"M1\"}]"),
+    loop_wake_row("w_other", 3, 1720000003000L, "cron", true),
+    td_msg("m4", 4, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"M2\"}]"),
+  ])
+  let (g_other, live_other) = h_other.core.task_activity_and_live("t1")
+  debug_assert(g_other.length() == 1, "other provider count got \{g_other.length()}")
+  assert_activity_group(g_other[0], "brief", "", 1719999001000L, [("M1", "m1"), ("M2", "m1")], "other provider brief")
+  debug_assert(live_other == "M2", "live_other got '" + live_other + "'")
+
+  let h_sec = open_activity_host([
+    loop_wake_row("w_sec", 1, 1720000003L, "loop", true),
+    td_msg("m2", 2, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"M1\"}]"),
+  ])
+  let (g_sec, _) = h_sec.core.task_activity_and_live("t1")
+  debug_assert(g_sec.length() == 1, "seconds wake count got \{g_sec.length()}")
+  assert_activity_group(g_sec[0], "run", "", 1720000003000L, [("M1", "")], "seconds converted to ms")
+}
+
+test "loop wake runs: metadata.seq without top-level seq never clears live milestone or starts a run group" {
+  let w_meta_seq = "{\"message_id\":\"w_meta_seq\",\"kind\":\"agent_input\",\"actor_type\":\"system\",\"created_at\":1720000003000,\"content\":[],\"metadata\":{\"seq\":3},\"agent_input\":{\"trusted_origin\":{\"provider\":\"loop\"}}}"
+  let h_tail = open_activity_host([
+    td_msg("m1", 1, "user", "", ",\"client_request_id\":\"delegate-task-t1\"", "[{\"type\":\"text\",\"text\":\"Watch\"}]"),
+    td_msg("m2", 2, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"M1\"}]"),
+    w_meta_seq,
+  ])
+  let (g_tail, live_tail) = h_tail.core.task_activity_and_live("t1")
+  debug_assert(g_tail.length() == 1, "meta-seq tail count got \{g_tail.length()}")
+  assert_activity_group(g_tail[0], "brief", "", 1719999001000L, [("M1", "m1")], "meta-seq tail brief")
+  debug_assert(live_tail == "M1", "meta-seq wake must keep live milestone, got '" + live_tail + "'")
+
+  let h_next = open_activity_host([
+    td_msg("m1", 1, "user", "", ",\"client_request_id\":\"delegate-task-t1\"", "[{\"type\":\"text\",\"text\":\"Watch\"}]"),
+    td_msg("m2", 2, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"M1\"}]"),
+    w_meta_seq,
+    td_msg("m4", 4, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"M4\"}]"),
+  ])
+  let (g_next, live_next) = h_next.core.task_activity_and_live("t1")
+  debug_assert(g_next.length() == 1, "meta-seq wake must not start run group, got \{g_next.length()}")
+  assert_activity_group(g_next[0], "brief", "", 1719999001000L, [("M1", "m1"), ("M4", "m1")], "meta-seq brief keeps M4")
+  debug_assert(live_next == "M4", "live_next got '" + live_next + "'")
+
+  // A milestone carrying only metadata.seq (no top-level seq) must not consume an earlier loop wake.
+  let m_meta_seq = "{\"message_id\":\"m_meta\",\"kind\":\"message\",\"actor_type\":\"agent\",\"role_label\":\"worker\",\"agent_id\":\"agt_w\",\"created_at\":1720000004,\"metadata\":{\"seq\":3},\"content\":[{\"type\":\"milestone\",\"title\":\"M\"}]}"
+  let h_ms_meta = open_activity_host([
+    td_msg("m1", 1, "user", "", ",\"client_request_id\":\"delegate-task-t1\"", "[{\"type\":\"text\",\"text\":\"Watch\"}]"),
+    loop_wake_row("w2", 2, 1720000002000L, "loop", true),
+    m_meta_seq,
+  ])
+  let (g_ms_meta, live_ms_meta) = h_ms_meta.core.task_activity_and_live("t1")
+  debug_assert(g_ms_meta.length() == 1, "meta-seq milestone must not consume wake, got \{g_ms_meta.length()}")
+  assert_activity_group(g_ms_meta[0], "brief", "", 1719999001000L, [("M", "m1")], "meta-seq milestone stays in brief")
+  debug_assert(live_ms_meta == "", "unconsumed wake must clear live milestone, got '" + live_ms_meta + "'")
+}
+
+test "loop wake runs: out-of-order activity history sorts wakes ascending and assigns milestones" {
+  let h = td_host()
+  h.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  debug_assert(
+    h.answer_detail(
+      "g_1",
+      "t1",
+      td_older_page([
+        td_msg("m21", 21, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"M21\"}]"),
+      ], "", true),
+      kind="agent_task",
+    ),
+    "detail page",
+  )
+  h.cmd(CoreCmd::ReadTaskActivity("t1"))
+  debug_assert(
+    h.respond(
+      "GET",
+      "/v1/comma/groups/g_1/conversations/t1/messages",
+      200,
+      td_older_page([
+        td_msg("m11", 11, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"M11\"}]"),
+        loop_wake_row("w12", 12, 1720000012000L, "loop", true),
+        td_msg("m15", 15, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"milestone\",\"title\":\"M15\"}]"),
+        loop_wake_row("w10", 10, 1720000010000L, "loop", true),
+      ], "{\"first\":10,\"last\":15}", false),
+    ),
+    "out-of-order history page",
+  )
+  let (groups, live) = h.core.task_activity_and_live("t1")
+  debug_assert(groups.length() == 2, "expected 2 run groups, got \{groups.length()}")
+  assert_activity_group(groups[0], "run", "", 1720000010000L, [("M11", "")], "sorted wake 10 run group")
+  assert_activity_group(groups[1], "run", "", 1720000012000L, [("M15", ""), ("M21", "")], "sorted wake 12 run group")
+  debug_assert(live == "M21", "live got '" + live + "'")
+}
+
+test "chat merge preserves mixed page order across a wake and snapshot replacement" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  let history = td_page([
+    cc_msg_no_seq("old", "agent", "before"),
+    loop_wake_row("wake", 2, 1720000002000L, "loop", true),
+    td_milestone("step", 3, "Started"),
+  ])
+  debug_assert(h.answer_detail(GROUP, CONV, history, kind="user_chat"), "detail")
+  let path = "/v1/comma/groups/g_1/conversations/cnv_1/events"
+  debug_assert(h.stream_accept(path, 200, ""), "chat stream")
+  let count = h.sent.length()
+  debug_assert(h.stream_push(path, "data: {\"type\":\"snapshot\",\"messages\":[" + cc_msg_no_seq("old", "agent", "updated") + "]}\n\n"), "snapshot")
+  let rows = rl_view(h, CONV).rows
+  debug_assert(rows.length() == 3, "no duplicate")
+  match rows[0] {
+    ChatRow::Message(m) => {
+      debug_assert(m.message_id == "old", "assistant remains before wake")
+      debug_assert(m.text() == "updated", "snapshot replaced assistant text")
+    }
+    _ => debug_assert(false, "assistant row")
+  }
+  let groups = h.core.task_activity(CONV)
+  debug_assert(groups.length() == 1, "one run after assistant")
+  assert_activity_group(groups[0], "run", "", 1720000002000L, [("Started", "old")], "pre-wake anchor")
+  debug_assert(h.sent.length() == count, "no extra HTTP")
+}
+
+test "chat merge hides device updates between wake and milestone" {
+  let h = open_activity_host([
+    td_msg("anchor", 1, "agent", "worker", "", td_text("before")),
+    loop_wake_row("wake", 2, 1720000002000L, "loop", true),
+    "{\"message_id\":\"update\",\"seq\":3,\"kind\":\"app_event\",\"actor_type\":\"system\",\"metadata\":{\"event_type\":\"device_setup_offer.updated\"},\"content\":[]}",
+    td_milestone("step", 4, "Started"),
+    "{\"message_id\":\"other\",\"seq\":5,\"kind\":\"app_event\",\"actor_type\":\"system\",\"metadata\":{\"event_type\":\"device_setup.offer_updated\"},\"content\":[]}",
+  ])
+  let count = h.sent.length()
+  let shown : Array[String] = []
+  for row in rl_view(h, "t1").rows {
+    match row {
+      ChatRow::Message(m) => {
+        if m.message_id == "update" { debug_assert(m.is_runtime_hidden(), "update skipped by activity") }
+        if m.shown_in_transcript() { shown.push(m.message_id) }
+      }
+      _ => ()
+    }
+  }
+  debug_assert(shown == ["anchor", "other"], "only the exact event name is internal")
+  let groups = h.core.task_activity("t1")
+  debug_assert(groups.length() == 1, "one run")
+  assert_activity_group(groups[0], "run", "", 1720000002000L, [("Started", "anchor")], "hidden update")
+  debug_assert(h.sent.length() == count, "no extra HTTP")
+}
+
+test "chat merge sorts sequenced pages and prepends older mixed pages" {
+  let h = td_host()
+  h.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  let newest = [td_msg("m3", 3, "agent", "worker", "", td_text("three")), td_msg("m1", 1, "user", "", "", td_text("one"))]
+  debug_assert(h.answer_detail("g_1", "t1", td_older_page(newest, "{\"first\":1,\"last\":3}", false), kind="agent_task"), "latest")
+  debug_assert(rl_ids(h, "t1") == ["m1", "m3"], "ascending seq")
+  for mixed in [false, true] {
+    let p = td_host()
+    p.cmd(CoreCmd::OpenChat("g_1", "t1"))
+    debug_assert(p.answer_detail("g_1", "t1", td_older_page([newest[0]], "{\"first\":3,\"last\":3}", true), kind="agent_task"), "newest")
+    p.cmd(CoreCmd::LoadOlder("t1"))
+    let second = if mixed { cc_msg_no_seq("m2", "agent", "two") } else { td_msg("m2", 2, "agent", "worker", "", td_text("two")) }
+    let older = if mixed { [newest[1], second] } else { [second, newest[1]] }
+    debug_assert(p.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages", 200, td_older_page(older, "{\"first\":1,\"last\":2}", false)), "older")
+    debug_assert(rl_ids(p, "t1") == ["m1", "m2", "m3"], "history before tail")
+  }
+}

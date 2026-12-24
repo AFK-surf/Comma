@@ -214,32 +214,136 @@ fn Core::hold_in_home(self : Core, ws_id : String, crid : String, text : String)
   }
 }
 
-fn Core::fail_in_home(self : Core, ws_id : String, crid : String, code : String) -> Unit {
+fn Core::has_pending_send_in_home(self : Core, ws_id : String, crid : String) -> Bool {
   match self.known_home_for(ws_id) {
     Some(conv) =>
       match self.chats.get(conv) {
         Some(c) => {
-          let mut changed = false
-          for i, s in c.sends {
+          for s in c.sends {
             if s.client_request_id == crid {
-              match s.status {
-                SendStatus::Accepted(_) => ()
-                _ => {
-                  c.sends[i] = PendingSend::{ ..s, status: SendStatus::Failed(code) }
-                  changed = true
+              return true
+            }
+          }
+          false
+        }
+        None => false
+      }
+    None => false
+  }
+}
+
+fn Core::known_ws_for_home(self : Core, conv : String) -> Option[String] {
+  if conv == "" {
+    return None
+  }
+  match self.live.home.status {
+    HomeStatus::Ready(c) if c == conv && self.live.home.workspace != "" => return Some(self.live.home.workspace)
+    _ => ()
+  }
+  for w in self.workspaces {
+    if self.kept.get(self.acct_key("home_chat:" + w.id)) == Some(conv) {
+      return Some(w.id)
+    }
+  }
+  match self.chats.get(conv) {
+    Some(c) => {
+      for w in self.workspaces {
+        if w.group_id == c.group_id {
+          return Some(w.id)
+        }
+      }
+    }
+    None => ()
+  }
+  None
+}
+
+// Single canonical Quick Chat confirmation path shared by snapshot merges and incremental `event: message`, called
+// before `c.sends` drops landed rows so forgotten failed/retrying drafts can also recover `QuickChatSent`, and
+// dropping any matching held Quick Chat retry so later workspace switches never mark confirmed sends failed.
+fn Core::reconcile_qc_canonical(
+  self : Core,
+  c : ChatState,
+  incoming : Array[comma_protocol::SalixMessage],
+) -> Unit {
+  let mut qc_changed = false
+  let confirmed : Map[String, Bool] = Map::new()
+  for m in incoming {
+    match m.client_request_id {
+      Some(crid) if crid != "" => {
+        confirmed.set(crid, true)
+        match self.live.qc_sends.get(crid) {
+          Some(QuickChatSendStatus::QuickChatSending(ws_id, _))
+          | Some(QuickChatSendStatus::QuickChatFailed(ws_id, "session_changed", _))
+          | Some(QuickChatSendStatus::QuickChatFailed(ws_id, "signed_out", _)) => {
+            self.live.qc_sends.set(crid, QuickChatSendStatus::QuickChatSent(ws_id, c.group_id, c.conversation_id, m.message_id))
+            self.note_quick_chat_message(crid, m.message_id)
+            self.live.qc_point_bindings.remove(crid)
+            qc_changed = true
+          }
+          None => {
+            let mut is_qc_pending = false
+            for s in c.sends {
+              if s.client_request_id == crid && s.message_type == Some("quick_chat") && !(s.status is SendStatus::Accepted(_)) {
+                is_qc_pending = true
+                break
+              }
+            }
+            if is_qc_pending {
+              self.note_quick_chat_message(crid, m.message_id)
+              match self.known_ws_for_home(c.conversation_id) {
+                Some(ws_id) => {
+                  self.live.qc_sends.set(crid, QuickChatSendStatus::QuickChatSent(ws_id, c.group_id, c.conversation_id, m.message_id))
+                  qc_changed = true
                 }
+                None => ()
               }
             }
           }
-          if changed {
-            self.keep_sends(c)
-            self.ver_chats = self.ver_chats + 1
+          _ => ()
+        }
+      }
+      _ => ()
+    }
+  }
+  if confirmed.length() > 0 && self.live.held.length() > 0 {
+    let kept_held : Array[HeldSend] = []
+    for h in self.live.held {
+      if !(h.quick_chat_ws != "" && confirmed.contains(h.crid)) {
+        kept_held.push(h)
+      }
+    }
+    self.live.held = kept_held
+  }
+  if qc_changed {
+    self.bump_qc()
+  }
+}
+
+fn Core::fail_in_home(self : Core, ws_id : String, crid : String, code : String, release~ : Bool = true) -> Unit {
+  let mut settled = false
+  match self.known_home_for(ws_id) {
+    Some(conv) =>
+      match self.chats.get(conv) {
+        Some(c) => {
+          let mut found = false
+          for s in c.sends {
+            if s.client_request_id == crid && !(s.status is SendStatus::Accepted(_)) {
+              found = true
+            }
+          }
+          if found {
+            self.set_send_status(c, crid, SendStatus::Failed(code))
             self.bump_home()
+            settled = true
           }
         }
         None => ()
       }
     None => ()
+  }
+  if release && settled {
+    self.resume_held_after_probe()
   }
 }
 
@@ -252,6 +356,9 @@ fn Core::quick_chat_prepare(self : Core, ws_id : String, crid : String, text : S
   if target_ws == "" {
     return
   }
+  // PrepareMessage carries final composed text (ready attachments already appended); clear any stale held_files
+  // entry for this crid so a subsequent Home retry never appends attachments twice.
+  self.live.held_files.remove(crid)
   self.hold_in_home(target_ws, crid, clean)
   self.live.qc_sends.set(crid, QuickChatSendStatus::QuickChatPreparing(target_ws, clean))
   self.bump_qc()
@@ -262,9 +369,6 @@ fn Core::quick_chat_fail_preparation(self : Core, ws_id : String, crid : String)
     return
   }
   let target_ws = if ws_id != "" { ws_id } else { self.current_workspace.unwrap_or("") }
-  if target_ws != "" {
-    self.fail_in_home(target_ws, crid, "quick_chat_failed")
-  }
   // Preparation cancellation is caller-initiated: after settling the Home preview row so its draft remains
   // retryable, clear the temporary `QuickChatPreparing` status so cancelled previews never accumulate orphan
   // terminal entries in `qc_sends` (while real `QuickChatSending` failures stay intact for delivery).
@@ -275,6 +379,34 @@ fn Core::quick_chat_fail_preparation(self : Core, ws_id : String, crid : String)
     }
     _ => ()
   }
+  if target_ws != "" {
+    self.fail_in_home(target_ws, crid, "quick_chat_failed")
+  }
+}
+
+fn Core::hold_qc_during_probe(
+  self : Core,
+  ws_id : String,
+  crid : String,
+  text : String,
+  qc_retry~ : Option[(String, String, Int)] = None,
+) -> Unit {
+  for h in self.live.held {
+    if h.quick_chat_ws != "" && h.crid == crid {
+      return
+    }
+  }
+  self.live.held.push(HeldSend::{
+    thread: "quick_chat:" + ws_id,
+    conv: "",
+    crid,
+    text,
+    files: [],
+    reply_to: None,
+    created_at: self.now,
+    quick_chat_ws: ws_id,
+    qc_retry,
+  })
 }
 
 // Settles/removes a superseded or discarded Quick Chat failed `PendingSend` from Home (along with any held
@@ -361,11 +493,37 @@ fn Core::quick_chat_send(self : Core, ws_id : String, crid : String, text : Stri
   // Point requests have no durable PendingSend. Only a confirmed, subscribed Home can receive one.
   if is_point_request(crid) {
     self.bump_qc()
-    self.quick_chat_post_message(crid, ws.id, ws.group_id, self.point_home(), clean, 0)
+    if self.session_probe_in_flight() {
+      self.hold_qc_during_probe(ws.id, crid, clean)
+    } else {
+      self.quick_chat_post_message(crid, ws.id, ws.group_id, self.point_home(), clean, 0)
+    }
     return
   }
+  match self.known_home_for(ws.id) {
+    Some(cv) =>
+      match self.chats.get(cv) {
+        Some(c) =>
+          match is_conversation_unavailable(c) {
+            Some(why) => {
+              self.fail_in_home(ws.id, crid, why)
+              self.live.qc_sends.set(crid, QuickChatSendStatus::QuickChatFailed(ws.id, why, ""))
+              self.bump_qc()
+              return
+            }
+            None => ()
+          }
+        None => ()
+      }
+    None => ()
+  }
+  self.live.held_files.remove(crid)
   self.hold_in_home(ws.id, crid, clean)
   self.bump_qc()
+  if self.session_probe_in_flight() {
+    self.hold_qc_during_probe(ws.id, crid, clean)
+    return
+  }
   match self.known_home_for(ws.id) {
     Some(conv) => self.quick_chat_post_message(crid, ws.id, ws.group_id, conv, clean, 0)
     None => {
@@ -388,6 +546,30 @@ fn Core::quick_chat_post_message(
   text : String,
   attempt : Int,
 ) -> Unit {
+  match self.live.qc_sends.get(crid) {
+    Some(QuickChatSendStatus::QuickChatSending(_, _)) => ()
+    _ => return
+  }
+  if self.session_probe_in_flight() {
+    self.hold_qc_during_probe(ws_id, crid, text, qc_retry=Some((group_id, conv, attempt)))
+    return
+  }
+  match self.chats.get(conv) {
+    Some(c) =>
+      match is_conversation_unavailable(c) {
+        Some(why) => {
+          self.live.qc_point_bindings.remove(crid)
+          if !is_point_request(crid) {
+            self.fail_in_home(ws_id, crid, why)
+          }
+          self.live.qc_sends.set(crid, QuickChatSendStatus::QuickChatFailed(ws_id, why, ""))
+          self.bump_qc()
+          return
+        }
+        None => ()
+      }
+    None => ()
+  }
   let body = if is_point_request(crid) {
     if attempt > 0 && self.quick_chat_send_status(crid).is_none() { return }
     match self.point_body(crid, ws_id, conv, text) {
@@ -399,7 +581,7 @@ fn Core::quick_chat_post_message(
         return
       }
     }
-  } else { comma_protocol::quick_chat_send_body(text, crid, self.info.timezone) }
+  } else { comma_protocol::quick_chat_send_body(text, crid, self.info.timezone, client_location=self.location_for_group(group_id), client_device_id=self.client_device_for_workspace(ws_id)) }
   let path = comma_protocol::send_message_path(group_id, conv)
   let pending = LiveReq::QuickChatSend(crid, ws_id, group_id, conv, text, attempt)
   let req = self.api_request("POST", path, Some(body), Pending::Live(self.lease_gen(), pending))
@@ -420,6 +602,10 @@ fn Core::on_quick_chat_ensure_home(
   text : String,
   r : Result[json::Json, comma_protocol::ApiError],
 ) -> Unit {
+  match self.live.qc_sends.get(crid) {
+    Some(QuickChatSendStatus::QuickChatSending(_, _)) => ()
+    _ => return
+  }
   match r {
     Ok(v) =>
       match comma_protocol::decode_assistant_chat(v, "$") {
@@ -467,6 +653,10 @@ fn Core::on_quick_chat_send(
   attempt : Int,
   r : Result[json::Json, comma_protocol::ApiError],
 ) -> Unit {
+  match self.live.qc_sends.get(crid) {
+    Some(QuickChatSendStatus::QuickChatSending(_, _)) => ()
+    _ => return
+  }
   if is_point_request(crid) {
     if self.live.qc_point_bindings.get(crid).is_none() { return }
     match r {
@@ -499,6 +689,7 @@ fn Core::on_quick_chat_send(
               self.live.qc_sends.set(crid, QuickChatSendStatus::QuickChatSent(ws_id, group_id, conv, msg_id))
               self.note_quick_chat_message(crid, msg_id)
               self.bump_qc()
+              self.resume_held_after_probe()
             }
             _ => {
               self.fail_in_home(ws_id, crid, "bad_response")

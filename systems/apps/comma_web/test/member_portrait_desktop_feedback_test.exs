@@ -790,7 +790,8 @@ defmodule CommaWeb.MemberPortraitDesktopFeedbackTest do
         end
       ]
 
-      # Default desktop_focus preserves the 8-item contract (all 8 newest are draft_ready).
+      # Default desktop_focus preserves the 8-item / 1,200-byte contract while reserving
+      # priority slots for all 3 explicit decisions alongside the newest passive drafts.
       default_focus =
         ProactiveOwnerContext.desktop_focus(
           @prefilter_ws,
@@ -802,7 +803,27 @@ defmodule CommaWeb.MemberPortraitDesktopFeedbackTest do
         )
 
       assert length(default_focus) == 8
-      assert Enum.all?(default_focus, &(&1["status"] == "draft_ready"))
+      assert byte_size(Jason.encode!(default_focus)) <= 1_200
+
+      assert Enum.map(default_focus, & &1["status"]) == [
+               "draft_ready",
+               "draft_ready",
+               "draft_ready",
+               "draft_ready",
+               "draft_ready",
+               "draft_steered",
+               "dismissed",
+               "accepted_task"
+             ]
+
+      assert Enum.take(default_focus, 5) |> Enum.map(& &1["title"]) == [
+               "D10",
+               "D9",
+               "D8",
+               "D7",
+               "D6"
+             ]
+
       assert_received {:queried_draft_ids, default_ids}
       assert length(default_ids) == 11
 

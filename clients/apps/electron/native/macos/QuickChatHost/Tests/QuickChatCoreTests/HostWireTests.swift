@@ -3,6 +3,19 @@ import Testing
 @testable import QuickChatCore
 
 struct HostWireTests {
+    @Test func recoveryActionsKeepTheirListeningAndIdentity() throws {
+        let line = #"{"type":"cuaStatus","epoch":4,"steps":[],"running":0,"actions":[{"id":"open_debug_settings","label":"Settings","primary":true},{"id":"switch_live_control","label":"Live Control"}]}"#
+        guard case let .cuaStatus(status, epoch) = try decode(line) else { Issue.record(); return }
+        #expect(status.actions.map { $0.id } == [.openDebugSettings, .switchLiveControl])
+        for action in status.actions {
+            let data = try JSONEncoder().encode(HostEvent.cuaAction(epoch: epoch, action: action.id))
+            let event = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            #expect(event["type"] as? String == "cuaAction")
+            #expect(event["epoch"] as? Int == 4)
+            #expect(event["action"] as? String == action.id.rawValue)
+        }
+    }
+
     private func configure(_ tap: String) throws -> HostCommand {
         let strings = #"{"listening":"","close":"","send":"","preparing":"","microphoneDenied":"","speechUnavailable":"","sendFailed":"","resume":""}"#
         let line = #"{"type":"configure","strings":\#(strings)\#(tap)}"#

@@ -7,6 +7,9 @@ enum CommaLogoAnimationMetrics {
     static let zoomDuration = 2.0
     static let holdDuration = 1.4
     static let cycleDuration = zoomDuration + holdDuration
+    /// Cycle duration for continuous endless zoom (used during cold-start launch loading so every
+    /// visible frame is immediately in motion with no ease-in/ease-out dead zone).
+    static let continuousCycleDuration = 1.4
     static let nestedDelay = zoomDuration * 0.01
     static let finalZoom: CGFloat = 2.7756653992
     static let finalTranslation = CGSize(width: -1140.7984790875, height: -1118.5931558935)
@@ -51,6 +54,13 @@ enum CommaLogoAnimationMetrics {
     )
 }
 
+enum CommaLogoAnimationCadence: Sendable, Equatable {
+    /// Eased 2.0 s zoom (`cubic-bezier(0.77, 0, 0.175, 1)`) followed by a 1.4 s rest (Thinking / RouterMark).
+    case pulsed
+    /// Constant perceived zoom velocity (`finalZoom^u`) with seamless endless wrap and no dead zone (LaunchLoading).
+    case continuous(cycleDuration: TimeInterval = CommaLogoAnimationMetrics.continuousCycleDuration)
+}
+
 struct CommaLogoAnimationValues: Sendable, Equatable {
     var zoom: CGFloat = 1
     var translationX: CGFloat = 0
@@ -63,7 +73,19 @@ struct CommaLogoAnimationValues: Sendable, Equatable {
     /// The outgoing logo's outer disk; stays 1.0 until its final 30 ms exit.
     var ringOpacity: CGFloat = 1
 
-    static func animationFrame(elapsed rawElapsed: TimeInterval) -> Self {
+    static func animationFrame(
+        elapsed rawElapsed: TimeInterval,
+        cadence: CommaLogoAnimationCadence = .pulsed
+    ) -> Self {
+        switch cadence {
+        case .pulsed:
+            return pulsedFrame(elapsed: rawElapsed)
+        case .continuous(let cycleDuration):
+            return continuousFrame(elapsed: rawElapsed, cycleDuration: cycleDuration)
+        }
+    }
+
+    private static func pulsedFrame(elapsed rawElapsed: TimeInterval) -> Self {
         let cycle = CommaLogoAnimationMetrics.cycleDuration
         var elapsed = rawElapsed.truncatingRemainder(dividingBy: cycle)
         if elapsed < 0 { elapsed += cycle }
@@ -113,6 +135,41 @@ struct CommaLogoAnimationValues: Sendable, Equatable {
             nestedOpacity: nestedFade,
             tailProgress: tailProgress,
             ringOpacity: 1 - CGFloat(min(max(ringFade, 0), 1))
+        )
+    }
+
+    private static func continuousFrame(elapsed rawElapsed: TimeInterval, cycleDuration: TimeInterval) -> Self {
+        let cycle = max(0.2, cycleDuration)
+        var elapsed = rawElapsed.truncatingRemainder(dividingBy: cycle)
+        if elapsed < 0 { elapsed += cycle }
+
+        let u = elapsed / cycle
+        let finalZoom = Double(CommaLogoAnimationMetrics.finalZoom)
+        let zoom = CGFloat(pow(finalZoom, u))
+        let zoomProgress = (zoom - 1) / (CommaLogoAnimationMetrics.finalZoom - 1)
+
+        let uNested = max(0, (u - 0.01) / 0.99)
+        let nestedZoom = CGFloat(pow(finalZoom, uNested))
+        let nestedScale = (nestedZoom - 1) / (CommaLogoAnimationMetrics.finalZoom - 1)
+
+        let nestedFade = smoothstep(
+            nestedScale,
+            from: CommaLogoAnimationMetrics.nestedFadeStart,
+            to: CommaLogoAnimationMetrics.nestedFadeEnd
+        )
+        // Match the exact geometric zoomProgress thresholds of the pulsed curve so the tail
+        // retracts before the crescent opens and the outgoing ring fades right as it leaves maskPath.
+        let tailProgress = 1 - smoothstep(zoomProgress, from: 0.048, to: 0.478)
+        let ringOpacity = 1 - smoothstep(zoomProgress, from: 0.635, to: 0.686)
+
+        return .init(
+            zoom: zoom,
+            translationX: CommaLogoAnimationMetrics.finalTranslation.width * zoomProgress,
+            translationY: CommaLogoAnimationMetrics.finalTranslation.height * zoomProgress,
+            nestedScale: nestedScale,
+            nestedOpacity: nestedFade,
+            tailProgress: tailProgress,
+            ringOpacity: ringOpacity
         )
     }
 

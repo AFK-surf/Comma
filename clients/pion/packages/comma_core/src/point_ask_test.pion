@@ -81,6 +81,7 @@ test "point_ask: only this turn may finish, including pre-ack messages, mixed ba
   debug_assert(turn.answer([changed],session) == PointAnswer::MixedPending, "mixed draft marks pending")
   // Public activity populates activity_summary only; generic/non-public hides summary; draft and public activity stay split.
   let pub_act = comma_protocol::ChatActivity::{
+    producer_epoch: "e1", sequence: 1L,
     response_key: "r", phase: "execution", status: "running", summary_class: "public",
     summary: "Reading screen context", goal: "", target: "", tool_name: "", source_message_ids: ["B"],
   }

@@ -95,7 +95,7 @@ fn Bridge::watch_agent_browser(self : Bridge) -> Unit {
     (self.open_conv, self.ports.core.task_browser_participant(self.open_conv).unwrap_or(""))
   } else if signals::untracked(fn() { self.model.route.get() }) == comma_app_state::Route::Home {
     // ConversationView watches the Router's participant only for the current Home chat.
-    let home = self.ports.core.home_chat()
+    let home = self.home_view()
     let id = home.conversation_id.unwrap_or("")
     let live_part = match home.chat {
       Some(c) => match c.participant_status {

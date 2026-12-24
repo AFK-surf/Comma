@@ -3006,6 +3006,134 @@ defmodule SalixIM.GroupTriageTest do
                ).rows
     end
 
+    test "Feishu/Lark :operator fork escalate hands off to Router and TOCTOU external change settles stale/audience_changed",
+         %{connects: connects} do
+      owner = SystemsRuntime.Proc.self()
+      now_ms = SystemsClock.system_time(:millisecond)
+
+      for {provider, idx} <- Enum.with_index(["feishu", "lark"], 1) do
+        connect = connects[provider]
+        summary = "Unowned staging alert on #{provider} needs Router investigation."
+
+        :ok =
+          GroupTriage.store_ambient(
+            provider,
+            connect["tenant_id"],
+            connect["connect_id"],
+            @chat,
+            "omt_fork_esc_#{idx}",
+            %{
+              message_id: "om_fork_esc_#{idx}",
+              sender_id: "ou_alice",
+              sender_name: "Alice",
+              text: "staging queue stuck, who owns this?",
+              sent_at_ms: now_ms
+            }
+          )
+
+        handoff = fn _group, content, _metadata, _source_id, enqueue_opts ->
+          SystemsRuntime.Proc.send(owner, {:lark_fork_handoff, provider, content, enqueue_opts})
+          {:ok, :queued}
+        end
+
+        fork = fn request, _identity, _opts ->
+          assert request["internal_chat?"] == true
+          {:ok, %{"kind" => "escalate", "summary" => summary}}
+        end
+
+        assert [{id, "applied"}] =
+                 run(
+                   voice_port: OperatorVoice,
+                   fork_evaluator: fork,
+                   fork_providers: ~w(slack feishu lark),
+                   fork_opts: [billing_context: %{"billing_account_id" => "acct_test"}],
+                   router_handoff: handoff,
+                   provider_call:
+                     colleague_platform(
+                       Integer.to_string(now_ms),
+                       {:ok, %{"chat_id" => @chat, "external" => false}}
+                     )
+                 )
+
+        assert_received {:lark_fork_handoff, ^provider, content, enqueue_opts}
+        assert Keyword.get(enqueue_opts, :assigned) == false
+        assert content =~ summary
+
+        assert [["applied", "delegate", "operator_fork_escalate", nil]] ==
+                 Repo.query!(
+                   "SELECT state, decision_kind, reason_code, error_code FROM lark_suite_triage_batches WHERE id = $1",
+                   [id]
+                 ).rows
+      end
+
+      # TOCTOU: internal chat becomes external before escalate handoff -> stale/audience_changed with zero Router handoff.
+      for {provider, idx} <- Enum.with_index(["feishu", "lark"], 1) do
+        connect = connects[provider]
+        {:ok, ext_agent} = Agent.start_link(fn -> false end)
+
+        :ok =
+          GroupTriage.store_ambient(
+            provider,
+            connect["tenant_id"],
+            connect["connect_id"],
+            @chat,
+            "omt_fork_esc_toctou_#{idx}",
+            %{
+              message_id: "om_fork_esc_toctou_#{idx}",
+              sender_id: "ou_alice",
+              sender_name: "Alice",
+              text: "staging alert before external join",
+              sent_at_ms: now_ms
+            }
+          )
+
+        internal_platform =
+          colleague_platform(
+            Integer.to_string(now_ms),
+            {:ok, %{"chat_id" => @chat, "external" => false}}
+          )
+
+        provider_call = fn p, agent, conn, op, params ->
+          case op do
+            "get_chat" ->
+              {:ok, %{"chat_id" => @chat, "external" => Agent.get(ext_agent, & &1)}}
+
+            _other ->
+              internal_platform.(p, agent, conn, op, params)
+          end
+        end
+
+        handoff = fn _group, _content, _metadata, _source_id, _enqueue_opts ->
+          SystemsRuntime.Proc.send(owner, {:unexpected_handoff, provider})
+          {:ok, :queued}
+        end
+
+        fork = fn request, _identity, _opts ->
+          assert request["internal_chat?"] == true
+          Agent.update(ext_agent, fn _ -> true end)
+          {:ok, %{"kind" => "escalate", "summary" => "needs router help"}}
+        end
+
+        assert [{id, "stale"}] =
+                 run(
+                   voice_port: OperatorVoice,
+                   fork_evaluator: fork,
+                   fork_providers: ~w(slack feishu lark),
+                   fork_opts: [billing_context: %{"billing_account_id" => "acct_test"}],
+                   router_handoff: handoff,
+                   provider_call: provider_call
+                 )
+
+        refute_received {:unexpected_handoff, ^provider}
+
+        assert [["stale", "delegate", "audience_changed", nil]] ==
+                 Repo.query!(
+                   "SELECT state, decision_kind, reason_code, error_code FROM lark_suite_triage_batches WHERE id = $1",
+                   [id]
+                 ).rows
+      end
+    end
+
     test "LarkSuite effect_started_at fences crash recovery as effect_unknown so a reply is never sent twice",
          %{connects: connects} do
       connect = connects["lark"]

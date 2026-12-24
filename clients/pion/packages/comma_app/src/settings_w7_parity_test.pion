@@ -1,0 +1,297 @@
+// Wave P-W7-SETTINGS parity tests:
+// - P-387: Settings › Labels proposal list (LabelProposalList.tsx) + load/save failure state (TaskLabelsSettings.tsx)
+// - P-411e: Settings › Account › Change Email 6-digit verification validation & lifecycle (EmailChangeDialog.tsx)
+// - P-415: Real-time numeric tabular-nums in Labels, Usage, and Team settings.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn w7_prop(
+  id : String,
+  op : String,
+  names : Array[String],
+  descriptions : Array[String],
+  description~ : String = "",
+  task_id~ : String = "",
+  task_title~ : String = "",
+  summary~ : String = "",
+  status~ : String = "pending",
+  application_status~ : String = "",
+  application_error~ : String = "",
+  label_id~ : String = "",
+) -> comma_app_state::LabelProposalRow {
+  comma_app_state::LabelProposalRow::{
+    id,
+    op,
+    names,
+    descriptions,
+    description,
+    task_title,
+    summary,
+    status,
+    application_status,
+    application_error,
+    colors: [],
+    label_id,
+    color: "",
+    label_ids: [],
+    task_id,
+    conversation: "",
+    created_ms: 0L,
+  }
+}
+
+fn w7_tabular(t : ui::Tester, words : String) -> Bool {
+  for d in t.drawn() {
+    if d.words == words {
+      return d.words_look.tabular == Some(true)
+    }
+  }
+  debug_assert(false, "missing text for tabular check: " + words + " in " + joined(drawn_words(t)))
+  false
+}
+
+test "P-387 labels proposal titles, summary fallback, task link, rules and missing-rule warning" {
+  set_locale(comma_i18n::Locale::En)
+  let catalog = [
+    comma_app_state::LabelRow::{ id: "lb-1", name: "Critical", color: "#EF4444", description: "P0 issues", created_ms: 0L, task_count: Some(4) },
+  ]
+  let ps = [
+    w7_prop("p-create", "create", ["Bug", "Docs"], ["Something broke", ""], task_id="t-42", task_title="", summary=""),
+    w7_prop("p-upd-ok", "update", ["Old"], [], description="Urgent issues", label_id="lb-1", task_id="", task_title="Ghost"),
+    w7_prop("p-upd-miss", "update", ["Legacy"], [], description=""),
+    w7_prop("p-del", "delete", ["Temp"], [], label_id="missing"),
+    w7_prop("p-apply", "apply", [], []),
+  ]
+  let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels: Some(catalog), label_proposals: ps }
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::Labels, feed~)
+  debug_assert(shows(t, msg("settings_labels_proposal_create", args=[("name", "Bug · Docs")])), "create title uses middot: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, msg("settings_labels_proposal_update", args=[("name", "Critical")])), "update prefers catalog label name")
+  debug_assert(shows(t, msg("settings_labels_proposal_update", args=[("name", "Legacy")])), "update falls back to names")
+  debug_assert(shows(t, msg("settings_labels_proposal_delete", args=[("name", "Temp")])), "delete falls back to names")
+  debug_assert(shows(t, msg("settings_labels_proposal_apply")), "apply title")
+  debug_assert(shows(t, msg("settings_labels_proposal_by")), "summary fallback")
+  debug_assert(shows(t, msg("settings_labels_proposal_rule", args=[("description", "Bug: Something broke")])), "create rule with label name prefix")
+  debug_assert(shows(t, msg("settings_labels_proposal_rule", args=[("description", "Urgent issues")])), "update rule shown")
+  debug_assert(shows(t, msg("settings_labels_proposal_missing_rule")), "missing rule warning shown")
+  let task_label = msg("settings_labels_proposal_task", args=[("title", msg("task_conversation_label"))])
+  debug_assert(shows(t, task_label), "task link uses fallback title when task_id present")
+  debug_assert(!shows(t, "Task: Ghost"), "task link hidden when task_id is empty")
+  t.act(view::Role::Button, view::Action::Activate, label=task_label)
+  t.run_for(200.0)
+  debug_assert(m.settings.get() == None, "task link closes Settings")
+  let mut opened_task = false
+  for tab in m.sidebar.tabs.get() {
+    match tab {
+      comma_app_state::SideTab::Task(tt) => if tt.task == "t-42" { opened_task = true }
+      _ => ()
+    }
+  }
+  debug_assert(opened_task, "task link opens t-42 in sidebar")
+  // Update proposal with empty description must NOT show missing-rule warning (LabelProposalList.tsx:111-118)
+  let upd_only = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels: Some(catalog), label_proposals: [w7_prop("p-upd-miss", "update", ["Legacy"], [], description="")] }
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(upd_only)))
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Labels))
+  t.run_for(200.0)
+  debug_assert(shows(t, msg("settings_labels_proposal_update", args=[("name", "Legacy")])), "update empty description row rendered")
+  debug_assert(!shows(t, msg("settings_labels_proposal_missing_rule")), "update empty description shows no missing-rule warning")
+  t.dispose()
+}
+
+test "P-387 approved proposal status, pending Retry, conflict alert without Retry, and global busy lock" {
+  set_locale(comma_i18n::Locale::En)
+  let p_wait = w7_prop("p-wait", "create", ["Alpha"], ["Alpha rule"], status="approved", application_status="pending")
+  let p_conflict = w7_prop("p-conf", "create", ["Beta"], ["Beta rule"], status="approved", application_status="conflict", application_error="Name taken")
+  let feed = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels: Some([]), label_proposals: [p_wait, p_conflict] }
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Labels, feed~)
+  debug_assert(t.query(view::Role::Button, label=msg("settings_labels_proposal_approve")) is None, "approved hides Approve")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_labels_proposal_reject")) is None, "approved hides Reject")
+  debug_assert(shows(t, msg("chat_label_proposal_application_pending")), "pending application status")
+  let conf_text = msg("chat_label_proposal_application_conflict") + " Name taken"
+  debug_assert(shows(t, conf_text), "conflict status with error: \{joined(drawn_words(t))}")
+  debug_assert(t.query(view::Role::Alert, label=conf_text) is Some(_), "conflict announced as Alert")
+  debug_assert(t.all(view::Role::Button, label=msg("chat_label_proposal_retry_application")).length() == 1, "only pending approved row shows Retry; conflict does not")
+  // Pending approved proposal Retry dispatches resolve approve
+  fx.clear()
+  t.act(view::Role::Button, view::Action::Activate, label=msg("chat_label_proposal_retry_application"))
+  t.run_for(100.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::ResolveLabelProposal("p-wait", true)), "retry dispatches resolve approve")
+  // Conflict proposal alone shows Alert and NO Retry button (LabelProposalList.tsx:149-158)
+  let feed_conf = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels: Some([]), label_proposals: [p_conflict] }
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(feed_conf)))
+  t.run_for(150.0)
+  debug_assert(t.query(view::Role::Alert, label=conf_text) is Some(_), "conflict alert shown alone")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_label_proposal_retry_application")) is None, "conflict hides Retry")
+  // Global busy disables every proposal button even for other rows
+  let p1 = w7_prop("p1", "create", ["One"], ["Rule one"])
+  let p2 = w7_prop("p2", "create", ["Two"], ["Rule two"])
+  let feed_busy = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels: Some([]), label_proposals: [p1, p2], busy: ["proposal:p1"] }
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(feed_busy)))
+  t.run_for(150.0)
+  debug_assert(t.all(view::Role::Button, label=msg("settings_labels_proposal_approve"), disabled=true).length() == 2, "all approve buttons disabled while any is busy")
+  debug_assert(t.all(view::Role::Button, label=msg("settings_labels_proposal_approve"), disabled=false).length() == 0, "no approve button enabled while any is busy")
+  debug_assert(t.all(view::Role::Button, label=msg("settings_labels_proposal_reject"), disabled=true).length() == 2, "all reject buttons disabled while any is busy")
+  // Label writes (label:*) share busy lock with proposal Approve/Reject/Retry (useTaskLabelsCategory.tsx)
+  let feed_lbl_busy = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels: Some([]), label_proposals: [p1, p_wait], busy: ["label:new"] }
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(feed_lbl_busy)))
+  t.run_for(150.0)
+  debug_assert(t.query(view::Role::Button, label=msg("settings_labels_proposal_approve"), disabled=true) is Some(_), "label:new disables Approve")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_labels_proposal_reject"), disabled=true) is Some(_), "label:new disables Reject")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_label_proposal_retry_application"), disabled=true) is Some(_), "label:new disables Retry")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed_lbl_busy, busy: ["label:lb-1"] })))
+  t.run_for(150.0)
+  debug_assert(t.query(view::Role::Button, label=msg("settings_labels_proposal_approve"), disabled=true) is Some(_) && t.query(view::Role::Button, label=msg("settings_labels_proposal_reject"), disabled=true) is Some(_) && t.query(view::Role::Button, label=msg("chat_label_proposal_retry_application"), disabled=true) is Some(_), "label:lb-1 disables Approve/Reject/Retry")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..feed_lbl_busy, busy: ["label:policy"] })))
+  t.run_for(150.0)
+  debug_assert(t.query(view::Role::Button, label=msg("settings_labels_proposal_approve"), disabled=true) is Some(_) && t.query(view::Role::Button, label=msg("settings_labels_proposal_reject"), disabled=true) is Some(_) && t.query(view::Role::Button, label=msg("chat_label_proposal_retry_application"), disabled=true) is Some(_), "label:policy disables Approve/Reject/Retry")
+  // Proposal failure displays save failed alert
+  let feed_fail = comma_app_state::SettingsFeed::{ ..feed_busy, busy: [], failed: Some(("proposal:p1", "http_500")) }
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(feed_fail)))
+  t.run_for(150.0)
+  debug_assert(shows(t, msg("settings_labels_save_failed")), "proposal failure message shown")
+  debug_assert(t.query(view::Role::Alert, label=msg("settings_labels_save_failed")) is Some(_), "save failure announced as Alert")
+  // Centered load failure with Retry dispatches OpenArea("labels")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels_failed: true })))
+  t.run_for(150.0)
+  debug_assert(shows(t, msg("settings_labels_error")), "load error shown")
+  fx.clear()
+  t.tap_text(msg("tasks_archive_retry"))
+  t.run_for(100.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::OpenArea("labels")), "load retry dispatches OpenArea(labels)")
+  t.dispose()
+}
+
+test "P-411e change email 6-digit validation, enter guard, error clear, and busy dismiss lock" {
+  set_locale(comma_i18n::Locale::En)
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Profile)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::ChangeEmail)))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, email_step: 1, failed: Some(("email:new", "invalid_verification_code")) })))
+  t.run_for(250.0)
+  debug_assert(shows(t, msg("settings_change_email_invalid_code")), "initial error shown on step 1")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_change_email_continue"), disabled=true) is Some(_), "step 1 disabled until 6 digits")
+  // Editing strips non-digits and clears stale error
+  t.act(view::Role::TextField, view::Action::SetText("12a3b45"), label=msg("settings_change_email_code_label"))
+  t.run_for(150.0)
+  debug_assert(!shows(t, msg("settings_change_email_invalid_code")), "editing clears stale email error")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_change_email_continue"), disabled=true) is Some(_), "5 digits still disabled")
+  fx.clear()
+  t.key(ui::key_enter)
+  t.run_for(100.0)
+  debug_assert(fx.length() == 0, "Enter blocked when fewer than 6 digits")
+  t.act(view::Role::TextField, view::Action::SetText("12a3b456789"), label=msg("settings_change_email_code_label"))
+  t.run_for(150.0)
+  debug_assert(t.query(view::Role::Button, label=msg("settings_change_email_continue"), disabled=false) is Some(_), "6 filtered digits enable Continue")
+  t.click(view::Role::Button, label=msg("settings_change_email_continue"))
+  t.run_for(100.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::EmailHeldCode("123456")), "filtered and capped to 123456")
+  // Same step + identical error after resubmit (without SignedOut) stays visible
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, email_step: 1, busy: ["email:new"], failed: Some(("email:new", "invalid_verification_code")) })))
+  t.run_for(100.0)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, email_step: 1, failed: Some(("email:new", "invalid_verification_code")) })))
+  t.run_for(150.0)
+  debug_assert(shows(t, msg("settings_change_email_invalid_code")), "same error remains visible on resubmit without SignedOut")
+  // Step 2: Unicode-trimmed email required
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, email_step: 2 })))
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Button, label=msg("settings_change_email_send_code"), disabled=true) is Some(_), "step 2 disabled when empty")
+  t.act(view::Role::TextField, view::Action::SetText("   "), label=msg("settings_change_email_new_email_label"))
+  t.run_for(100.0)
+  debug_assert(t.query(view::Role::Button, label=msg("settings_change_email_send_code"), disabled=true) is Some(_), "step 2 disabled on whitespace")
+  t.act(view::Role::TextField, view::Action::SetText("\u{3000}\u{3000}"), label=msg("settings_change_email_new_email_label"))
+  t.run_for(100.0)
+  debug_assert(t.query(view::Role::Button, label=msg("settings_change_email_send_code"), disabled=true) is Some(_), "step 2 disabled on full-width spaces")
+  fx.clear()
+  t.key(ui::key_enter)
+  t.run_for(100.0)
+  debug_assert(fx.length() == 0, "Enter blocked on full-width spaces")
+  t.act(view::Role::TextField, view::Action::SetText("\u{3000}  lin@example.com  \u{00A0}"), label=msg("settings_change_email_new_email_label"))
+  t.run_for(100.0)
+  debug_assert(t.query(view::Role::Button, label=msg("settings_change_email_send_code"), disabled=false) is Some(_), "step 2 enabled with trimmed email")
+  fx.clear()
+  t.click(view::Role::Button, label=msg("settings_change_email_send_code"))
+  t.run_for(100.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::SendNewEmailCode("lin@example.com")), "step 2 sends trimmed email")
+  // Step 3: 6-digit validation + busy blocks Escape dismiss
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, email_step: 3 })))
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Button, label=msg("settings_change_email_confirm"), disabled=true) is Some(_), "step 3 disabled until 6 digits")
+  t.act(view::Role::TextField, view::Action::SetText("65x43y2100"), label=msg("settings_change_email_code_label"))
+  t.run_for(150.0)
+  debug_assert(t.query(view::Role::Button, label=msg("settings_change_email_confirm"), disabled=false) is Some(_), "step 3 enabled with 6 filtered digits")
+  fx.clear()
+  t.click(view::Role::Button, label=msg("settings_change_email_confirm"))
+  t.run_for(100.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::ConfirmEmail("654321")), "step 3 confirms 654321")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, email_step: 3, busy: ["email:confirm"] })))
+  t.run_for(150.0)
+  t.key(ui::key_escape)
+  t.run_for(200.0)
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::ChangeEmail, "busy blocks Escape dismiss")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, email_step: 3 })))
+  t.run_for(100.0)
+  t.key(ui::key_escape)
+  t.run_for(250.0)
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog, "Escape closes once idle")
+  // Account switch closes dialog and leaves zero stale input/error state when reopened
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::ChangeEmail)))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, email_step: 1, failed: Some(("email:new", "invalid_verification_code")) })))
+  t.run_for(150.0)
+  t.act(view::Role::TextField, view::Action::SetText("123456"), label=msg("settings_change_email_code_label"))
+  t.run_for(100.0)
+  m.act(comma_app_state::AppAction::SignedOut)
+  t.run_for(150.0)
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog, "SignedOut closes ChangeEmail")
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Profile))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::ChangeEmail)))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, email_step: 1 })))
+  t.run_for(200.0)
+  debug_assert(!shows(t, msg("settings_change_email_invalid_code")), "no stale error after account switch")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_change_email_continue"), disabled=true) is Some(_), "code field reset empty after account switch")
+  // Fresh error on step 1 repeated failure still displays after prior edit cleared error
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, email_step: 1, failed: Some(("email:new", "invalid_verification_code")) })))
+  t.run_for(150.0)
+  debug_assert(shows(t, msg("settings_change_email_invalid_code")), "fresh error shown on reload")
+  t.dispose()
+}
+
+test "P-415 settings numeric readouts use tabular-nums" {
+  set_locale(comma_i18n::Locale::En)
+  let ms = 1700000000000L
+  let label = comma_app_state::LabelRow::{ id: "lb-1", name: "Bug", color: "#EF4444", description: "Broken", created_ms: ms, task_count: Some(42) }
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::Labels, feed=comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, labels: Some([label]) })
+  debug_assert(w7_tabular(t, "42"), "label task count uses tabular-nums")
+  debug_assert(w7_tabular(t, task_date(ms)), "label created date uses tabular-nums")
+  let team_bill = comma_app_state::TeamBillingView::{
+    org_name: "Acme",
+    has_pool: true,
+    period_start_ms: ms,
+    period_end_ms: ms + 2592000000L,
+    member_cap: 50_000_000L,
+    member_used: 12_000_000L,
+    member_remaining: 38_000_000L,
+    pool_total: 200_000_000L,
+    pool_used: 40_000_000L,
+    pool_remaining: 160_000_000L,
+    pool_prepaid: 10_000_000L,
+    purchased_seats: 5L,
+    pool_shared: true,
+  }
+  let usage_feed = comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    billing: Some(comma_app_state::BillingView::{ ..comma_app_state::billing_view_none, team: Some(team_bill) }),
+  }
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(usage_feed)))
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::UsageBilling))
+  t.run_for(250.0)
+  debug_assert(w7_tabular(t, "$12 / $50"), "team meter head uses tabular-nums")
+  debug_assert(w7_tabular(t, msg("billing_team_remaining", args=[("amount", "$38")])), "team usage fact uses tabular-nums")
+  sa_team(m, true)
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamMembers))
+  t.run_for(250.0)
+  debug_assert(w7_tabular(t, "$12.50 used"), "team member usage uses tabular-nums")
+  debug_assert(w7_tabular(t, "$8.00 / $50"), "team member usage vs cap uses tabular-nums")
+  t.dispose()
+}

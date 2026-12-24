@@ -799,7 +799,7 @@ fn Core::cancel_group_upload(self : Core, key : String) -> Unit {
   self.bump_drive()
 }
 
-fn Core::abort_all_group_uploads(self : Core, clear~ : Bool) -> Unit {
+fn Core::abort_all_group_uploads(self : Core, clear~ : Bool, release~ : Bool = true) -> Unit {
   let d = self.live.drive
   let keys : Array[String] = []
   for k in d.upload_jobs.keys() {
@@ -829,7 +829,7 @@ fn Core::abort_all_group_uploads(self : Core, clear~ : Bool) -> Unit {
       d.uploads.set(k, GroupUpload::UploadFailed("signed_out"))
       d.upload_progress.remove(k)
     }
-    if uploading.length() > 0 {
+    if release && uploading.length() > 0 {
       self.release_held()
     }
   }

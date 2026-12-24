@@ -30,12 +30,17 @@ final class PermissionAuthWindowController {
             self?.guide.guidanceSteps = rows.map { (pane: $0.pane, granted: $0.granted) }
         }
         guide.guidanceSteps = viewModel.rows.map { (pane: $0.pane, granted: $0.granted) }
+        viewModel.onChosenAppsOnly = { [weak self] in self?.guide.chosenAppsOnly = $0 }
         viewModel.onAuthorize = { [weak self] pane in
             guard let self else { return }
             guide.authorize(
                 pane: pane,
                 appURL: Bundle.main.bundleURL
             )
+        }
+        viewModel.canAdvance = { [weak self] in self?.guide.canChangePage ?? true }
+        guide.onPanelClosed = { [weak self] in
+            self?.viewModel.guideDidClose()
         }
         viewModel.onAllGranted = { [weak self] in
             self?.requestClose()
@@ -121,6 +126,10 @@ final class PermissionAuthWindowController {
         }
     }
 
+    fileprivate func didBecomeKey() {
+        viewModel.windowDidBecomeKey()
+    }
+
     private func rememberPreviousFrontmost() {
         let selfBundleID = Bundle.main.bundleIdentifier
         guard
@@ -165,6 +174,10 @@ private final class AuthWindowDelegate: NSObject, NSWindowDelegate {
 
     func windowWillClose(_: Notification) {
         controller?.didClose()
+    }
+
+    func windowDidBecomeKey(_: Notification) {
+        controller?.didBecomeKey()
     }
 }
 
@@ -223,31 +236,82 @@ final class PermissionAuthViewModel: ObservableObject {
 
     @Published var rows: [Row]
     private let permissionProbe: (PermissionPane) -> Bool
+    private let freshProbe: (@Sendable () -> FreshPermissions?)?
+    private let showSuccess: @Sendable () async -> Void
+    /// The last answers: this process's own, and a new process's, which counts once there is one.
+    private var own: [PermissionPane: Bool]
+    @Published private var fresh: [PermissionPane: Bool] = [:]
+    private var chosenAppsOnly = false
+    private(set) var freshCheck: Task<FreshPermissions?, Never>?
+    private var needsFreshCheck = false
+    /// The last two answers were the same, and `refresh` ran this often since the last question.
+    private var isAnswerStable = false
+    private var refreshesSinceCheck = 0
+    private var isGuideOpen = false
     private var activePane: PermissionPane?
     var onAuthorize: ((PermissionPane) -> Void)?
+    /// False keeps the guide on its pane and the window open for now, although that pane is granted.
+    var canAdvance: () -> Bool = { true }
     var onRowsChanged: (([Row]) -> Void)?
+    /// Told on every `refresh`: whether the user chose only some apps for Accessibility, as a new process says.
+    var onChosenAppsOnly: ((Bool) -> Void)?
 
-    init(permissionProbe: @escaping (PermissionPane) -> Bool = { PermissionStatusProbe.check($0) }) {
+    nonisolated static let systemFreshProbe: (@Sendable () -> FreshPermissions?)? = {
+        guard PermissionGuideVariant.current == .steps else { return nil }
+        return { PermissionStatusProbe.freshGrants() }
+    }()
+
+    /// `freshProbe` asks a new process. macOS 27.3 offers "Later" after the screen recording switch, and this process
+    /// then keeps its old answer until it ends. "Choose Apps" makes this process trusted, but for some apps only.
+    /// Nil when the new process does not answer.
+    /// `showSuccess` lets the granted rows and success state render for one beat.
+    init(
+        permissionProbe: @escaping (PermissionPane) -> Bool = { PermissionStatusProbe.check($0) },
+        freshProbe: (@Sendable () -> FreshPermissions?)? = PermissionAuthViewModel.systemFreshProbe,
+        showSuccess: @escaping @Sendable () async -> Void = { try? await Task.sleep(for: .milliseconds(1200)) }
+    ) {
         self.permissionProbe = permissionProbe
-        rows = PermissionPane.allCases.map { Row(pane: $0, granted: permissionProbe($0)) }
+        self.freshProbe = freshProbe
+        self.showSuccess = showSuccess
+        let rows = PermissionPane.allCases.map { Row(pane: $0, granted: permissionProbe($0)) }
+        self.rows = rows
+        own = Dictionary(uniqueKeysWithValues: rows.map { ($0.pane, $0.granted) })
     }
 
     func beginAuthorization(_ pane: PermissionPane) {
         activePane = pane
+        isGuideOpen = true
         onAuthorize?(pane)
+    }
+
+    /// The switch can have changed just before the guide closed, so this asks one last time. From macOS 27.3 a closed
+    /// guide opens again only when the user clicks Allow.
+    func guideDidClose() {
+        isGuideOpen = false
+        if activePane != nil { needsFreshCheck = true }
+        if freshProbe != nil { activePane = nil }
     }
 
     var allGranted: Bool {
         rows.allSatisfy(\.granted)
     }
 
+    /// All granted, and from macOS 27.3 a new process said so since the window opened.
+    var isConfirmed: Bool {
+        allGranted && (freshProbe == nil || PermissionPane.allCases.allSatisfy { fresh[$0] == true })
+    }
+
     var onAllGranted: (() -> Void)?
 
     private var timer: Timer?
-    private var autoCloseTask: Task<Void, Never>?
+    private(set) var autoCloseTask: Task<Void, Never>?
     private var didScheduleAutoClose = false
 
     func startPolling() {
+        fresh = [:]
+        chosenAppsOnly = false
+        isAnswerStable = false
+        needsFreshCheck = true
         refresh()
         timer?.invalidate()
         // 0.8s is fast enough that the row flips within one visual beat of
@@ -257,29 +321,105 @@ final class PermissionAuthViewModel: ObservableObject {
         }
     }
 
+    /// The user comes back to the window. A change that this process does not see can have happened since.
+    func windowDidBecomeKey() {
+        guard timer != nil, freshProbe != nil else { return }
+        needsFreshCheck = true
+        refresh()
+    }
+
     func stopPolling() {
         activePane = nil
+        isGuideOpen = false
+        needsFreshCheck = false
         timer?.invalidate()
         timer = nil
         autoCloseTask?.cancel()
         autoCloseTask = nil
         didScheduleAutoClose = false
+        freshCheck?.cancel()
+        freshCheck = nil
+    }
+
+    private func checkFreshIfNeeded() {
+        // Only a new process sees screen recording turn on. Accessibility turns this process's own answer first, so
+        // with chosen apps a stable answer is asked for again only about every 3 seconds.
+        let isPaneWaiting = isGuideOpen && (activePane == .screenRecording
+            || (activePane == .accessibility && own[.accessibility] == true
+                && (!isAnswerStable || refreshesSinceCheck >= 4)))
+        guard needsFreshCheck || isPaneWaiting else { return }
+        startFreshCheck()
+    }
+
+    /// One process at a time.
+    private func startFreshCheck() {
+        guard let freshProbe, freshCheck == nil else { return }
+        needsFreshCheck = false
+        refreshesSinceCheck = 0
+        let asked = own
+        freshCheck = Task { @MainActor [weak self] in
+            let answer = await Task.detached { freshProbe() }.value
+            guard let self, !Task.isCancelled else { return nil }
+            freshCheck = nil
+            // An answer from before a change says nothing about it.
+            guard let answer, PermissionPane.allCases.allSatisfy({ permissionProbe($0) == asked[$0] }) else {
+                needsFreshCheck = true
+                return nil
+            }
+            isAnswerStable = answer == FreshPermissions(grants: fresh, chosenAppsOnly: chosenAppsOnly)
+            if !isAnswerStable {
+                fresh = answer.grants
+                chosenAppsOnly = answer.chosenAppsOnly
+                refresh()
+            }
+            return answer
+        }
+    }
+
+    /// Whether a process started now has every grant. True where `freshProbe` is not used.
+    private func confirmGrants() async -> Bool {
+        guard freshProbe != nil else { return true }
+        _ = await freshCheck?.value
+        guard !Task.isCancelled else { return false }
+        startFreshCheck()
+        return await freshCheck?.value?.grants.values.allSatisfy { $0 } == true
+    }
+
+    private func isGranted(_ pane: PermissionPane) -> Bool {
+        let answer = permissionProbe(pane)
+        guard freshProbe != nil else { return answer }
+        if answer != own[pane] {
+            own[pane] = answer
+            needsFreshCheck = true
+            isAnswerStable = false
+            if pane == .accessibility { fresh[pane] = nil }
+        }
+        guard pane == .accessibility else { return fresh[pane] ?? answer }
+        // It turns on for "Choose Apps" too: the row stays as it was until the new process answers.
+        return answer && (fresh[pane] ?? rows.contains { $0.pane == pane && $0.granted })
     }
 
     func refresh() {
-        let next = PermissionPane.allCases.map {
-            Row(pane: $0, granted: permissionProbe($0))
-        }
+        refreshesSinceCheck += 1
+        let next = PermissionPane.allCases.map { Row(pane: $0, granted: isGranted($0)) }
         if next != rows {
             rows = next
             onRowsChanged?(next)
         }
-        if let activePane, next.contains(where: { $0.pane == activePane && $0.granted }) {
-            self.activePane = nil
+        onChosenAppsOnly?(chosenAppsOnly)
+        // An open guide with no pane had finished, and a new process then said that a grant is gone.
+        let isPaneDone = activePane.map { pane in next.contains { $0.pane == pane && $0.granted } }
+            ?? (isGuideOpen && freshProbe != nil)
+        if isPaneDone {
             if let remaining = next.first(where: { !$0.granted }) {
-                beginAuthorization(remaining.pane)
+                if canAdvance() {
+                    beginAuthorization(remaining.pane)
+                }
+            } else {
+                activePane = nil
             }
         }
+        checkFreshIfNeeded()
         scheduleAutoCloseIfNeeded()
     }
 
@@ -293,12 +433,15 @@ final class PermissionAuthViewModel: ObservableObject {
         guard didScheduleAutoClose == false else { return }
 
         didScheduleAutoClose = true
-        autoCloseTask = Task { @MainActor [weak self] in
-            // Let the granted rows and success state render for one beat,
-            // then close automatically so users do not need a final click.
-            try? await Task.sleep(nanoseconds: 1_200_000_000)
+        autoCloseTask = Task { @MainActor [weak self, showSuccess] in
+            // Close automatically so users do not need a final click.
+            await showSuccess()
             guard let self, Task.isCancelled == false else { return }
-            if allGranted {
+            // A grant can be turned off again while the guide is on another pane.
+            var confirmed = canAdvance()
+            if confirmed { confirmed = await confirmGrants() }
+            guard Task.isCancelled == false else { return }
+            if confirmed, allGranted {
                 onAllGranted?()
             } else {
                 didScheduleAutoClose = false
@@ -339,7 +482,7 @@ struct PermissionAuthView: View {
                     }
                 }
             }
-            if viewModel.allGranted {
+            if viewModel.isConfirmed {
                 Label("Permissions enabled", systemImage: "checkmark.circle.fill")
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(.green)
@@ -391,10 +534,10 @@ struct PermissionRowView: View {
             PermissionPaneIconView(pane: row.pane, granted: row.granted)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(row.pane.authorizationDisplayName)
+                Text(row.pane.authorizationDisplayName())
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(.primary)
-                Text(row.pane.authorizationPurpose)
+                Text(row.pane.authorizationPurpose())
                     .font(.system(size: 11.5, weight: .regular))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -445,20 +588,25 @@ struct PermissionRowView: View {
     }
 }
 
-private extension PermissionPane {
-    var authorizationDisplayName: String {
+extension PermissionPane {
+    /// macOS 27.3 has no Accessibility list: the grant is on the page named here.
+    func authorizationDisplayName(_ variant: PermissionGuideVariant = .current) -> String {
         switch self {
         case .accessibility:
-            String(localized: "Accessibility")
+            variant == .steps
+                ? String(localized: "System & App Protection Override")
+                : String(localized: "Accessibility")
         case .screenRecording:
             String(localized: "Screenshots")
         }
     }
 
-    var authorizationPurpose: String {
+    func authorizationPurpose(_ variant: PermissionGuideVariant = .current) -> String {
         switch self {
         case .accessibility:
-            String(localized: "Allows Comma to access app interfaces")
+            variant == .steps
+                ? String(localized: "Comma needs this to read and click in your apps")
+                : String(localized: "Allows Comma to access app interfaces")
         case .screenRecording:
             String(localized: "Comma uses screenshots to know where to click")
         }

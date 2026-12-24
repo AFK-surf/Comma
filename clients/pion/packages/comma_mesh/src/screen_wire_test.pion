@@ -6,9 +6,9 @@ test "screen state distinguishes a heartbeat from an empty target" {
     }
   }
   let beat = read("{\"alive\":true}")
-  debug_assert(beat.apps is None && beat.windows is None, "no target")
+  if !(beat.apps is None && beat.windows is None) { panic("no target") }
   let empty = read("{\"apps\":[],\"windows\":0}")
-  debug_assert(empty.apps == Some([]) && empty.windows == Some(0), "explicitly empty")
+  if !(empty.apps == Some([]) && empty.windows == Some(0)) { panic("explicitly empty") }
   let locked = read("{\"apps\":[\"Notes\",\"loginwindow\"]}")
-  debug_assert(locked.apps == Some(["Notes", "loginwindow"]) && locked.windows is None, "names without a count")
+  if !(locked.apps == Some(["Notes", "loginwindow"]) && locked.windows is None) { panic("names without a count") }
 }

@@ -795,6 +795,10 @@ pub enum WorkCmd {
   StoreFile(Int, String, String, Int)
   // (read again though kept)
   ReadLink(String, String, Bool)
+  // (hover card opened on a link preview: kept live independently of sidebar tabs until CloseLink)
+  HoverLink(String, String)
+  // (hover card or link preview surface closed: stop reading and allow expired eviction)
+  CloseLink(String, String)
   // (a proactive message the person used, `copied` its code or `link_opened`: its receipt, sent once)
   ProactiveUsed(String, String)
 }

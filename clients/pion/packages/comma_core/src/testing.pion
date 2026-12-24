@@ -81,6 +81,8 @@ pub struct FakeHost {
   pub mesh_paces : Array[(Int, Int)]
   pub mesh_read_acks : Array[(Int, Int)]
   pub mesh_cancels : Array[Int]
+  pub mesh_holds : Array[(String, String, Array[String], Array[String], String)]
+  pub mesh_drops : Array[String]
   pub mut mesh_resets : Int
   // Sockets through Salix asked for (id, url, ticket), and those closed or given up.
   pub mesh_carries : Array[(Int, String, String)]
@@ -151,6 +153,8 @@ pub fn FakeHost::new(info : HostInfo, direct_media~ : Bool = false) -> FakeHost 
     mesh_paces: [],
     mesh_read_acks: [],
     mesh_cancels: [],
+    mesh_holds: [],
+    mesh_drops: [],
     mesh_resets: 0,
     mesh_carries: [],
     mesh_uncarries: [],
@@ -375,6 +379,8 @@ fn FakeHost::run(self : FakeHost, e : Effect) -> Unit {
         self.mesh_streams.push(a)
       }
     }
+    Effect::MeshHold(link, station, relays, ips, cred) => self.mesh_holds.push((link, station, relays, ips, cred))
+    Effect::MeshDrop(link) => self.mesh_drops.push(link)
     Effect::MeshReset(_) => self.mesh_resets = self.mesh_resets + 1
     Effect::MeshCarry(id, url, ticket) => self.mesh_carries.push((id, url, ticket))
     Effect::MeshUncarry(id) => self.mesh_uncarries.push(id)
@@ -418,6 +424,13 @@ pub fn FakeHost::mesh_carry_ended(self : FakeHost, id : Int) -> Unit {
 /// How the mesh says station link `link`'s connection runs now ("" once it went).
 pub fn FakeHost::mesh_via(self : FakeHost, link : String, via : String, epoch~ : Int = 0) -> Unit {
   self.inputs.push(Input::MeshVia(link, via, epoch))
+  self.pump()
+}
+
+///|
+/// Reports a held link failure or refusal with no ask waiting.
+pub fn FakeHost::mesh_hold_failed(self : FakeHost, link : String, refused : Bool, code : String, message : String, epoch~ : Int = 0) -> Unit {
+  self.inputs.push(Input::MeshHoldFailed(link, refused, code, message, epoch))
   self.pump()
 }
 

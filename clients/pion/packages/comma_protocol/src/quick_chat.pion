@@ -109,6 +109,8 @@ pub fn quick_chat_send_body(
   text : String, client_request_id : String, client_timezone : Option[String],
   screen_context~ : Option[ScreenContext] = None, reply_to_message_id~ : Option[String] = None,
   local_files~ : Array[LocalFileBlock] = [],
+  client_location~ : Option[ClientLocation] = None,
+  client_device_id~ : Option[String] = None,
 ) -> json::Json {
   let msg = if local_files.length() == 0 {
     jobj([("type", jstr("text")), ("text", jstr(text))])
@@ -128,7 +130,7 @@ pub fn quick_chat_send_body(
   let pairs : Array[(String, json::Json)] = [("message", msg), ("client_request_id", jstr(client_request_id)), ("message_type", jstr("quick_chat"))]
   match screen_context { Some(sc) => pairs.push(("screen_context", sc.to_json())); None => () }
   match reply_to_message_id { Some(r) if r != "" => pairs.push(("reply_to_message_id", jstr(r))); _ => () }
-  match client_timezone { Some(tz) if tz != "" => pairs.push(("client_timezone", jstr(tz))); _ => () }
+  push_send_context(pairs, client_timezone, client_location, client_device_id)
   jobj(pairs)
 }
 

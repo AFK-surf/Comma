@@ -19,22 +19,22 @@ test "analytics send: an https host's capture path, and nothing else" {
 }
 
 
-fn queue_item(gen : Int, bytes : Int, at : Int64) -> AnalyticsItem {
+fn queue_item(gen : Int, bytes : Int, at : Int64, tag~ : Int = 0) -> AnalyticsItem {
   let sb = StringBuilder::new()
   for _ in 0..<bytes {
     sb.write_string("x")
   }
-  AnalyticsItem::{ gen, origin: Origin::{ scheme: "https", host: "ph.example.test", port: 443 }, request: sb.to_string(), queued_us: at }
+  AnalyticsItem::{ gen, tag, origin: Origin::{ scheme: "https", host: "ph.example.test", port: 443 }, request: sb.to_string(), queued_us: at }
 }
 
 test "analytics send: the waiting events bounded by count and bytes, the oldest dropped" {
   let q = AnalyticsQueue::new()
   let mut dropped = 0
   for i in 0..<(ANALYTICS_QUEUE_MAX + 5) {
-    dropped = dropped + q.push(queue_item(0, 10, i.to_int64()))
+    dropped = dropped + q.push(queue_item(0, 10, i.to_int64())).length()
   }
   debug_assert(q.length() == ANALYTICS_QUEUE_MAX && dropped == 5, "count: the oldest dropped")
-  match q.next(0L, 0) {
+  match q.next(0L, 0, []) {
     Some(it) => debug_assert(it.queued_us == 5L, "the oldest left is the sixth")
     None => debug_assert(false, "one left")
   }
@@ -43,8 +43,8 @@ test "analytics send: the waiting events bounded by count and bytes, the oldest 
   let _ = b.push(queue_item(0, ANALYTICS_QUEUE_BYTES / 2, 2L))
   debug_assert(b.length() == 2, "at the bound: both")
   let n = b.push(queue_item(0, 1, 3L))
-  debug_assert(n == 1 && b.length() == 2, "past the bytes: the oldest dropped")
-  debug_assert(b.push(queue_item(0, ANALYTICS_QUEUE_BYTES + 1, 4L)) == 3 && b.length() == 0, "one bigger than the bound alone: dropped too")
+  debug_assert(n.length() == 1 && n[0].queued_us == 1L && b.length() == 2, "past the bytes: the oldest dropped")
+  debug_assert(b.push(queue_item(0, ANALYTICS_QUEUE_BYTES + 1, 4L)).length() == 3 && b.length() == 0, "one bigger than the bound alone: dropped too")
 }
 
 test "analytics send: an older generation's or one waiting past an hour is never next" {
@@ -52,9 +52,27 @@ test "analytics send: an older generation's or one waiting past an hour is never
   let _ = q.push(queue_item(0, 1, 0L))
   let _ = q.push(queue_item(1, 1, 0L))
   let _ = q.push(queue_item(1, 1, ANALYTICS_MAX_AGE_US))
-  match q.next(ANALYTICS_MAX_AGE_US + 1L, 1) {
+  let stale : Array[AnalyticsItem] = []
+  match q.next(ANALYTICS_MAX_AGE_US + 1L, 1, stale) {
     Some(it) => debug_assert(it.gen == 1 && it.queued_us == ANALYTICS_MAX_AGE_US, "the old generation and the expired skipped")
     None => debug_assert(false, "one fresh left")
   }
-  debug_assert(q.next(ANALYTICS_MAX_AGE_US + 1L, 1) is None && q.length() == 0, "nothing left")
+  debug_assert(stale.length() == 2, "both told as dropped")
+  debug_assert(q.next(ANALYTICS_MAX_AGE_US + 1L, 1, stale) is None && q.length() == 0 && stale.length() == 2, "nothing left")
+}
+
+test "analytics send: however it is dropped, a tagged event is told with its own generation and tag" {
+  let q = AnalyticsQueue::new()
+  let _ = q.push(queue_item(0, 1, 0L, tag=1))
+  let _ = q.push(queue_item(0, 1, 0L))
+  let _ = q.push(queue_item(1, 1, 0L, tag=2))
+  let over = q.push(queue_item(1, ANALYTICS_QUEUE_BYTES - 2, 1L, tag=3))
+  debug_assert(over.length() == 1 && over[0].gen == 0 && over[0].tag == 1, "the oldest, not the one pushed")
+  let stale : Array[AnalyticsItem] = []
+  match q.next(1L, 1, stale) {
+    Some(it) => debug_assert(it.tag == 2 && stale.length() == 1 && stale[0].tag == 0, "the plain one of the old generation dropped, the tagged next")
+    None => debug_assert(false, "one left")
+  }
+  let left = q.clear()
+  debug_assert(left.length() == 1 && left[0].tag == 3 && q.length() == 0 && q.clear().length() == 0, "what a stop drops, once")
 }

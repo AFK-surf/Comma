@@ -249,17 +249,34 @@ fn link_hover_attach(
       _ => ()
     }
   }
+  let active_href : signals::Ref[String] = signals::ref_new("")
+  let close_active = fn() {
+    let prev = active_href.v
+    if prev != "" {
+      active_href.v = ""
+      match model {
+        Some(m) => m.ask_work(comma_app_state::WorkCmd::CloseLink(prev, ""))
+        None => ()
+      }
+    }
+  }
   let shut = fn() {
     stop_timer()
     forget()
+    close_active()
     instant.set(true)
     open.set(false)
   }
   anchor.owns(fn() {
     stop_timer()
     forget()
+    close_active()
   })
   let show_link = fn(k : Int, href : String, at_once : Bool) {
+    let prev = active_href.v
+    if prev != "" && prev != href {
+      close_active()
+    }
     of_link.set((k, href))
     match link_card_open.v {
       Some((other, close)) if other != id => {
@@ -270,8 +287,10 @@ fn link_hover_attach(
     }
     link_card_open.v = Some((id, shut))
     match model {
-      Some(m) if comma_app_state::link_tab_kind(href) != "" =>
-        m.ask_work(comma_app_state::WorkCmd::ReadLink(href, "", false))
+      Some(m) if comma_app_state::link_tab_kind(href) != "" => {
+        active_href.v = href
+        m.ask_work(comma_app_state::WorkCmd::HoverLink(href, ""))
+      }
       _ => ()
     }
     comma_ui::cause(fn() { open.set(true) })
@@ -284,6 +303,7 @@ fn link_hover_attach(
       timer.v = fn() { () }
       if !in_card() {
         forget()
+        close_active()
         comma_ui::cause(fn() { open.set(false) })
       }
     })

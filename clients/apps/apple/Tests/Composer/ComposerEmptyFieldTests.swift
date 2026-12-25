@@ -6,6 +6,12 @@ import XCTest
 /// The composer's field with no text to see shows its prompt, one line high, with the keyboard up and after it goes.
 @MainActor
 final class ComposerEmptyFieldTests: XCTestCase {
+    func testComposerUsesSystemAutocorrection() async throws {
+        let composer = try await hostComposer()
+        await composer.focus(true)
+        XCTAssertEqual(composer.field.autocorrectionType, .default)
+    }
+
     /// A zero-width space laid out in a larger font: the text view hid the prompt for it, and the line grew 5pt.
     func testZeroWidthTextLeavesThePromptOneLineHigh() async throws {
         let composer = try await hostComposer()

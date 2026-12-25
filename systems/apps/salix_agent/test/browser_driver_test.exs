@@ -499,6 +499,7 @@ defmodule SalixAgent.BrowserDriverTest do
     <div style="display:contents"><button onclick="document.body.dataset.clicked='contents'">Inside contents</button></div>
     <button style="display:none">Submit</button>
     <button onclick="document.body.dataset.clicked='order'">Submit order</button>
+    <input id="locked" value="old" readonly>
     <div style="position:relative">
       <iframe title="Covered" style="width:300px;height:100px;border:0" srcdoc="<button style='width:280px;height:80px' onclick='parent.document.body.dataset.clicked=&quot;frame&quot;'>Covered button</button>"></iframe>
       <button style="position:absolute;left:0;top:0;width:300px;height:100px" onclick="document.body.dataset.clicked='cover'">Cover</button>
@@ -526,10 +527,17 @@ defmodule SalixAgent.BrowserDriverTest do
 
     assert eval(driver, tab, "document.body.dataset.clicked") == "contents"
 
-    assert {:error, "browser_operation_failed"} =
+    assert {:error, "target_not_actionable"} =
              Driver.request(driver, "click", %{"tab_id" => tab, "target" => "text=Covered button"})
 
     assert eval(driver, tab, "document.body.dataset.clicked") == "contents"
+
+    assert {:ok, %{"failed_step" => %{"index" => 0, "error" => "target_not_actionable"}}} =
+             Driver.request(driver, "actions", %{
+               "tab_id" => tab,
+               "observe" => false,
+               "steps" => [%{"op" => "fill", "target" => "#locked", "text" => "new"}]
+             })
   end
 
   test "same-origin frames and shadow roots are captured and clickable", %{

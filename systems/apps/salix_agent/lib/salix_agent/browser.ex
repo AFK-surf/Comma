@@ -6,7 +6,7 @@ defmodule SalixAgent.Browser do
   @operations ~w(tabs new_tab close_tab navigate snapshot screenshot click fill press scroll select wait actions dialog request_control take_control return_control input release_keys close clear_storage checkpoint asc_provision asc_revoke_key)
   @capture_size {1200, 630}
   # Failures before any input reached the page release admission at once.
-  @local_failures ~w(driver_busy invalid_input invalid_url stale_element tab_not_found unsupported_operation target_not_found ambiguous_target wait_timeout dialog_open not_on_app_store_connect)
+  @local_failures ~w(driver_busy invalid_input invalid_url stale_element tab_not_found unsupported_operation target_not_found target_not_actionable ambiguous_target wait_timeout dialog_open not_on_app_store_connect)
   def owner(ctx) do
     agent = ctx.agent_id
 

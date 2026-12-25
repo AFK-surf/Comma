@@ -22,7 +22,7 @@ defmodule SalixAgent.Browser.Commands do
   @batch_leaf_ops ~w(click fill press scroll select wait navigate extract)
   # Failures before any input reached the page. A batch reports them as its
   # failed step; every other failure is an unknown outcome and fails the batch.
-  @local_failures ~w(target_not_found ambiguous_target stale_element invalid_input invalid_url wait_timeout dialog_open)
+  @local_failures ~w(target_not_found target_not_actionable ambiguous_target stale_element invalid_input invalid_url wait_timeout dialog_open)
 
   def step_ops, do: @step_ops
   def local_failures, do: @local_failures
@@ -284,7 +284,7 @@ defmodule SalixAgent.Browser.Commands do
           check_stale_ref!(state, tab, session, target)
 
           {point, state} =
-            wait_until_state(remaining(deadline, state.timeout), {state, target}, fn {acc, lookup} ->
+            wait_actionable(remaining(deadline, state.timeout), {state, target}, fn {acc, lookup} ->
               {opts, generation} = ref_context(acc, tab, session)
 
               case eval_call(acc, session, Page.resolve_click_call(lookup, opts)) do
@@ -905,6 +905,10 @@ defmodule SalixAgent.Browser.Commands do
         state = maybe_keep_refs(state, tab, generation, result)
         throw({:browser_error, reason, Map.take(result, ["count", "candidates"]), state})
 
+      # The page refused the element, so nothing happened to it.
+      {%{"error" => "browser_operation_failed"}, _state} ->
+        fail("target_not_actionable")
+
       {%{"error" => reason} = result, state} ->
         _ = maybe_keep_refs(state, tab, generation, result)
         fail(reason)
@@ -1308,6 +1312,12 @@ defmodule SalixAgent.Browser.Commands do
   defp wait_until_state(timeout, acc, fun) do
     poll_state(SystemsClock.monotonic_time(:millisecond) + timeout, acc, fun) ||
       fail("browser_operation_failed")
+  end
+
+  # Until this ends, no input reached the page.
+  defp wait_actionable(timeout, acc, fun) do
+    poll_state(SystemsClock.monotonic_time(:millisecond) + timeout, acc, fun) ||
+      fail("target_not_actionable")
   end
 
   defp poll_state(deadline, acc, fun, step \\ 0) do

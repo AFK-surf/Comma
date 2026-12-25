@@ -13,7 +13,7 @@ defmodule SalixAgent.Tools.Browser do
     end)
   end
 
-  @target_doc "Target an element by `ref` (an `e12` or `@12` ref from a snapshot) or `target`: `text=Save` (visible text, substring), `text=\"Save changes\"` (exact), `role=button[name=\"Sign in\"]`, `loc=role:button:Sign in`, `loc=css:#id`, `loc=href:/path`, or a CSS selector. The target must match exactly one visible element; `ambiguous_target` lists candidates with refs."
+  @target_doc "Target an element by `ref` (an `e12` or `@12` ref from a snapshot) or `target`: `text=Save` (visible text, substring), `text=\"Save changes\"` (exact), `role=button[name=\"Sign in\"]`, `loc=role:button:Sign in`, `loc=css:#id`, `loc=href:/path`, or a CSS selector. The target must match exactly one visible element; `ambiguous_target` lists candidates with refs. `target_not_actionable` means the element stayed covered, disabled or hidden and got no input."
 
   @receipt_doc "Returns a receipt with the page URL, title and a viewport snapshot after the action (pass `diff: true` for a compact line diff or `observe: false` to skip the snapshot when you do not need it). `loading: true` without a snapshot means a navigation the action started has not loaded yet."
 
